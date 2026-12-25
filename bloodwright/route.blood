@@ -754,4 +754,7 @@ pub layer Browser.Answering: Browser needs { Wire, std.sys.Clock, RouteHandler }
     fn is_lost() -> bool {
         std.sync.Shared.with_mutex(mux) { mut m => m.life.lost }
     }
+    fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)> {
+        std.sync.Shared.with_mutex(mux) { mut m => life_untold(m.life, query, after) }
+    }
 }

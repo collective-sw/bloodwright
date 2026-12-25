@@ -13,7 +13,8 @@ priv const MIN_ANSWER_MS: u64 = 1_000
 
 /// One wait: what it is for, when it ends, how long it pauses after the first two looks, how often it
 /// has looked and what it saw last. `heeds`: the handlers of `overlays.blood` run before each look.
-priv struct Wait { action: str, target: str, timeout_ms: u64, deadline: u64, pause_ms: u64 = 50, checks: u64, seen: str, heeds: bool = false }
+/// `steady`: the first two pauses are as long as the others.
+priv struct Wait { action: str, target: str, timeout_ms: u64, deadline: u64, pause_ms: u64 = 50, checks: u64, seen: str, heeds: bool = false, steady: bool = false }
 
 /// Starts the clock. `target` is empty or reads like the call that made the locator.
 priv fn wait_start(action: str, target: str, timeout_ms: u64) -> Wait needs { Browser } {
@@ -94,7 +95,7 @@ priv fn wait_retry(mut w: Wait, last: str) needs { Browser } fails { Error } {
         fail .Timeout { action: w.action.clone(), target: w.target.clone(), waited_ms: w.timeout_ms, last: "$last (checked ${w.checks} $times)" }
     }
     w.seen = last.clone()
-    Browser.pause(std.num.min(if w.checks <= 2 { 20 } else { w.pause_ms }, w.deadline - now))?
+    Browser.pause(std.num.min(if w.checks <= 2 && !w.steady { 20 } else { w.pause_ms }, w.deadline - now))?
 }
 
 /// Decodes a probe. The states that no waiting can mend are errors.

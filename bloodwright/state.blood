@@ -152,6 +152,8 @@ pub enum PageChange {
     OverlayUsed(u64),
     OverlayOver,
     Recorder(RecorderChange),
+    /// `wait_for_download_where` has returned the download with this id.
+    DownloadPicked(str),
 }
 
 /// What an event says that changes the state of its page.
@@ -251,6 +253,7 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .OverlayUsed(id) => overlay_used(mut s, id),
         .OverlayOver => { s.overlay_runs = false },
         .Recorder(news) => change_recorder(mut s.recorder, move news),
+        .DownloadPicked(id) => s.downloads.retain({ one => one.id != id }),
         .Again { id, changes } => {
             for held in s.paused {
                 if held.case.paused.id != id { continue }

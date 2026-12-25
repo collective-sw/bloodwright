@@ -63,6 +63,8 @@ pub struct Exchange {
     priv end: End = .Running,
     /// A route holds it, for `next_route`.
     priv held: bool = false,
+    /// Whether waits of the context have returned the request, its answer and its end.
+    priv context_told: ContextTold = ContextTold {},
 }
 
 /// An event that comes beside those that tell a request and its answer, before or after them.
@@ -114,7 +116,20 @@ pub enum TrafficQuery {
     NextEnded(RequestPattern, bool),
     /// All that a context has recorded for a HAR file, oldest first.
     Recorded,
+    /// Those that a wait for `news` can still return, but for these numbers. `of_context`: a wait of the
+    /// context, which has a memory of its own.
+    Untold { news: TrafficNews, of_context: bool, but: Vec<u64> },
+    /// Marks the one with this number as returned to such a wait.
+    Tell { news: TrafficNews, of_context: bool, number: u64 },
 }
+
+/// What waits of the context have returned of a request.
+@derive(Copy, Eq, Show)
+priv struct ContextTold { sent: bool = false, answered: bool = false, ended: bool = false }
+
+/// What can be waited for of a request.
+@derive(Copy, Eq, Show)
+pub enum TrafficNews { Sent, Answered, Finished, Failed }
 
 priv fn find_exchanges(mut t: Traffic, query: TrafficQuery) -> Vec<Exchange> {
     let found: Vec<Exchange> = []
@@ -156,6 +171,27 @@ priv fn find_exchanges(mut t: Traffic, query: TrafficQuery) -> Vec<Exchange> {
         },
         // `mux_exchanges` sees to this one.
         .Recorded => {},
+        .Untold { news, of_context, but } => {
+            for one in t.exchanges {
+                let told = match news {
+                    .Sent => if of_context { one.context_told.sent } else { one.request_told },
+                    .Answered => one.status.is_none() || if of_context { one.context_told.answered } else { one.response_told },
+                    .Finished => !(one.end is .Finished { .. }) || if of_context { one.context_told.ended } else { one.end_told },
+                    .Failed => !(one.end is .Failed { .. }) || if of_context { one.context_told.ended } else { one.end_told },
+                }
+                if !told && !but.contains(one.request.record.number) { found.push(one.clone()) }
+            }
+        },
+        .Tell { news, of_context, number } => {
+            for i in 0..t.exchanges.len() {
+                if t.exchanges[i].request.record.number != number { continue }
+                match news {
+                    .Sent => if of_context { t.exchanges[i].context_told.sent = true } else { t.exchanges[i].request_told = true },
+                    .Answered => if of_context { t.exchanges[i].context_told.answered = true } else { t.exchanges[i].response_told = true },
+                    .Finished | .Failed => if of_context { t.exchanges[i].context_told.ended = true } else { t.exchanges[i].end_told = true },
+                }
+            }
+        },
     }
     found
 }

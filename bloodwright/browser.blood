@@ -43,6 +43,9 @@ pub service Browser {
     fn contexts() -> Vec<ContextLife>
     /// Whether the connection is gone.
     fn is_lost() -> bool
+    /// The logged events that fit, that `next_event` would still give, and whose serial is more than
+    /// `after`. `LifeChange.EventTold` marks one as given.
+    fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)>
 }
 
 priv fn shared_mux() -> std.sync.Shared<std.sync.Mutex<Mux>> { std.sync.Shared.new_mutex(mux_new()) }
@@ -105,6 +108,9 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     }
     fn is_lost() -> bool {
         std.sync.Shared.with_mutex(mux) { mut m => m.life.lost }
+    }
+    fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)> {
+        std.sync.Shared.with_mutex(mux) { mut m => life_untold(m.life, query, after) }
     }
 }
 

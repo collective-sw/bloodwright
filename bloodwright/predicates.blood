@@ -1,0 +1,436 @@
+// Waits that a closure of the test decides: `page.wait_for_response_where() { answer => answer.status == 500 }`.
+//
+// Each shares the memory of the wait without a closure. What the closure refuses stays there, for the next
+// wait. The closure sees everything once, also what came before the call. It can fail, which ends the wait.
+//
+// A `Hunt` looks for the next thing to show to the closure. The calls are inlined, because a closure that
+// can fail cannot be given on to another function. So they hold nothing but the loop.
+
+namespace bloodwright
+
+/// Where a hunt looks.
+priv enum Ground {
+    Log(EventQuery),
+    /// The requests of these pages. `of_context`: of all pages of the context `context`.
+    Traffic { news: TrafficNews, context: str },
+    Downloads,
+}
+
+/// One wait for the first thing that a closure takes.
+priv struct Hunt {
+    priv ground: Ground,
+    priv kind: EventKind,
+    priv action: str,
+    /// Its page, or for a context the one that the handles it gives are made from. Its session is empty then.
+    priv page: Page,
+    priv timeout_ms: u64,
+    priv deadline: u64,
+    /// The serial of the last entry of the log that it has shown.
+    priv after: u64 = 0,
+    /// The page and the number of each request, or the id of each download, that it has shown.
+    priv shown: Vec<(str, u64)> = [],
+    priv files: Vec<str> = [],
+    /// How many it has shown, and the last of them in words.
+    priv count: u64 = 0,
+    priv last: str = "",
+}
+
+/// What is asked about requests for a kind of event.
+priv fn news_of(kind: EventKind) -> Option<TrafficNews> {
+    match kind { .Request => .Some(.Sent), .Response => .Some(.Answered), .RequestFinished => .Some(.Finished), .RequestFailed => .Some(.Failed), _ => .None }
+}
+
+/// The event of this kind, which is one about a request.
+priv fn traffic_event(p: Page, kind: EventKind, one: Exchange) -> Event {
+    match kind {
+        .Response => .Response(response_of(p, one)),
+        .RequestFinished => .RequestFinished(request_of(p, one)),
+        .RequestFailed => .RequestFailed(request_of(p, one)),
+        _ => .Request(request_of(p, one)),
+    }
+}
+
+/// Whether the request came to the end that this kind of event tells.
+priv fn ended_so(one: Exchange, kind: EventKind) -> bool { if kind == .RequestFinished { one.end is .Finished { .. } } else { one.end is .Failed { .. } } }
+
+priv fn hunt_for(p: Page, action: str, kind: EventKind, move ground: Ground) -> Hunt needs { Browser } {
+    Hunt { ground, kind, action: action.clone(), page: p.clone(), timeout_ms: p.timeout_ms, deadline: Browser.now_ms().saturating_add(p.timeout_ms) }
+}
+
+priv fn hunt_on_page(p: Page, action: str, kind: EventKind) -> Hunt needs { Browser } {
+    let ground: Ground = if news_of(kind) is .Some(news) { .Traffic { news, context: "" } } else if kind == .Download { .Downloads } else { .Log(query_page(p, kind)) }
+    hunt_for(p, action, kind, move ground)
+}
+
+priv fn hunt_in_context(c: Context, action: str, kind: EventKind) -> Hunt needs { Browser } {
+    let ground: Ground = if news_of(kind) is .Some(news) { .Traffic { news, context: c.id.clone() } } else { .Log(EventQuery { source: .Context(c.id.clone()), kind }) }
+    let page = Page { session: "", target: "", timeout_ms: c.timeout_ms }
+    hunt_for(page, "$action(${kind_name(kind)})", kind, move ground)
+}
+
+priv fn hunt_in_worker(w: Worker, action: str, kind: EventKind) -> Hunt needs { Browser } fails { Error } {
+    check_kind(action, kind, is_worker_kind(kind), "a worker")?
+    let page = Page { session: "", target: "", timeout_ms: w.timeout_ms }
+    hunt_for(page, "$action(${kind_name(kind)})", kind, .Log(EventQuery { source: .Worker(w.session.clone()), kind }))
+}
+
+/// The hunt of `wait_for_event_where` on a page.
+priv fn hunt_event(p: Page, kind: EventKind) -> Hunt needs { Browser } fails { Error } {
+    let action = "wait_for_event_where"
+    check_kind(action, kind, is_page_kind(kind), "a page")?
+    if kind == .FileChooser && !Browser.page_state(p.session).catches_files { let _ = p.wait_for_file_chooser()? }
+    hunt_on_page(p, "$action(${kind_name(kind)})", kind)
+}
+
+/// The next thing that this hunt has not shown. Waits for it.
+priv fn next_untold(mut h: Hunt) -> (u64, Event) needs { Browser } fails { Error } {
+    loop {
+        if look_around(mut h)? is .Some((serial, event)) {
+            h.count += 1
+            h.last = in_words(event)
+            return (serial, event)
+        }
+        still_there(h)?
+        if Browser.now_ms() >= h.deadline { fail .Timeout { action: h.action.clone(), target: "", waited_ms: h.timeout_ms, last: seen_so_far(h) } }
+        Browser.pause(EVENT_WAIT_MS)?
+    }
+}
+
+priv fn look_around(mut h: Hunt) -> Option<(u64, Event)> needs { Browser } fails { Error } {
+    match h.ground {
+        .Log(query) => {
+            let .Some((serial, event)) = first_of(Browser.untold_events(query, h.after)) else { return .None }
+            h.after = serial
+            .Some((serial, dressed(h.page, event)?))
+        },
+        .Traffic { news, context } => {
+            let pages: Vec<Page> = if context.is_empty() { [h.page.clone()] } else { Browser.pages(context) }
+            for p in pages {
+                let but = [number for (session, number) in h.shown if session == p.session]
+                let .Some(one) = first_of(Browser.exchanges(p.session, .Untold { news, of_context: !context.is_empty(), but })) else { continue }
+                h.shown.push((p.session.clone(), one.request.record.number))
+                return .Some((h.shown.len() - 1, traffic_event(Page { timeout_ms: h.timeout_ms, ..p.clone() }, h.kind, one)))
+            }
+            .None
+        },
+        .Downloads => {
+            for file in Browser.page_state(h.page.session).downloads {
+                if h.files.contains(file.id) { continue }
+                // One that is broken off has no path. The closure can still know it by its name.
+                let .Some(end) = file.end else { continue }
+                h.files.push(file.id.clone())
+                return .Some((h.files.len() - 1, .Download(Download { suggested_name: file.name.clone(), path: end.clone() ?? "", url: file.url.clone() })))
+            }
+            .None
+        },
+    }
+}
+
+/// The event with handles that have the timeouts of the page that was asked.
+priv fn dressed(p: Page, event: Event) -> Event needs { Browser } fails { Error } {
+    match event {
+        .Popup(popup) => {
+            let page = Page { timeout_ms: p.timeout_ms, navigation_ms: p.navigation_ms, ..popup.clone() }
+            find_early_frames(page)?
+            .Popup(page)
+        },
+        .Page(page) => { find_early_frames(page)?; .Page(page.clone()) },
+        .Worker(worker) => .Worker(Worker { timeout_ms: p.timeout_ms, ..worker.clone() }),
+        .WebSocket(socket) => .WebSocket(WebSocket { page: Page { timeout_ms: p.timeout_ms, ..socket.page.clone() }, ..socket.clone() }),
+        _ => event.clone(),
+    }
+}
+
+/// Nothing comes any more from what is closed.
+priv fn still_there(h: Hunt) needs { Browser } fails { Error } {
+    if h.kind is .Close | .Crash | .WorkerClose { return }
+    if h.ground is .Log(EventQuery { source: .Worker(session), .. }) && Browser.workers(.Worker(session.clone())).is_empty() {
+        fail .Protocol { method: h.action.clone(), detail: "the worker is closed" }
+    }
+    let session = split_session(h.page.session).0
+    if session.is_empty() { return }
+    if has_happened(session, .Close) { fail .Protocol { method: h.action.clone(), detail: PAGE_CLOSED } }
+    if has_happened(session, .Crash) { fail .Protocol { method: h.action.clone(), detail: PAGE_CRASHED } }
+}
+
+priv fn in_words(event: Event) -> str {
+    match event {
+        .Console(said) => json_string(quoted(said.text)),
+        .PageError(thrown) => json_string(quoted(thrown.message)),
+        .Request(sent) | .RequestFinished(sent) | .RequestFailed(sent) => "${sent.method} ${quoted(sent.url)}",
+        .Response(answer) => "${answer.status} ${quoted(answer.url)}",
+        .Download(file) => json_string(quoted(file.suggested_name)),
+        .Dialog(asked) => "${asked.kind} ${json_string(quoted(asked.message))}",
+        .FrameSent(.Text(text)) | .FrameReceived(.Text(text)) => json_string(quoted(text)),
+        .WebSocket(socket) => quoted(socket.url),
+        .Worker(worker) | .ServiceWorker(worker) => quoted(worker.url),
+        .FrameAttached(frame) | .FrameNavigated(frame) | .FrameDetached(frame) => "frame ${json_string(quoted(frame.name))} at ${quoted(frame.url)}",
+        _ => "",
+    }
+}
+
+priv fn seen_so_far(h: Hunt) -> str {
+    if h.count == 0 { return "there was none that no wait has returned before" }
+    let last = if h.last.is_empty() { "" } else { "; the last one was ${h.last}" }
+    if h.count == 1 { "the only one did not fit${last.replace("the last one", "it")}" } else { "none of ${h.count} fits$last" }
+}
+
+/// Marks what `next_untold` gave as told, because the closure has taken it.
+priv fn picked(h: Hunt, serial: u64, event: Event) needs { Browser } {
+    match h.ground {
+        .Log(query) => {
+            Browser.change_life(.EventTold { source: query.source.clone(), serial })
+            // `wait_for_dialog` counts on its own. It can only go on from the first one that is left.
+            if h.kind == .Dialog && h.count == 1 && query.source is .Page { Browser.change_page(h.page.session, .DialogTold) }
+        },
+        .Traffic { news, context } => {
+            let (session, number) = h.shown[serial]
+            let _ = Browser.exchanges(session, .Tell { news, of_context: !context.is_empty(), number })
+        },
+        .Downloads => Browser.change_page(h.page.session, .DownloadPicked(h.files[serial].clone())),
+    }
+}
+
+// ---- Events ----------------------------------------------------------------------------------------
+
+/// The next event of this kind that `fits`. Waits for it if it has not happened yet.
+///
+/// `page.wait_for_event_where(.Console) { event => event is .Console(said) && said.kind == "error" }?`
+///
+/// Call it after the action, as `wait_for_event`. What does not fit is still there for the next wait.
+@inline
+pub fn Page.wait_for_event_where(p: Page, kind: EventKind, fits: Event -> bool fails E) -> Event needs { Browser } fails { Error, E } {
+    let hunt = hunt_event(p, kind)?
+    loop {
+        let (serial, event) = next_untold(mut hunt)?
+        if fits(event)? { picked(hunt, serial, event); return event }
+    }
+}
+
+/// As `Page.wait_for_event_where`, for the kinds of a context and on whichever page.
+@inline
+pub fn Context.wait_for_event_where(c: Context, kind: EventKind, fits: Event -> bool fails E) -> Event needs { Browser } fails { Error, E } {
+    check_kind("wait_for_event_where", kind, is_context_kind(kind), "a context")?
+    let hunt = hunt_in_context(c, "wait_for_event_where", kind)
+    loop {
+        let (serial, event) = next_untold(mut hunt)?
+        if fits(event)? { picked(hunt, serial, event); return event }
+    }
+}
+
+/// As `Page.wait_for_event_where`, for the kinds of a WebSocket.
+@inline
+pub fn WebSocket.wait_for_event_where(s: WebSocket, kind: EventKind, fits: Event -> bool fails E) -> Event needs { Browser } fails { Error, E } {
+    check_kind("wait_for_event_where", kind, is_socket_kind(kind), "a WebSocket")?
+    let hunt = hunt_for(s.page, "wait_for_event_where(${kind_name(kind)})", kind, .Log(of_socket(s, kind)))
+    loop {
+        let (serial, event) = next_untold(mut hunt)?
+        if fits(event)? { picked(hunt, serial, event); return event }
+    }
+}
+
+/// As `Page.wait_for_event_where`, for the kinds of a worker.
+@inline
+pub fn Worker.wait_for_event_where(w: Worker, kind: EventKind, fits: Event -> bool fails E) -> Event needs { Browser } fails { Error, E } {
+    let hunt = hunt_in_worker(w, "wait_for_event_where", kind)?
+    loop {
+        let (serial, event) = next_untold(mut hunt)?
+        if fits(event)? { picked(hunt, serial, event); return event }
+    }
+}
+
+// ---- Requests --------------------------------------------------------------------------------------
+
+/// The next request that `fits`. Waits for it if it was not sent yet.
+///
+/// `page.wait_for_request_where() { sent => sent.method == "POST" && sent.url.ends_with("/save") }?`
+///
+/// Call it after the action, as `wait_for_request`. What does not fit is still there for the next wait.
+@inline
+pub fn Page.wait_for_request_where(p: Page, fits: Request -> bool fails E) -> Request needs { Browser } fails { Error, E } {
+    let hunt = hunt_on_page(p, "wait_for_request_where", .Request)
+    loop {
+        let (serial, event) = next_untold(mut hunt)?
+        if event is .Request(sent) && fits(sent)? { picked(hunt, serial, event); return sent.clone() }
+    }
+}
+
+/// The next answer that `fits`, once its status is known. Waits for it if it is not there yet.
+///
+/// The closure can ask the answer for more, such as its body: `answer.json<Order>()?.total > 10`.
+@inline
+pub fn Page.wait_for_response_where(p: Page, fits: Response -> bool fails E) -> Response needs { Browser } fails { Error, E } {
+    let hunt = hunt_on_page(p, "wait_for_response_where", .Response)
+    loop {
+        let (serial, event) = next_untold(mut hunt)?
+        if event is .Response(answer) && fits(answer)? { picked(hunt, serial, event); return answer.clone() }
+    }
+}
+
+/// The next download that is over and `fits`. The `path` of one that was broken off is empty.
+@inline
+pub fn Page.wait_for_download_where(p: Page, fits: Download -> bool fails E) -> Download needs { Browser } fails { Error, E } {
+    let hunt = hunt_on_page(p, "wait_for_download_where", .Download)
+    loop {
+        let (serial, event) = next_untold(mut hunt)?
+        if event is .Download(file) && fits(file)? { picked(hunt, serial, event); return file.clone() }
+    }
+}
+
+// ---- The address -----------------------------------------------------------------------------------
+
+/// How a wait for an address goes.
+@derive(Copy)
+pub struct UrlOptions {
+    /// How far the document must have come. `.Commit` does not look at that.
+    pub until: WaitUntil = .Load,
+    /// `None`: the time that `Page.with_navigation_timeout` sets.
+    pub timeout_ms: Option<u64> = .None,
+}
+
+/// One wait for an address.
+priv struct UrlHunt { priv page: Page, priv wait: Wait, priv until: WaitUntil, priv shown: Option<str> = .None, priv holds: bool = true }
+
+priv fn hunt_url(p: Page, action: str, until: WaitUntil, timeout_ms: u64) -> UrlHunt needs { Browser } {
+    UrlHunt { page: p.clone(), until, wait: Wait { heeds: heeds_overlays(p.session, action), ..wait_start(action, "", timeout_ms) } }
+}
+
+/// The address as `value`, and how far the document has come.
+priv const WHERE_JS: str = "({ state: document.readyState, count: 1, value: location.href })"
+
+/// The next address that this hunt has not shown. Waits for it.
+priv fn next_url(mut h: UrlHunt) -> str needs { Browser } fails { Error } {
+    loop {
+        if h.wait.heeds { clear_overlays(h.wait, h.page.session)? }
+        let url = wait_answer(mut h.wait, h.page.session, WHERE_JS)?.value ?? ""
+        if h.shown != .Some(url.clone()) {
+            h.shown = .Some(url.clone())
+            return url
+        }
+        wait_retry(mut h.wait, "the URL was ${quoted(url)}")?
+    }
+}
+
+/// Waits until the document of this address has come far enough. `false` when the page went to another
+/// address meanwhile.
+priv fn url_settles(mut h: UrlHunt, url: str) -> bool needs { Browser } fails { Error } {
+    if h.until == .Commit { return true }
+    loop {
+        let now = wait_answer(mut h.wait, h.page.session, WHERE_JS)?
+        if now.value != .Some(url.clone()) { return false }
+        if now.state == "complete" || (now.state == "interactive" && h.until == .DomContentLoaded) { break }
+        wait_retry(mut h.wait, if h.until == .DomContentLoaded { STILL_LOADING } else { "the page was still loading parts of itself" })?
+    }
+    if h.until == .NetworkIdle { wait_idle(h.wait, h.page)? }
+    true
+}
+
+/// Waits until the address of the page `fits`, and the document has loaded.
+///
+/// `page.wait_for_url_where() { url => url.ends_with("/done") }?`. An address that fits already ends the
+/// wait. With an option: `page.wait_for_url_where(until: .Commit) { url => url.contains("/done") }?`.
+@inline
+pub fn Page.wait_for_url_where(p: Page, options: UrlOptions = UrlOptions {}, fits: str -> bool fails E) needs { Browser } fails { Error, E } {
+    let hunt = hunt_url(p, "wait_for_url_where", options.until, options.timeout_ms ?? p.navigation_ms)
+    loop {
+        let url = next_url(mut hunt)?
+        if fits(url)? && url_settles(mut hunt, url)? { return }
+    }
+}
+
+/// Waits until the whole address of the page fits a pattern as in `route`, and the document has loaded, or
+/// come as far as `until` says: `page.wait_for_url_glob("**/done", until: .Commit)`.
+pub fn Page.wait_for_url_glob(p: Page, glob: str, options: UrlOptions = UrlOptions {}) needs { Browser } fails { Error } {
+    let wanted = read_pattern("wait_for_url_glob", glob)?
+    let hunt = hunt_url(p, "wait_for_url_glob", options.until, options.timeout_ms ?? p.navigation_ms)
+    hunt.wait.target = json_string(glob)
+    loop {
+        let url = next_url(mut hunt)?
+        if pattern_fits(wanted, "GET", url) && url_settles(mut hunt, url)? { return }
+    }
+}
+
+/// As `Page.wait_for_url_glob`, for the frame.
+pub fn Frame.wait_for_url_glob(f: Frame, glob: str, options: UrlOptions = UrlOptions {}) needs { Browser } fails { Error } { f.document().wait_for_url_glob(glob, options)? }
+
+/// As `Page.wait_for_url_where`, for the frame.
+@inline
+pub fn Frame.wait_for_url_where(f: Frame, options: UrlOptions = UrlOptions {}, fits: str -> bool fails E) needs { Browser } fails { Error, E } {
+    let p = f.document()
+    let hunt = hunt_url(p, "wait_for_url_where", options.until, options.timeout_ms ?? p.navigation_ms)
+    loop {
+        let url = next_url(mut hunt)?
+        if fits(url)? && url_settles(mut hunt, url)? { return }
+    }
+}
+
+/// Waits until the address of the page is one that `fits`, and the document is parsed, as `expect(.Url(url))`.
+@inline
+pub fn Page.expect_url_where(p: Page, fits: str -> bool fails E) needs { Browser } fails { Error, E } {
+    let hunt = hunt_url(p, "expect_url_where", .DomContentLoaded, p.timeout_ms)
+    loop {
+        let url = next_url(mut hunt)?
+        if fits(url)? && url_settles(mut hunt, url)? { return }
+    }
+}
+
+/// Waits until the address of the page is none that `fits`.
+@inline
+pub fn Page.expect_not_url_where(p: Page, fits: str -> bool fails E) needs { Browser } fails { Error, E } {
+    let hunt = hunt_url(p, "expect_not_url_where", .DomContentLoaded, p.timeout_ms)
+    loop {
+        let url = next_url(mut hunt)?
+        if !fits(url)? && url_settles(mut hunt, url)? { return }
+    }
+}
+
+// ---- JavaScript -----------------------------------------------------------------------------------
+
+/// How often `wait_for_function_with` looks.
+@derive(Copy, Eq, Show)
+pub enum Polling {
+    /// Each time that the page draws. It looks in the page, so no moment is missed.
+    EveryFrame,
+    /// After this many milliseconds.
+    EveryMs(u64),
+}
+
+@derive(Copy)
+pub struct FunctionOptions {
+    pub polling: Polling = .EveryFrame,
+    /// `None`: the time of the page.
+    pub timeout_ms: Option<u64> = .None,
+}
+
+/// Waits until a JavaScript expression is truthy, as `wait_for_function`, and says how often to look.
+pub fn Page.wait_for_function_with(p: Page, js: str, options: FunctionOptions) needs { Browser } fails { Error } {
+    let wait = wait_start("wait_for_function_with", json_string(js), options.timeout_ms ?? p.timeout_ms)
+    match options.polling {
+        .EveryMs(ms) => {
+            wait.pause_ms = std.num.max(ms, 1)
+            wait.steady = true
+            let _ = wait_ready(mut wait, p.session, result_js(js))?
+        },
+        .EveryFrame => loop {
+            // The page looks for as long as there is time. When it navigates, the next document goes on.
+            let left = wait.deadline.saturating_sub(Browser.now_ms())
+            let probe = wait_answer(mut wait, p.session, "$EACH_FRAME_JS($left, () => ${result_js(js)})")?
+            if probe.state == "ready" { return }
+            wait_retry(mut wait, not_yet(probe))?
+        },
+    }
+}
+
+/// As `Page.wait_for_function_with`, in the frame.
+pub fn Frame.wait_for_function_with(f: Frame, js: str, options: FunctionOptions) needs { Browser } fails { Error } { f.document().wait_for_function_with(js, options)? }
+
+/// Looks in each frame that the page draws, with the clock of the machine and not one that a test has set.
+priv const EACH_FRAME_JS: str = r#"(async (left, look) => {
+  const frame = globalThis.__bloodwrightClock?.frame ?? requestAnimationFrame;
+  const start = document.timeline.currentTime;
+  for (;;) {
+    const now = await look();
+    if (now.state === "ready" || document.timeline.currentTime - start >= left) return now;
+    await new Promise(done => frame(done));
+  }
+})"#

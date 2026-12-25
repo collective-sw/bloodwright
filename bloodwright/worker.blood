@@ -73,3 +73,24 @@ pub fn Worker.wait_for_close(w: Worker) needs { Browser } fails { Error } {
     let wait = wait_start("wait_for_close", "worker ${json_string(w.url)}", w.timeout_ms)
     while !w.is_closed()? { wait_retry(mut wait, "it was still running")? }
 }
+
+/// Everything of this kind that has happened in the worker so far, oldest first. The kinds are `.Console`,
+/// `.PageError` and `.WorkerClose`.
+pub fn Worker.events(w: Worker, kind: EventKind) -> Vec<Event> needs { Browser } fails { Error } {
+    check_kind("events", kind, is_worker_kind(kind), "a worker")?
+    // Chrome answers the worker in the order of its events. One that is closed has a log too.
+    let _ = w.is_closed()?
+    Browser.events(EventQuery { source: .Worker(w.session.clone()), kind })
+}
+
+/// The next event of this kind in the worker. Waits for it if it has not happened yet.
+///
+/// It has a memory of its own: what a wait of the page has returned, this returns too.
+pub fn Worker.wait_for_event(w: Worker, kind: EventKind) -> Event needs { Browser } fails { Error } {
+    let hunt = hunt_in_worker(w, "wait_for_event", kind)?
+    let (serial, event) = next_untold(mut hunt)?
+    picked(hunt, serial, event)
+    event
+}
+
+priv fn is_worker_kind(kind: EventKind) -> bool { kind is .Console | .PageError | .WorkerClose }

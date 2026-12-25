@@ -7,7 +7,8 @@ namespace bloodwright
 /// A kind of event.
 ///
 /// Those of a page: all but `Page`, `ServiceWorker`, `WorkerClose` and the ones of a WebSocket.
-/// Those of a context: `Page`, `Console`, `PageError`, `Dialog`, `ServiceWorker` and `Close`.
+/// Those of a context: `Page`, `Console`, `PageError`, `Dialog`, `ServiceWorker`, `Close` and the four
+/// about requests. Those of a worker: `Console`, `PageError` and `WorkerClose`.
 @derive(Copy, Eq, Show)
 pub enum EventKind {
     /// The page has written to the console.
@@ -47,6 +48,10 @@ pub enum EventKind {
     Close,
     /// The page has asked for files, after `catch_file_choosers`.
     FileChooser,
+    /// A request is over, and all of its answer is there.
+    RequestFinished,
+    /// A request got no answer, or it broke off.
+    RequestFailed,
 }
 
 /// Something that has happened, with what there is to know about it.
@@ -77,6 +82,8 @@ pub enum Event {
     Crash,
     Close,
     FileChooser(FileChooser),
+    RequestFinished(Request),
+    RequestFailed(Request),
 }
 
 /// A place in a script. Lines and columns count from 0.
@@ -191,6 +198,10 @@ pub fn Page.events(p: Page, kind: EventKind) -> Vec<Event> needs { Browser } fai
             settle(p)?
             [.Response(answer_of(one)) for one in Browser.exchanges(p.session, .Every(read_pattern("events", "**")?)) if one.status.is_some()]
         },
+        .RequestFinished | .RequestFailed => {
+            settle(p)?
+            [traffic_event(p, kind, one) for one in Browser.exchanges(p.session, .Every(read_pattern("events", "**")?)) if ended_so(one, kind)]
+        },
         .Download => fail .Protocol { method: "events(.Download)", detail: "downloads are not in the log; use wait_for_download" },
         _ => {
             settle_any(p)?
@@ -215,6 +226,8 @@ pub fn Page.wait_for_event(p: Page, kind: EventKind) -> Event needs { Browser } 
         },
         .Request => .Request(p.wait_for_request("**")?),
         .Response => .Response(p.wait_for_response("**")?),
+        .RequestFinished => .RequestFinished(p.wait_for_request_finished("**")?),
+        .RequestFailed => .RequestFailed(p.wait_for_request_failed("**")?),
         .Download => .Download(p.wait_for_download()?),
         .Popup => .Popup(p.wait_for_popup()?),
         .FileChooser => .FileChooser(p.wait_for_file_chooser()?),
@@ -224,10 +237,10 @@ pub fn Page.wait_for_event(p: Page, kind: EventKind) -> Event needs { Browser } 
 
 /// Forgets the events of this kind so far, so that `events` and the waits see only those to come.
 ///
-/// For `.Request` and `.Response` together that is `forget_requests`.
+/// For `.Request`, `.Response`, `.RequestFinished` and `.RequestFailed` together that is `forget_requests`.
 pub fn Page.forget_events(p: Page, kind: EventKind) needs { Browser } fails { Error } {
     check_kind("forget_events", kind, is_page_kind(kind) && kind != .Dialog && kind != .Download, "the part of the log that can be forgotten")?
-    if kind == .Request || kind == .Response { return p.forget_requests()? }
+    if news_of(kind).is_some() { return p.forget_requests()? }
     settle_any(p)?
     Browser.change_life(.ForgetEvents { page: p.session.clone(), kind })
 }
@@ -320,14 +333,21 @@ pub fn Page.wait_for_page_error(p: Page, part: str) -> PageError needs { Browser
 
 // ---- The log of a context ------------------------------------------------------------------------
 
-priv fn is_context_kind(kind: EventKind) -> bool { kind is .Page | .Console | .PageError | .Dialog | .ServiceWorker | .Close }
+priv fn is_context_kind(kind: EventKind) -> bool { kind is .Page | .Console | .PageError | .Dialog | .ServiceWorker | .Close || news_of(kind).is_some() }
 
 /// Everything of this kind that has happened in the context so far, oldest first, on all its pages.
 ///
-/// `.Page`, `.Console`, `.PageError`, `.Dialog`, `.ServiceWorker` and `.Close`, which is that of the context.
+/// `.Page`, `.Console`, `.PageError`, `.Dialog`, `.ServiceWorker`, `.Close`, which is that of the context,
+/// and `.Request`, `.Response`, `.RequestFinished` and `.RequestFailed`. Those four come page after page, and
+/// of the open pages only.
 pub fn Context.events(c: Context, kind: EventKind) -> Vec<Event> needs { Browser } fails { Error } {
     check_kind("events", kind, is_context_kind(kind), "a context")?
     settle_context(c)?
+    if news_of(kind).is_some() {
+        let found: Vec<Event> = []
+        for page in Browser.pages(c.id) { found.append_move(page.events(kind)?) }
+        return found
+    }
     Browser.events(EventQuery { source: .Context(c.id.clone()), kind })
 }
 
@@ -337,6 +357,12 @@ pub fn Context.events(c: Context, kind: EventKind) -> Vec<Event> needs { Browser
 /// It has a memory of its own: what a wait of a page has returned, this returns too.
 pub fn Context.wait_for_event(c: Context, kind: EventKind) -> Event needs { Browser } fails { Error } {
     check_kind("wait_for_event", kind, is_context_kind(kind), "a context")?
+    if news_of(kind).is_some() {
+        let hunt = hunt_in_context(c, "wait_for_event", kind)
+        let (serial, event) = next_untold(mut hunt)?
+        picked(hunt, serial, event)
+        return event
+    }
     next_in_context(c, "wait_for_event(${kind_name(kind)})", kind)?
 }
 
