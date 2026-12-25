@@ -1,0 +1,162 @@
+// Functions of a page that the test answers.
+//
+// Playwright takes a callback. Blood closures cannot be kept: they live as long as the call that
+// they are given to. So a call of the page is an event like any other, and the test takes it from
+// the log and answers it. The page waits meanwhile, as it does in Playwright.
+
+namespace bloodwright
+
+/// The one function that Chrome gives the page. All exposed functions go through it.
+priv const CALL_BINDING: str = "__bloodwright_call"
+
+/// Makes a function `name` that sends its arguments to the test and promises the answer.
+priv const EXPOSE_JS: str = r#"(name => {
+  const send = globalThis.__bloodwright_call;
+  if (!globalThis.__bloodwright_calls) {
+    const open = new Map();
+    Object.defineProperty(globalThis, "__bloodwright_calls", { value: {
+      last: 0,
+      open,
+      settle(id, good, value) {
+        const call = open.get(id);
+        if (!call) return false;
+        open.delete(id);
+        if (good) call.resolve(value); else call.reject(new Error(value));
+        return true;
+      },
+    } });
+  }
+  const calls = globalThis.__bloodwright_calls;
+  globalThis[name] = (...args) => new Promise((resolve, reject) => {
+    const text = JSON.stringify({ name, id: ++calls.last, args });
+    calls.open.set(calls.last, { resolve, reject });
+    send(text);
+  });
+})"#
+
+/// A call that the page has made of a function from `expose_function`. The page has a promise, which
+/// is open until `resolve` or `reject`.
+pub struct BindingCall {
+    pub name: str,
+    /// The arguments, each as JSON.
+    pub args: Vec<str>,
+    priv page: Page,
+    priv id: u64,
+    priv session: str,
+    priv scope: u64,
+}
+
+priv fn read_call(page: Page, session: str, scope: u64, payload: str) -> Option<BindingCall> {
+    try {
+        let call = std.json.Cursor.new(payload)
+        let args: Vec<str> = []
+        let all = call.field("args")?
+        while all.next_elem()? is .Some(one) { args.push(raw_json(one)?) }
+        .Some(BindingCall { name: call.field("name")?.as_str()?, args, page: page.clone(), id: call.field("id")?.as_u64()?, session: session.clone(), scope })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Gives the page, all its frames and every document that it opens from now on a function `name`.
+///
+/// It returns a promise. Take the calls with `next_binding_call` and answer them:
+///
+/// ```blood
+/// page.expose_function("price")?
+/// page.locator("#total").click()?
+/// let call = page.next_binding_call("price")?
+/// call.resolve("12.5")?
+/// ```
+///
+/// Do not wait for the promise in `eval`: nobody could answer the call then. The same name again
+/// changes nothing.
+pub fn Page.expose_function(p: Page, name: str) needs { Browser } fails { Error } {
+    check_name("expose_function", name)?
+    install_function(whole_page(p), name)?
+}
+
+/// Gives all pages of the context, those that are open and those to come, a function `name`, as
+/// `Page.expose_function` does.
+pub fn Context.expose_function(c: Context, name: str) needs { Browser } fails { Error } {
+    check_name("expose_function", name)?
+    Browser.change_life(.FunctionExposed { context: c.id.clone(), name: name.clone() })
+    for page in c.pages()? { install_function(page, name)? }
+}
+
+/// Only a plain name can be called as one.
+priv fn check_name(call: str, name: str) fails { Error } {
+    let plain = !name.is_empty() && !(name.byte(0) >= '0' && name.byte(0) <= '9')
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$') { plain = false }
+    }
+    if !plain { fail .Protocol { method: call.clone(), detail: "${json_string(name)} is not a name that JavaScript can call" } }
+}
+
+priv fn install_function(p: Page, name: str) needs { Browser } fails { Error } {
+    cdp_add_binding(p.session, CALL_BINDING)?
+    let script = "$EXPOSE_JS(${json_string(name)})"
+    cdp_add_init_script(p.session, script)?
+    // The documents that are open already.
+    for state in Browser.frames(p.session) {
+        let session = if state.id == p.target { p.session.clone() } else { frame_session(p.session, state.id) }
+        match try cdp_run(session, script, COMMAND_TIMEOUT_MS) {
+            .Ok(_) => {},
+            // One without a document gets the function with it.
+            .Err(e) => if !is_context_lost(e) && !is_detached_error(e) { fail e },
+        }
+    }
+}
+
+priv fn is_detached_error(e: Error) -> bool { e is .Protocol { detail, .. } && detail == FRAME_DETACHED }
+
+/// Gives a page that is being opened the functions of its context.
+priv fn add_context_functions(p: Page, context: str) needs { Browser } fails { Error } {
+    if context.is_empty() { return }
+    for one in Browser.contexts() {
+        if one.context.id != context { continue }
+        for name in one.functions { install_function(p, name)? }
+    }
+}
+
+/// The next call that the page has made of the function `name`. Waits for it if it was not made yet.
+pub fn Page.next_binding_call(p: Page, name: str) -> BindingCall needs { Browser } fails { Error } {
+    let query = EventQuery { about: name.clone(), ..query_page(whole_page(p), .BindingCall) }
+    let .BindingCall(call) = next_logged(p, "next_binding_call(${json_string(name)})", query)? else { fail wrong_event("next_binding_call") }
+    call.clone()
+}
+
+/// The argument `i`, from 0, decoded. One that was not given is `null`.
+pub fn BindingCall.arg<T: std.Json>(c: BindingCall, i: u64) -> T fails { Error } {
+    let json = if i < c.args.len() { c.args[i].clone() } else { "null" }
+    try { std.json.decode<T>(json)? } catch { bad => fail .Decode { detail: "argument $i of ${c.name}: ${bad.format()}" } }
+}
+
+/// The page that made the call.
+pub fn BindingCall.page(c: BindingCall) -> Page { c.page.clone() }
+
+/// The frame that made the call, or `None` when it shows another document by now.
+pub fn BindingCall.frame(c: BindingCall) -> Option<Frame> needs { Browser } fails { Error } {
+    for frame in c.page.frames()? {
+        if Browser.scope(frame.document().session) == .Some((c.session.clone(), c.scope)) { return .Some(frame.clone()) }
+    }
+    .None
+}
+
+/// Lets the promise of the page give the value of `json`, which is JSON text: `"3"`, `"\"yes\""`.
+pub fn BindingCall.resolve(c: BindingCall, json: str) needs { Browser } fails { Error } {
+    if (try std.json.decode<std.json.Value>(json)) is .Err(bad) { fail .Protocol { method: "resolve", detail: "the answer is not JSON: ${bad.format()}" } }
+    settle_call(c, "resolve", "true, $json")?
+}
+
+/// Lets the promise of the page fail with an `Error` that has this message.
+pub fn BindingCall.reject(c: BindingCall, message: str) needs { Browser } fails { Error } { settle_call(c, "reject", "false, ${json_string(message)}")? }
+
+priv fn settle_call(c: BindingCall, action: str, outcome: str) needs { Browser } fails { Error } {
+    let script = "if (!__bloodwright_calls.settle(${c.id}, $outcome)) throw new Error(\"answered\")"
+    match try cdp_run_in(c.session, c.scope, script) {
+        .Ok(_) => {},
+        .Err(.Script { .. }) => fail .Protocol { method: action.clone(), detail: "the call of ${c.name} was answered before" },
+        .Err(.Protocol { .. }) => fail .Protocol { method: action.clone(), detail: "the page that called ${c.name} has gone to another document" },
+        .Err(e) => fail e,
+    }
+}

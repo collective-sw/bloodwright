@@ -1,0 +1,75 @@
+// Objects that stay in the page, for JavaScript that needs more than one step.
+
+namespace bloodwright
+
+/// A JavaScript value that lives in the page.
+///
+/// It is there until `dispose`, or until the page goes to another document. For an element, a
+/// `Locator` is the better way: it finds the element again when the page has drawn it anew.
+pub struct JsHandle { priv session: str, priv value: RemoteValue }
+
+/// Runs a JavaScript expression and keeps its value in the page. Awaits it if it is a promise.
+pub fn Page.eval_handle(p: Page, expression: str) -> JsHandle needs { Browser } fails { Error } {
+    JsHandle { session: p.session.clone(), value: cdp_evaluate_remote(p.session, expression)? }
+}
+
+/// Runs a JavaScript expression in the worker and keeps its value there.
+pub fn Worker.eval_handle(w: Worker, expression: str) -> JsHandle needs { Browser } fails { Error } {
+    let value = try { cdp_evaluate_remote(w.session, expression)? } catch { e => fail of_worker(e) }
+    JsHandle { session: w.session.clone(), value }
+}
+
+/// Calls a JavaScript function with the value, and decodes what it returns:
+/// `handle.eval<str>("user => user.name")`.
+pub fn JsHandle.eval<T: std.Json>(h: JsHandle, function: str) -> T needs { Browser } fails { Error } {
+    let json = handle_call(h, function, true)?.json
+    try { std.json.decode<T>(json ?? "null")? } catch { bad => fail .Decode { detail: bad.format() } }
+}
+
+/// Calls a JavaScript function with the value, and keeps what it returns in the page.
+pub fn JsHandle.eval_handle(h: JsHandle, function: str) -> JsHandle needs { Browser } fails { Error } {
+    JsHandle { session: h.session.clone(), value: handle_call(h, function, false)? }
+}
+
+/// Only objects have an id. Any other value goes along as JSON.
+priv fn handle_call(h: JsHandle, function: str, by_value: bool) -> RemoteValue needs { Browser } fails { Error } {
+    if h.value.object.is_empty() {
+        let plain = if h.value.kind == "undefined" || h.value.kind == "number" || h.value.kind == "bigint" { h.value.text.clone() } else { h.value.json.clone() ?? "null" }
+        let code = "(${function})(${if h.value.kind == "bigint" && !plain.ends_with("n") { "${plain}n" } else { plain }})"
+        if !by_value { return cdp_evaluate_remote(h.session, code)? }
+        return RemoteValue { json: cdp_evaluate(h.session, code, COMMAND_TIMEOUT_MS)?, object: "", kind: "", text: "" }
+    }
+    try { cdp_call_on(h.session, h.value.object, function, by_value)? } catch { e => fail handle_gone(e) }
+}
+
+/// Chrome has several ways to say that it does not know an object.
+priv fn handle_gone(e: Error) -> Error {
+    let .Protocol { detail, .. } = e else { return e.clone() }
+    if detail.starts_with("Could not find object with given id") || detail.starts_with("Cannot find context with specified id") {
+        return .Protocol { method: "JsHandle", detail: "the value is gone: it was disposed, or the page has gone to another document" }
+    }
+    e.clone()
+}
+
+/// The value as JSON, decoded.
+pub fn JsHandle.json<T: std.Json>(h: JsHandle) -> T needs { Browser } fails { Error } { h.eval<T>("it => it")? }
+
+/// One property of the value. It is `undefined` when there is no such property.
+pub fn JsHandle.property(h: JsHandle, name: str) -> JsHandle needs { Browser } fails { Error } { h.eval_handle("it => it[${json_string(name)}]")? }
+
+/// The own properties of an object that can be listed, by name.
+pub fn JsHandle.properties(h: JsHandle) -> Vec<(str, JsHandle)> needs { Browser } fails { Error } {
+    if h.value.object.is_empty() { return [] }
+    let found = try { cdp_properties(h.session, h.value.object)? } catch { e => fail handle_gone(e) }
+    let all: Vec<(str, JsHandle)> = []
+    for (name, value) in found { all.push((name.clone(), JsHandle { session: h.session.clone(), value: value.clone() })) }
+    all
+}
+
+/// Whether the value is a node of the document, such as an element.
+pub fn JsHandle.is_element(h: JsHandle) -> bool { h.value.kind == "node" }
+
+/// Lets the page forget the value. Any later use of the handle fails.
+pub fn JsHandle.dispose(move h: JsHandle) needs { Browser } fails { Error } {
+    if !h.value.object.is_empty() { cdp_release(h.session, h.value.object)? }
+}

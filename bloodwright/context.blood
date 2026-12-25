@@ -20,6 +20,8 @@ pub struct ContextOptions {
     /// Whether pages may download files, which `Page.wait_for_download` then gives. They are kept in
     /// the browser's temporary profile. `false`: every download is refused.
     pub accept_downloads: bool = false,
+    /// How long the pages of the context may take for a navigation.
+    pub navigation_timeout_ms: u64 = 30_000,
 }
 
 /// Opens a context of its own for a test or a login. It lasts until it is closed or our
@@ -32,7 +34,9 @@ pub fn new_context_with(options: ContextOptions) -> Context needs { Browser } fa
     let id = cdp_create_context()?
     errdefer dispose_quietly(id)
     if options.accept_downloads { accept_downloads(id)? }
-    Context { id, timeout_ms: DEFAULT_TIMEOUT_MS, options }
+    let context = Context { id, timeout_ms: DEFAULT_TIMEOUT_MS, options }
+    Browser.change_life(.ContextOpened(context.clone()))
+    context
 }
 
 priv fn dispose_quietly(id: str) needs { Browser } { cdp_dispose_context(id) ?? return }
@@ -52,4 +56,7 @@ pub fn new_page() -> Page needs { Browser } fails { Error } { open_page("", DEFA
 pub fn Context.new_page(c: Context) -> Page needs { Browser } fails { Error } { open_page(c.id, c.timeout_ms, c.options)? }
 
 /// Closes every page of the context and forgets its cookies and storage.
-pub fn Context.close(move c: Context) needs { Browser } fails { Error } { cdp_dispose_context(c.id)? }
+pub fn Context.close(move c: Context) needs { Browser } fails { Error } {
+    cdp_dispose_context(c.id)?
+    Browser.change_life(.ContextClosed(c.id.clone()))
+}

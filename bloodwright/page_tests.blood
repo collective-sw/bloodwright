@@ -45,9 +45,16 @@ test "new_page opens, attaches and listens, in the default context" {
     provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
         let page = new_page()?
         assert page.session == "S1" && page.target == "T1" && page.timeout_ms == 5000
-        assert Wire.FakeControl.sent().len() == 5
+        assert Wire.FakeControl.sent().len() == 9
         assert Wire.FakeControl.sent()[4] == r#"{"id":1000000001,"method":"Network.enable","sessionId":"S1","params":{"maxPostDataSize":1048576}}"#
         assert !Wire.FakeControl.sent()[0].contains("browserContextId")
+        // The rest is not waited for either. The browser is asked for its new pages only once.
+        assert Wire.FakeControl.sent().slice(5, 9) == [
+            r#"{"id":1000000002,"method":"Runtime.enable","sessionId":"S1","params":{}}"#,
+            r#"{"id":1000000003,"method":"Log.enable","sessionId":"S1","params":{}}"#,
+            r#"{"id":1000000004,"method":"Target.setAutoAttach","sessionId":"S1","params":{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"}]}}"#,
+            r#"{"id":1000000005,"method":"Target.setDiscoverTargets","params":{"discover":true,"filter":[{"type":"page"},{"type":"service_worker"}]}}"#,
+        ]
     }
 }
 
@@ -67,7 +74,7 @@ test "a context opens pages in itself and closes by its id" {
         context.close()?
         let sent = Wire.FakeControl.sent()
         assert sent[1].contains(r#""browserContextId":"C1""#)
-        assert sent[6].contains(r#""browserContextId":"C1""#)
+        assert sent[sent.len() - 1].contains(r#""browserContextId":"C1""#)
     }
 }
 

@@ -1,0 +1,72 @@
+// Workers of a page and service workers of a context.
+
+namespace bloodwright
+
+/// A web worker or a service worker.
+///
+/// A plain value, as `Page` is. What it writes to the console is in the log of its page, or in that
+/// of the context for a service worker.
+@derive(Eq, Show)
+pub struct Worker { priv session: str, priv url: str, priv timeout_ms: u64 }
+
+/// The workers that the page has now, oldest first.
+pub fn Page.workers(p: Page) -> Vec<Worker> needs { Browser } fails { Error } {
+    settle(p)?
+    [Worker { timeout_ms: p.timeout_ms, ..worker.clone() } for worker in Browser.workers(.Page(split_session(p.session).0))]
+}
+
+/// The next worker that the page has started. Waits for it if it is not there yet.
+pub fn Page.wait_for_worker(p: Page) -> Worker needs { Browser } fails { Error } {
+    let .Worker(worker) = next_logged(p, "wait_for_worker", query_page(p, .Worker))? else { fail wrong_event("wait_for_worker") }
+    Worker { timeout_ms: p.timeout_ms, ..worker.clone() }
+}
+
+/// The service workers that the context has now.
+pub fn Context.service_workers(c: Context) -> Vec<Worker> needs { Browser } fails { Error } {
+    settle_context(c)?
+    [Worker { timeout_ms: c.timeout_ms, ..worker.clone() } for worker in Browser.workers(.Context(c.id.clone()))]
+}
+
+/// The address of the script of the worker.
+pub fn Worker.url(w: Worker) -> str { w.url.clone() }
+
+/// Runs a JavaScript expression in the worker, awaits it if it is a promise, and decodes its JSON
+/// value, as `Page.eval` does.
+pub fn Worker.eval<T: std.Json>(w: Worker, expression: str) -> T needs { Browser } fails { Error } {
+    let value = worker_evaluate(w, expression)?
+    try { std.json.decode<T>(value ?? "null")? } catch {
+        bad => fail .Decode { detail: if value.is_none() { "expected ${bad.expected}, found undefined" } else { bad.format() } },
+    }
+}
+
+/// Runs JavaScript statements in the worker and ignores the value.
+pub fn Worker.run(w: Worker, script: str) needs { Browser } fails { Error } {
+    try { cdp_run(w.session, script, COMMAND_TIMEOUT_MS)? } catch { e => fail of_worker(e) }
+}
+
+priv fn worker_evaluate(w: Worker, expression: str) -> Option<str> needs { Browser } fails { Error } {
+    try { cdp_evaluate(w.session, expression, COMMAND_TIMEOUT_MS)? } catch { e => fail of_worker(e) }
+}
+
+/// The same error in words that fit a worker.
+priv fn of_worker(e: Error) -> Error {
+    match e {
+        .Protocol { detail, .. } if detail == PAGE_CLOSED => .Protocol { method: "eval", detail: "the worker is closed" },
+        _ => timed_out(e, "eval", "", COMMAND_TIMEOUT_MS, SCRIPT_RUNNING),
+    }
+}
+
+/// Whether the worker has ended.
+pub fn Worker.is_closed(w: Worker) -> bool needs { Browser } fails { Error } {
+    match try worker_evaluate(w, "0") {
+        .Ok(_) => false,
+        .Err(.Protocol { detail: "the worker is closed", .. }) => true,
+        .Err(e) => fail e,
+    }
+}
+
+/// Waits until the worker has ended. The page ends it, or closes with it.
+pub fn Worker.wait_for_close(w: Worker) needs { Browser } fails { Error } {
+    let wait = wait_start("wait_for_close", "worker ${json_string(w.url)}", w.timeout_ms)
+    while !w.is_closed()? { wait_retry(mut wait, "it was still running")? }
+}
