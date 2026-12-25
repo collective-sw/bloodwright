@@ -134,13 +134,7 @@ priv fn end_chunk(c: Context, call: str, path: str) needs { Browser, std.sys.Fs 
 priv fn look_at_pages(c: Context) needs { Browser } fails { Error } {
     if !(Browser.page_state(settings_key(c)).taped is .Some(TapeState { options: TraceRecording { snapshots: true, .. }, .. })) { return }
     for page in Browser.pages(c.id) {
-        let start = Browser.now_ms()
-        let ask = cdp_look_command(page.session, look_js(page.target))
-        match try Browser.call(ask.session, ask.method, ask.params, LOOK_TIMEOUT_MS) {
-            .Ok(reply) => Browser.tape(.Looked { session: page.session.clone(), frames: cdp_look_text(reply), took: (Browser.now_ms() - start).to_f64() }),
-            .Err(.Closed { during }) => fail .Closed { during },
-            .Err(_) => {},
-        }
+        Browser.look_at(page.session, page.target)?
     }
 }
 
@@ -185,7 +179,10 @@ priv fn lines_text(lines: Vec<str>) -> str { if lines.is_empty() { "" } else { "
 /// The text of `trace.trace`: one JSON object on each line.
 priv fn trace_text(c: Context, tape: Tape) -> str {
     let lines: Vec<str> = [head_line(c, tape)]
-    for step in tape.steps { step_lines(tape, step, mut lines) }
+    // The answer to a dialog is noted before the call that has opened it is over.
+    let order = [(tape.steps[i].number, i) for i in 0..tape.steps.len()]
+    order.sort()
+    for (_, i) in order { step_lines(tape, tape.steps[i], mut lines) }
     for line in tape.events { lines.push(line.clone()) }
     for look in tape.looks { look_lines(tape, look, mut lines) }
     for picture in tape.film { lines.push(film_line(tape, picture)) }
@@ -247,16 +244,41 @@ priv fn film_line(tape: Tape, p: FilmFrame) -> str {
 
 // ---- How a page looks ------------------------------------------------------------------------------
 
-priv fn look_js(target: str) -> str { "$LOOK_AT_PAGE_JS(${json_string(target)})" }
+/// What to ask the document of `frame`, or that of the page when it is empty.
+priv fn look_js(target: str, frame: str) -> str { "$LOOK_AT_PAGE_JS(${json_string(target)}, ${json_string(frame)})" }
+
+/// What a document has said about its looks. `others` are the frames in it that must be asked themselves, and
+/// `nameless` says that there is one whose id the document does not know.
+@derive(Eq, Show)
+priv struct FrameLook { lines: Vec<str> = [], others: Vec<str> = [], nameless: bool = false }
+
+priv fn read_look(text: str) -> FrameLook {
+    let look = FrameLook {}
+    for line in text.split("\n") {
+        if line.starts_with("{") { look.lines.push(line.clone()) }
+        else if line == "?" { look.nameless = true }
+        else if !line.is_empty() { look.others.push(line.clone()) }
+    }
+    look
+}
+
+/// Lets a document know the id of the frame in an `<iframe>`, for `LOOK_AT_PAGE_JS`.
+priv const NAME_FRAME_JS: str = r#"function (id) {
+  const view = this.ownerDocument.defaultView, key = Symbol.for("bloodwright.frames");
+  if (!view) return;
+  if (!view[key]) Object.defineProperty(view, key, { value: new WeakMap() });
+  view[key].set(this, id);
+}"#
 
 /// Gives one line of JSON for the document and one for each frame in it that it may look into: the
 /// members of a "frame-snapshot" that only the page knows. It changes nothing in the page.
 ///
 /// An element is a list of its name, its attributes and what is in it, and a text is a text. What the
 /// document has and its HTML does not, such as the value of a field, goes into attributes that the
-/// viewer knows. Scripts are left out. A frame of another site cannot be looked into and stays empty.
-priv const LOOK_AT_PAGE_JS: str = r#"(target => {
-  const lines = [], elements = 1, texts = 3;
+/// viewer knows. Scripts are left out. A frame of another origin cannot be looked into: it is a line with the id
+/// of its frame, or "?" when `NAME_FRAME_JS` has not told that yet.
+priv const LOOK_AT_PAGE_JS: str = r#"((target, own) => {
+  const lines = [], others = new Set(), elements = 1, texts = 3;
   const web = (value, base) => { try { return new URL(value, base).href; } catch { return value; } };
   const rules = sheet => { try { return [...sheet.cssRules].map(rule => rule.cssText).join("\n"); } catch { return null; } };
   const document_ = (doc, id, main) => {
@@ -306,6 +328,10 @@ priv const LOOK_AT_PAGE_JS: str = r#"(target => {
         if (inner?.documentElement) {
           attrs.src = `/snapshot/${frame}`;
           document_(inner, frame, false);
+        } else {
+          const name = view[Symbol.for("bloodwright.frames")]?.get(node);
+          if (name) attrs.src = `/snapshot/frame@${name}`;
+          others.add(name ?? "?");
         }
         return [name, attrs];
       }
@@ -325,6 +351,6 @@ priv const LOOK_AT_PAGE_JS: str = r#"(target => {
       viewport: { width: view.innerWidth, height: view.innerHeight }, isMainFrame: main,
     }));
   };
-  document_(document, `frame@${target}`, true);
-  return lines.join("\n");
+  document_(document, `frame@${own || target}`, !own);
+  return [...lines, ...others].join("\n");
 })"#

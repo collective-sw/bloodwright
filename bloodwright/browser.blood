@@ -63,6 +63,8 @@ pub service Browser {
     fn tape(move note: TapeNote)
     /// Takes out what was recorded of a context since the last time.
     fn take_tape(context: str) -> Option<Tape>
+    /// Notes how a page looks now, with all its frames. For the recordings.
+    fn look_at(page: str, target: str) fails { Error } {}
     /// The video of a page so far, in the context whose settings are under `owner`. None, or one. Without
     /// `keep`, it is taken out.
     fn reels(owner: str, target: str, keep: bool) -> Vec<Reel>
@@ -152,6 +154,7 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     fn launch_proxy() -> Option<Proxy> { Wire.launch_proxy() }
     fn is_taping() -> bool { live_taping(mux) }
     fn tape(move note: TapeNote) { live_tape(mux, move note) }
+    fn look_at(page: str, target: str) fails { Error } { look_all_over(mux, page, target)? }
     fn take_tape(context: str) -> Option<Tape> { std.sync.Shared.with_mutex(mux) { mut m => studio_take(mut m, context) } }
     fn reels(owner: str, target: str, keep: bool) -> Vec<Reel> {
         let now = exact_ms()
@@ -452,7 +455,9 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
     let answer = std.sync.Shared.with_mutex(mux) { mut m =>
         let page = owner_of(m.life, session)
         if m.studio.on { studio_hears(mut m, session, seen, news, now.to_f64() / 1_000_000.0) }
-        mux_hear(mut m, page, news.clone(), now_ms)
+        let needed = mux_hear(mut m, page, news.clone(), now_ms)
+        if m.studio.on && needed is .Some(wanted) { studio_answers(mut m, session, wanted, now.to_f64() / 1_000_000.0) }
+        needed
     }
     // The answer goes to the session that asked, which can be that of a frame of the page.
     if answer is .Some(needed) { std.sync.Shared.with_mutex(mux) { mut m => m.answers.push((session.clone(), needed.clone())) } }
@@ -537,14 +542,70 @@ priv fn tape_command(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, me
     let start = exact_ms()
     let wanted = std.sync.Shared.with_mutex(mux) { mut m => studio_command(mut m, session, method, params, start) }
     let .Some((page, target)) = wanted else { return }
-    let ask = cdp_look_command(page, look_js(target))
-    let frames = match try plain_call(mux, ask.session, ask.method, ask.params, LOOK_TIMEOUT_MS) {
-        .Ok(reply) => cdp_look_text(reply),
+    look_all_over(mux, page, target)?
+}
+
+/// Notes how a page looks. A frame of another origin is asked on its own.
+priv fn look_all_over(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, target: str) needs { Wire, std.sys.Clock } fails { Error } {
+    let start = exact_ms()
+    let lines: Vec<str> = []
+    // The frames to look at, by their ids. The page itself is the empty one.
+    let queue: Vec<str> = [""]
+    let named = false
+    let at: u64 = 0
+    while at < queue.len() {
+        let frame = queue[at].clone()
+        let look = look_into(mux, page, target, frame, start)?
+        if look.nameless && !named {
+            // Once is enough: what has no name then gets none.
+            named = true
+            name_frames(mux, page, start)?
+            look = look_into(mux, page, target, frame, start)?
+        }
+        lines.append_move(look.lines)
+        for other in look.others { if !queue.contains(other) { queue.push(other.clone()) } }
+        at += 1
+    }
+    if !lines.is_empty() { live_tape(mux, .Looked { session: page.clone(), frames: std.text.join(lines, "\n"), took: exact_ms() - start }) }
+}
+
+/// How long all looks at a page may still take together.
+priv fn look_time_left(start: f64) -> u64 needs { std.sys.Clock } { LOOK_TIMEOUT_MS.saturating_sub((exact_ms() - start).to_u64()) }
+
+/// A command of a look. Empty when the document is on its way to another one, or gone, or busy: the
+/// command of the test will tell.
+priv fn look_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ask: Command, start: f64) -> str needs { Wire, std.sys.Clock } fails { Error } {
+    let left = look_time_left(start)
+    if left == 0 { return "" }
+    match try plain_call(mux, ask.session, ask.method, ask.params, left) {
+        .Ok(reply) => reply,
         .Err(.Closed { during }) => fail .Closed { during },
-        // It is on its way to another document, or it is gone. The command itself will tell.
         .Err(_) => "",
     }
-    if !frames.is_empty() { live_tape(mux, .Looked { session: page, frames, took: exact_ms() - start }) }
+}
+
+priv fn look_into(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, target: str, frame: str, start: f64) -> FrameLook needs { Wire, std.sys.Clock } fails { Error } {
+    let ask = cdp_look_command(page, look_js(target, frame))
+    if !frame.is_empty() {
+        let place = find_spot(mux, frame_session(page, frame))
+        let .Some(scope) = place.scope else { return FrameLook {} }
+        ask = Command { session: place.session.clone(), method: ask.method.clone(), params: cdp_in_scope(ask.params, scope) }
+    }
+    read_look(cdp_look_text(look_call(mux, ask, start)?))
+}
+
+/// Tells each `<iframe>` of the page the id of its frame. No script can find that out.
+priv fn name_frames(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, start: f64) needs { Wire, std.sys.Clock } fails { Error } {
+    let frames = std.sync.Shared.with_mutex(mux) { mut m => life_frames(m.life, page) }
+    for state in frames {
+        if state.parent.is_empty() { continue }
+        let holder = std.sync.Shared.with_mutex(mux) { mut m => holder_of(m.life, page, state.id).0 }
+        let owner = look_call(mux, cdp_frame_owner_command(holder, state.id), start)?
+        let .Some(find) = cdp_node_command(holder, owner) else { continue }
+        let .Some((tell, forget)) = cdp_name_frame_commands(holder, look_call(mux, find, start)?, state.id) else { continue }
+        let _ = look_call(mux, tell, start)?
+        let _ = look_call(mux, forget, start)?
+    }
 }
 
 priv fn tape_reply(mux: std.sync.Shared<std.sync.Mutex<Mux>>, method: str, reply: Result<str, Error>) needs { std.sys.Clock } {

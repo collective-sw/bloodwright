@@ -27,6 +27,8 @@ priv struct Hunt {
     priv deadline: u64,
     /// The serial of the last entry of the log that it has shown.
     priv after: u64 = 0,
+    /// The mark of its step in a recording.
+    priv mark: str = "",
     /// The page and the number of each request, or the id of each download, that it has shown.
     priv shown: Vec<(str, u64)> = [],
     priv files: Vec<str> = [],
@@ -59,19 +61,24 @@ priv fn hunt_for(p: Page, action: str, kind: EventKind, move ground: Ground) -> 
 
 priv fn hunt_on_page(p: Page, action: str, kind: EventKind) -> Hunt needs { Browser } {
     let ground: Ground = if news_of(kind) is .Some(news) { .Traffic { news, context: "" } } else if kind == .Download { .Downloads } else { .Log(query_page(p, kind)) }
-    hunt_for(p, action, kind, move ground)
+    Hunt { mark: tape_hunt("Page", p.session, "", kind, action), ..hunt_for(p, action, kind, move ground) }
 }
 
 priv fn hunt_in_context(c: Context, action: str, kind: EventKind) -> Hunt needs { Browser } {
     let ground: Ground = if news_of(kind) is .Some(news) { .Traffic { news, context: c.id.clone() } } else { .Log(EventQuery { source: .Context(c.id.clone()), kind }) }
     let page = Page { session: "", target: "", timeout_ms: context_time(c), chosen: true }
-    hunt_for(page, "$action(${kind_name(kind)})", kind, move ground)
+    Hunt { mark: tape_hunt("BrowserContext", "", c.id, kind, action), ..hunt_for(page, "$action(${kind_name(kind)})", kind, move ground) }
 }
 
 priv fn hunt_in_worker(w: Worker, action: str, kind: EventKind) -> Hunt needs { Browser } fails { Error } {
     check_kind(action, kind, is_worker_kind(kind), "a worker")?
     let page = Page { session: "", target: "", timeout_ms: w.timeout_ms, chosen: true }
-    hunt_for(page, "$action(${kind_name(kind)})", kind, .Log(EventQuery { source: .Worker(w.session.clone()), kind }))
+    Hunt { mark: tape_hunt("Worker", w.session, "", kind, action), ..hunt_for(page, "$action(${kind_name(kind)})", kind, .Log(EventQuery { source: .Worker(w.session.clone()), kind })) }
+}
+
+priv fn hunt_in_socket(s: WebSocket, kind: EventKind) -> Hunt needs { Browser } {
+    let action = "wait_for_event_where(${kind_name(kind)})"
+    Hunt { mark: tape_hunt("WebSocket", s.page.session, "", kind, action), ..hunt_for(s.page, action, kind, .Log(of_socket(s, kind))) }
 }
 
 /// The hunt of `wait_for_event_where` on a page.
@@ -84,6 +91,13 @@ priv fn hunt_event(p: Page, kind: EventKind) -> Hunt needs { Browser } fails { E
 
 /// The next thing that this hunt has not shown. Waits for it.
 priv fn next_untold(mut h: Hunt) -> (u64, Event) needs { Browser } fails { Error } {
+    match try find_untold(mut h) {
+        .Ok(found) => found,
+        .Err(e) => { tape_hunt_over(h.mark, e.message()); fail e },
+    }
+}
+
+priv fn find_untold(mut h: Hunt) -> (u64, Event) needs { Browser } fails { Error } {
     loop {
         if look_around(mut h)? is .Some((serial, event)) {
             h.count += 1
@@ -177,6 +191,7 @@ priv fn seen_so_far(h: Hunt) -> str {
 
 /// Marks what `next_untold` gave as told, because the closure has taken it.
 priv fn picked(h: Hunt, serial: u64, event: Event) needs { Browser } {
+    tape_hunt_over(h.mark, "")
     match h.ground {
         .Log(query) => {
             Browser.change_life(.EventTold { source: query.source.clone(), serial })
@@ -222,7 +237,7 @@ pub fn Context.wait_for_event_where(c: Context, kind: EventKind, fits: Event -> 
 @inline
 pub fn WebSocket.wait_for_event_where(s: WebSocket, kind: EventKind, fits: Event -> bool fails E) -> Event needs { Browser } fails { Error, E } {
     check_kind("wait_for_event_where", kind, is_socket_kind(kind), "a WebSocket")?
-    let hunt = hunt_for(s.page, "wait_for_event_where(${kind_name(kind)})", kind, .Log(of_socket(s, kind)))
+    let hunt = hunt_in_socket(s, kind)
     loop {
         let (serial, event) = next_untold(mut hunt)?
         if fits(event)? { picked(hunt, serial, event); return event }
@@ -344,6 +359,7 @@ pub fn Page.wait_for_url_glob(p: Page, glob: str, options: UrlOptions = UrlOptio
     let wanted = read_pattern("wait_for_url_glob", glob)?
     let hunt = hunt_url(p, "wait_for_url_glob", options.until, options.timeout_ms ?? load_time(p))
     hunt.wait.target = json_string(glob)
+    tape_param("wait_for_url", glob)
     loop {
         let url = next_url(mut hunt)?
         if pattern_fits(wanted, "GET", url) && url_settles(mut hunt, url)? { return }

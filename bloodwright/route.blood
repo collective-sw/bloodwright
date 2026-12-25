@@ -783,6 +783,7 @@ pub layer Browser.Answering: Browser needs { Wire, std.sys.Clock, RouteHandler }
     }
     fn is_taping() -> bool { live_taping(mux) }
     fn tape(move note: TapeNote) { live_tape(mux, move note) }
+    fn look_at(page: str, target: str) fails { Error } { look_all_over(mux, page, target)? }
     fn take_tape(context: str) -> Option<Tape> { std.sync.Shared.with_mutex(mux) { mut m => studio_take(mut m, context) } }
     fn reels(owner: str, target: str, keep: bool) -> Vec<Reel> {
         let now = exact_ms()

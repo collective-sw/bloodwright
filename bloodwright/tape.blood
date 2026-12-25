@@ -33,6 +33,8 @@ priv struct TapeStep {
     /// The command that told it, if it was one, or `ANY_COMMAND`.
     command: str = "",
     number: u64 = 0,
+    /// The name of the wait that it is, for `WaitOver`. Empty for most steps.
+    mark: str = "",
     /// The number of the group that it is in. 0: none.
     group: u64 = 0,
     start: f64 = 0.0,
@@ -107,6 +109,11 @@ pub enum TapeNote {
     Param { name: str, value: str },
     /// The step has failed. With `last`, nothing can mend that.
     Failed { why: str, last: bool },
+    /// The wait with this mark is over, though its closure can have begun steps of its own since.
+    WaitOver { mark: str, why: str },
+    /// The step that has just begun is a call of an `ElementHandle`, by its name here. `whole`: it is about
+    /// the element itself, and not about what a selector finds in it.
+    OfHandle { action: str, whole: bool },
     Group { context: str, step: TapeStep },
     GroupEnd(str),
     /// The step that runs is over, because the recording is about to be.
@@ -129,8 +136,69 @@ priv fn tape_wait(action: str, target: str) needs { Browser } {
     Browser.tape(.Begin(wait_step(action, target)))
 }
 
+/// Notes that the wait which has just begun is one of an `ElementHandle`, if it is.
+priv fn tape_handle(l: Locator, action: str) needs { Browser } {
+    if !Browser.is_taping() { return }
+    let whole = l.before.is_empty()
+    let of_handle = if whole { l.by is .Kept(_) } else { l.before[0].by is .Kept(_) }
+    if of_handle { Browser.tape(.OfHandle { action: action.clone(), whole }) }
+}
+
+/// Playwright's class and method for a call of an `ElementHandle`.
+priv fn handle_call_name(action: str) -> str {
+    let name = cut(action, "(").0
+    let method = match name {
+        "eval" | "run" => "evaluateExpression",
+        "eval_on" => "evalOnSelector",
+        "eval_handle" => "evaluateExpressionHandle",
+        "scroll_into_view" => "scrollIntoViewIfNeeded",
+        "select_text" => "selectText",
+        "wait_for_state" => "waitForElementState",
+        _ => {
+            let (class, known) = cut(viewer_call(name, .Locator), ".")
+            if class == "Bloodwright" { return "$class.$known" }
+            known
+        },
+    }
+    "ElementHandle.$method"
+}
+
+/// The step of a call of a handle, made from that of a locator.
+priv fn handle_step(move step: TapeStep, action: str, whole: bool) -> TapeStep {
+    step.call = handle_call_name(action)
+    if step.call.starts_with("ElementHandle.") { step.title = "" }
+    if whole { for param in mut step.params { if param.0 == "selector" { param.0 = "element" } } }
+    if action.starts_with("wait_for_state(") { step.params.push(("state", json_string(cut(action, "(").1.replace(")", "")))) }
+    step
+}
+
+/// The name of an event as Playwright has it: "pageerror".
+priv fn event_word(kind: EventKind) -> str {
+    if kind == .WorkerClose { return "close" }
+    std.text.ascii_lower_str(kind_name(kind)).replace(".", "")
+}
+
+/// Notes that a wait for an event begins, and gives its mark. `class` is that of what is asked.
+priv fn tape_hunt(class: str, session: str, context: str, kind: EventKind, action: str) -> str needs { Browser } {
+    if !Browser.is_taping() { return "" }
+    let mark = "$action ${split_session(session).0}$context ${Browser.now_ms()}"
+    Browser.tape(.Begin(TapeStep {
+        call: "$class.waitForEventInfo", params: [("info", "{\"event\":${json_string(event_word(kind))}}")],
+        page: split_session(session).0, context: context.clone(), mark: mark.clone(),
+    }))
+    mark
+}
+
+priv fn tape_hunt_over(mark: str, why: str) needs { Browser } {
+    if !mark.is_empty() && Browser.is_taping() { Browser.tape(.WaitOver { mark: mark.clone(), why: why.clone() }) }
+}
+
 /// The step of a wait. `target` is empty, JSON, a state such as ".Load", or the calls that made a locator.
 priv fn wait_step(action: str, target: str) -> TapeStep {
+    // Playwright waits for an address as for an event, but its viewer has no words for that one.
+    if action == "wait_for_url_where" || action == "wait_for_url_glob" {
+        return TapeStep { call: "Page.waitForEventInfo", title: "Wait for URL", params: [("info", "{\"event\":\"framenavigated\"}")] }
+    }
     let call = viewer_call(action, if target.is_empty() || target.starts_with("\"") { .Page } else { .Locator })
     let title = if action.starts_with("expect") { action.clone() } else { "" }
     let params: Vec<(str, str)> = []
@@ -198,7 +266,8 @@ priv fn viewer_call(name: str, about: CallSubject) -> str {
         "eval_handle" => ("Frame", "evaluateExpressionHandle"),
         "handle_eval" => ("JSHandle", "evaluateExpression"),
         "worker_eval" => ("Worker", "evaluateExpression"),
-        "wait_for_function" => ("Frame", "waitForFunction"),
+        "handle_eval_handle" => ("JSHandle", "evaluateExpressionHandle"),
+        "wait_for_function" | "wait_for_function_with" => ("Frame", "waitForFunction"),
         "wait_ms" => ("Frame", "waitForTimeout"),
         // Elements.
         "click" | "dblclick" | "hover" | "tap" | "focus" | "blur" | "check" | "uncheck" | "fill" => ("Frame", name.clone()),
@@ -223,6 +292,18 @@ priv fn viewer_call(name: str, about: CallSubject) -> str {
         "is_disabled" => ("Frame", "isDisabled"),
         "is_editable" => ("Frame", "isEditable"),
         "is_checked" => ("Frame", "isChecked"),
+        "query" => ("Frame", "querySelector"),
+        "query_all" => ("Frame", "querySelectorAll"),
+        "eval_on" => ("Frame", "evalOnSelector"),
+        "wait_for_selector" | "element_handle" => ("Frame", "waitForSelector"),
+        "frame_element" => ("Frame", "frameElement"),
+        "content_frame" => ("ElementHandle", "contentFrame"),
+        "owner_frame" => ("ElementHandle", "ownerFrame"),
+        "bounding_box_of_handle" => ("ElementHandle", "boundingBox"),
+        // The way out.
+        "new_cdp_session" => ("BrowserContext", "newCDPSession"),
+        "cdp_send" => ("CDPSession", "send"),
+        "cdp_detach" => ("CDPSession", "detach"),
         "wait_for" | "wait_for_hidden" | "wait_for_attached" | "wait_for_detached" => ("Frame", "waitForSelector"),
         _ => if name.starts_with("expect") { ("Frame", "expect") } else { ("Bloodwright", name.clone()) },
     }
@@ -238,7 +319,7 @@ priv fn param_name(action: str) -> str {
         "fill" | "set_value" => "value",
         "dispatch_event" => "type",
         "wait_for_url" | "wait_for_url_matching" | "wait_for_request" | "wait_for_response" => "url",
-        "wait_for_function" => "expression",
+        "wait_for_function" | "wait_for_function_with" => "expression",
         "method" => "method",
         _ => "value",
     }
@@ -366,6 +447,12 @@ priv fn studio_note(mut m: Mux, move note: TapeNote, now: f64, wall: f64) {
                 put_back(mut m.studio, step)
             }
         },
+        .WaitOver { mark, why } => end_wait(mut m, mark, why),
+        .OfHandle { action, whole } => {
+            // A part of a longer call is no step.
+            if m.studio.depth > 0 { return }
+            if running(mut m.studio) is .Some(step) { put_back(mut m.studio, handle_step(step, action, whole)) }
+        },
         .Group { context, step } => {
             cut_step(mut m)
             let .Some(i) = tape_of(m.studio, context) else { return }
@@ -402,6 +489,38 @@ priv fn put_back(mut s: Studio, move step: TapeStep) { if step.number == 0 { s.n
 
 /// The number of the group that a step begins in.
 priv fn innermost(t: Tape) -> u64 { if t.groups.is_empty() { 0 } else { t.groups[t.groups.len() - 1] } }
+
+priv fn end_wait(mut m: Mux, mark: str, why: str) {
+    if m.studio.open is .Some(step) && step.mark == mark {
+        m.studio.depth = 0
+        end_step(mut m.studio, why)
+    }
+    for tape in mut m.studio.tapes {
+        for step in mut tape.steps {
+            if step.mark != mark { continue }
+            step.end = m.studio.now
+            step.error = why.clone()
+            // The mark has done its work.
+            step.mark = ""
+        }
+    }
+}
+
+/// Writes how a dialog was answered, which happens in the middle of the call that has opened it.
+priv fn studio_answers(mut m: Mux, session: str, answer: Answer, now: f64) {
+    let .Dialog { accept, text } = answer else { return }
+    let owner = owner_of(m.life, session)
+    let .Some(at) = life_page(m.life, owner) else { return }
+    let context = m.life.pages[at].context.clone()
+    let .Some(i) = tape_of(m.studio, context) else { return }
+    m.studio.count += 1
+    let params: Vec<(str, str)> = if text is .Some(words) { [("promptText", tape_value(words))] } else { [] }
+    let group = innermost(m.studio.tapes[i])
+    m.studio.tapes[i].steps.push(TapeStep {
+        call: if accept { "Dialog.accept" } else { "Dialog.dismiss" }, params, page: owner, context, target: m.life.pages[at].page.target.clone(),
+        number: m.studio.count, group, start: now, end: now, fresh: false,
+    })
+}
 
 priv fn cut_step(mut m: Mux) {
     m.studio.depth = 0
