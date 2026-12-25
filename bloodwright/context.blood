@@ -70,6 +70,21 @@ pub struct ContextOptions {
     pub downloads_dir: str = "",
     /// How long the pages of the context may take for a navigation.
     pub navigation_timeout_ms: u64 = 30_000,
+    /// As `Context.set_extra_http_headers`.
+    pub extra_http_headers: Vec<(str, str)> = [],
+    /// As `Context.set_http_credentials`.
+    pub http_credentials: Option<HttpCredentials> = .None,
+    /// As `Context.set_ignore_https_errors`.
+    pub ignore_https_errors: bool = false,
+    /// As `Context.set_offline`.
+    pub offline: bool = false,
+    /// As `Context.set_bypass_csp`.
+    pub bypass_csp: bool = false,
+    /// As `Context.block_service_workers`.
+    pub block_service_workers: bool = false,
+    /// Whether the calls of a page and of a frame with a selector, such as `page.click("button")`, fail when
+    /// more than one element fits, as those of a `Locator` always do. `strict: false` of a call goes before it.
+    pub strict_selectors: bool = false,
     /// Records what the pages load into a HAR file, which `Context.close_and_save` writes.
     pub record_har: Option<HarRecording> = .None,
     /// Records each page as a video, which `Context.close_and_save` writes.
@@ -106,11 +121,19 @@ pub fn default_context(options: ContextOptions = ContextOptions {}) -> Context n
 
 /// The settings that belong to a whole context.
 priv fn set_up_context(context: Context, options: ContextOptions) needs { Browser } fails { Error } {
+    let proxy = if options.proxy.is_some() { options.proxy.clone() } else { Browser.launch_proxy() }
+    if proxy.is_some() { Browser.change_page(settings_key(context), .Settings(Settings { proxy })) }
     if options.accept_downloads {
         if options.downloads_dir.is_empty() { accept_downloads(context.id)? } else { cdp_accept_downloads(context.id, options.downloads_dir)? }
     }
     if !options.permissions.is_empty() { context.grant_permissions(options.permissions)? }
     if options.storage_state is .Some(state) { restore_storage(context, state)? }
+    if !options.extra_http_headers.is_empty() { context.set_extra_http_headers(options.extra_http_headers)? }
+    if options.http_credentials.is_some() { context.set_http_credentials(options.http_credentials)? }
+    if options.ignore_https_errors { context.set_ignore_https_errors(true)? }
+    if options.offline { context.set_offline(true)? }
+    if options.bypass_csp { context.set_bypass_csp(true)? }
+    if options.block_service_workers { context.block_service_workers()? }
     if options.record_har is .Some(wanted) { record_context(context, wanted)? }
     if options.record_video is .Some(wanted) { record_videos(context, wanted)? }
 }

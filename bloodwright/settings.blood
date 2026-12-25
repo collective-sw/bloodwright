@@ -26,6 +26,8 @@ priv struct Settings {
     any_certificate: bool = false,
     bypass_csp: bool = false,
     no_workers: bool = false,
+    /// Where the requests go, with its password. It cannot change.
+    proxy: Option<Proxy> = .None,
 }
 
 /// The name under which the settings of a context are remembered. No session of Chrome has a space.
@@ -36,8 +38,13 @@ priv fn settings_key(c: Context) -> str { "$CONTEXT_KEY${c.id}" }
 /// Tells a page that has just been opened which context it belongs to, and gives it what was set for
 /// that. Every way to open a page must call it.
 priv fn join_context(session: str, context: str) needs { Browser } fails { Error } {
-    if context.is_empty() { return }
     let key = "$CONTEXT_KEY$context"
+    if context.is_empty() {
+        // A page of the bare `new_page`. Only the password of the proxy concerns it.
+        let proxy = Browser.launch_proxy()
+        if !asks_login(proxy) { return }
+        Browser.change_page(key, .Settings(Settings { proxy }))
+    }
     Browser.change_page(session, .Joined(key.clone()))
     let owner = Browser.page_state(key)
     refresh_stops(session)?
@@ -96,6 +103,8 @@ priv fn context_state(page: PageState) -> PageState needs { Browser } {
     if page.joined.is_empty() { PageState { session: "" } } else { Browser.page_state(page.joined) }
 }
 
+priv fn asks_login(proxy: Option<Proxy>) -> bool { if proxy is .Some(own) { !own.username.is_empty() } else { false } }
+
 /// Tells Chrome which requests of the page it must stop, if that has changed.
 priv fn refresh_stops(session: str) needs { Browser } fails { Error } {
     let page = Browser.page_state(session)
@@ -103,7 +112,7 @@ priv fn refresh_stops(session: str) needs { Browser } fails { Error } {
     let globs = route_globs(page.routes)
     for glob in route_globs(owner.routes) { if !globs.contains(glob) { globs.push(glob.clone()) } }
     // Chrome asks for a password only about requests that it stops.
-    let asks = owner.settings.credentials.is_some()
+    let asks = owner.settings.credentials.is_some() || asks_login(owner.settings.proxy)
     if asks { globs = ["*"] }
     let stops: Vec<str> = if asks { ["password", "*"] } else { globs.clone() }
     if stops == page.stops { return }
@@ -227,12 +236,17 @@ priv struct AuthAsked { id: str, origin: str, proxy: bool }
 priv fn mux_login(mut m: Mux, session: str, asked: AuthAsked) -> Answer {
     let at = page_index(mut m, session)
     let context = m.pages[at].joined.clone()
-    let known: Option<HttpCredentials> = if context.is_empty() { .None } else { m.pages[page_index(mut m, context)].settings.credentials.clone() }
+    let set = if context.is_empty() { Settings {} } else { m.pages[page_index(mut m, context)].settings.clone() }
+    let known: Option<(str, str)> = if asked.proxy {
+        if set.proxy is .Some(own) && !own.username.is_empty() { .Some((own.username.clone(), own.password.clone())) } else { .None }
+    } else if set.credentials is .Some(own) && (own.origin.is_none() || own.origin == .Some(origin_of(asked.origin))) { .Some((own.username.clone(), own.password.clone())) } else { .None }
     let login: Login = .Default
-    if known is .Some(own) && !asked.proxy && (own.origin.is_none() || own.origin == .Some(origin_of(asked.origin))) {
-        login = if m.pages[at].logins.contains(asked.id) { .Refuse } else { .Give { username: own.username.clone(), password: own.password.clone() } }
+    if known is .Some((username, password)) {
+        // The proxy and the server can both ask about one request.
+        let asker = if asked.proxy { "proxy ${asked.id}" } else { asked.id.clone() }
+        login = if m.pages[at].logins.contains(asker) { .Refuse } else { .Give { username: username.clone(), password: password.clone() } }
         if m.pages[at].logins.len() >= MAX_EARLY { m.pages[at].logins = [] }
-        m.pages[at].logins.push(asked.id.clone())
+        m.pages[at].logins.push(asker)
     }
     .Login { id: asked.id.clone(), login }
 }

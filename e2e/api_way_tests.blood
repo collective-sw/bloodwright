@@ -1,0 +1,430 @@
+// API requests that need a way of their own: certificates, proxies, methods, and the words of a server.
+//
+// The servers here take one connection after the other, and answer with what they were asked.
+
+namespace e2e
+
+const AUTHORITY_KEY: [u8; 32] = [7; 32]
+const SITE_KEY: [u8; 32] = [9; 32]
+
+/// The PEM texts of an authority, and of a certificate for "localhost" from it with its key.
+struct Papers { authority: str, site: str, key: str }
+
+fn pem_text(pem: Vec<u8>) -> str { std.text.from_utf8_slice(pem) ?? "" }
+
+fn papers() -> Papers needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: now.ns - 86_400_000_000_000 }, not_after: std.time.Timestamp { ns: now.ns + 86_400_000_000_000 } }
+    let authority = tls.cert_ca_p256(tls.CertAuthority { common_name: "Test authority", key: AUTHORITY_KEY, serial: [1; 16], validity }) ?? []
+    let site = tls.cert_leaf_p256("localhost", validity, authority, AUTHORITY_KEY, SITE_KEY, [2; 16]) ?? []
+    Papers { authority: pem_text(tls.cert_pem(authority)), site: pem_text(tls.cert_pem(site)), key: pem_text(tls.p256_pkcs8_pem(SITE_KEY) ?? []) }
+}
+
+/// Reads from `socket` until `into` has the end of a head and the body that the head tells of.
+fn read_request(socket: std.os.Fd, mut into: std.bytes.Bytes) -> str needs { std.sys.Net } {
+    loop {
+        let text = std.text.from_utf8_slice(into.view_of()) ?? ""
+        if whole_request(text) { return text }
+        let n = std.sys.Net.recv_upto(socket, mut into, 65_536) ?? 0
+        if n == 0 { return text }
+    }
+}
+
+fn whole_request(text: str) -> bool {
+    let parts = text.split("\r\n\r\n")
+    if parts.len() < 2 { return false }
+    for line in parts[0].split("\r\n") {
+        if line.starts_with("Content-Length: ") { return parts[1].len() >= (std.num.parse_u64(line[16..line.len()]) ?? 0) }
+    }
+    true
+}
+
+/// How a server of these tests begins, before it reads the request.
+@derive(Copy)
+enum Door { Plain, Safe, Tunnel, Socks, SafeSocks, Guarded }
+
+/// The answer: words that no list has, and the request itself, after what was said at the door.
+fn echoed(door: str, request: str) -> Vec<u8> {
+    let body = "$door$request"
+    std.bytes.of_str("HTTP/1.1 299 Very Well\r\nContent-Length: ${body.len()}\r\nX-Door: yes\r\n\r\n${if request.starts_with("HEAD ") { "" } else { body }}")
+}
+
+fn answer_calls(listener: std.os.Fd, papers: Papers, door: Door) needs { std.sys.Net } {
+    loop {
+        let caller = std.sys.Net.accept(listener) ?? return
+        defer std.sys.Net.close_quiet(move caller)
+        if std.tasks.scope_cancelled() { return }
+        let rx = std.bytes.Bytes.new()
+        let said = match door {
+            .Tunnel => {
+                let ask = read_request(caller, mut rx)
+                rx.clear()
+                if ask.contains("Proxy-Authorization: Basic bm86bm8=") { send_text(caller, "HTTP/1.1 407 Who Are You\r\nContent-Length: 0\r\n\r\n"); continue }
+                if ask.starts_with("CONNECT ") { send_text(caller, "HTTP/1.1 200 Go On\r\n\r\n") } else { let _ = std.sys.Net.send(caller, echoed("proxy: ", ask)) ?? (); continue }
+                ask
+            },
+            .Socks | .SafeSocks => meet_socks(caller, mut rx) ?? continue,
+            _ => "",
+        }
+        match door {
+            .Plain | .Socks => { let _ = std.sys.Net.send(caller, echoed(said, read_request(caller, mut rx))) ?? () },
+            // After a failure, the client says that the server hung up.
+            .Guarded => guarded_talk(caller, papers, mut rx) ?? (),
+            _ => safe_talk(caller, papers, said, mut rx),
+        }
+    }
+}
+
+fn send_text(socket: std.os.Fd, text: str) needs { std.sys.Net } { std.sys.Net.send(socket, std.bytes.of_str(text)) ?? () }
+
+fn read_more(socket: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } { (std.sys.Net.recv_upto(socket, mut into, 65_536) ?? 0) > 0 }
+
+/// SOCKS 5 with the name "ada" and the password "pw". What was said is told as text.
+fn meet_socks(socket: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } {
+    while rx.len() < 3 { if !read_more(socket, mut rx) { return .None } }
+    if rx.view_of().to_vec() != [5, 2, 0, 2] { std.sys.Net.send(socket, [5, 255]) ?? (); return .None }
+    rx.clear()
+    std.sys.Net.send(socket, [5, 2]) ?? ()
+    while rx.len() < 8 { if !read_more(socket, mut rx) { return .None } }
+    let good = rx.view_of().to_vec() == b"\x01\x03ada\x02pw".to_vec()
+    rx.clear()
+    std.sys.Net.send(socket, [1, if good { 0 } else { 1 }]) ?? ()
+    if !good { return .None }
+    while rx.len() < 5 || rx.len() < 7 + rx.view_of()[4].to_u64() { if !read_more(socket, mut rx) { return .None } }
+    let ask = rx.view_of().to_vec()
+    let end = 5 + ask[4].to_u64()
+    let port = ask[end].to_u64() * 256 + ask[end + 1].to_u64()
+    rx.clear()
+    // In two parts, with a name for its own address.
+    std.sys.Net.send(socket, [5, 0, 0]) ?? ()
+    std.sys.Net.send(socket, [3, 2, 104, 105, 0, 80]) ?? ()
+    .Some("socks ${ask[1]} ${std.text.from_utf8_slice(ask[5..end]) ?? ""}:$port\n")
+}
+
+/// A server with TLS as the official package has it.
+fn safe_talk(socket: std.os.Fd, papers: Papers, said: str, mut rx: std.bytes.Bytes) needs { std.sys.Net } {
+    try {
+        let identity = tls.ServerIdentity.from_pem(std.bytes.of_str("${papers.site}${papers.authority}"), std.bytes.of_str(papers.key), ["localhost"])?
+        let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1"] })?
+        defer server.close()
+        let session = loop (hs: tls.ServerHandshake = server.handshake([3; 32])) {
+            let tx = std.bytes.Bytes.new()
+            let step = try hs.step(mut rx, mut tx)
+            std.sys.Net.send(socket, tx.into_vec()) ?? ()
+            match move step {
+                .Ok(.Established { session, .. }) => break session,
+                .Ok(.NeedMore { hs: next }) => { if !read_more(socket, mut rx) { let _ = next.abort(); return }; continue(next) },
+                .Err(_) => return,
+            }
+        }
+        let plain = std.bytes.Bytes.new()
+        while !whole_request(std.text.from_utf8_slice(plain.view_of()) ?? "") {
+            let back = std.bytes.Bytes.new()
+            let more = match try session.open(mut rx, mut plain, mut back) { .Ok(.NeedMore) => read_more(socket, mut rx), .Ok(_) => true, .Err(_) => false }
+            if !more { session.close_notify(mut back); return }
+        }
+        let answer = echoed(said, std.text.from_utf8_slice(plain.view_of()) ?? "")
+        let tx = std.bytes.Bytes.with_capacity(tls.sealed_len(answer.len()) + 64)
+        let _ = session.seal(answer, mut tx)
+        session.close_notify(mut tx)
+        std.sys.Net.send(socket, tx.into_vec()) ?? ()
+    } catch { e => { assert "the server could not start: $e" == "" } }
+}
+
+@inline
+fn with_door(door: Door, papers: Papers, body: |u16| -> () fails E) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError, E } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { answer_calls(listener, papers, door) }
+        defer std.tasks.Task.cancel(move server)
+        defer call_once(port)
+        body(port)?
+    }
+}
+
+// ---- A server that asks for a certificate ------------------------------------------------------------
+
+fn sized(size: u64, content: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..size { out.push(((content.len() >> ((size - 1 - i) * 8)) & 255).to_u8()) }
+    out.push_bytes(content)
+    out
+}
+
+fn message_of(kind: u8, content: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    out.push_bytes(sized(3, content))
+    out
+}
+
+fn derived(secret: [u8; 32], label: str, log: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    tls.hkdf_expand_label(.Sha256, secret, label, std.crypto.sha256(log), mut out)
+    out
+}
+
+fn extracted(salt: [u8; 32], secret: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    tls.hkdf_extract(.Sha256, salt, secret, mut out)
+    out
+}
+
+fn finished(secret: [u8; 32], log: [u8]) -> Vec<u8> {
+    let key: [u8; 32] = [0; 32]
+    tls.hkdf_expand_label(.Sha256, secret, "finished", "", mut key)
+    std.crypto.hmac_sha256(key, std.crypto.sha256(log)).to_vec()
+}
+
+fn to_sign(side: str, log: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [32 for _ in 0..64]
+    out.push_bytes(std.bytes.of_str("TLS 1.3, $side CertificateVerify"))
+    out.push(0)
+    out.push_bytes(std.crypto.sha256(log))
+    out
+}
+
+/// The next record. Those that mean nothing are passed over.
+fn next_record(socket: std.os.Fd, mut rx: std.bytes.Bytes) -> Vec<u8> needs { std.sys.Net } {
+    loop {
+        if rx.len() > 5 {
+            let size = 5 + rx.view_of()[3].to_u64() * 256 + rx.view_of()[4].to_u64()
+            if rx.len() >= size {
+                let record = rx.view_of()[0..size].to_vec()
+                rx.consume(size)
+                if record[0] != 20 { return record }
+                continue
+            }
+        }
+        if !read_more(socket, mut rx) { return [] }
+    }
+}
+
+/// Where `part` begins in `all`.
+fn place_of(all: Vec<u8>, part: Vec<u8>) -> u64 {
+    for i in 0..all.len() { if i + part.len() <= all.len() && all[i..i + part.len()].to_vec() == part { return i } }
+    all.len()
+}
+
+/// Whether the key of the P-256 certificate `der` has made the signature of `proof`.
+fn proves(der: Vec<u8>, text: Vec<u8>, proof: Vec<u8>) -> bool {
+    let at = place_of(der, [3, 66, 0, 4]) + 3
+    proof[4..6].to_vec() == [4, 3] && (try tls.verify_signature(tls.SigScheme.EcdsaP256Sha256.alg(), .P256 { point: std.bytes.Span { off: at.to_u32(), len: 65 } }, der, text, proof[8..proof.len()])) is .Ok(_)
+}
+
+/// TLS 1.3 by the book (RFC 8446), which asks for a certificate. The answer begins with what came: "none",
+/// or "ada" when it was the one of the papers and the client has signed with its key. It changes its key
+/// before the answer.
+fn guarded_talk(socket: std.os.Fd, papers: Papers, mut rx: std.bytes.Bytes) needs { std.sys.Net } fails { std.crypto.X25519Error, tls.RuleBroken, tls.BadSignature, tls.ServerConfigError } {
+    let hello = next_record(socket, mut rx)
+    if hello.is_empty() { return }
+    let log = hello[5..hello.len()].to_vec()
+    let at = place_of(log, [0, 51, 0, 38, 0, 36, 0, 0x1d, 0, 32]) + 10
+    let private: [u8; 32] = [5; 32]
+    let shared = std.crypto.x25519_shared(private, tls.array32(log[at..at + 32]))?
+    let more: Vec<u8> = [0, 43, 0, 2, 3, 4, 0, 51, 0, 36, 0, 0x1d, 0, 32]
+    more.push_bytes(std.crypto.x25519_public(private))
+    let first: Vec<u8> = [3, 3]
+    for i in 0..32 { first.push(i.to_u8()) }
+    first.push_bytes([0, 0x13, 3, 0])
+    first.push_bytes(sized(2, more))
+    let answer = message_of(2, first)
+    log.push_bytes(answer)
+    let zero: [u8; 32] = [0; 32]
+    let early = extracted(derived(extracted(zero, zero), "derived", ""), shared)
+    let (c1, s1) = (derived(early, "c hs traffic", log), derived(early, "s hs traffic", log))
+    let tx = std.bytes.Bytes.new()
+    tls.push_plain_record(.Handshake, 0x0303, answer, mut tx)
+    // A record that means nothing, as many servers send it.
+    tls.push_plain_record(.ChangeCipherSpec, 0x0303, [1], mut tx)
+
+    let asks: Vec<u8> = [3, 1, 2, 3]
+    asks.push_bytes(sized(2, [0, 13, 0, 4, 0, 2, 4, 3]))
+    let chain: Vec<u8> = []
+    for der in tls.cfg_chain_pem(std.bytes.of_str(papers.site))? { chain.push_bytes(sized(3, der)); chain.push_bytes([0, 0]) }
+    let certificate: Vec<u8> = [0]
+    certificate.push_bytes(sized(3, chain))
+    let flight = message_of(8, [0, 0])
+    flight.push_bytes(message_of(13, asks))
+    flight.push_bytes(message_of(11, certificate))
+    log.push_bytes(flight)
+    let key = tls.ServerKey.from_pem(std.bytes.of_str(papers.key))?
+    defer key.wipe()
+    let proof: Vec<u8> = [4, 3]
+    proof.push_bytes(sized(2, key.sign_scheme(key.scheme(), to_sign("server", log), [8; 32])?))
+    let last = message_of(15, proof)
+    log.push_bytes(last)
+    last.push_bytes(message_of(20, finished(s1, log)))
+    log.push_bytes(last[place_of(last, message_of(20, finished(s1, log)))..last.len()])
+    flight.push_bytes(last)
+    let down = tls.HalfConn.from_secret(.ChaCha20Poly1305Sha256, s1)
+    defer down.wipe()
+    // In parts that do not end where a message ends.
+    for from in [0u64, 100, 200] { down.seal(.Handshake, flight[from..if from == 200 { flight.len() } else { from + 100 }], mut tx) }
+    std.sys.Net.send(socket, tx.into_vec()) ?? ()
+    let master = extracted(derived(early, "derived", ""), zero)
+    let (c2, s2) = (derived(master, "c ap traffic", log), derived(master, "s ap traffic", log))
+
+    let up = tls.HalfConn.from_secret(.ChaCha20Poly1305Sha256, c1)
+    defer up.wipe()
+    let inbox = std.bytes.Bytes.new()
+    let who = "broken"
+    let shown: Vec<u8> = []
+    loop {
+        let Option.Some(size) = tls.handshake_ready(inbox.view_of())? else {
+            let record = next_record(socket, mut rx)
+            if record.is_empty() || up.open(record, mut inbox)? is .Alert { return }
+            continue
+        }
+        let message = inbox.view_of()[0..size].to_vec()
+        inbox.consume(size)
+        match message[0] {
+            11 => {
+                // The answer to a question names it.
+                let own = tls.cfg_chain_pem(std.bytes.of_str(papers.site))?[0].clone()
+                if message[4..8].to_vec() == [3, 1, 2, 3] { who = if message.len() == 11 { "none" } else { "unproven" } }
+                if message.len() > 14 && message[14..message.len() - 2].to_vec() == own { shown = own }
+            },
+            15 => if !shown.is_empty() && proves(shown, to_sign("client", log), message) { who = "ada" },
+            _ => { if message[4..message.len()].to_vec() != finished(c1, log) { who = "not finished" }; break },
+        }
+        log.push_bytes(message)
+    }
+    let up2 = tls.HalfConn.from_secret(.ChaCha20Poly1305Sha256, c2)
+    defer up2.wipe()
+    let plain = std.bytes.Bytes.new()
+    while !whole_request(std.text.from_utf8_slice(plain.view_of()) ?? "") {
+        let record = next_record(socket, mut rx)
+        if record.is_empty() { break }
+        let _ = up2.open(record, mut plain)?
+    }
+    let all = echoed("$who ", std.text.from_utf8_slice(plain.view_of()) ?? "")
+    let tx2 = std.bytes.Bytes.new()
+    let down2 = tls.HalfConn.from_secret(.ChaCha20Poly1305Sha256, s2)
+    defer down2.wipe()
+    // A ticket, which is of no use, half of the answer, and a new key for the rest.
+    down2.seal(.Handshake, message_of(4, [0, 0]), mut tx2)
+    down2.seal(.ApplicationData, all[0..20], mut tx2)
+    down2.seal(.Handshake, message_of(24, [0]), mut tx2)
+    let next: [u8; 32] = [0; 32]
+    tls.hkdf_expand_label(.Sha256, s2, "traffic upd", "", mut next)
+    let down3 = tls.HalfConn.from_secret(.ChaCha20Poly1305Sha256, next)
+    defer down3.wipe()
+    down3.seal(.ApplicationData, all[20..all.len()], mut tx2)
+    std.sys.Net.send(socket, tx2.into_vec()) ?? ()
+}
+
+// ---- The tests ----------------------------------------------------------------------------------------
+
+@tag("unit")
+test "API requests: any method, the words of the server, and a user agent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Http.Live } {
+        with_door(.Plain, papers()) { port =>
+            let api = bloodwright.new_api_context(bloodwright.ApiOptions { base_url: "http://127.0.0.1:$port", user_agent: "Checker/2" })?
+            let found = api.fetch("propfind", "/files", bloodwright.ApiCall { body: .Text("<all/>") })?
+            assert found.status == 299 && found.status_text() == "Very Well" && found.header_value("x-door") == .Some("yes")
+            let asked = found.text()?
+            assert asked.starts_with("PROPFIND /files HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUser-Agent: Checker/2\r\n") && asked.ends_with("\r\n\r\n<all/>")
+            assert api.fetch("OPTIONS", "/")?.text()?.starts_with("OPTIONS / HTTP/1.1\r\n")
+            assert api.head("/")?.body().is_empty()
+        }?
+    }
+}
+
+@tag("unit")
+test "API requests over TLS: a certificate is checked, unless a request says otherwise" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.TlsRoots.Test, bloodwright.Http.Live } {
+            let papers = papers()
+            with_door(.Safe, papers) { port =>
+                let api = bloodwright.new_api_context()?
+                let why = refusal(try api.get("https://localhost:$port/a"))
+                assert why.starts_with("api.get failed: https://localhost:$port/a: the secure connection failed: ") && why.contains("UnknownIssuer")
+                let easy = bloodwright.new_api_context(bloodwright.ApiOptions { ignore_https_errors: .Some(true) })?
+                assert easy.post("https://localhost:$port/a", bloodwright.ApiCall { body: .Text("hello") })?.text()?.ends_with("\r\n\r\nhello")
+                // Neither does the name matter to it.
+                assert easy.get("https://127.0.0.1:$port/b")?.text()?.starts_with("GET /b ")
+                // More than one record there and back.
+                let long = "0123456789".repeat(6_000)
+                assert easy.post("https://localhost:$port/", bloodwright.ApiCall { body: .Text(long.clone()) })?.text()?.ends_with(long)
+
+                // With the authority of the test, the usual client is content, but not with another name.
+                std.sys.TlsRoots.Test.set_pem(std.bytes.of_str(papers.authority))
+                assert api.get("https://localhost:$port/c")?.text()?.starts_with("GET /c HTTP/1.1\r\nHost: localhost:$port\r\n")
+                assert api.post("https://localhost:$port/", bloodwright.ApiCall { body: .Text(long.clone()) })?.text()?.ends_with(long)
+                assert refusal(try api.get("https://127.0.0.1:$port/")).contains("NameMismatch")
+            }?
+        }
+    }
+}
+
+@tag("unit")
+test "API requests: a server that asks who is there" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.TlsRoots.Test, bloodwright.Http.Live } {
+            let papers = papers()
+            with_door(.Guarded, papers) { port =>
+                let site = "https://localhost:$port"
+                let own = bloodwright.ClientCertificate { origin: site.clone(), cert: papers.site.clone(), key: papers.key.clone() }
+                let ada = bloodwright.new_api_context(bloodwright.ApiOptions { ignore_https_errors: .Some(true), client_certificates: [own.clone()] })?
+                assert ada.get("$site/a")?.text()?.starts_with("ada GET /a ")
+                // The certificate is for that site alone.
+                assert ada.get("https://127.0.0.1:$port/a")?.text()?.starts_with("none GET /a ")
+                let nobody = bloodwright.new_api_context(bloodwright.ApiOptions { ignore_https_errors: .Some(true) })?
+                assert nobody.get("$site/a")?.text()?.starts_with("none GET /a ")
+
+                // To show a certificate does not mean to trust everybody.
+                let careful = bloodwright.new_api_context(bloodwright.ApiOptions { client_certificates: [own] })?
+                assert refusal(try careful.get("$site/")).contains("UnknownIssuer")
+                std.sys.TlsRoots.Test.set_pem(std.bytes.of_str(papers.authority))
+                assert careful.get("$site/")?.text()?.starts_with("ada GET / ")
+            }?
+            assert refusal(try bloodwright.new_api_context(bloodwright.ApiOptions { client_certificates: [bloodwright.ClientCertificate { origin: "https://a.test/x", cert: "", key: "" }] })).contains("is not the origin of a client certificate")
+            assert refusal(try bloodwright.new_api_context(bloodwright.ApiOptions { client_certificates: [bloodwright.ClientCertificate { origin: "https://a.test", cert: "x", key: "" }] })).contains("is not PEM text with certificates")
+            assert refusal(try bloodwright.new_api_context(bloodwright.ApiOptions { client_certificates: [bloodwright.ClientCertificate { origin: "https://a.test", cert: papers.site.clone(), key: "x" }] })).contains("private key")
+            assert !"${bloodwright.ClientCertificate { origin: "https://a.test", cert: "", key: "secret" }}".contains("secret")
+        }
+    }
+}
+
+@tag("unit")
+test "API requests through a proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.TlsRoots.Test, bloodwright.Http.Live } {
+            let papers = papers()
+            std.sys.TlsRoots.Test.set_pem(std.bytes.of_str(papers.authority))
+            let bypass: Vec<str> = ["near.test"]
+            with_door(.Tunnel, papers) { port =>
+                let proxy = bloodwright.Proxy { server: "127.0.0.1:$port", username: "ada", password: "pw", bypass: bypass.clone() }
+                let api = bloodwright.new_api_context(bloodwright.ApiOptions { proxy: .Some(proxy.clone()) })?
+                let plain = api.get("http://far.test/a?b=1")?.text()?
+                assert plain.starts_with("proxy: GET http://far.test/a?b=1 HTTP/1.1\r\nHost: far.test\r\nProxy-Authorization: Basic YWRhOnB3\r\n")
+                let safe = api.get("https://localhost/a")?.text()?
+                assert safe.starts_with("CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\nProxy-Authorization: Basic YWRhOnB3\r\n\r\nGET /a HTTP/1.1\r\nHost: localhost\r\n")
+                // The password is not for the server.
+                assert safe.split("Proxy-Authorization").len() == 2
+                // "near.test" is asked without it, and there is none.
+                assert refusal(try api.get("http://near.test/")).contains("no address for")
+                let wrong = bloodwright.new_api_context(bloodwright.ApiOptions { proxy: .Some(bloodwright.Proxy { username: "no", password: "no", ..proxy.clone() }) })?
+                assert wrong.get("http://far.test/")?.status == 407
+                assert refusal(try wrong.get("https://localhost/")).ends_with("the proxy answered 407 Who Are You")
+                assert !"$proxy".contains("pw")
+            }?
+            with_door(.Socks, papers) { port =>
+                let proxy = bloodwright.Proxy { server: "socks5://127.0.0.1:$port", username: "ada", password: "pw" }
+                let api = bloodwright.new_api_context(bloodwright.ApiOptions { proxy: .Some(proxy.clone()) })?
+                assert api.get("http://far.test/a")?.text()?.starts_with("socks 1 far.test:80\nGET /a HTTP/1.1\r\nHost: far.test\r\n")
+                let wrong = bloodwright.new_api_context(bloodwright.ApiOptions { proxy: .Some(bloodwright.Proxy { password: "no", ..proxy.clone() }) })?
+                assert refusal(try wrong.get("http://far.test/")).ends_with("the proxy does not take the name and the password")
+                let nobody = bloodwright.new_api_context(bloodwright.ApiOptions { proxy: .Some(bloodwright.Proxy { server: proxy.server.clone() }) })?
+                assert refusal(try nobody.get("http://far.test/")).ends_with("the proxy asks for a login that was not given")
+            }?
+            with_door(.SafeSocks, papers) { port =>
+                let api = bloodwright.new_api_context(bloodwright.ApiOptions { proxy: .Some(bloodwright.Proxy { server: "socks5://127.0.0.1:$port", username: "ada", password: "pw" }) })?
+                assert api.get("https://localhost:8443/a")?.text()?.starts_with("socks 1 localhost:8443\nGET /a ")
+            }?
+            assert refusal(try bloodwright.new_api_context(bloodwright.ApiOptions { proxy: .Some(bloodwright.Proxy { server: "https://a.test" }) })).contains("a proxy with http:// or socks5://")
+        }
+    }
+}

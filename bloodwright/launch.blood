@@ -29,13 +29,22 @@ pub struct LaunchOptions {
     pub slow_mo_ms: u64 = 0,
 }
 
-/// A proxy server. One that asks for a name and a password is not supported.
-@derive(Eq, Show)
+/// A proxy server.
+@derive(Eq)
 pub struct Proxy {
     /// Such as "http://127.0.0.1:3128", "socks5://127.0.0.1:1080" or "127.0.0.1:3128".
     pub server: str,
     /// The hosts to ask without it, such as "localhost" and ".shop.test".
     pub bypass: Vec<str> = [],
+    /// What it is told when it asks for a name and a password. Empty: nothing. Chrome does this only with
+    /// a proxy that speaks HTTP.
+    pub username: str = "",
+    pub password: str = "",
+}
+
+/// Without the password.
+impl std.Show for Proxy {
+    fn show(p: Self, mut out: str) { out.push("Proxy { server: ${json_string(p.server)}, bypass: ${p.bypass}, username: ${json_string(p.username)} }") }
 }
 
 /// What is wrong with `proxy`, if anything. Chrome would go without it and not say so.
@@ -44,7 +53,7 @@ priv fn proxy_mistake(proxy: Proxy) -> Option<str> {
     if proxy.server.is_empty() || proxy.server.contains(" ") || proxy.server.contains(",") || proxy.server.contains(";") {
         return .Some("$shown is not a proxy server; write it as in \"http://127.0.0.1:3128\"")
     }
-    if proxy.server.contains("@") { return .Some("a proxy server with a name and a password is not supported") }
+    if proxy.server.contains("@") { return .Some("a proxy server with a name and a password in it is not supported; use the fields username and password") }
     for host in proxy.bypass {
         if host.is_empty() || host.contains(",") || host.contains(";") { return .Some("${json_string(quoted(host))} in the bypass of a proxy is not one host") }
     }

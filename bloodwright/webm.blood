@@ -134,7 +134,7 @@ priv fn ask_encoder(e: Encoder, js: str) -> Vec<WebmPicture> needs { Browser } f
     match move r {
         .Ok(json) => try { std.json.decode<Vec<WebmPicture>>(json ?? "[]")? } catch { bad => fail .Decode { detail: bad.format() } },
         .Err(.Script { detail }) => fail no_encoder(detail),
-        .Err(e) => fail e,
+        .Err(other) => fail other,
     }
 }
 
