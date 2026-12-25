@@ -278,3 +278,14 @@ test "only text and bytes are messages of a WebSocket" {
         assert (read_seen("Network.webSocketFrameReceived", event)? is .SocketSaid { .. }) == wanted
     }
 }
+
+@tag("unit")
+test "a frame with no document yet does not keep a function from the page" {
+    let ok = r#"{"result":{"type":"undefined"}}"#
+    let script = open_browser([[navigated("S1", "T1", "", ""), navigated("S1", "F2", "T1", "empty")]], [("Runtime.addBinding", "{}"), ("Page.addScriptToEvaluateOnNewDocument", "{}"), ("Runtime.evaluate", ok)])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = new_context()?.new_page()?
+        let _ = next_batch()?
+        page.expose_function("f")?
+    }
+}

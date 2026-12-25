@@ -189,6 +189,14 @@ test "a WebSocket between the page and the server, passed through or held" {
             assert socket_log(page)? == "open; message changed again"
             page.run("s.close()")?
             assert hold.wait_for_close()?.code == 1005
+
+            // Nobody answers there, so this one does not open.
+            let silent = http.listen(0)?
+            defer std.sys.Net.close_quiet(move silent)
+            open_socket(page, "ws://127.0.0.1:${std.sys.Net.local_port(silent)?}/hold")?
+            let early = page.wait_for_websocket_route()?
+            assert refusal(try early.send(.Text("x"))) == "send failed: the WebSocket is not open"
+            assert refusal(try early.send_to_server(.Text("x"))) == "send_to_server failed: the WebSocket is not open"
         }?
         context.close()?
     }
