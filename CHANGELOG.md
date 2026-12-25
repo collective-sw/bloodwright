@@ -2,7 +2,7 @@
 
 ## After 0.1.0 (unreleased)
 
-The aim of this work is to cover as much of Playwright's API for Chrome as Blood allows. `docs/playwright-coverage.md` lists all 530 members: 473 are done, 37 partly, and 20 are not built. `docs/coverage-test-api.md` compares the test helpers and the runner with Playwright Test, and `docs/gaps.md` lists what is still open.
+The aim of this work is to cover as much of Playwright's API for Chrome as Blood allows. Of its 530 members, 473 are done, 37 partly, and 20 are not built.
 
 ### New
 
@@ -61,7 +61,7 @@ The aim of this work is to cover as much of Playwright's API for Chrome as Blood
 
 - Callbacks. Blood cannot keep a function for later, so events are read from a log and nothing is called back.
 - Firefox and Safari.
-- Picking of locators and source code in UI mode, reporters as a class in the language of the tests, `beforeAll` that shares a variable or a page. `docs/gaps.md` has the list.
+- Picking of locators and source code in UI mode, reporters as a class in the language of the tests, `beforeAll` that shares a variable or a page.
 
 ## 0.1.0 (unreleased)
 

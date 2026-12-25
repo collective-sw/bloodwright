@@ -4,31 +4,7 @@ Bloodwright is a browser automation library for the [Blood](https://github.com/a
 
 This is the development version after 0.1.0. It is not released yet.
 
-It has 473 of the 530 members of Playwright's API for Chrome, and 37 more in part. It also has helpers for writing tests, a runner with workers, retries, projects, shards, reports and a UI mode, trace files, videos, and a code recorder; [docs/coverage-test-api.md](docs/coverage-test-api.md) compares those with Playwright Test, and [docs/gaps.md](docs/gaps.md) lists what is still open. [docs/playwright-coverage.md](docs/playwright-coverage.md) lists every member with its Bloodwright call, and says which ones will not be built and why. This page explains the base of the library. The guides below explain the rest.
-
-## Guides
-
-| Guide | What it covers |
-|---|---|
-| [Locators and waits](docs/0.2-locators.md) | Roles and names, labels, chained locators, filters, patterns, waits |
-| [Locators and assertions](docs/0.3-locators.md) | `expect` and `expect_not`, action options, files, drag and drop, touch, shadow roots, XPath, aria snapshots, the calls on a page |
-| [Closer to Playwright](docs/0.3-parity.md) | What each action waits for, how text is matched, and how to see why a test failed |
-| [Pages, contexts and the network](docs/0.2-page-network.md) | Viewport, media, history, mouse and keyboard, dialogs, routes, requests, downloads |
-| [The network](docs/0.3-network.md) | Full requests and responses, routes that decide in code, settings of a context, HAR files, API requests without a page |
-| [Contexts, storage, clocks and launching](docs/0.3-context.md) | Devices, language, time zone, place, permissions, saved logins, a clock for tests, launch options, PDF, coverage |
-| [Events, pages and frames](docs/0.3-events-frames.md) | The log of events, console messages, pop ups, frames of any site, workers, functions the test answers, WebSockets |
-| [Frames](docs/0.4-frames.md) | Locators through frames of any site at any depth, every selector call on a `Frame`, the frame of a request, init scripts of a context |
-| [Files, overlays, pictures and recordings](docs/0.4-files-shots.md) | File choosers, handlers for overlays, JPEG and picture options, HAR recording, labels that stand for their fields, IndexedDB in saved logins |
-| [Snapshots](docs/0.2-snapshots.md) | Pictures and texts compared with a stored baseline |
-| [Writing tests](docs/0.5-testing.md) | `page_test`, steps, soft checks, `poll` and `to_pass`, skips, attachments, what a failed test leaves behind, the settings of a project |
-| [The runner](docs/0.5-runner.md) | `bloodwright-test`: retries, projects, shards, reports, a web server, a config file, a shared browser |
-| [Traces, videos and HAR files](docs/0.5-recordings.md) | Trace files for Playwright's trace viewer, videos of pages, HAR files in a zip, recordings around a test |
-| [The code recorder](docs/0.5-codegen.md) | `bloodwright-codegen`, the inspector window, `page.pause()` with steps, a locator for an element |
-| [The runner's core](docs/0.6-runner-core.md) | Live results, workers, what a test knows of itself, serial groups, `only` and `skip` for groups, set-up once for a group |
-| [Reports and UI mode](docs/0.6-reports-ui.md) | Reporters of your own, `show-report`, picture comparison and traces in the html report, `--ui` with a watch mode |
-| [More for writing tests](docs/0.6-testing.md) | Snapshot settings of a project, `--headed` and `--debug`, steps as groups in a trace, recordings of every context, more checks of values |
-| [More of the library](docs/0.6-library.md) | WebM videos, API requests with a proxy or certificates, context settings as options, `BrowserObject`, names in traces |
-| [Element handles and more](docs/0.5-handles.md) | Element handles, waits that a closure decides, default timeouts as settings, selector engines, highlight |
+It has 473 of the 530 members of Playwright's API for Chrome, and 37 more in part. It also has helpers for writing tests, a runner with workers, retries, projects, shards, reports and a UI mode, trace files, videos, and a code recorder. This page explains the base of the library. The guides for the rest are not published yet.
 
 ## Requirements
 
@@ -325,8 +301,6 @@ Each action looks for its element, checks that it is ready, and looks again unti
 | `fill` | visible, enabled and not `readonly` |
 | `press` | able to take the focus. It may be covered |
 | `text`, `attr`, `value` | nothing more |
-
-The table for every action is in [Closer to Playwright](docs/0.3-parity.md).
 
 - **Enabled** means not `disabled`, and not inside something with `aria-disabled="true"`.
 - **The error says what was wrong last:** `click locator("#go"): timed out after 5000ms; element was covered by <div#modal> (checked 151 times)`.
