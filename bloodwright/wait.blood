@@ -79,7 +79,9 @@ priv fn read_probe(w: Wait, json: str) -> Probe fails { Error } {
         "unusable" => "${probe.element} ${probe.detail}",
         _ => return probe,
     }
-    fail .Selector { target: w.target.clone(), detail: why }
+    // A wait of the page has only its argument as target.
+    let target = if w.target.starts_with("\"") { "${w.action}(${w.target})" } else { w.target.clone() }
+    fail .Selector { target, detail: why }
 }
 
 /// The sentence for a probe that is not ready, as the `last` of a timeout.

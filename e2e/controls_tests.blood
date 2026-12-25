@@ -1,0 +1,98 @@
+namespace e2e
+
+// The actions of 0.2, on real controls.
+
+const LOG: str = "<script>window.log = []; for (const kind of ['input', 'change', 'click', 'dblclick']) addEventListener(kind, event => log.push(kind + ' ' + event.target.id), true)</script>"
+
+@tag("chrome")
+test "select_option picks by value and then by label, and tells the page" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("$LOG<select id=s><option value=all>All</option><option value=b>c</option><option value=c>Save  the date</option><option value=off disabled>Off</option></select><p id=p>p</p>")?
+        let choice = page.locator("#s")
+        choice.select_option("c")?
+        assert choice.value()? == "c"
+        assert page.eval<Vec<str>>("log")? == ["input s", "change s"]
+        choice.select_option("All")?
+        assert choice.value()? == "all"
+        choice.select_option("Save the date")?
+        assert choice.value()? == "c"
+        let quick = choice.clone().with_timeout(60)
+        assert before_count(message(try quick.select_option("none"))) == "select_option locator(\"#s\"): timed out after 60ms; element had no option \"none\""
+        assert before_count(message(try quick.select_option("off"))) == "select_option locator(\"#s\"): timed out after 60ms; the option \"off\" was disabled"
+        assert message(try page.locator("#p").select_option("x")) == "locator(\"#p\"): <p#p> is not a <select>"
+        // An option and a select that come later.
+        page.run("s.disabled = true; setTimeout(() => { s.disabled = false; s.add(new Option('New', 'n')) }, 120)")?
+        choice.select_option("n")?
+        assert choice.value()? == "n"
+        page.run("s.disabled = true")?
+        assert before_count(message(try quick.select_option("c"))).ends_with("element was disabled")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "hover moves the mouse, and the page has seen it" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<style>#tip { display: none } #a:hover + #tip { display: block }</style><button id=a onmouseover='window.seen = event.isTrusted'>a</button><p id=tip>tip</p><button id=b>b</button>")?
+        page.locator("#a").hover()?
+        assert page.eval<bool>("window.seen")?
+        assert page.locator("#tip").is_visible()?
+        page.locator("#b").hover()?
+        assert page.locator("#tip").is_hidden()?
+        page.run("document.body.insertAdjacentHTML('beforeend', '<div id=over style=\"position: fixed; inset: 0\"></div>')")?
+        assert before_count(message(try page.locator("#a").with_timeout(60).hover())) == "hover locator(\"#a\"): timed out after 60ms; element was covered by <div#over>"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "check and uncheck click only when they have to" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("$LOG<input id=c type=checkbox><label id=l><input id=r type=radio name=n> Small</label><div id=sw role=switch aria-checked=false>Dark</div><p id=p>p</p><input id=stuck type=checkbox onclick='event.preventDefault()'>
+            <script>sw.onclick = () => setTimeout(() => { sw.ariaChecked = sw.ariaChecked === 'true' ? 'false' : 'true' }, 100)</script>")?
+        let c = page.locator("#c")
+        c.check()?
+        c.check()?
+        assert page.eval<bool>("c.checked")?
+        assert page.eval<Vec<str>>("log")? == ["click c", "input c", "change c"]
+        c.uncheck()?
+        c.uncheck()?
+        assert !page.eval<bool>("c.checked")?
+        assert page.eval<u64>("log.length")? == 6
+        // By its label. And a switch that is slow to turn, which gets one click all the same.
+        page.locator("#l").check()?
+        page.locator("#l").check()?
+        assert page.eval<bool>("r.checked")?
+        page.locator("#sw").check()?
+        assert page.locator("#sw").attr("aria-checked")? == .Some("true")
+        assert page.eval<u64>("log.filter(entry => entry === 'click sw').length")? == 1
+        assert message(try page.locator("#r").uncheck()) == "locator(\"#r\"): <input#r> is a radio button, which cannot be unchecked"
+        assert message(try page.locator("#p").check()) == "locator(\"#p\"): <p#p> is not a checkbox, a radio button or a switch"
+        assert before_count(message(try page.locator("#stuck").with_timeout(200).check())) == "check locator(\"#stuck\"): timed out after 200ms; element was unchecked"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "dblclick is two clicks and a double click, and focus needs no mouse" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("$LOG<button id=b>b</button><input id=i><p id=p>p</p>")?
+        page.locator("#b").dblclick()?
+        assert page.eval<Vec<str>>("log")? == ["click b", "click b", "dblclick b"]
+        page.locator("#i").focus()?
+        assert page.eval<str>("document.activeElement.id")? == "i"
+        assert before_count(message(try page.locator("#p").with_timeout(60).focus())) == "focus locator(\"#p\"): timed out after 60ms; element was not taking the focus"
+        page.run("i.disabled = true; setTimeout(() => { i.disabled = false }, 100)")?
+        page.locator("#i").focus()?
+        assert page.eval<str>("document.activeElement.id")? == "i"
+        context.close()?
+    }
+}
