@@ -75,7 +75,7 @@ Blood gives a package only the capabilities that you name. Your package must hav
 
 ### Install from a repository
 
-This form needs no copy of the library, but one more grant and longer chains in the others, because Bloodwright is then a fetched package and `http` belongs to it. No release is tagged yet, so the line follows the `main` branch. There is no `workspace.blood` in this form:
+This form needs no copy of the library, but one more grant and longer chains in the others, because Bloodwright is then a fetched package and `http` belongs to it. No release is tagged yet, so the line follows the `main` branch. There is no `workspace.blood` in this form, so `blood test` runs in the folder of the package itself, and the page address in the quick start becomes `file://$folder/$name`. This form was tested against the repository with the two quick start tests:
 
 ```blood
 Package {
