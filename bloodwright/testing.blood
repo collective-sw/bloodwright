@@ -20,6 +20,8 @@ pub service Test {
     fn state() -> TestState
     /// The limit that ends first, of the test or of one of its steps. `None`: there is none.
     fn limit() -> Option<TimeLimit>
+    /// What the steps did since the last time, while something is recorded.
+    fn step_news() -> Vec<StepNews> { [] }
 }
 
 priv fn new_test_cell() -> std.sync.Shared<std.sync.Mutex<TestState>> needs { std.sys.Env } { std.sync.Shared.new_mutex(TestState { setup: read_setup() }) }
@@ -44,14 +46,18 @@ pub layer Test.Live: Test needs { std.sys.Clock, std.sys.Env } {
             first_limit(t.limits, now)
         }
     }
+    fn step_news() -> Vec<StepNews> { std.sync.Shared.with_mutex(cell) { mut t => std.mem.take(mut t.news) } }
 }
 
-/// `Browser.Live` with the time limits of the test and its steps. Put it after `Browser.Live`.
+/// `Browser.Live` with the time limits of the test and its steps, its recordings, and what its project says
+/// about checks. Put it after `Browser.Live`.
 ///
 /// When a limit is over, the clock of the browser jumps ahead. So whatever waits comes to its own end, and
 /// can still say what it saw last. `overdue` then makes the limit the reason.
-pub layer Browser.InTest: Browser needs { Browser, Test } {
+pub layer Browser.InTest: Browser needs { Browser, Test, std.sys.Fs } {
     fn call(session: str, method: str, params: str, timeout_ms: u64) -> str fails { Error } {
+        // Some commands are noted by themselves.
+        if Browser.is_taping() { tell_steps() }
         let .Some(limit) = Test.limit() else { return Browser.call(session, method, params, timeout_ms)? }
         if limit.over_ms > GRACE_MS { fail time_is_up(limit) }
         Browser.call(session, method, params, std.num.min(timeout_ms, limit.left_ms + GRACE_MS - limit.over_ms))?
@@ -80,7 +86,14 @@ pub layer Browser.InTest: Browser needs { Browser, Test } {
     fn is_stepping() -> bool { Browser.is_stepping() }
     fn stepping() -> Option<Inspector> { Browser.stepping() }
     fn is_taping() -> bool { Browser.is_taping() }
-    fn tape(move note: TapeNote) { Browser.tape(move note) }
+    fn tape(move note: TapeNote) {
+        tell_steps()
+        let begun = match note { .Started(tape) => tape.context.clone(), .Cleared { context, .. } => context.clone(), _ => "" }
+        Browser.tape(move note)
+        if !begun.is_empty() { tell_open_steps(begun) }
+    }
+    fn context_opened(c: Context) fails { Error } { record_opened(c)? }
+    fn context_closing(c: Context) { end_closing(c) }
     fn take_tape(context: str) -> Option<Tape> { Browser.take_tape(context) }
     fn reels(owner: str, target: str, keep: bool) -> Vec<Reel> { Browser.reels(owner, target, keep) }
     fn reel_names(owner: str) -> Vec<str> { Browser.reel_names(owner) }
@@ -259,6 +272,7 @@ priv struct TestStep {
     end: StepEnd = .Open,
     /// Why it has failed. Empty until that is known.
     error: str = "",
+    place: Option<SourcePlace> = .None,
 }
 
 /// All that is remembered of the running test. Only the library can look inside.
@@ -295,6 +309,14 @@ pub struct TestState {
     priv checks: CheckTimes = CheckTimes {},
     /// The contexts that are not of the test, such as that of the inspector.
     priv apart: Vec<str> = [],
+    /// What to record of the contexts that the test opens, what is recorded, and what went wrong with it.
+    priv trace: RecordingMode = .Off,
+    priv video: RecordingMode = .Off,
+    priv records: Vec<TestRecord> = [],
+    priv record_faults: Vec<str> = [],
+    /// Whether a trace runs, which wants to know of the steps, and what it has not been told.
+    priv taped: bool = false,
+    priv news: Vec<StepNews> = [],
     /// How many snapshots without a name there were.
     priv unnamed: u64 = 0,
 }
@@ -302,7 +324,7 @@ pub struct TestState {
 /// One change of a `TestState`, made by a call of the library.
 pub enum TestChange {
     Begin(TestStart),
-    StepBegins { name: str, boxed: bool, timeout_ms: u64 },
+    StepBegins { name: str, boxed: bool, timeout_ms: u64, place: Option<SourcePlace> },
     StepEnds(StepOutcome),
     /// Why the steps failed that have just failed.
     Because(str),
@@ -316,6 +338,13 @@ pub enum TestChange {
     SnapshotNamed,
     /// This context is not one of the test.
     Apart(str),
+    /// From now on the test keeps files.
+    Writes,
+    /// A trace of the test runs.
+    Taped,
+    Recorded(TestRecord),
+    RecordOver { at: u64, files: Vec<RecordedFile> },
+    RecordFault(str),
     BodyEnds,
     /// What is done after the body gets this long. 0: as long as it likes.
     WrapUp(u64),
@@ -339,6 +368,8 @@ pub struct TestStart {
     priv rules: SnapshotRules = SnapshotRules {},
     priv checks: CheckTimes = CheckTimes {},
     priv watched: bool = false,
+    priv trace: RecordingMode = .Off,
+    priv video: RecordingMode = .Off,
 }
 
 priv fn rules_of(t: TestState) -> TestRules { TestRules { snapshots: t.rules.clone(), times: t.checks.clone(), owner: owner_in(t) } }
@@ -352,16 +383,17 @@ priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
     match move change {
         .Begin(start) => {
             let setup = t.setup.clone()
-            let TestStart { name, retry, allowed_ms, folder, writes, snapshot_dir, annotations, file, rules, checks, watched } = move start
-            t = TestState { setup, name, running: true, began: now, retry, folder, writes, snapshot_dir, annotations, file, rules, checks, watched }
+            let TestStart { name, retry, allowed_ms, folder, writes, snapshot_dir, annotations, file, rules, checks, watched, trace, video } = move start
+            t = TestState { setup, name, running: true, began: now, retry, folder, writes, snapshot_dir, annotations, file, rules, checks, watched, trace, video }
             allow(mut t, allowed_ms)
         },
-        .StepBegins { name, boxed, timeout_ms } => {
+        .StepBegins { name, boxed, timeout_ms, place } => {
             explain_steps(mut t, CAUGHT)
             let at = t.steps.len()
             let parent: Option<u64> = if t.open.is_empty() { .None } else { .Some(t.open[t.open.len() - 1]) }
             if timeout_ms > 0 && !t.watched { t.limits.push(Limit { what: "the step ${json_string(name)}", allowed_ms: timeout_ms, ends: now.saturating_add(timeout_ms), step: .Some(at) }) }
-            t.steps.push(TestStep { name, parent, boxed, began: now })
+            if t.taped { t.news.push(.Began { id: at, name: name.clone(), place: place.clone(), at: now }) }
+            t.steps.push(TestStep { name, parent, boxed, began: now, place })
             t.open.push(at)
         },
         .StepEnds(outcome) => {
@@ -371,6 +403,7 @@ priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
                 t.unexplained = true
                 if t.late_step.is_none() { t.late_step = over_limit(t.limits, now) }
             }
+            if t.taped { news_of_end(mut t.news, at, now, outcome == .Skipped) }
             t.steps[at].end = match outcome { .Done => .Done, .Failed => .Failed, .Skipped => .Skipped }
             t.steps[at].duration_ms = now.saturating_sub(t.steps[at].began)
             t.limits.retain({ limit => limit.step != .Some(at) })
@@ -385,6 +418,11 @@ priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
         .Allow(ms) => allow(mut t, ms),
         .ExpectFailure => { t.expected = .Failed },
         .Apart(id) => t.apart.push(id),
+        .Writes => { t.writes = true },
+        .Taped => { t.taped = true; t.news = [] },
+        .Recorded(one) => t.records.push(one),
+        .RecordOver { at, files } => { t.records[at].over = true; t.records[at].files = files },
+        .RecordFault(why) => t.record_faults.push(why),
         .SnapshotNamed => { t.unnamed += 1 },
         .BodyEnds => { t.late = over_limit(t.limits, now) },
         .WrapUp(0) => { t.limits = [] },
@@ -404,7 +442,11 @@ priv fn allow(mut t: TestState, wanted: u64) {
 priv fn explain_steps(mut t: TestState, why: str) {
     t.unexplained = false
     t.late_step = .None
-    for step in mut t.steps { if step.end == .Failed && step.error.is_empty() { step.error = why.clone() } }
+    for i in 0..t.steps.len() {
+        if t.steps[i].end != .Failed || !t.steps[i].error.is_empty() { continue }
+        t.steps[i].error = why.clone()
+        if t.taped { t.news.push(.Failed { id: i, why: why.clone() }) }
+    }
 }
 
 /// Where the test failed: the names of the steps around the failure, the outermost first. A boxed step
@@ -425,21 +467,24 @@ priv fn failed_steps(steps: Vec<TestStep>) -> Vec<str> {
 // ---- Steps ---------------------------------------------------------------------------------------
 
 /// How `step` runs its body.
-@derive(Copy)
 pub struct StepOptions {
     /// Reports a failure as that of this step, and leaves the steps inside it out of the report.
     pub boxed: bool = false,
     /// How long the step may take. 0: as long as the test. The browser keeps to it, so a step that asks
     /// nothing of the browser is not cut off.
     pub timeout_ms: u64 = 0,
+    /// Where the step is in the source of the test. The trace viewer shows the text there.
+    pub place: Option<SourcePlace> = .None,
 }
 
 /// Runs `body` as a step of the test, which the report shows with its time and its failure. Steps can be
 /// inside steps. Gives what `body` gives:
 ///
 ///     step("sign in") { page.by_role("button").named("Sign in").click()? }?
+///
+/// In a trace that runs meanwhile, the step is a group with what it did.
 pub fn step<T>(name: str, options: StepOptions = StepOptions {}, body: () -> T fails E) -> T needs { Test } fails { E } {
-    Test.change(.StepBegins { name: name.clone(), boxed: options.boxed, timeout_ms: options.timeout_ms })
+    Test.change(.StepBegins { name: name.clone(), boxed: options.boxed, timeout_ms: options.timeout_ms, place: options.place.clone() })
     errdefer Test.change(.StepEnds(.Failed))
     let value = body()?
     Test.change(.StepEnds(.Done))
@@ -448,7 +493,7 @@ pub fn step<T>(name: str, options: StepOptions = StepOptions {}, body: () -> T f
 
 /// Runs `body` as a step if `condition` holds. If not, the step is in the report as a skipped one.
 pub fn step_if(condition: bool, name: str, options: StepOptions = StepOptions {}, body: () -> () fails E) needs { Test } fails { E } {
-    Test.change(.StepBegins { name: name.clone(), boxed: options.boxed, timeout_ms: options.timeout_ms })
+    Test.change(.StepBegins { name: name.clone(), boxed: options.boxed, timeout_ms: options.timeout_ms, place: options.place.clone() })
     if !condition { return Test.change(.StepEnds(.Skipped)) }
     errdefer Test.change(.StepEnds(.Failed))
     body()?
@@ -477,9 +522,10 @@ pub struct TestOptions {
     /// When to keep the HTML of every page, its address, its console and its errors. `None`: as above.
     pub page_files: Option<ArtifactMode> = .None,
     /// When to record a trace for the trace viewer of Playwright, as "trace.zip" in the folder of the test.
-    /// `None`: what the project says, or else never. Only `page_test` records, in the context that it opens.
+    /// `None`: what the project says, or else never. Every context that the test opens gets one, and the
+    /// second is "trace-2.zip". `Context.keep_recordings` is for a single context.
     pub trace: Option<RecordingMode> = .None,
-    /// The same for a video of every page of that context, as "video.mov".
+    /// The same for a video of every page of those contexts, as "video.mov".
     pub video: Option<RecordingMode> = .None,
     /// The folder of the snapshots. Empty: `$BLOODWRIGHT_SNAPSHOT_DIR`, or else "snapshots".
     pub snapshot_dir: str = "",
@@ -550,33 +596,24 @@ priv fn end_of_test(result: TestResult) needs { std.r#test.Asserts } fails { Err
 pub fn attempt_page_test(name: str, options: TestOptions = TestOptions {}, body: Page -> Result<(), Error>) -> TestResult
     needs { Test, Browser, std.sys.Fs }
 {
-    let plan = match try begin_test(name, options) { .Ok(plan) => plan.clone(), .Err(e) => return finish_test(TestPlan {}, .Err(e.clone()), .None, .None) }
-    let context = match try open_test_context(plan.settings) { .Ok(context) => context.clone(), .Err(e) => return finish_test(plan, .Err(e.clone()), .None, .None) }
-    // Before the first page, so that a video has it from its start.
-    let recordings: Option<TestRecordings> = .None
-    if plan.trace != .Off || plan.video != .Off {
-        let started = try context.start_recordings(RecordingPlan { trace: plan.trace, video: plan.video, retry: plan.retry, title: plan.title.clone() })
-        match move started {
-            .Ok(running) => { recordings = .Some(running) },
-            .Err(e) => return finish_test(plan, .Err(e), .Some(context), .None),
-        }
-    }
+    let plan = match try begin_test(name, options) { .Ok(plan) => plan.clone(), .Err(e) => return finish_test(TestPlan {}, .Err(e.clone()), .None) }
+    let context = match try open_test_context(plan.settings) { .Ok(context) => context.clone(), .Err(e) => return finish_test(plan, .Err(e.clone()), .None) }
     let opened = try {
         let page = context.new_page()?
         if plan.settings.debug { page.pause(options.pause)? }
         page
     }
     let outcome: Result<(), Error> = match opened { .Ok(page) => body(page), .Err(e) => .Err(e.clone()) }
-    finish_test(plan, move outcome, .Some(context), move recordings)
+    finish_test(plan, move outcome, .Some(context))
 }
 
 /// As `run_test`, but gives what came of it and lets the caller go on.
 pub fn attempt_test(name: str, options: TestOptions = TestOptions {}, body: () -> Result<(), Error>) -> TestResult
     needs { Test, Browser, std.sys.Fs }
 {
-    let plan = match try begin_test(name, options) { .Ok(plan) => plan.clone(), .Err(e) => return finish_test(TestPlan {}, .Err(e.clone()), .None, .None) }
+    let plan = match try begin_test(name, options) { .Ok(plan) => plan.clone(), .Err(e) => return finish_test(TestPlan {}, .Err(e.clone()), .None) }
     let outcome = body()
-    finish_test(plan, move outcome, .None, .None)
+    finish_test(plan, move outcome, .None)
 }
 
 /// What `begin_test` has found out for the rest of the test.
@@ -586,10 +623,6 @@ priv struct TestPlan {
     page_files: ArtifactMode = .Off,
     /// The contexts that were open before the test. Their pages are not pages of the test.
     others: Vec<str> = [],
-    trace: RecordingMode = .Off,
-    video: RecordingMode = .Off,
-    retry: u64 = 0,
-    title: str = "",
     pause: PauseOptions = PauseOptions {},
 }
 
@@ -625,17 +658,19 @@ priv fn begin_test(name: str, options: TestOptions) -> TestPlan needs { Test, Br
     let trace = started_mode(settings.trace ?? RecordingMode.Off, start.retry)
     let video = started_mode(settings.video ?? RecordingMode.Off, start.retry)
     start.writes = wanted.is_some() || screenshot != .Off || page_files != .Off || trace != .Off || video != .Off
-    let (writes, retry) = (start.writes, start.retry)
+    start.trace = trace
+    start.video = video
+    let writes = start.writes
     Test.change(.Begin(start))
     if writes { prepare_folder()? }
-    TestPlan { settings, screenshot, page_files, others: [one.context.id.clone() for one in Browser.contexts()], trace, video, retry, title: name.clone(), pause: options.pause.clone() }
+    TestPlan { settings, screenshot, page_files, others: [one.context.id.clone() for one in Browser.contexts()], pause: options.pause.clone() }
 }
 
 /// How long the files may take, and then closing the context.
 priv const WRAP_UP_MS: u64 = 4_000
 
 /// Ends the test: finds out what came of it, keeps the files that are wanted, and writes the report.
-priv fn finish_test(plan: TestPlan, move outcome: Result<(), Error>, own: Option<Context>, move recordings: Option<TestRecordings>) -> TestResult needs { Test, Browser, std.sys.Fs } {
+priv fn finish_test(plan: TestPlan, move outcome: Result<(), Error>, own: Option<Context>) -> TestResult needs { Test, Browser, std.sys.Fs } {
     Test.change(.BodyEnds)
     let state = Test.state()
     let ended = verdict(state, overdue(move outcome, state.late_step, state.late))
@@ -657,14 +692,7 @@ priv fn finish_test(plan: TestPlan, move outcome: Result<(), Error>, own: Option
         if held is .Err(e) { notes.push("the pause after the test broke off: ${e.message()}") }
     }
     // The recordings end while their context is open. Those of a test that was skipped are dropped.
-    if move recordings is .Some(running) {
-        Test.change(.WrapUp(WRAP_UP_MS))
-        let end = if ended.status == .Skipped { RecordingEnd.Drop } else if failed { RecordingEnd.Failed { folder: state.folder.clone() } } else { RecordingEnd.Passed { folder: state.folder.clone() } }
-        match try running.finish(end) {
-            .Ok(files) => for file in files { Test.change(.Attach(Attachment { name: file.name.clone(), path: std.path.file_name(file.path) ?? file.path.clone(), content_type: file.content_type.clone() })) },
-            .Err(e) => add_fault(mut ended, "the recordings could not be kept: ${e.message()}"),
-        }
-    }
+    for why in end_records(ended.status, WRAP_UP_MS) { add_fault(mut ended, "the recordings could not be kept: $why") }
     if own is .Some(context) {
         // Pages that did not answer must not take the time for this.
         Test.change(.WrapUp(WRAP_UP_MS))

@@ -67,6 +67,8 @@ priv struct Tape {
     steps: Vec<TapeStep> = [],
     /// The numbers of the open groups, the innermost last.
     groups: Vec<u64> = [],
+    /// Those that are steps of `page_test`: the number that the step has there, and the group.
+    test_steps: Vec<(u64, u64)> = [],
     /// Lines of the file about consoles, errors, dialogs and pages.
     events: Vec<str> = [],
     /// The sessions of the pages that a line has told, and their tabs.
@@ -118,6 +120,10 @@ pub enum TapeNote {
     ReelDropped { owner: str, target: str },
     /// The context is closed.
     ReelsOver(str),
+    /// A step of the test, as a group in the recording of `context`, or in all when that is empty.
+    TestStep { context: str, id: u64, step: TapeStep },
+    TestStepEnd { id: u64, at: f64 },
+    TestStepFailed { id: u64, why: str },
 }
 
 // ---- What the library says -----------------------------------------------------------------------
@@ -377,6 +383,7 @@ priv fn studio_note(mut m: Mux, move note: TapeNote, now: f64, wall: f64) {
         .GroupEnd(context) => {
             cut_step(mut m)
             let .Some(i) = tape_of(m.studio, context) else { return }
+            if is_in_test_step(m.studio.tapes[i]) { return }
             let number = m.studio.tapes[i].groups.pop() ?? return
             for step in mut m.studio.tapes[i].steps { if step.number == number { step.end = now } }
         },
@@ -385,6 +392,9 @@ priv fn studio_note(mut m: Mux, move note: TapeNote, now: f64, wall: f64) {
         .ReelBegun { owner, session } => begin_reel(mut m, owner, session),
         .ReelDropped { owner, target } => drop_reel(mut m.studio, owner, target),
         .ReelsOver(owner) => m.studio.reels.retain({ reel => reel.owner != owner }),
+        .TestStep { context, id, step } => tape_test_step(mut m, context, id, step),
+        .TestStepEnd { id, at } => tape_test_step_end(mut m, id, at),
+        .TestStepFailed { id, why } => tape_test_step_failed(mut m, id, why),
     }
 }
 

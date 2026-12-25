@@ -211,7 +211,7 @@ priv fn laid_over(base: ContextOptions, top: ContextOptions) -> ContextOptions {
 priv fn open_test_context(s: ProjectSettings) -> Context needs { Browser, std.sys.Fs } fails { Error } {
     let options = s.context.clone()
     if !s.state_file.is_empty() { options.storage_state = .Some(load_storage_state(s.state_file)?) }
-    let context = new_context_with(options)?
+    let context = open_context(options)?
     errdefer dispose_quietly(context.id)
     if !s.headers.is_empty() { context.set_extra_http_headers(s.headers)? }
     if s.credentials.is_some() { context.set_http_credentials(s.credentials)? }
@@ -220,6 +220,8 @@ priv fn open_test_context(s: ProjectSettings) -> Context needs { Browser, std.sy
     if s.bypass_csp { context.set_bypass_csp(true)? }
     if s.no_workers { context.block_service_workers()? }
     set_project_times(context, s)
+    // Before the first page, so that a video has it from its start.
+    Browser.context_opened(context)?
     context
 }
 

@@ -161,3 +161,131 @@ test "a watched test pauses at its start and at its failure, and goes on when so
         }?
     }
 }
+
+// ---- Recordings --------------------------------------------------------------------------------------
+
+/// The groups and calls of a trace, each with the names of the groups that it is in and how it failed.
+fn trace_tree(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, zip.Error, std.Malformed, std.json.Bad } {
+    let steps = trace_steps(unzipped(path)?)?
+    let rows: Vec<str> = []
+    for step in steps {
+        let name = if step.before.method == .Some("tracingGroup") { (step.before.title ?? "").clone() } else { step.call.clone() }
+        let parent = (step.before.parentId ?? "").clone()
+        while !parent.is_empty() {
+            let above = ""
+            for other in steps { if other.before.callId == .Some(parent.clone()) { name = "${other.before.title ?? ""} > $name"; above = (other.before.parentId ?? "").clone() } }
+            parent = above
+        }
+        rows.push("$name${if fault_of(step).is_empty() { "" } else { " (${fault_of(step)})" }}")
+    }
+    std.text.join(rows, "\n")
+}
+
+@tag("chrome")
+test "every context of a test is recorded, and what is kept shows at the end" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { bloodwright.ChromeTest, std.sys.Env.Overlay(kept_in(temp.path())?) } {
+            let both = bloodwright.TestOptions { trace: .Some(.On), video: .Some(.On) }
+            let all = bloodwright.attempt_test("three contexts", both) { => try {
+                let first = bloodwright.new_context()?
+                first.new_page()?.set_content("<p>first</p>")?
+                let second = bloodwright.new_context()?
+                second.new_page()?.set_content("<p>second</p>")?
+                // One that is closed in the middle, by either call, has its files too.
+                second.close()?
+                let third = bloodwright.new_test_context()?
+                third.close_and_save()?
+                first.new_page()?.set_content("<p>first again</p>")?
+                first.close()?
+            } }
+            std.r#test.assert_eq_str("error", all.error, "")
+            // The third had no page, so there is no video of it.
+            std.r#test.assert_eq_str("files", attached(all), "trace=trace.zip video=video.mov video-2=video-2.mov trace-2=trace-2.zip video-3=video-3.mov trace-3=trace-3.zip")
+            for one in all.attachments { assert std.sys.Fs.exists("${all.folder}/${one.path}")? }
+            assert !std.sys.Fs.exists("${all.folder}/recordings")?
+            std.r#test.assert_eq_str("the first", trace_tree("${all.folder}/trace.zip")?, "BrowserContext.newPage\nFrame.setContent\nBrowserContext.newPage\nFrame.setContent")
+
+            let retained = bloodwright.TestOptions { trace: .Some(.RetainOnFailure) }
+            for (name, how, files) in [("passes", "", ""), ("fails", "no", "trace=trace.zip trace-2=trace-2.zip"), ("skips", "skip", "")] {
+                let result = bloodwright.attempt_page_test(name, retained) { _ => try {
+                    let other = bloodwright.new_context()?
+                    let _ = other.new_page()?
+                    other.close()?
+                    if how == "skip" { bloodwright.skip()? }
+                    if how == "no" { bloodwright.fail_check(how)? }
+                } }
+                std.r#test.assert_eq_str(name, std.text.join([part.clone() for part in attached(result).split(" ") if part.starts_with("trace")], " "), files)
+                assert !std.sys.Fs.exists("${result.folder}/recordings")? && std.sys.Fs.exists("${result.folder}/trace-2.zip")? == (how == "no")
+            }
+            assert bloodwright.contexts().is_empty()
+        }
+    }
+}
+
+@tag("chrome")
+test "the steps of a test are groups in its traces" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { bloodwright.ChromeTest, std.sys.Env.Overlay(kept_in(temp.path())?) } {
+            let result = bloodwright.attempt_page_test("groups", bloodwright.TestOptions { trace: .Some(.On) }) { page => try {
+                let place = bloodwright.SourcePlace { file: "e2e/test_helpers_tests.blood", line: 3 }
+                bloodwright.step("fill in", bloodwright.StepOptions { place: .Some(place) }) {
+                    page.set_content("<p>x</p>")?
+                    bloodwright.step("look") { page.locator("p").click()? }?
+                    // A group of the test's own, which the step ends when the test forgets it.
+                    page.context().tracing().group("mine")?
+                    page.locator("p").hover()?
+                }?
+                // There is no group of the test's own any more, and this ends no step.
+                bloodwright.step("clean") { page.context().tracing().group_end()?; page.context().clear_cookies()? }?
+                bloodwright.step_if(false, "never") { page.locator("p").click()? }?
+                bloodwright.step("late") {
+                    let other = bloodwright.new_context()?
+                    other.new_page()?.set_content("<p>y</p>")?
+                }?
+                page.locator("p").hover()?
+                bloodwright.step("break") { page.locator("#none").with_timeout(40).click()? }?
+            } }
+            assert result.status == .Failed
+            let why = result.error.split(";")[0].clone()
+            std.r#test.assert_eq_str("the first trace", trace_tree("${result.folder}/trace.zip")?, "BrowserContext.newPage\nfill in\nfill in > Frame.setContent\nfill in > look\nfill in > look > Frame.click\nfill in > mine\nfill in > mine > Frame.hover\nclean\nclean > BrowserContext.clearCookies\nlate\nFrame.hover\nbreak ($why)\nbreak > Frame.click ($why)")
+            // A trace that begins in a step begins with the step.
+            std.r#test.assert_eq_str("the second trace", trace_tree("${result.folder}/trace-2.zip")?, "late\nlate > BrowserContext.newPage\nlate > Frame.setContent\nbreak ($why)")
+            for step in trace_steps(unzipped("${result.folder}/trace.zip")?)? { assert (step.after.endTime ?? 0.0) >= (step.before.startTime ?? 0.0) }
+            let placed = [(step.before.title ?? "").clone() for step in trace_steps(unzipped("${result.folder}/trace.zip")?)? if step.before.stack is .Some(places) && !places.is_empty()]
+            assert placed.contains("fill in")
+        }
+    }
+}
+
+@tag("chrome")
+test "a test records one of its contexts by itself" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        // `BLOODWRIGHT_OUTPUT` is read when the test begins, so it comes with `ChromeTest`. Otherwise the files
+        // would go to "test-results".
+        provide { bloodwright.ChromeTest, std.sys.Env.Overlay(kept_in(temp.path())?) } {
+            let result = bloodwright.attempt_page_test("one", bloodwright.TestOptions { screenshot: .Some(.Off), page_files: .Some(.Off) }) { page => try {
+                let context = page.context()
+                context.keep_recordings(.RetainOnFailure, .On)?
+                page.set_content("<p>x</p>")?
+                bloodwright.soft(try context.keep_recordings())
+                let other = bloodwright.new_context()?
+                other.new_page()?.set_content("<p>y</p>")?
+                other.keep_recordings(.OnFirstRetry)?
+                other.close()?
+            } }
+            assert result.soft_failures == ["start_recordings failed: the context is recorded already; stop its tracing first"]
+            std.r#test.assert_eq_str("files", attached(result), "trace=trace.zip video=video.mov")
+            assert result.folder == "${temp.path()}/one"
+        }
+        provide { bloodwright.ChromeTest } {
+            let context = bloodwright.new_context()?
+            assert message(try context.keep_recordings()) == "keep_recordings is for the body of page_test or run_test; anywhere else, use start_recordings"
+        }
+    }
+}
