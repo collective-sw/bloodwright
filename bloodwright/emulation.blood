@@ -83,6 +83,7 @@ priv fn set_up_page(session: str, context: str, options: ContextOptions) needs {
     }
     let state = context_state(context)
     if state.geolocation is .Some(place) { cdp_set_geolocation(session, place)? } else if options.geolocation is .Some(first) { cdp_set_geolocation(session, .Some(first))? }
+    if !state.clock.state.is_empty() || !state.clock.waiting.is_empty() { start_clock(session, context, state.clock)? }
     note_in_context(context, .PageOpened(session.clone()))
 }
 

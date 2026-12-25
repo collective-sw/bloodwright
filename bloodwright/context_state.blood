@@ -13,6 +13,7 @@ priv struct ContextState {
     granted: Vec<Grant> = [],
     /// Every site that its pages and their frames have asked for a document, for `storage_state`.
     origins: Vec<str> = [],
+    clock: ClockMemory = ClockMemory {},
 }
 
 /// The permissions of one site.
@@ -27,6 +28,11 @@ priv enum ContextChange {
     Granted(Grant),
     GrantsGone,
     Visited(str),
+    /// The state of the clock after the last call, which nothing waits for any more.
+    ClockIs(str),
+    ClockWaits(ClockCall),
+    /// The script that a page of the context starts its documents with. The one before is gone.
+    ClockScript { session: str, id: str },
 }
 
 priv fn change_context(mut c: ContextState, move change: ContextChange) {
@@ -43,6 +49,12 @@ priv fn change_context(mut c: ContextState, move change: ContextChange) {
         },
         .GrantsGone => { c.granted = [] },
         .Visited(origin) => if !c.origins.contains(origin) { c.origins.push(origin) },
+        .ClockIs(state) => { c.clock.state = state; c.clock.waiting = [] },
+        .ClockWaits(call) => c.clock.waiting.push(call),
+        .ClockScript { session, id } => {
+            c.clock.scripts = [(of.clone(), known.clone()) for (of, known) in c.clock.scripts if of != session]
+            c.clock.scripts.push((session, id))
+        },
     }
 }
 

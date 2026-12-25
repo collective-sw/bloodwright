@@ -1,0 +1,234 @@
+// The clock that a test sets, stops and moves on.
+
+namespace e2e
+
+const NOON: i64 = 1_800_014_400_000
+
+/// Writes down what its timers do.
+const CLOCK_PAGE: str = r#"<!DOCTYPE html><title>Clock</title><p id=out></p><script>
+    window.log = []
+    const note = (...what) => log.push(what.join(":"))
+    const start = Date.now()
+    window.since = () => Date.now() - start
+</script>"#
+
+fn log_of(page: bloodwright.Page) -> str needs { bloodwright.Browser } fails { bloodwright.Error } { page.eval<str>("log.join(' ')")? }
+
+fn date_of(page: bloodwright.Page) -> i64 needs { bloodwright.Browser } fails { bloodwright.Error } { page.eval<i64>("Date.now()")? }
+
+/// A page at noon whose clock stands still.
+fn stopped_page(context: bloodwright.Context) -> bloodwright.Page needs { bloodwright.Browser } fails { bloodwright.Error } {
+    context.clock().install(.Some(NOON - 60_000))?
+    context.clock().pause_at(NOON)?
+    let page = context.new_page()?
+    page.set_content(CLOCK_PAGE)?
+    page
+}
+
+@tag("chrome")
+test "run_for fires every timer at its time, with what promises do in between" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = stopped_page(context)?
+        page.run("setTimeout(() => note('late', since()), 5000); setInterval((a, b) => note(a + b, since()), 1000, 'e', 'v'); setTimeout(async () => { await null; await null; note('then', since()); setTimeout(note, 0, 'next') }, 1000); note('now')")?
+        assert log_of(page)? == "now"
+        page.clock().run_for(999)?
+        assert log_of(page)? == "now"
+        page.clock().run_for(1)?
+        assert log_of(page)? == "now ev:1000 then:1000"
+        page.clock().run_for(2_500)?
+        assert log_of(page)? == "now ev:1000 then:1000 next ev:2000 ev:3000"
+        assert date_of(page)? == NOON + 3_500
+        page.clock().run_for(1_500)?
+        assert log_of(page)?.ends_with("ev:4000 late:5000 ev:5000")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "fast_forward fires a timer that is due once, at the end" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = stopped_page(context)?
+        page.run("setInterval(() => note('tick', since()), 1000); setTimeout(() => note('b', since()), 3000); setTimeout(() => note('a', since()), 2000); setTimeout(() => note('far'), 10001)")?
+        page.clock().fast_forward(10_000)?
+        assert log_of(page)? == "tick:10000 a:10000 b:10000"
+        page.clock().fast_forward(bloodwright.duration_ms("01")?)?
+        assert log_of(page)? == "tick:10000 a:10000 b:10000 far tick:11000"
+        assert date_of(page)? == NOON + 11_000
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "all that tells the time goes by the clock" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { timezone: "UTC", locale: "en-GB" })?
+        let page = stopped_page(context)?
+        assert page.eval<Vec<bool>>("[new Date().getTime() === $NOON, +new Date(5) === 5, new Date() instanceof Date, typeof Date() === 'string', new Date().constructor === Date, Date.UTC(1970, 0, 1) === 0, Date.name === 'Date', Date.length === 7, new Date(2020, 1, 2).getMonth() === 1]")? == [true, true, true, true, true, true, true, true, true]
+        assert page.eval<str>("new Intl.DateTimeFormat('en-GB', { dateStyle: 'short', timeStyle: 'short' }).format()")? == "15/01/2027, 12:00"
+        assert page.eval<str>("Date().slice(0, 21)")? == "Fri Jan 15 2027 12:00"
+        assert page.eval<str>("new Intl.DateTimeFormat('en-GB', { hour: 'numeric' }).formatToParts()[0].value")? == "12"
+        page.run("window.before = performance.now(); requestAnimationFrame(t => note('frame', t - before)); requestIdleCallback(d => note('idle', d.didTimeout)); setTimeout('note(\"text\")', 40); class Mine extends Date {}; note(new Mine().getTime() === Date.now())")?
+        page.clock().run_for(100)?
+        assert page.eval<u64>("performance.now() - before")? == 100
+        assert page.eval<bool>("Math.abs(performance.timeOrigin + performance.now() - Date.now()) < 1")?
+        let said = log_of(page)?
+        assert said.starts_with("true frame:") && said.contains(" text") && said.contains(" idle:false")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "timers and frames can be cleared, by either name" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = stopped_page(context)?
+        page.run("clearInterval(setTimeout(note, 1, 'a')); clearTimeout(setInterval(note, 1, 'b')); cancelAnimationFrame(requestAnimationFrame(() => note('c'))); cancelIdleCallback(requestIdleCallback(() => note('d'))); clearTimeout(undefined); clearTimeout(12345); const e = setInterval(() => { note('e'); if (log.length === 3) clearInterval(e) }, 5); setTimeout(() => { throw new Error('bad') }, 7); addEventListener('error', e => { note(e.message); e.preventDefault() })")?
+        page.clock().run_for(100)?
+        assert log_of(page)? == "e Uncaught Error: bad e"
+        page.clock().run_for(100)?
+        assert log_of(page)? == "e Uncaught Error: bad e"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the clock flows, stops, and flows again" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let clock = context.clock()
+        clock.install(.Some(NOON))?
+        page.set_content(CLOCK_PAGE)?
+        // It flows as the real one does.
+        page.run("new Promise(done => setTimeout(done, 30))")?
+        let later = date_of(page)?
+        assert later >= NOON + 30 && later < NOON + 60_000
+        page.run("setInterval(() => note('x'), 10)")?
+        page.wait_for_function("log.length > 2")?
+        clock.pause_at(NOON + 3_600_000)?
+        let stood = log_of(page)?
+        assert date_of(page)? == NOON + 3_600_000
+        page.wait_ms(50)?
+        assert log_of(page)? == stood && date_of(page)? == NOON + 3_600_000
+        clock.resume()?
+        page.wait_for_function("log.length > ${stood.split(" ").len() + 2}")?
+        assert date_of(page)? > NOON + 3_600_000
+        let r = refusal(try clock.pause_at(NOON))
+        assert r.starts_with("pause_at failed: the time $NOON is 36") && r.contains("ms in the past of the clock, which stands at 18000180")
+        // It goes on after the error.
+        page.run("new Promise(done => setTimeout(done, 5))")?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a fixed date stands while timers go on, and a system time moves only the date" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.clock().set_fixed_time(NOON)?
+        page.run("new Promise(done => setTimeout(done, 20))")?
+        assert date_of(page)? == NOON
+        page.clock().run_for(1_000)?
+        assert date_of(page)? == NOON
+        page.clock().set_system_time(-5_000_000)?
+        let now = date_of(page)?
+        assert now >= -5_000_000 && now < -4_000_000
+        context.close()?
+
+        let other = bloodwright.new_context()?
+        let still = stopped_page(other)?
+        still.run("setTimeout(() => note('fired', Date.now()), 1000)")?
+        still.clock().set_system_time(0)?
+        assert log_of(still)? == "" && date_of(still)? == 0
+        still.clock().run_for(1_000)?
+        assert log_of(still)? == "fired:1000"
+        still.clock().set_fixed_time(7)?
+        still.clock().pause_at(50)?
+        assert date_of(still)? == 50
+        // The real time again.
+        still.clock().install()?
+        assert date_of(still)? > 1_700_000_000_000
+        other.close()?
+    }
+}
+
+@tag("chrome")
+test "the clock holds over navigations, for all pages and in frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let first = context.new_page()?
+        let closed = context.new_page()?
+        context.clock().install(.Some(NOON))?
+        closed.close()?
+        let stranger = bloodwright.new_context()?
+        let real = stranger.new_page()?
+        with_site() { port =>
+            first.goto("http://127.0.0.1:$port/")?
+            let at = date_of(first)?
+            assert at >= NOON && at < NOON + 60_000
+            context.clock().pause_at(NOON + 100_000)?
+            for url in ["http://localhost:$port/", "http://127.0.0.1:$port/deep/x"] {
+                first.goto(url)?
+                assert date_of(first)? == NOON + 100_000
+            }
+            first.clock().run_for(500)?
+            first.reload()?
+            assert date_of(first)? == NOON + 100_500
+            // One that opens now, and one with a frame.
+            let second = context.new_page()?
+            assert date_of(second)? == NOON + 100_500
+            second.goto("http://localhost:$port/")?
+            second.run("new Promise(done => { const f = document.createElement('iframe'); f.src = '/deep/y'; f.onload = done; document.body.append(f) })")?
+            second.run("frames[0].setTimeout(() => { frames[0].hit = frames[0].Date.now() }, 1000)")?
+            context.clock().run_for(1_000)?
+            assert second.eval<i64>("frames[0].hit")? == NOON + 101_500
+            assert date_of(first)? == NOON + 101_500 && date_of(second)? == NOON + 101_500
+            assert date_of(real)? != NOON + 101_500
+            assert real.eval<bool>("setTimeout.toString().includes('native code') && !('__bloodwrightClock' in globalThis)")?
+        }?
+        context.close()?
+        stranger.close()?
+    }
+}
+
+@tag("chrome")
+test "a timer that sends the page on does not lose the clock" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            context.clock().install(.Some(NOON))?
+            page.goto("http://127.0.0.1:$port/")?
+            context.clock().pause_at(NOON + 60_000)?
+            page.run("setTimeout(() => { location.href = '/deep/z' }, 1000); setInterval(() => {}, 1)")?
+            context.clock().run_for(5_000)?
+            page.wait_for_url("/deep/z")?
+            assert date_of(page)? == NOON + 65_000
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "clicks, waits and screenshots work while the clock stands" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = stopped_page(context)?
+        page.run("const b = document.createElement('button'); b.textContent = 'Go'; b.onclick = () => { b.textContent = 'Gone' }; document.body.append(b)")?
+        page.locator("button").click()?
+        page.locator("button").wait_for_text("Gone")?
+        assert page.screenshot()?.bytes.len() > 100
+        assert page.title()? == "Clock"
+        context.close()?
+        // A page without a context of ours has a clock of its own.
+        let lone = bloodwright.new_page()?
+        lone.clock().set_fixed_time(1)?
+        assert date_of(lone)? == 1
+        lone.goto("about:blank#x")?
+        assert date_of(lone)? == 1
+        lone.close()?
+    }
+}

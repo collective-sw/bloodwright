@@ -783,3 +783,15 @@ priv fn cdp_bypass_service_workers(session: str) needs { Browser } fails { Error
     let _ = cdp_call(session, "Network.enable", "{}", COMMAND_TIMEOUT_MS)?
     let _ = cdp_call(session, "Network.setBypassServiceWorker", r#"{"bypass":true}"#, COMMAND_TIMEOUT_MS)?
 }
+
+@derive(std.Json)
+priv struct ScriptReply { identifier: str }
+
+/// As `cdp_add_init_script`. Returns the name that `cdp_remove_init_script` takes.
+priv fn cdp_add_replaceable_script(session: str, script: str) -> str needs { Browser } fails { Error } {
+    cdp_command<ScriptReply>(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${json_string(script)}}", COMMAND_TIMEOUT_MS)?.identifier
+}
+
+priv fn cdp_remove_init_script(session: str, name: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${json_string(name)}}", COMMAND_TIMEOUT_MS)?
+}

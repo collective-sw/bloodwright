@@ -19,7 +19,7 @@ priv const EVENT_WAIT_MS: u64 = 1
 /// One tab.
 ///
 /// A plain value: it can be cloned, and it does not close the tab when it is dropped.
-pub struct Page { priv session: str, priv target: str, priv timeout_ms: u64, priv downloads: bool = false, priv base_url: str = "" }
+pub struct Page { priv session: str, priv target: str, priv timeout_ms: u64, priv downloads: bool = false, priv base_url: str = "", priv context: str = "" }
 
 /// Image bytes of a PNG screenshot.
 pub struct Png { pub bytes: Vec<u8> }
@@ -32,7 +32,7 @@ priv fn open_page(context: str, timeout_ms: u64, options: ContextOptions) -> Pag
     cdp_enable_page_events(session)?
     cdp_enable_network(session)?
     set_up_page(session, context, options)?
-    Page { session, target, timeout_ms, downloads: options.accept_downloads, base_url: options.base_url.clone() }
+    Page { session, target, timeout_ms, downloads: options.accept_downloads, base_url: options.base_url.clone(), context: context.clone() }
 }
 
 priv fn close_target_quietly(target: str) needs { Browser } { cdp_close_target(target) ?? return }
