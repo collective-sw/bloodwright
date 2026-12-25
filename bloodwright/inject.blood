@@ -24,16 +24,29 @@ priv struct Probe {
     /// Where to click, in the coordinates of the window.
     x: Option<f64> = .None
     y: Option<f64> = .None
+    /// The box of the element, in the coordinates of the window.
+    rect: Option<Rect> = .None
+    /// For the states `other value` and `other json`: what has another value, such as
+    /// `attribute "href"`.
+    what: str = ""
 }
 
 /// Finds elements and hands them to `look(it, arg, tools)`: the one element that is meant, or all
 /// of them as an array when `every` is true. `look` may be async, and what it returns is added to
 /// the answer.
 ///
+/// `by`, `want` and `index` are one step, or `by` is `steps` and `want` an array of them. The first
+/// step searches the document, and each further one searches what the step before it found, or
+/// filters that. A step of the kind `frame` goes on in the documents of the frames it found.
+/// Steps that ask for a role, a name or a label need `ROLES_JS` as `roles`.
+///
 /// `text` searches from the body down and only follows elements that show the text. So it never
 /// meets what is not displayed, such as scripts and styles, and it ends at the smallest elements.
-priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg) => {
+priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) => {
+  class Stop { constructor(answer) { this.answer = answer; } }
+  const stop = answer => { throw new Stop(answer); };
   const cut = (text, max) => Array.from(text.slice(0, 2 * max)).slice(0, max).join("");
+  const squeeze = text => text.replace(/\s+/g, " ").trim();
   const textOf = el => {
     if (el.innerText !== undefined) return el.innerText.trim();
     const copy = el.cloneNode(true);
@@ -44,41 +57,135 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg) => {
     const id = el.getAttribute("id"), first = el.classList[0];
     return cut(`<${el.localName}${id ? `#${id}` : first ? `.${first}` : ""}`, 59) + ">";
   };
+  const frameOf = el => el.ownerDocument.defaultView?.frameElement ?? null;
   const hiddenWhy = el => {
-    const box = el.getBoundingClientRect(), { visibility } = getComputedStyle(el);
+    const box = el.getBoundingClientRect(), { visibility } = getComputedStyle(el), frame = frameOf(el);
     if (el.getClientRects().length === 0) return "is not displayed";
     if (box.width === 0 || box.height === 0) return "has an empty box";
-    return visibility === "visible" ? "" : `has visibility: ${visibility}`;
+    if (visibility !== "visible") return `has visibility: ${visibility}`;
+    const why = frame && hiddenWhy(frame);
+    return why ? `is in a frame that ${why}` : "";
   };
   // A disabled button does not pass clicks on to what is in it. A disabled fieldset disables its
   // controls, which then say so themselves, and nothing else.
   const isDisabled = el => el.closest(":disabled:not(fieldset), [aria-disabled=true]") !== null;
-  const byText = wanted => {
+  // The element and the frames it is in, the outermost first. The document of each starts at `x`, `y`
+  // of the window, and one of its pixels is `sx` wide and `sy` high there.
+  const placesOf = el => {
+    const nodes = [];
+    for (let node = el; node; node = frameOf(node)) nodes.unshift(node);
+    let at = { x: 0, y: 0, sx: 1, sy: 1 };
+    return nodes.map(node => {
+      const place = { node, ...at };
+      if (node !== el) {
+        const box = node.getBoundingClientRect(), style = getComputedStyle(node);
+        const sx = box.width / node.offsetWidth || 1, sy = box.height / node.offsetHeight || 1;
+        at = {
+          x: at.x + at.sx * (box.x + sx * (node.clientLeft + parseFloat(style.paddingLeft))),
+          y: at.y + at.sy * (box.y + sy * (node.clientTop + parseFloat(style.paddingTop))),
+          sx: at.sx * sx, sy: at.sy * sy,
+        };
+      }
+      return place;
+    });
+  };
+  const boxOf = el => {
+    const { x, y, sx, sy } = placesOf(el).at(-1), box = el.getBoundingClientRect();
+    return { x: x + sx * box.x, y: y + sy * box.y, width: sx * box.width, height: sy * box.height };
+  };
+  // How much of the element is in the window, from 0 to 1, without what a scrolled box cuts off.
+  const ratioOf = el => new Promise(done => {
+    const observer = new (el.ownerDocument.defaultView.IntersectionObserver)(seen => {
+      observer.disconnect();
+      done(seen.at(-1).intersectionRatio);
+    });
+    observer.observe(el);
+  });
+  // Whether a text is the one that `how` and `want` ask for.
+  const matcher = ([how, want, flags]) => {
+    const wanted = squeeze(want);
+    if (how === "exact") return text => squeeze(text) === wanted;
+    if (how === "part") return text => squeeze(text).toLowerCase().includes(wanted.toLowerCase());
+    let pattern;
+    try { pattern = new RegExp(want, flags); } catch (e) { stop({ state: "invalid", detail: `not a valid pattern: ${e.message}` }); }
+    return text => squeeze(text).search(pattern) >= 0;
+  };
+  // The smallest elements that pass `test`, among those that pass `leads` with all they are in.
+  const byText = (scopes, test, leads = test) => {
     const found = [];
     const visit = el => {
       if (!el.checkVisibility() && getComputedStyle(el).display !== "contents") return false;
-      if (!textOf(el).toLowerCase().includes(wanted)) return false;
+      const text = textOf(el);
+      if (!leads(text)) return false;
       let deeper = false;
       for (const child of el.children) if (visit(child)) deeper = true;
-      if (!deeper) found.push(el);
-      return true;
+      if (deeper) return true;
+      if (test(text)) found.push(el);
+      return test(text);
     };
-    if (document.body) visit(document.body);
+    for (const scope of scopes) for (const el of scope.nodeType === Node.DOCUMENT_NODE ? [scope.body] : scope.children) if (el) visit(el);
     return found;
   };
-  let found;
-  if (by === "text") found = byText(want.trim().toLowerCase());
-  else {
-    const css = by === "test id" ? `[data-testid="${CSS.escape(want)}"]` : want;
-    try { found = [...document.querySelectorAll(css)]; } catch { return { state: "invalid" }; }
+  const byCss = (scopes, css) => {
+    try { return scopes.flatMap(scope => [...scope.querySelectorAll(css)]); } catch {
+      return stop({ state: "invalid", detail: steps.length > 1 ? `${JSON.stringify(css)} is not a valid CSS selector` : "" });
+    }
+  };
+  const enter = frame => {
+    const no = detail => stop({ state: "unusable", element: nameOf(frame), detail });
+    if (frame.contentDocument === undefined) no("is not a frame");
+    if (frame.contentDocument === null) no("is a frame from another origin, and a locator cannot look into it");
+    return frame.contentDocument.documentElement;
+  };
+  const FIND = {
+    "css": byCss,
+    "test id": (scopes, id) => byCss(scopes, `[data-testid="${CSS.escape(id)}"]`),
+    "text": (scopes, text) => { const wanted = text.trim().toLowerCase(); return byText(scopes, text => text.toLowerCase().includes(wanted)); },
+    "words": (scopes, words) => byText(scopes, matcher(words), words[0] === "exact" ? matcher(["part", words[1]]) : text => text !== ""),
+    "label": (scopes, words) => {
+      const test = matcher(words);
+      return byCss(scopes, `[aria-label], [aria-labelledby], ${about.LABELABLE}`).filter(el => about.labelsOf(el).some(test));
+    },
+    "role": (scopes, name) => {
+      const role = about.known(name);
+      if (!role) stop({ state: "invalid", detail: `${JSON.stringify(name)} is not an ARIA role` });
+      return byCss(scopes, "*").filter(el => about.roleOf(el) === role && about.inTree(el));
+    },
+    "frame": byCss,
+  };
+  const FILTER = {
+    "has text": (found, words) => { const test = matcher(words); return found.filter(el => test(textOf(el))); },
+    "name": (found, words) => { const test = matcher(words); return found.filter(el => test(about.nameOf(el))); },
+    "level": (found, level) => found.filter(el => about.levelOf(el) === level),
+    "parent": found => [...new Set(found.map(el => el.parentElement).filter(Boolean))],
+    "last": found => found.slice(-1),
+  };
+  const steps = by === "steps" ? want : [[by, want, index]], about = roles?.();
+  let found = [document], count = 0, nothingAt = 0;
+  try {
+    for (const [i, [kind, want, index]] of steps.entries()) {
+      const last = i === steps.length - 1, search = FIND[kind], inFrame = steps[i - 1]?.[0] === "frame";
+      const scopes = search && inFrame ? found.map(root => root.ownerDocument) : found;
+      found = (search ?? FILTER[kind])(scopes, want);
+      // Of two scopes, one can be in the other.
+      if (scopes.length > 1) found = [...new Set(found)].sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+      count = found.length;
+      if (index !== null) found = found.slice(index, index + 1);
+      if (kind === "frame") {
+        if (found.length > 1 && !last) stop({ state: "unusable", element: JSON.stringify(want), detail: `matched ${count} frames; add .nth(i) or a narrower selector` });
+        found = found.map(enter).filter(Boolean);
+      }
+      if (found.length === 0 && !last) nothingAt ||= i + 1;
+    }
+    const tools = { cut, squeeze, textOf, nameOf, hiddenWhy, isDisabled, placesOf, boxOf, ratioOf, matcher };
+    if (every) return { count, state: "ready", ...await look(found, arg, tools) };
+    if (found.length === 0) return { count, state: "missing", detail: nothingAt ? `nothing matched step ${nothingAt} of ${steps.length}` : "" };
+    if (found.length > 1) return { count, state: "ambiguous" };
+    return { count, state: "ready", element: nameOf(found[0]), ...await look(found[0], arg, tools) };
+  } catch (e) {
+    if (e instanceof Stop) return { count, ...e.answer };
+    throw e;
   }
-  const count = found.length;
-  if (index !== null) found = found.slice(index, index + 1);
-  const tools = { cut, textOf, nameOf, hiddenWhy, isDisabled };
-  if (every) return { count, state: "ready", ...await look(found, arg, tools) };
-  if (found.length === 0) return { count, state: "missing" };
-  if (found.length > 1) return { count, state: "ambiguous" };
-  return { count, state: "ready", element: nameOf(found[0]), ...await look(found[0], arg, tools) };
 })"#
 
 priv const LOOK_TEXT: str = "(el, _, { textOf }) => ({ value: textOf(el) })"
@@ -101,7 +208,7 @@ priv const LOOK_FOR_TEXT: str = r#"(el, want, { textOf, cut }) => {
 }"#
 
 /// Whether the element is ready for the mouse, which takes two frames. Then it gets ready for what
-/// `act` says: `press` gives it the focus, and `click` sets a guard.
+/// `act` says: `press` gives it the focus, `click` sets a guard, and `point` only tells where it is.
 ///
 /// The guard sees the next press and release of the mouse before the page does. When one of them
 /// lands on another element, the guard keeps it and the rest of the click from the page.
@@ -111,7 +218,7 @@ priv const LOOK_FOR_TEXT: str = r#"(el, want, { textOf, cut }) => {
 ///
 /// The point to click is the middle of the element. When its text runs over several lines, that
 /// can be beside it, so there it is the middle of its largest part.
-priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisabled }) => {
+priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisabled, placesOf, boxOf }) => {
   const unready = () => {
     const detail = hiddenWhy(el);
     return detail ? { state: "hidden", detail } : isDisabled(el) ? { state: "disabled" } : null;
@@ -119,52 +226,65 @@ priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisa
   const middle = () => {
     let best = { width: 0, height: 0 };
     for (const part of el.getClientRects()) if (part.width * part.height > best.width * best.height) best = part;
-    return [best.x + best.width / 2, best.y + best.height / 2];
+    const { x, y, sx, sy } = placesOf(el).at(-1);
+    return [x + sx * (best.x + best.width / 2), y + sy * (best.y + best.height / 2)];
   };
-  const at = () => document.elementFromPoint(...middle());
-  // The largest thing that `inner` belongs to and `el` does not: a whole dialog, not a word in it.
-  const nameOfOther = inner => {
-    while (inner.parentElement && !inner.parentElement.contains(el)) inner = inner.parentElement;
+  // The largest thing that `inner` belongs to and `node` does not: a whole dialog, not a word in it.
+  const nameOfOther = (inner, node) => {
+    while (inner.parentElement && !inner.parentElement.contains(node)) inner = inner.parentElement;
     return nameOf(inner);
   };
+  // What is at a point of the window instead of the element: empty when it is the element, `null`
+  // when it is nothing. Each frame the element is in must be at that point too.
+  const otherAt = ([left, top]) => {
+    for (const { node, x, y, sx, sy } of placesOf(el)) {
+      const hit = node.ownerDocument.elementFromPoint((left - x) / sx, (top - y) / sy);
+      if (!hit) return null;
+      if (!node.contains(hit)) return nameOfOther(hit, node);
+    }
+    return "";
+  };
   const frame = () => new Promise(done => requestAnimationFrame(done));
-  const box = () => { const { x, y, width, height } = el.getBoundingClientRect(); return `${x} ${y} ${width} ${height}`; };
+  const box = () => Object.values(boxOf(el)).join(" ");
   // An animation that began after the first look has not shown yet that it moves the element. On a
   // busy machine, one that is new can stand at its start for some frames.
-  const beganAfter = then => document.getAnimations().some(a =>
-    a.playState === "running" && a.timeline === document.timeline && a.effect?.target?.contains(el) &&
-    (a.startTime === null || a.startTime > then - 1));
+  const beganAfter = thens => thens.some(({ node, then }) => node.ownerDocument.getAnimations().some(a =>
+    a.playState === "running" && a.timeline === node.ownerDocument.timeline && a.effect?.target?.contains(node) &&
+    (a.startTime === null || a.startTime > then - 1)));
 
   const early = unready();
   if (early) return early;
-  if (!el.contains(at())) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  if (otherAt(middle()) !== "") el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
   await frame();
   const before = box(), then = document.timeline.currentTime;
+  const thens = placesOf(el).map(({ node }) => ({ node, then: node.ownerDocument.timeline.currentTime }));
   // A browser that has just started can run two frames for one moment, and nothing moves in those.
   do await frame(); while (document.timeline.currentTime === then);
-  if (!el.isConnected) return { state: "removed" };
+  if (!el.isConnected || !el.ownerDocument.defaultView) return { state: "removed" };
   const late = unready();
   if (late) return late;
-  if (box() !== before || beganAfter(then)) return { state: "moving" };
-  const hit = at();
-  if (!hit) return { state: "outside the window" };
-  if (!el.contains(hit)) return { state: "covered", detail: nameOfOther(hit) };
+  if (box() !== before || beganAfter(thens)) return { state: "moving" };
+  const other = otherAt(middle());
+  if (other === null) return { state: "outside the window" };
+  if (other) return { state: "covered", detail: other };
 
   if (act === "press") {
     el.focus();
-    return el.contains(document.activeElement) ? {} : { state: "unusable", detail: "cannot take the focus" };
+    return el.contains(el.ownerDocument.activeElement) ? {} : { state: "unusable", detail: "cannot take the focus" };
   }
-  const [x, y] = middle(), steps = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];
-  const inTheWay = () => {
-    const now = document.elementFromPoint(x, y);
-    return el.contains(now) ? "" : now ? nameOfOther(now) : "nothing";
-  };
+  const [x, y] = middle();
+  if (act === "point") return { x, y };
+  const steps = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];
+  // Every window that could get the click has its guard: the one of the element, and those around it.
+  const watched = placesOf(el).map(({ node }) => ({ node, view: node.ownerDocument.defaultView }));
+  const inTheWay = () => el.ownerDocument.defaultView ? otherAt([x, y]) ?? "nothing" : "another page";
   let landed, stays = false;
-  const retire = () => { for (const step of steps) removeEventListener(step, guard, true); };
+  const retire = () => { for (const { view } of watched) for (const step of steps) view.removeEventListener(step, guard, true); };
   const guard = event => {
     if (!event.isTrusted) return;
     if (event.type.endsWith("down") && landed === undefined) {
-      landed = event.composedPath().includes(el) ? "" : nameOfOther(event.target);
+      const { node } = watched.find(({ view }) => view === event.currentTarget);
+      landed = event.composedPath().includes(el) ? "" : nameOfOther(event.target, node);
       if (!landed) scheduler.postTask(() => { stays = !inTheWay(); }, { priority: "user-blocking" });
     }
     else if (event.type === "pointerdown") return retire();
@@ -178,7 +298,7 @@ priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisa
     if (!event.type.startsWith("pointer")) event.preventDefault();
     if (event.type === "click") retire();
   };
-  for (const step of steps) addEventListener(step, guard, true);
+  for (const { view } of watched) for (const step of steps) view.addEventListener(step, guard, true);
   // Without any event the page itself hides them from us, or a frame took them.
   window[Symbol.for("bloodwright.guard")] = { pressed: () => landed ?? inTheWay(), released: () => landed ?? "" };
   return { x, y };
@@ -212,7 +332,8 @@ priv const RELEASED_JS: str = r#"(() => {
 /// that the text typed next replaces that.
 priv const LOOK_EDITABLE: str = r#"(el, text, { hiddenWhy, isDisabled }) => {
   const unusable = detail => ({ state: "unusable", detail });
-  const input = el instanceof HTMLInputElement, field = input || el instanceof HTMLTextAreaElement;
+  const page = el.ownerDocument, view = page.defaultView;
+  const input = el instanceof view.HTMLInputElement, field = input || el instanceof view.HTMLTextAreaElement;
   if (input && !["text", "email", "password", "search", "number", "tel", "url"].includes(el.type)) return unusable(`of type ${el.type} cannot be filled`);
   if (!field && !el.isContentEditable) return unusable("cannot be filled");
   if (el.type === "number" && Number.isNaN(Number(text))) return unusable("takes only a number");
@@ -221,9 +342,9 @@ priv const LOOK_EDITABLE: str = r#"(el, text, { hiddenWhy, isDisabled }) => {
   if (isDisabled(el)) return { state: "disabled" };
   if (field && el.readOnly) return { state: "readonly" };
   el.focus();
-  const focused = document.activeElement;
+  const focused = page.activeElement;
   if (focused !== el && (field || !focused?.contains(el))) return { state: "not taking the focus" };
-  if (field) el.select(); else getSelection().selectAllChildren(el);
+  if (field) el.select(); else view.getSelection().selectAllChildren(el);
   return {};
 }"#
 
@@ -233,19 +354,208 @@ priv const LOOK_NO_FURTHER: str = "() => ({})"
 /// For all matches.
 priv const LOOK_TEXTS: str = "(found, _, { textOf }) => ({ texts: found.map(textOf) })"
 
+// ---- Looks since 0.2 -------------------------------------------------------------------------
+
+/// Ready once nothing matches or the one match is hidden. For all matches, so that none is no problem.
+priv const LOOK_HIDDEN: str = r#"(found, _, { hiddenWhy, nameOf }) => {
+  if (found.length > 1) return { state: "ambiguous" };
+  return found.length === 0 || hiddenWhy(found[0]) ? {} : { state: "visible", element: nameOf(found[0]) };
+}"#
+
+/// For all matches.
+priv const LOOK_COUNT: str = r#"(found, want) => found.length === Number(want) ? {} : { state: "other count", detail: String(found.length), value: want }"#
+
+/// The argument is what `words_js` gives.
+priv const LOOK_FOR_WORDS: str = r#"(el, words, { textOf, squeeze, cut, matcher }) => {
+  const [how, want, flags] = JSON.parse(words), text = textOf(el);
+  if (matcher([how, want, flags])(text)) return {};
+  return how === "pattern" ? { state: "no match", detail: cut(squeeze(text), 201), value: `/${want}/${flags}` } : { state: "other text", detail: cut(squeeze(text), 201), value: squeeze(want) };
+}"#
+
+/// The argument is the name and the value, as a JSON array.
+priv const LOOK_FOR_ATTR: str = r#"(el, arg, { cut }) => {
+  const [name, want] = JSON.parse(arg), value = el.getAttribute(name), what = `attribute ${JSON.stringify(name)}`;
+  if (value === want) return {};
+  return value === null ? { state: "without it", what } : { state: "other value", what, detail: cut(value, 201), value: want };
+}"#
+
+priv const LOOK_FOR_VALUE: str = r#"(el, want, { cut }) => {
+  if (typeof el.value !== "string") return { state: "unusable", detail: "is not a form control and has no value" };
+  return el.value === want ? {} : { state: "other value", what: "value", detail: cut(el.value, 201), value: want };
+}"#
+
+/// The argument is the name and the value, as a JSON array. Both sides are written by the page, so
+/// that `1` and `1.0` are the same.
+priv const LOOK_FOR_PROPERTY: str = r#"(el, arg, { cut }) => {
+  const [name, value] = JSON.parse(arg), want = JSON.stringify(value), now = JSON.stringify(el[name]) ?? "undefined";
+  return now === want ? {} : { state: "other json", what: `property ${JSON.stringify(name)}`, detail: cut(now, 201), value: want };
+}"#
+
+/// The argument is the least part that must be in the window, or `none`.
+priv const LOOK_IN_VIEWPORT: str = r#"async (el, least, { ratioOf }) => {
+  const ratio = await ratioOf(el);
+  if (least === "none" ? ratio === 0 : ratio > 0 && ratio > Number(least) - 1e-6) return {};
+  return { state: ratio === 0 ? "outside the viewport" : `${Math.round(100 * ratio)}% inside the viewport` };
+}"#
+
+priv const LOOK_BOX: str = r#"(el, _, { boxOf, hiddenWhy }) => {
+  const detail = hiddenWhy(el);
+  return detail.endsWith("is not displayed") ? { state: "hidden", detail } : { rect: boxOf(el) };
+}"#
+
+/// Hands `value` to a wait that is over when it is truthy.
+priv const JUDGE_JS: str = r#"(value => {
+  if (typeof value === "function") return { state: "invalid", detail: "the JavaScript gives a function and not a value; write only its body" };
+  return value ? { state: "ready" } : { state: "other result", detail: value === "" ? '""' : String(value) };
+})"#
+
+/// The look that is ready when the expression `js`, which can use `el`, is truthy. The expression
+/// is a function of its own, so that it meets none of our names.
+priv fn look_for_result(js: str) -> str { "async el => $JUDGE_JS(await (async el => ($js\n))(el))" }
+
+/// The same for the page.
+priv fn result_js(js: str) -> str { "(async () => $JUDGE_JS(await (async () => ($js\n))()))()" }
+
+/// The look that gives the value of the expression `js` as JSON.
+priv fn look_eval(js: str) -> str { "async el => ({ value: JSON.stringify(await (async el => ($js\n))(el)) })" }
+
+/// The look that runs the statements `js`.
+priv fn look_run(js: str) -> str { "async el => { await (async el => { $js\n })(el); return {}; }" }
+
+priv const LOOK_FOCUS: str = r#"el => {
+  el.focus();
+  return el.contains(el.ownerDocument.activeElement) ? {} : { state: "not taking the focus" };
+}"#
+
+/// Scrolls only when a part of the element is outside the window, and then to the middle.
+priv const LOOK_SCROLL: str = r#"async (el, _, { hiddenWhy, ratioOf }) => {
+  const detail = hiddenWhy(el);
+  if (detail) return { state: "hidden", detail };
+  if (await ratioOf(el) < 1) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  return {};
+}"#
+
+/// Picks one option of a `select` that is ready for the mouse, and tells the page as a choice by a
+/// person does. The option is the one with this value, or else the one with this label.
+priv fn look_select() -> str { "$SELECT_JS($LOOK_ACTIONABLE)" }
+
+priv const SELECT_JS: str = r#"(ready => async (el, want, tools) => {
+  if (el.localName !== "select") return { state: "unusable", detail: "is not a <select>" };
+  const early = await ready(el, "point", tools);
+  if (early.state) return early;
+  const options = [...el.options], label = tools.squeeze(want);
+  const option = options.find(option => option.value === want) ?? options.find(option => tools.squeeze(option.label) === label);
+  if (!option) return { state: "no option", value: want };
+  if (option.disabled || option.closest("optgroup")?.disabled) return { state: "option disabled", value: want };
+  el.focus();
+  for (const each of options) each.selected = each === option;
+  const { Event } = el.ownerDocument.defaultView;
+  el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+  return {};
+})"#
+
+/// Whether a checkbox, radio button or switch is checked, or `undefined` for anything else. A label
+/// stands for its control.
+priv const CHECKED_JS: str = r#"(el => {
+  const checkable = el => ["checkbox", "radio"].includes(el.localName === "input" ? el.type : "") ||
+    ["checkbox", "menuitemcheckbox", "menuitemradio", "radio", "switch"].includes(el.getAttribute("role"));
+  if (!checkable(el)) el = el.closest("label")?.control ?? el;
+  if (!checkable(el)) return {};
+  const native = el.localName === "input";
+  return { checked: native ? el.checked : el.getAttribute("aria-checked") === "true", radio: native ? el.type === "radio" : el.getAttribute("role").endsWith("radio") };
+})"#
+
+/// Ready at once with a `value` when the element is already as the argument `true` or `false`
+/// says. Else ready for a click, with the guard set.
+priv fn look_check() -> str { "$CHECK_JS($CHECKED_JS, $LOOK_ACTIONABLE)" }
+
+priv const CHECK_JS: str = r#"((stateOf, ready) => async (el, want, tools) => {
+  const { checked, radio } = stateOf(el);
+  if (checked === undefined) return { state: "unusable", detail: "is not a checkbox, a radio button or a switch" };
+  if (String(checked) === want) return { value: "done" };
+  if (radio && want === "false") return { state: "unusable", detail: "is a radio button, which cannot be unchecked" };
+  return await ready(el, "click", tools);
+})"#
+
+/// Ready when the element is as the argument `true` or `false` says.
+priv fn look_checked() -> str {
+    "(el, want) => { const { checked } = $CHECKED_JS(el); return String(checked) === want ? {} : { state: checked ? \"checked\" : \"unchecked\" }; }"
+}
+
 /// Whether a probe looks at the one element that is meant or at all that match.
 @derive(Copy, Eq)
 priv enum Reach { One, Every }
 
-/// The expression that finds the elements of `by` and looks at them with the function `look`.
+/// The expression that finds the elements of the one step `by` and looks at them with the function
+/// `look`.
 priv fn probe_js(by: By, index: Option<u64>, reach: Reach, look: str, arg: str) -> str {
-    let (kind, want) = match by {
+    let (kind, want) = step_js(by)
+    let roles = if needs_roles(by) { ", $ROLES_JS" } else { "" }
+    "$PROBE_JS(\"$kind\", $want, ${index_js(index)}, ${reach == .Every}, $look, ${json_string(arg)}$roles)"
+}
+
+/// The same for all the steps of `l`.
+priv fn chain_js(l: Locator, reach: Reach, look: str, arg: str) -> str {
+    if l.before.is_empty() { return probe_js(l.by, l.index, reach, look, arg) }
+    let steps: Vec<str> = []
+    let about = needs_roles(l.by)
+    for step in l.before {
+        steps.push(chained_js(step.by, step.index))
+        if needs_roles(step.by) { about = true }
+    }
+    steps.push(chained_js(l.by, l.index))
+    let roles = if about { ", $ROLES_JS" } else { "" }
+    "$PROBE_JS(\"steps\", [${std.text.join(steps, ",")}], null, ${reach == .Every}, $look, ${json_string(arg)}$roles)"
+}
+
+priv fn chained_js(by: By, index: Option<u64>) -> str {
+    let (kind, want) = step_js(by)
+    "[\"$kind\",$want,${index_js(index)}]"
+}
+
+priv fn index_js(index: Option<u64>) -> str { if index is .Some(i) { "$i" } else { "null" } }
+
+/// The kind of a step and what it wants, as `PROBE_JS` knows them.
+priv fn step_js(by: By) -> (str, str) {
+    match by {
         .Css(css) => ("css", json_string(css)),
         .Text(text) => ("text", json_string(text)),
         .TestId(id) => ("test id", json_string(id)),
+        .Words(words) => ("words", words_js(words)),
+        .Label(words) => ("label", words_js(words)),
+        .Role(role) => ("role", json_string(role)),
+        .HasText(words) => ("has text", words_js(words)),
+        .Name(words) => ("name", words_js(words)),
+        .Level(level) => ("level", "$level"),
+        .Parent => ("parent", "null"),
+        .Last => ("last", "null"),
+        .Frame(css) => ("frame", json_string(css)),
     }
-    let nth = if index is .Some(i) { "$i" } else { "null" }
-    "$PROBE_JS(\"$kind\", $want, $nth, ${reach == .Every}, $look, ${json_string(arg)})"
+}
+
+priv fn needs_roles(by: By) -> bool { by is .Role(_) || by is .Label(_) || by is .Name(_) || by is .Level(_) }
+
+/// What `matcher` in `PROBE_JS` takes.
+priv fn words_js(words: Words) -> str {
+    match words {
+        .Part(text) => "[\"part\",${json_string(text)}]",
+        .Exact(text) => "[\"exact\",${json_string(text)}]",
+        .Pattern(pattern) => {
+            let (source, flags) = split_pattern(pattern)
+            "[\"pattern\",${json_string(source)},${json_string(flags)}]"
+        },
+    }
+}
+
+/// A pattern as JavaScript wants it: `(?i)^save` is `^save` with the flag `i`.
+priv fn split_pattern(pattern: str) -> (str, str) {
+    if pattern.starts_with("(?") {
+        let end: u64 = 2
+        while end < pattern.len() && pattern.byte(end) >= 97 && pattern.byte(end) <= 122 { end += 1 }
+        if end > 2 && end < pattern.len() && pattern.byte(end) == 41 { return (pattern[end + 1..pattern.len()].clone(), pattern[2..end].clone()) }
+    }
+    (pattern.clone(), "")
 }
 
 /// A document that is still being parsed is not ready, because the next read could miss a part.
@@ -256,3 +566,18 @@ priv const URL_JS: str = r#"(part => ({
 
 /// The expression that is ready when the page's URL contains `part`.
 priv fn url_js(part: str) -> str { "$URL_JS(${json_string(part)})" }
+
+/// The same for a pattern, and for the title of the page.
+priv const MATCHING_JS: str = r#"((what, [, want, flags]) => {
+  const now = what === "URL" ? location.href : document.title;
+  let pattern;
+  try { pattern = new RegExp(want, flags); } catch (e) { return { state: "invalid", detail: `not a valid pattern: ${e.message}` }; }
+  if (now.search(pattern) < 0) return what === "URL" ? { state: "elsewhere", detail: now.slice(0, 201) } : { state: "other title", detail: now.slice(0, 201) };
+  return { state: document.readyState === "loading" ? "loading" : "ready" };
+})"#
+
+/// The expression that is ready when the page's URL matches `pattern`.
+priv fn url_matching_js(pattern: str) -> str { "$MATCHING_JS(\"URL\", ${words_js(.Pattern(pattern.clone()))})" }
+
+/// The expression that is ready when the title of the page matches `pattern`.
+priv fn title_matching_js(pattern: str) -> str { "$MATCHING_JS(\"title\", ${words_js(.Pattern(pattern.clone()))})" }

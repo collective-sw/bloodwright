@@ -1,0 +1,25 @@
+namespace e2e
+
+// The worked example of `docs/0.2-locators.md`.
+
+@tag("chrome")
+test "a host picks a template, writes a message and sends the invitation" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.goto(page_file("invitation.html")?)?
+        page.by_role("button").named("Choose template for 1 guest").click()?
+
+        let dialog = page.by_role("dialog")
+        dialog.by_role("combobox").named("Filter templates").select_option("simple")?
+        dialog.by_role("button").named_matching("^Lake Como").wait_for_count(0)?
+        dialog.by_role("button").named_matching("^Personal Note").click()?
+        dialog.by_label("Message").fill("Please join us on Saturday.")?
+
+        let preview = dialog.frame_locator("iframe[title='Email preview']")
+        preview.by_role("heading").level(1).wait_for_text_exact("Summer Picnic")?
+        preview.locator("body").wait_for_text("Please join us on Saturday.")?
+
+        dialog.by_role("button").named_exact("Send to 1 guest").click()?
+        dialog.wait_for_hidden()?
+    }
+}

@@ -1,0 +1,211 @@
+namespace e2e
+
+// The waits and reads of 0.2. Each wait is checked twice: it ends when its page changes, and when
+// the page does not, its error says what was there last. The pages change by their own timers.
+
+const STATES: str = r#"
+    <div id="box" class="on" style="width: 100px; height: 40px">Ready  to
+      send?</div>
+    <input id="name" value="Ann"><video id="film"></video><p class="row">a</p><p class="row">b</p>"#
+
+/// The part of a timeout's message that is always the same.
+fn before_count(text: str) -> str { text[0..text.find(" (checked ") ?? text.len()].clone() }
+
+@tag("chrome")
+test "each wait ends when the page changes" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(STATES)?
+        let box = page.locator("#box")
+        // The change must not come before the wait has begun.
+        page.run("window.later = change => setTimeout(() => { change(); window.changed = true }, 120); window.changed = false")?
+        page.run("later(() => { box.hidden = true })")?
+        box.wait_for_hidden()?
+        assert page.eval<bool>("changed")?
+        page.run("changed = false; box.hidden = false; later(() => document.querySelector('.row').remove())")?
+        page.locator(".row").wait_for_count(1)?
+        assert page.eval<bool>("changed")?
+        page.run("changed = false; later(() => document.querySelector('.row').remove())")?
+        page.locator(".row").wait_for_count(0)?
+        assert page.eval<bool>("changed")?
+        page.run("changed = false; later(() => box.setAttribute('class', 'off'))")?
+        box.wait_for_attr("class", "off")?
+        assert page.eval<bool>("changed")?
+        page.run("changed = false; later(() => { document.querySelector('#name').value = 'Bob' })")?
+        page.locator("#name").wait_for_value("Bob")?
+        assert page.eval<bool>("changed")?
+        page.run("changed = false; later(() => { box.innerHTML = '<b>All</b> sent' })")?
+        box.wait_for_text_exact("All sent")?
+        assert page.eval<bool>("changed")?
+        page.run("changed = false; later(() => { box.innerHTML = '12 left' })")?
+        box.wait_for_text_matching(r"^\d+ left$")?
+        assert page.eval<bool>("changed")?
+        page.run("changed = false; later(() => { document.querySelector('#film').muted = true })")?
+        page.locator("#film").wait_for_property("muted", true)?
+        assert page.eval<bool>("changed")?
+        page.run("changed = false; later(() => document.querySelector('#name').focus())")?
+        page.locator("#name").wait_for_function("el === document.activeElement")?
+        assert page.eval<bool>("changed")?
+        page.run("changed = false; later(() => { window.done = { a: 1 } })")?
+        page.wait_for_function("window.done")?
+        assert page.eval<bool>("changed")?
+        page.run("changed = false; later(() => { document.title = 'Fiesta' })")?
+        page.wait_for_title_matching("(?i)fiesta")?
+        assert page.eval<bool>("changed")?
+        page.run("changed = false; later(() => { location.hash = 'seating' })")?
+        page.wait_for_url_matching("#seating$$")?
+        assert page.eval<bool>("changed")?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "each wait says what it saw last" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(STATES)?
+        page.run("document.title = 'Home'")?
+        let page = page.with_timeout(60)
+        let box = page.locator("#box")
+        let late = "timed out after 60ms;"
+        assert before_count(message(try box.wait_for_hidden())) == "wait_for_hidden locator(\"#box\"): $late element was visible: <div#box>"
+        assert before_count(message(try page.locator(".row").wait_for_count(1))) == "wait_for_count locator(\".row\"): $late 2 elements matched, not 1"
+        assert before_count(message(try box.wait_for_count(0))) == "wait_for_count locator(\"#box\"): $late 1 element matched, not 0"
+        assert before_count(message(try box.wait_for_attr("class", "off"))) == "wait_for_attr locator(\"#box\"): $late attribute \"class\" was \"on\", not \"off\""
+        assert before_count(message(try box.wait_for_attr("href", "/"))) == "wait_for_attr locator(\"#box\"): $late element had no attribute \"href\""
+        assert before_count(message(try page.locator("#name").wait_for_value("Bob"))) == "wait_for_value locator(\"#name\"): $late value was \"Ann\", not \"Bob\""
+        assert before_count(message(try box.wait_for_text_exact("ready to send?"))) == "wait_for_text_exact locator(\"#box\"): $late element text was \"Ready to send?\", not \"ready to send?\""
+        assert before_count(message(try box.wait_for_text_matching("(?i)^send"))) == "wait_for_text_matching locator(\"#box\"): $late element text was \"Ready to send?\" and did not match /^send/i"
+        assert before_count(message(try page.locator("#film").wait_for_property("paused", false))) == "wait_for_property locator(\"#film\"): $late property \"paused\" was true, not false"
+        assert before_count(message(try box.wait_for_property("nope", 1u64))) == "wait_for_property locator(\"#box\"): $late property \"nope\" was undefined, not 1"
+        assert before_count(message(try box.wait_for_function("el.children.length"))) == "wait_for_function locator(\"#box\"): $late the JavaScript gave 0"
+        assert before_count(message(try page.wait_for_function("window.done"))) == "wait_for_function \"window.done\": $late the JavaScript gave undefined"
+        assert before_count(message(try page.wait_for_title_matching("^Fiesta"))) == "wait_for_title_matching \"^Fiesta\": $late the title was \"Home\""
+        assert before_count(message(try page.wait_for_url_matching("signin"))) == "wait_for_url_matching \"signin\": $late the URL was about:blank"
+        assert before_count(message(try page.locator("#gone").wait_for_attr("a", "b"))) == "wait_for_attr locator(\"#gone\"): $late element was missing"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "what no waiting can mend fails at once" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(STATES)?
+        let started = bloodwright.Browser.now_ms()
+        assert message(try page.locator(".row").wait_for_hidden()) == "locator(\".row\"): matched 2 elements; add .nth(i) or a narrower selector"
+        assert message(try page.locator("#box").wait_for_value("x")) == "locator(\"#box\"): <div#box> is not a form control and has no value"
+        assert message(try page.locator("#box").wait_for_text_matching("(")) == "locator(\"#box\"): not a valid pattern: Invalid regular expression: /(/: Unterminated group"
+        assert message(try page.wait_for_url_matching("(?x)a")) == "wait_for_url_matching(\"(?x)a\"): not a valid pattern: Invalid flags supplied to RegExp constructor 'x'"
+        assert message(try page.wait_for_function("() => window.done")) == "wait_for_function(\"() => window.done\"): the JavaScript gives a function and not a value; write only its body"
+        assert message(try page.wait_for_function("nope.x")) == "JavaScript threw: ReferenceError: nope is not defined"
+        assert message(try page.locator("#box").wait_for_function("el.a.b")).starts_with("JavaScript threw: TypeError: ")
+        assert bloodwright.Browser.now_ms() - started < 3_000
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "hidden is hidden in any way, and also missing" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        for (body, hidden) in [("<p id=x>x</p>", false), ("<p id=x hidden>x</p>", true), ("<p id=x style='visibility: hidden'>x</p>", true), ("<p id=x></p>", true), ("", true)] {
+            page.set_content(body)?
+            assert page.locator("#x").is_hidden()? == hidden
+            assert page.locator("#x").is_visible()? != hidden
+            if hidden { page.locator("#x").wait_for_hidden()? }
+        }
+        // Not even the frame is there.
+        page.frame_locator("#none").locator("#x").wait_for_hidden()?
+        page.frame_locator("#none").locator("#x").wait_for_count(0)?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "wait_for_function goes on after a navigation, and awaits a promise" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.goto(page_file("plain.html")?)?
+        let next = page_file("arrived.html")?
+        // The first look is still running when its document goes away.
+        page.run("setTimeout(() => { location.href = '$next' }, 100)")?
+        page.wait_for_function("location.href.endsWith('arrived.html') || new Promise(() => {})")?
+        assert page.url()?.ends_with("arrived.html")
+        page.wait_for_function("Promise.resolve(7) // and a comment")?
+        // The names in the probe are not in the way of those in the page.
+        page.run("window.value = 1; window.el = 0; window.found = 1")?
+        page.wait_for_function("value && found && !window.el")?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the viewport: in it, partly in it, scrolled into it and cut off by a box" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(r#"<body style="margin: 0"><div id="top" style="height: 100px">a</div><div style="height: 3000px"></div><div id="low" style="height: 100px">b</div>
+            <div id="clip" style="height: 50px; overflow: auto"><div style="height: 500px"></div><p id="cut">c</p></div><div style="height: 3000px"></div>"#)?
+        let low = page.locator("#low")
+        assert page.locator("#top").is_in_viewport()?
+        assert !low.is_in_viewport()?
+        assert !page.locator("#none").is_in_viewport()?
+        low.wait_outside_viewport()?
+        let quick = low.clone().with_timeout(60)
+        assert before_count(message(try quick.wait_in_viewport())) == "wait_in_viewport locator(\"#low\"): timed out after 60ms; element was outside the viewport"
+        page.run("setTimeout(() => low.scrollIntoView(), 100)")?
+        low.wait_in_viewport()?
+        assert before_count(message(try quick.wait_outside_viewport())) == "wait_outside_viewport locator(\"#low\"): timed out after 60ms; element was 100% inside the viewport"
+        page.run("scrollBy(0, 75)")?
+        low.wait_in_viewport()?
+        assert before_count(message(try quick.wait_in_viewport_ratio(0.5))) == "wait_in_viewport_ratio locator(\"#low\"): timed out after 60ms; element was 25% inside the viewport"
+        low.wait_in_viewport_ratio(0.25)?
+        // In the window, but not where its box shows it.
+        assert page.locator("#clip").is_in_viewport()?
+        assert !page.locator("#cut").is_in_viewport()?
+        page.locator("#cut").scroll_into_view()?
+        page.locator("#cut").wait_in_viewport_ratio(1.0)?
+        // What is visible in full stays where it is.
+        page.run("scrollBy(0, 60)")?
+        let y = page.eval<f64>("scrollY")?
+        page.locator("#cut").scroll_into_view()?
+        assert page.eval<f64>("scrollY")? == y
+        context.close()?
+    }
+}
+
+@derive(std.Json)
+struct Size { wide: u64, tag: str }
+
+@tag("chrome")
+test "bounding_box, eval and run ask one element" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<body style='margin: 0; height: 3000px'><div id=x style='position: absolute; left: 10px; top: 20.5px; width: 100px; height: 40px'>x</div><p hidden id=no>n</p>")?
+        let x = page.locator("#x")
+        assert x.bounding_box()? == bloodwright.Rect { x: 10.0, y: 20.5, width: 100.0, height: 40.0 }
+        page.run("scrollTo(0, 10)")?
+        assert x.bounding_box()?.y == 10.5
+        let r = try page.locator("#no").with_timeout(60).bounding_box()
+        assert before_count(message(move r)) == "bounding_box locator(\"#no\"): timed out after 60ms; element was hidden: <p#no> is not displayed"
+        page.run("setTimeout(() => document.body.insertAdjacentHTML('beforeend', '<i id=late>7</i>'), 100)")?
+        assert page.locator("#late").eval<u64>("Number(el.textContent)")? == 7
+        let size = x.eval<Size>("({ wide: el.offsetWidth, tag: el.localName }) // a comment")?
+        assert size.wide == 100 && size.tag == "div"
+        assert x.eval<str>("Promise.resolve(el.id)")? == "x"
+        assert x.eval<Option<str>>("undefined")? == .None
+        assert message(try x.eval<str>("undefined")) == "JavaScript result has the wrong shape: expected str, found undefined"
+        assert message(try x.eval<str>("el.nope()")) == "JavaScript threw: TypeError: el.nope is not a function"
+        x.run("const old = el.id; el.dataset.was = old; el.style.width = '50px'")?
+        assert x.attr("data-was")? == .Some("x")
+        assert x.bounding_box()?.width == 50.0
+        context.close()?
+    }
+}

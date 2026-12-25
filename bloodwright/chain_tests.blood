@@ -1,0 +1,170 @@
+namespace bloodwright
+
+/// What the last command gave to the probe, without the scripts themselves.
+fn probe_steps() -> str needs { Wire.FakeControl } fails { std.json.Bad, NotFound } {
+    let arguments = probe_arguments()?
+    let end = arguments.find(", null, ") ?? arguments.len()
+    arguments[0..end].clone()
+}
+
+@tag("unit")
+test "a target reads like the calls that made the chain" {
+    let page = test_page()
+    assert locator_target(page.locator("tr").first().locator("input").nth(1)) == r#"locator("tr").nth(0).locator("input").nth(1)"#
+    assert locator_target(page.by_role("heading").level(1).named("A \"b\"")) == r#"by_role("heading").level(1).named("A \"b\"")"#
+    assert locator_target(page.by_role("a").named_exact("b").named_matching("c")) == r#"by_role("a").named_exact("b").named_matching("c")"#
+    assert locator_target(page.by_text_exact("a").by_text_exact("b").by_text_matching("c")) == r#"by_text_exact("a").by_text_exact("b").by_text_matching("c")"#
+    assert locator_target(page.by_text_matching("a").by_text("b").by_test_id("c")) == r#"by_text_matching("a").by_text("b").by_test_id("c")"#
+    assert locator_target(page.by_label("a").by_label("b").by_label_exact("c").by_label_matching("d")) == r#"by_label("a").by_label("b").by_label_exact("c").by_label_matching("d")"#
+    assert locator_target(page.by_label_exact("a").filter_text("b").last()) == r#"by_label_exact("a").filter_text("b").last()"#
+    assert locator_target(page.by_label_matching("a").filter_text_exact("b").filter_text_matching("c")) == r#"by_label_matching("a").filter_text_exact("b").filter_text_matching("c")"#
+    assert locator_target(page.frame_locator("a").frame_locator("b").by_role("c").parent()) == r#"frame_locator("a").frame_locator("b").by_role("c").parent()"#
+}
+
+@tag("unit")
+test "a chain keeps the session and the timeout, and leaves the locator it came from alone" {
+    let row = test_page().with_timeout(70).locator("tr").nth(2)
+    let cell = row.locator("td").with_timeout(9)
+    assert cell.session == "S1" && cell.timeout_ms == 9 && cell.index == .None
+    assert row.locator("td").timeout_ms == 70
+    assert locator_target(row) == r#"locator("tr").nth(2)"#
+}
+
+@tag("unit")
+test "a chain is one command, and only roles and labels carry the script for them" {
+    let script = always(r#"{"count":1,"state":"ready","value":"x"}"#, 6)
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page()
+        let _ = page.frame_locator("iframe").nth(1).locator("tr").filter_text("a").last().text()?
+        assert Wire.FakeControl.sent().len() == 1
+        assert probe_steps()? == r#"("steps", [["frame","iframe",1],["css","tr",null],["has text",["part","a"],null],["last",null,null]]"#
+        assert !probe_arguments()?.contains("roleOf")
+        let _ = page.by_role("heading").level(2).named_matching("(?i)^a").text()?
+        assert probe_steps()? == r#"("steps", [["role","heading",null],["level",2,null],["name",["pattern","^a","i"],null]]"#
+        assert probe_arguments()?.ends_with(", $ROLES_JS)")
+        let _ = page.by_label("a").text()?
+        assert probe_arguments()? == "(\"label\", [\"part\",\"a\"], null, false, $LOOK_TEXT, \"\", $ROLES_JS)"
+        let _ = page.locator("p").named("a").locator("b").text()?
+        assert probe_arguments()?.ends_with(", $ROLES_JS)")
+        let _ = page.by_text_exact("a").nth(3).text()?
+        assert probe_arguments()? == "(\"words\", [\"exact\",\"a\"], 3, false, $LOOK_TEXT, \"\")"
+        let _ = page.locator("p").parent().text()?
+        assert probe_steps()? == r#"("steps", [["css","p",null],["parent",null,null]]"#
+    }
+}
+
+@tag("unit")
+test "flags stand at the start of a pattern, and nothing else is one" {
+    for (pattern, source, flags) in [
+        ("(?i)^a", "^a", "i"), ("(?is)a.b", "a.b", "is"), ("a(?i)", "a(?i)", ""), ("(?:a)", "(?:a)", ""), ("(?=a)", "(?=a)", ""),
+        ("(?<n>a)", "(?<n>a)", ""), ("(?i:a)b", "(?i:a)b", ""), ("(?", "(?", ""), ("(?i", "(?i", ""), ("()", "()", ""), ("", "", ""),
+    ] {
+        assert split_pattern(pattern) == (source.clone(), flags.clone())
+    }
+}
+
+@tag("unit")
+test "text from a user cannot break out of the new steps and waits" {
+    let evil = "\"'`\\\n${"$"}{alert(1)}\"); alert(2); (\""
+    let safe = json_string(evil)
+    provide { std.sys.Clock.Test, Wire.Fake(always(r#"{"count":1,"state":"ready"}"#, 6)), Browser.Live } {
+        let page = test_page()
+        page.locator(evil).by_role(evil).named(evil).wait_for()?
+        assert probe_steps()? == "(\"steps\", [[\"css\",$safe,null],[\"role\",$safe,null],[\"name\",[\"part\",$safe],null]]"
+        page.frame_locator(evil).by_label_matching(evil).filter_text_exact(evil).wait_for()?
+        assert probe_steps()? == "(\"steps\", [[\"frame\",$safe,null],[\"label\",[\"pattern\",$safe,\"\"],null],[\"has text\",[\"exact\",$safe],null]]"
+        page.locator("a").wait_for_attr(evil, evil)?
+        assert probe_arguments()? == "(\"css\", \"a\", null, false, $LOOK_FOR_ATTR, ${json_string("[$safe,$safe]")})"
+        page.locator("a").wait_for_property(evil, evil)?
+        assert probe_arguments()? == "(\"css\", \"a\", null, false, $LOOK_FOR_PROPERTY, ${json_string("[$safe,$safe]")})"
+        page.locator("a").wait_for_text_exact(evil)?
+        assert probe_arguments()? == "(\"css\", \"a\", null, false, $LOOK_FOR_WORDS, ${json_string("[\"exact\",$safe]")})"
+        page.wait_for_url_matching(evil)?
+        assert Wire.FakeControl.sent()[5].contains(json_string("$MATCHING_JS(\"URL\", [\"pattern\",$safe,\"\"])"))
+    }
+}
+
+@tag("unit")
+test "a wait that never succeeds names its call and what it saw" {
+    for (answer, want) in [
+        (r#"{"count":0,"state":"missing","detail":"nothing matched step 1 of 2"}"#, "element was missing: nothing matched step 1 of 2"),
+        (r#"{"state":"visible","element":"<p#a>"}"#, "element was visible: <p#a>"),
+        (r#"{"state":"other count","detail":"1","value":"3"}"#, "1 element matched, not 3"),
+        (r#"{"state":"other count","detail":"0","value":"3"}"#, "0 elements matched, not 3"),
+        (r#"{"state":"other value","what":"value","detail":"a","value":"b"}"#, r#"value was "a", not "b""#),
+        (r#"{"state":"without it","what":"attribute \"a\""}"#, r#"element had no attribute "a""#),
+        (r#"{"state":"other json","what":"property \"a\"","detail":"1","value":"2"}"#, r#"property "a" was 1, not 2"#),
+        (r#"{"state":"no match","detail":"a","value":"/b/i"}"#, r#"element text was "a" and did not match /b/i"#),
+        (r#"{"state":"other result","detail":"false"}"#, "the JavaScript gave false"),
+        (r#"{"state":"other title","detail":"Home"}"#, r#"the title was "Home""#),
+        (r#"{"state":"no option","value":"a"}"#, r#"element had no option "a""#),
+        (r#"{"state":"option disabled","value":"a"}"#, r#"the option "a" was disabled"#),
+        (r#"{"state":"unchecked"}"#, "element was unchecked"),
+    ] {
+        provide { std.sys.Clock.Test, Wire.Fake(always(answer, 3)), Browser.Live } {
+            assert message(try test_page().with_timeout(40).locator("p").wait_for_hidden()) == "wait_for_hidden locator(\"p\"): timed out after 40ms; $want (checked 3 times)"
+            assert Browser.now_ms() == 40
+        }
+    }
+}
+
+@tag("unit")
+test "what cannot work names the locator, or the call of the page" {
+    provide { std.sys.Clock.Test, Wire.Fake(always(r#"{"state":"invalid","detail":"not a valid pattern: x"}"#, 2)), Browser.Live } {
+        assert message(try test_page().by_text_matching("(").text()) == r#"by_text_matching("("): not a valid pattern: x"#
+        assert message(try test_page().wait_for_title_matching("(")) == r#"wait_for_title_matching("("): not a valid pattern: x"#
+        assert Browser.now_ms() == 0
+    }
+}
+
+@tag("unit")
+test "bounding_box, eval and the viewport decode their answers" {
+    let script = values([
+        r#"{"count":1,"state":"ready","rect":{"x":1,"y":-2.5,"width":3,"height":4}}"#,
+        r#"{"count":1,"state":"ready","value":"[1,2]"}"#,
+        r#"{"count":1,"state":"ready"}"#,
+        r#"{"count":1,"state":"outside the viewport"}"#,
+        r#"{"count":0,"state":"ready"}"#,
+        r#"{"count":1,"state":"visible","element":"<p>"}"#,
+    ])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let l = test_page().locator("p")
+        assert l.bounding_box()? == Rect { x: 1.0, y: -2.5, width: 3.0, height: 4.0 }
+        assert l.eval<Vec<u64>>("x")? == [1, 2]
+        assert l.eval<Option<u64>>("x")? == .None
+        assert !l.is_in_viewport()?
+        assert l.is_hidden()?
+        assert !l.is_hidden()?
+        assert Browser.now_ms() == 0
+    }
+}
+
+@tag("unit")
+test "hover is one look and one move, and a double click ends with a count of 2" {
+    provide { std.sys.Clock.Test, Wire.Fake(clickable([CLICKABLE])), Browser.Live } {
+        test_page().locator("#go").hover()?
+        assert input_sent() == [r#"{"id":2,"method":"Input.dispatchMouseEvent","sessionId":"S1","params":{"type":"mouseMoved","x":10.5,"y":20.25}}"#]
+    }
+    let script = clickable([CLICKABLE, HIT, HIT])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        test_page().locator("#go").dblclick()?
+        let sent = input_sent()
+        assert sent.len() == 5
+        assert sent[3].ends_with(r#""params":{"type":"mousePressed","x":10.5,"y":20.25,"button":"left","buttons":1,"clickCount":2}}"#)
+        assert sent[4].ends_with(r#""params":{"type":"mouseReleased","x":10.5,"y":20.25,"button":"left","buttons":0,"clickCount":2}}"#)
+    }
+}
+
+@tag("unit")
+test "check does not click what is checked, and clicks once and waits for what is not" {
+    provide { std.sys.Clock.Test, Wire.Fake(clickable([r#"{"count":1,"state":"ready","value":"done"}"#])), Browser.Live } {
+        test_page().locator("#go").check()?
+        assert input_sent().is_empty()
+    }
+    let unchecked = r#"{"count":1,"state":"unchecked"}"#
+    provide { std.sys.Clock.Test, Wire.Fake(clickable([CLICKABLE, HIT, HIT, unchecked.clone(), unchecked, r#"{"count":1,"state":"ready"}"#])), Browser.Live } {
+        test_page().locator("#go").check()?
+        assert input_sent().len() == 3
+        assert Browser.now_ms() == 40
+    }
+}

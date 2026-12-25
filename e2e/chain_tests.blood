@@ -1,0 +1,226 @@
+namespace e2e
+
+// Locators inside locators, text options, and frames.
+
+const TABLES: str = r#"
+    <nav id="top"><a href="/a">Home</a><a href="/b">Table view</a></nav>
+    <nav id="side"><a href="/c">Table view</a></nav>
+    <table id="guests"><tbody>
+      <tr><td><input type="text" value="Ann"></td><td><input type="text" value="1"></td><td><button>Remove</button></td></tr>
+      <tr><td><input type="text" value="Bob"></td><td><input type="text" value="2"></td><td><button>Remove</button></td></tr>
+      <tr><td><input type="text" value="Cy"></td><td><input type="text" value="3"></td><td><button>Edit</button></td></tr>
+    </tbody></table>
+    <button><i>Upload</i>   CSV</button><button>Download CSV</button>
+    <div class="outer"><div class="outer"><p data-testid="deep">deep</p></div></div>
+    <h3>Unassigned (2)</h3><h3>Assigned</h3><p>Emma Wilson</p><p>Emma Wilson and Bob</p>
+    <svg width="60" height="20"><g role="button" aria-label="Table 1" id="shape"><circle cx="9" cy="9" r="8"/><text x="20" y="12">D</text></g></svg>"#
+
+@tag("chrome")
+test "a locator finds inside what another one matched" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(TABLES)?
+        let first = page.locator("tbody tr").first().locator("input[type=text]")
+        assert first.first().value()? == "Ann"
+        assert first.clone().nth(1).value()? == "1"
+        assert first.last().value()? == "1"
+        first.first().fill("Test Guest")?
+        assert page.locator("tbody tr").last().locator("input").first().value()? == "Cy"
+        // Without `first`, the search goes on in all of them.
+        assert page.locator("tbody tr").locator("button").all_texts()? == ["Remove", "Remove", "Edit"]
+        assert page.locator("tr").by_role("button").named("Remove").count()? == 2
+        assert page.locator("tr").by_text("remove").last().count()? == 1
+        assert page.locator("#side").by_text("table view").attr("href")? == .Some("/c")
+        assert page.locator("#side").by_text_exact("Table view").attr("href")? == .Some("/c")
+        assert page.locator("#side").by_text_matching("^Table").attr("href")? == .Some("/c")
+        assert page.locator("nav").first().by_role("link").named("table view").attr("href")? == .Some("/b")
+        // Both divs contain it, and it is one element all the same.
+        assert page.locator(".outer").by_test_id("deep").text()? == "deep"
+        // An element is not inside itself.
+        assert page.locator("#top").locator("nav").count()? == 0
+        assert page.by_role("button").named("Table 1").locator("circle").attr("r")? == .Some("8")
+        assert page.locator("circle").parent().attr("id")? == .Some("shape")
+        assert page.locator("tbody tr").locator("td").parent().count()? == 3
+        // One is in the other, and the order is that of the document.
+        page.set_content("<div><i>1</i><div><i>2</i></div><i>3</i></div>")?
+        assert page.locator("div").locator("i").all_texts()? == ["1", "2", "3"]
+        page.set_content("<div id=outer><p id=inner><i>1</i></p><i>2</i></div>")?
+        assert page.locator("i").parent().first().attr("id")? == .Some("outer")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "first, last and filter_text choose among the matches" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(TABLES)?
+        assert page.locator("button").filter_text("upload csv").count()? == 1
+        assert page.locator("button").filter_text("CSV").all_texts()?.len() == 2
+        assert page.locator("button").filter_text("CSV").last().text()? == "Download CSV"
+        assert page.locator("button").filter_text_exact("Upload CSV").count()? == 1
+        assert page.locator("button").filter_text_exact("CSV").count()? == 0
+        assert page.locator("h3").filter_text_matching("^Assigned").text()? == "Assigned"
+        assert page.locator("g").filter_text("D").attr("id")? == .Some("shape")
+        let edit = page.locator("tr").filter_text("Edit")
+        assert edit.locator("input").first().value()? == "Cy"
+        assert page.locator("table.none").last().count()? == 0
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "exact text and patterns find the smallest element" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(TABLES)?
+        assert page.by_text("Emma Wilson").count()? == 2
+        assert page.by_text_exact(" Emma  Wilson ").eval<str>("el.localName")? == "p"
+        assert page.by_text_exact("emma wilson").count()? == 0
+        assert page.by_text_exact("Emma").count()? == 0
+        assert page.by_text_matching(r"^Unassigned \(\d\)$").text()? == "Unassigned (2)"
+        assert page.by_text_matching("(?i)^upload csv$").eval<str>("el.localName")? == "button"
+        assert page.by_text_matching("^upload csv$").count()? == 0
+        assert page.by_text_matching("(?i)not found|error|failed").count()? == 0
+        // The hidden and the unseen are not text.
+        page.set_content("<p hidden>Loading</p><script>'Loading'</script><p><b>Loading</b></p>")?
+        assert page.by_text_exact("Loading").eval<str>("el.localName")? == "b"
+        assert page.by_text_matching("Load").eval<str>("el.localName")? == "b"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a chain that finds nothing says at which step" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(TABLES)?
+        let page = page.with_timeout(60)
+        let r = try page.locator("tr").filter_text("Zoe").locator("button").click()
+        assert message(move r).starts_with(r#"click locator("tr").filter_text("Zoe").locator("button"): timed out after 60ms; element was missing: nothing matched step 2 of 3 (checked "#)
+        let r = try page.locator("tr").first().locator("input").nth(5).text()
+        assert message(move r).starts_with(r#"text locator("tr").nth(0).locator("input").nth(5): timed out after 60ms; element was missing, only 2 matched (checked "#)
+        assert message(try page.locator("tr").locator("td[").text()) == r#"locator("tr").locator("td["): "td[" is not a valid CSS selector"#
+        assert message(try page.locator("tr").locator("button").text()) == r#"locator("tr").locator("button"): matched 3 elements; add .nth(i) or a narrower selector"#
+        context.close()?
+    }
+}
+
+/// Two frames in one another, moved, scaled, with a border and padding, below the first window.
+const FRAMES: str = r#"<div style="height: 1500px"></div>
+    <iframe id="plain" srcdoc="<p>Plain</p>"></iframe>
+    <div style="transform: scale(0.5); transform-origin: 0 0">
+    <iframe title="Email preview" style="margin: 40px 0 0 90px; border: 7px solid; padding: 11px; width: 500px; height: 400px" srcdoc='
+      <body style="margin: 0"><h1>Clara &amp;amp; James</h1><a href="/rsvp">Send my RSVP</a>
+      <label>Name <input></label><p contenteditable id="free">free</p><select><option>One<option>Two</select>
+      <div style="height: 900px"></div>
+      <button style="width: 20px; height: 20px; padding: 0" onclick="top.clicks = (top.clicks ?? 0) + 1; this.dataset.at = event.clientX + 0">x</button>
+      <iframe id="inner" style="border: 3px solid" srcdoc="<button onclick=&apos;top.deep = event.isTrusted&apos;>Deep</button>"></iframe>'></iframe></div>"#
+
+@tag("chrome")
+test "a frame is searched, read, clicked and filled like the page" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(FRAMES)?
+        let frame = page.frame_locator("iframe[title='Email preview']")
+        frame.by_role("heading").wait_for_text_exact("Clara & James")?
+        frame.locator("body").wait_for_text("Send my RSVP")?
+        assert frame.by_text("send my").attr("href")? == .Some("/rsvp")
+        assert frame.locator("img").count()? == 0
+        frame.by_role("button").click()?
+        frame.by_role("button").click()?
+        assert page.eval<u64>("clicks")? == 2
+        frame.by_label("Name").fill("Jamie")?
+        frame.by_label("Name").press("!")?
+        assert frame.by_label("Name").value()? == "Jamie!"
+        frame.locator("#free").fill("typed")?
+        assert frame.locator("#free").text()? == "typed"
+        frame.locator("select").select_option("Two")?
+        assert frame.locator("select").value()? == "Two"
+        frame.frame_locator("#inner").by_role("button").click()?
+        assert page.eval<bool>("deep")?
+        // A frame is one of several, and can be the first step of a chain or a later one.
+        assert page.frame_locator("iframe").nth(0).text()? == "Plain"
+        assert page.locator("div").last().frame_locator("iframe").by_role("heading").count()? == 1
+        assert frame.eval<str>("el.localName")? == "html"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a box in a frame has its place in the window" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(r#"<body style="margin: 0"><iframe style="position: absolute; left: 100px; top: 50px; border: 7px solid; padding: 13px; width: 200px; height: 100px"
+            srcdoc='<body style="margin: 0"><div style="position: absolute; left: 30px; top: 20px; width: 40px; height: 10px"></div>'></iframe>"#)?
+        assert page.frame_locator("iframe").locator("div").bounding_box()? == bloodwright.Rect { x: 150.0, y: 90.0, width: 40.0, height: 10.0 }
+        page.run("document.querySelector('iframe').style.transform = 'scale(2)'; document.querySelector('iframe').style.transformOrigin = '0 0'")?
+        assert page.frame_locator("iframe").locator("div").bounding_box()? == bloodwright.Rect { x: 200.0, y: 130.0, width: 80.0, height: 20.0 }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "what covers or hides a frame also stops a click in it" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(r#"<iframe srcdoc="<button onclick='top.done = true'>Go</button>"></iframe><div id="modal" style="position: fixed; inset: 0"></div>"#)?
+        let go = page.frame_locator("iframe").by_role("button")
+        let r = try go.with_timeout(100).click()
+        assert message(move r).starts_with(r#"click frame_locator("iframe").by_role("button"): timed out after 100ms; element was covered by <div#modal> (checked "#)
+        page.run("setTimeout(() => modal.remove(), 100)")?
+        let go = page.frame_locator("iframe").by_role("button")
+        go.click()?
+        assert page.eval<bool>("done")?
+        page.run("document.querySelector('iframe').style.visibility = 'hidden'")?
+        assert !go.is_visible()?
+        let r = try go.with_timeout(60).wait_for()
+        assert message(move r).contains("element was hidden: <button> is in a frame that has visibility: hidden")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the page never sees a click that was meant for a frame" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        // The mouse itself brings the cover, after the last look and before the press.
+        page.set_content(r#"<script>window.clicks = []; addEventListener("click", event => clicks.push(event.target.id))</script>
+            <iframe srcdoc="<button onclick='top.clicks.push(1)' onmousemove='top.cover()'>Go</button>"></iframe>
+            <script>function cover() {
+              if (window.covered) return
+              window.covered = true
+              document.body.insertAdjacentHTML("beforeend", "<div id=ad style='position: fixed; inset: 0'></div>")
+              setTimeout(() => ad.remove(), 100)
+            }</script>"#)?
+        page.frame_locator("iframe").by_role("button").click()?
+        assert page.eval<bool>("covered")?
+        assert page.eval<str>("JSON.stringify(clicks)")? == "[1]"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a frame that cannot be looked into fails at once, and one that is late is waited for" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<iframe id=far src='data:text/html,<p>Far</p>'></iframe><iframe srcdoc=a></iframe><div id=x></div>")?
+        assert message(try page.frame_locator("#far").locator("p").text()) == r##"frame_locator("#far").locator("p"): <iframe#far> is a frame from another origin, and a locator cannot look into it"##
+        assert message(try page.frame_locator("#x").locator("p").text()) == r##"frame_locator("#x").locator("p"): <div#x> is not a frame"##
+        assert message(try page.frame_locator("iframe").locator("p").text()) == r#"frame_locator("iframe").locator("p"): "iframe" matched 2 frames; add .nth(i) or a narrower selector"#
+        page.run("setTimeout(() => { document.body.innerHTML = '<iframe id=late srcdoc=\"<p>Here</p>\"></iframe>' }, 150)")?
+        assert page.frame_locator("#late").locator("p").text()? == "Here"
+        let r = try page.frame_locator("#never").locator("p").with_timeout(60).text()
+        assert message(move r).contains("; element was missing: nothing matched step 1 of 2 (checked ")
+        context.close()?
+    }
+}
