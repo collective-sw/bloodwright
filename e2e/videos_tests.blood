@@ -71,6 +71,8 @@ test "every page of a context is a video, with the times at which it changed" {
         let .Some(video) = page.video() else { assert "a video" == ""; return }
         assert std.path.parent(video.path())? == dir && video.path().ends_with(".mov")
         page.set_content(DANCE)?
+        // The video begins with the first picture, so this waits for it.
+        video.save_as("${folder.path()}/first.mov")?
         let start = std.sys.Clock.now()
         page.run("box.className = 'run'")?
         page.wait_ms(600)?
@@ -170,6 +172,28 @@ test "a video and a film strip share their pictures, and a page of another size 
         context.close_and_save()?
         assert trace_lines(unzipped("${folder.path()}/film.zip")?)?.any({ line => line.r#type == "screencast-frame" })
         let sizes = read_movie(video.path())?.sizes
-        assert sizes == [(200, 400), (300, 300), (400, 200)]
+        // Chrome can send one at half its size too, right after a change.
+        assert sizes.contains((400, 200)) && sizes.contains((200, 400)) && sizes.contains((300, 300))
+    }
+}
+
+@tag("chrome")
+test "a page that stands still is in its video, also after it got another size" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        // Chrome loses such a picture only now and then, when it is asked in the wrong order.
+        for i in 0..10 {
+            let context = bloodwright.new_context_with(filmed("${folder.path()}/$i"))?
+            let page = context.new_page()?
+            let .Some(video) = page.video() else { assert "a video" == ""; return }
+            page.set_content(DANCE)?
+            video.save_as("${folder.path()}/$i.mov")?
+            page.set_viewport(200, 400)?
+            // A picture is on its way for a moment.
+            page.wait_ms(200)?
+            context.close_and_save()?
+            assert read_movie(video.path())?.sizes.contains((200, 400))
+        }
     }
 }

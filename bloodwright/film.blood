@@ -22,6 +22,18 @@ priv fn film_pages(c: Context) needs { Browser } fails { Error } {
     for session in owner.members { cdp_start_film(session, plan)? }
 }
 
+/// Asks one page for pictures, if its context wants them. A new size of the page can make Chrome forget the
+/// picture that it was about to send, and a page that stands still gets no other. So this comes after each
+/// change of the size. `resized`: the page was asked before, and only a new start brings a picture for sure.
+priv fn film_page(session: str, resized: bool) needs { Browser } fails { Error } {
+    let owner = Browser.page_state(session).joined
+    if owner.is_empty() { return }
+    if film_plan(Browser.page_state(owner)) is .Some(plan) {
+        if resized { cdp_stop_film(session)? }
+        cdp_start_film(session, plan)?
+    }
+}
+
 /// Lets the pages rest, unless something else wants their pictures.
 priv fn rest_film(c: Context) needs { Browser } fails { Error } {
     let owner = Browser.page_state(settings_key(c))

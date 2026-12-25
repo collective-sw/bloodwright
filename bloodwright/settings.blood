@@ -43,7 +43,6 @@ priv fn join_context(session: str, context: str) needs { Browser } fails { Error
     refresh_stops(session)?
     if !owner.recorder.runs.is_empty() { cdp_keep_bodies(session)? }
     if owner.filmed.is_some() { Browser.tape(.ReelBegun { owner: key, session: session.clone() }) }
-    if film_plan(owner) is .Some(plan) { cdp_start_film(session, plan)? }
     let has = owner.settings
     if !has.headers.is_empty() { send_headers(session)? }
     if has.offline { cdp_set_offline(session, true)? }

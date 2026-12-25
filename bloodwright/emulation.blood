@@ -121,10 +121,14 @@ priv fn set_media(session: str, media: Media) needs { Browser } fails { Error } 
 
 /// Sets the size of the page and leaves the rest of its device as it is.
 priv fn resize_page(session: str, size: Viewport) needs { Browser } fails { Error } {
-    let .Some(before) = Browser.page_state(session).device else { return cdp_set_viewport(session, size)? }
+    let .Some(before) = Browser.page_state(session).device else {
+        cdp_set_viewport(session, size)?
+        return film_page(session, true)?
+    }
     let device = Device { size, ..before }
     cdp_set_device(session, device)?
     Browser.change_page(session, .Device(device))
+    film_page(session, true)?
 }
 
 /// Tells every page of the context, open or to come, that it is at `place`. `None`: the place cannot
