@@ -1,0 +1,89 @@
+// Blocks that are tried again until they hold: `expect.poll` and `toPass` of Playwright.
+
+namespace bloodwright
+
+/// How often and how long `poll`, `poll_equal` and `to_pass` try.
+@derive(Eq, Show)
+pub struct PollOptions {
+    /// `None`: 5 seconds for `poll` and `poll_equal`, and without an end for `to_pass`, which then ends with
+    /// the test. 0: without an end.
+    pub timeout_ms: Option<u64> = .None,
+    /// The pauses between two tries. The last one is used again and again.
+    pub intervals_ms: Vec<u64> = [100, 250, 500, 1_000],
+    /// Goes before the message of a failure.
+    pub message: str = "",
+}
+
+/// The tries of one call.
+priv struct Tries { call: str, message: str, intervals: Vec<u64>, timeout_ms: u64, deadline: u64, count: u64 = 0 }
+
+priv fn new_tries(call: str, options: PollOptions, usual_ms: u64) -> Tries needs { Browser } {
+    let timeout_ms = options.timeout_ms ?? usual_ms
+    Tries { call: call.clone(), message: options.message.clone(), intervals: options.intervals_ms.clone(), timeout_ms, deadline: Browser.now_ms().saturating_add(timeout_ms) }
+}
+
+/// Pauses before the next try. When the time is up it fails, and `last` tells what the last try saw. The
+/// last try is made when the time is up, and not before.
+priv fn next_try(mut t: Tries, last: str) needs { Browser } fails { Error } {
+    let now = Browser.now_ms()
+    t.count += 1
+    let left = if t.timeout_ms == 0 { 0xFFFF_FFFF_FFFF } else { t.deadline.saturating_sub(now) }
+    if left == 0 {
+        let times = if t.count == 1 { "time" } else { "times" }
+        fail .Timeout { action: if t.message.is_empty() { t.call.clone() } else { "${t.message}: ${t.call}" }, target: "", waited_ms: t.timeout_ms, last: "$last (tried ${t.count} $times)" }
+    }
+    let pause = if t.intervals.is_empty() { 100 } else { t.intervals[std.num.min(t.count, t.intervals.len()) - 1] }
+    // Without a pause, a page would never get to say anything.
+    match try Browser.pause(std.num.min(std.num.max(pause, 1), left)) {
+        .Ok(_) => {},
+        // The test is over, or a step of it.
+        .Err(.Timeout { action, waited_ms, .. }) => fail .Timeout { action: action.clone(), target: "", waited_ms, last: "${t.call} went on: $last" },
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// Reads a value again and again until `holds` says yes, and gives it. As `expect.poll`:
+///
+///     bloodwright.poll({ n => n > 2 }) { page.eval<u64>("items.length")? }?
+///
+/// A failure of `read` is not tried again. `to_pass` is for that.
+pub fn poll<T: std.Show>(holds: T -> bool, options: PollOptions = PollOptions {}, read: () -> T fails E) -> T needs { Browser } fails { Error, E } {
+    let tries = new_tries("poll", options, DEFAULT_TIMEOUT_MS)
+    loop {
+        let value = read()?
+        if holds(value) { return value }
+        next_try(mut tries, "the value was ${quoted(std.text.show(value))}")?
+    }
+}
+
+/// Reads a value again and again until it is `want`.
+pub fn poll_equal<T: std.Eq + std.Show>(want: T, options: PollOptions = PollOptions {}, read: () -> T fails E) needs { Browser } fails { Error, E } {
+    let tries = new_tries("poll_equal", options, DEFAULT_TIMEOUT_MS)
+    loop {
+        let value = read()?
+        if std.Eq.eq(value, want) { return }
+        next_try(mut tries, "the value was ${quoted(std.text.show(value))}, not ${quoted(std.text.show(want))}")?
+    }
+}
+
+/// Runs the whole block again until nothing in it fails, and gives its value. As `toPass`:
+///
+///     bloodwright.to_pass() { try {
+///         page.reload()?
+///         page.locator("#state").clone().with_timeout(200).expect(.Text("done"))?
+///     } }?
+///
+/// It goes on until the test ends, unless `PollOptions.timeout_ms` says otherwise.
+pub fn to_pass<T>(options: PollOptions = PollOptions {}, body: () -> Result<T, Error>) -> T needs { Browser } fails { Error } {
+    let tries = new_tries("to_pass", options, 0)
+    loop {
+        match body() {
+            .Ok(value) => return value,
+            .Err(e) => {
+                // Neither gets better.
+                if e is .Skipped { .. } | .Closed { .. } { fail e }
+                next_try(mut tries, e.message())?
+            },
+        }
+    }
+}
