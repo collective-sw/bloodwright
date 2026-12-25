@@ -182,6 +182,26 @@ if part "choosing"; then
     run --forbid-only
     exits 1 "--forbid-only"
     cp "$repo/tools/runner-fixture/shop_tests.blood" .
+    printf '# two tests\nshop.adds\nreport_tests.blood:35 shop.report.sees its project\n' >names.txt
+    run --list --test-list names.txt
+    has "Total: 2 tests in 2 files" "--test-list"
+    run --list --test-list-invert names.txt
+    has "Total: 10 tests" "--test-list-invert"
+    rm names.txt
+    config '{"preserveOutput": "failures-only"}'
+    run -g "writes a"
+    is "$(find test-results -name result.json | wc -l | tr -d ' ')" "1" "preserveOutput keeps only failures"
+    rm bloodwright.config.json
+    git init -q . && printf '.blood\ntest-results\n' >.gitignore && git add -A &&
+        git -c user.name=check -c user.email=check@localhost -c commit.gpgsign=false commit -qm one
+    echo >>report_tests.blood
+    run --list --only-changed
+    has "Total: 4 tests in 1 file" "--only-changed"
+    run --only-changed nowhere
+    exits 1 "--only-changed with a revision that is not there"
+    has "--only-changed: git diff failed:" "says what git says"
+    rm -rf .git .gitignore
+    cp "$repo/tools/runner-fixture/report_tests.blood" .
     mkdir -p mine && echo keep >mine/file
     run --output mine "shop_tests.blood:5"
     is "$(cat mine/file)" "keep" "a folder of someone else is not emptied"

@@ -72,6 +72,14 @@ test "the command line wins over the project, and the project over the config" {
     assert told.projects[0].options.encode() == r#"{"a":1,"b":2,"trace":"on","headless":false}"#
 }
 
+test "the port of the only server is the base of addresses" {
+    let server = "\"webServer\": {\"command\": \"x\", \"port\": 3000}"
+    assert plan_of("{$server}", Args {})?.projects[0].options.encode() == r#"{"baseURL":"http://localhost:3000"}"#
+    assert plan_of("{$server, \"use\": {\"baseURL\": \"b\"}}", Args {})?.projects[0].options.encode() == r#"{"baseURL":"b"}"#
+    assert plan_of("{$server, \"projects\": [{\"name\": \"p\", \"use\": {\"baseURL\": \"c\"}}]}", Args {})?.projects[0].options.encode() == r#"{"baseURL":"c"}"#
+    assert plan_of(r#"{"webServer": {"command": "x", "url": "http://localhost:1"}}"#, Args {})?.projects[0].options.encode() == "{}"
+}
+
 test "projects run after what they depend on, and tear-down comes last" {
     let config = r#"{"projects": [{"name": "desk", "dependencies": ["setup"]}, {"name": "clean"}, {"name": "phone", "dependencies": ["setup"]}, {"name": "setup", "teardown": "clean"}, {"name": "alone"}]}"#
     assert names_of(plan_of(config, Args {})?) == "setup+ desk phone alone clean+"

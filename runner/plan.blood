@@ -76,6 +76,11 @@ priv const NO_LIMIT_MS: u64 = 86_400_000
 priv fn make_plan(args: Args, config: Config, root: str, cores: u64, in_ci: bool, is_tty: bool) -> Plan fails { Trouble } {
     let common = config.common
     let output = below(root, text_of(args.output, common.output_dir, "test-results"))
+    // As with Playwright, the only server is where relative addresses go when it is given by its port.
+    let shared = common.options.clone()
+    if config.servers.len() == 1 && config.servers[0].port > 0 && shared.get_view("baseURL").is_none() {
+        shared = with_member(shared, "baseURL", .Str { value: "http://localhost:${config.servers[0].port}" })
+    }
     let listed: Vec<ProjectConfig> = []
     for p in config.projects { listed.push(ProjectConfig { name: p.name.clone(), dependencies: p.dependencies.clone(), teardown: p.teardown.clone(), own: p.own.clone() }) }
     if listed.is_empty() { listed.push(ProjectConfig { name: "" }) }
@@ -88,7 +93,7 @@ priv fn make_plan(args: Args, config: Config, root: str, cores: u64, in_ci: bool
         if slugs.contains(name_slug) { name_slug = "$name_slug-$index" }
         slugs.push(name_slug.clone())
         let own = p.own
-        let options = merge_objects(common.options, own.options)
+        let options = merge_objects(shared, own.options)
         if args.trace is .Some(mode) { options = with_member(options, "trace", .Str { value: mode.clone() }) }
         if args.headed { options = with_member(options, "headless", .Bool { value: false }) }
         let greps = either(own.grep, common.grep)

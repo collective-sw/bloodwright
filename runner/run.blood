@@ -419,6 +419,7 @@ priv fn run_round(plan: Plan, project: Project, repeat: u64, retry: u64, cases: 
     for choice in verdict.choices {
         let .Some(i) = index_of.lookup(choice.name) else { continue }
         if choice.observation.is_none() && choice.refusal.is_empty() { continue }
+        p.report.cases[i].timeout_ms = choice.limit_ms
         let attempt = read_attempt(choice, result_for(results, p.report.cases[i], index_of), took.lookup(choice.name) ?? 0)
         attempt.retry = retry
         attempt.started_ms = started_ms
