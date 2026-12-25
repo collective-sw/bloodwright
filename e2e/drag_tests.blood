@@ -163,8 +163,8 @@ test "a tap is a touch and a click, and needs a touch screen" {
         let page = context.new_page()?
         page.set_content("<body style='margin: 0'><button id=b style='width: 100px; height: 50px'>b</button><script>window.log = []; for (const kind of ['touchstart', 'touchend', 'pointerdown', 'click']) addEventListener(kind, e => log.push([kind, e.pointerType ?? '', e.shiftKey, Math.round((e.touches?.[0] ?? e.changedTouches?.[0] ?? e).clientX)].join(' ')), true)</script>")?
         let b = page.locator("#b")
-        assert message(try b.tap()) == "locator(\"#b\"): the page has no touch screen; call set_touch(true) on it first"
-        assert message(try page.touch_tap(1.0, 1.0)) == "touch_tap: the page has no touch screen; call set_touch(true) on it first"
+        assert message(try b.tap()) == "locator(\"#b\"): the page has no touch screen; open its context with has_touch, or call set_touch(true) on it first"
+        assert message(try page.touch_tap(1.0, 1.0)) == "touch_tap: the page has no touch screen; open its context with has_touch, or call set_touch(true) on it first"
         assert page.eval<u64>("log.length")? == 0
         page.set_touch(true)?
         b.tap()?

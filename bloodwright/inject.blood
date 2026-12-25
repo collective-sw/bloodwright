@@ -238,7 +238,8 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
       if (passes && !deeper) found.splice(place, 0, el);
       return passes;
     };
-    for (const scope of scopes) visit(scope.nodeType === Node.DOCUMENT_NODE ? scope.documentElement : scope);
+    // A document has no element yet while it is replaced by the next one.
+    for (const scope of scopes) { const top = scope.nodeType === Node.DOCUMENT_NODE ? scope.documentElement : scope; if (top) visit(top); }
     return found;
   };
   // What `text="Save"` finds: every element with this text directly in it.

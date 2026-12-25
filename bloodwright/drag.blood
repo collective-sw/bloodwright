@@ -161,7 +161,8 @@ pub fn Page.set_touch(p: Page, on: bool) needs { Browser } fails { Error } { cdp
 
 /// Taps the element with a finger. The page gets touch events, and then the click that comes of them.
 ///
-/// Waits and aims as `click` does. The page must have a touch screen, from `Page.set_touch`. Otherwise
+/// Waits and aims as `click` does. The page must have a touch screen, from `ContextOptions.has_touch`
+/// or `Page.set_touch`. Otherwise
 /// it is `Error.Selector` at once.
 pub fn Locator.tap(l: Locator, options: TapOptions = TapOptions {}) needs { Browser } fails { Error } {
     let wait = watching_wait(l, "tap")
@@ -191,6 +192,6 @@ priv fn tap_at(session: str, w: Wait, x: f64, y: f64, held: u64) needs { Browser
     last_event(try cdp_touch_end(session, held, answer_time(w)))?
 }
 
-priv const NO_TOUCH: str = "the page has no touch screen; call set_touch(true) on it first"
+priv const NO_TOUCH: str = "the page has no touch screen; open its context with has_touch, or call set_touch(true) on it first"
 
 priv const NEEDS_TOUCH_JS: str = "(ready => (el, act, tools) => navigator.maxTouchPoints > 0 ? ready(el, act, tools) : { state: \"invalid\", detail: \"$NO_TOUCH\" })"

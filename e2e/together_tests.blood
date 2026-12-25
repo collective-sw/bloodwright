@@ -40,3 +40,19 @@ test "the media of a context outlive a navigation to another site" {
         context.close()?
     }
 }
+
+@tag("chrome")
+test "a document without an element has no text, and a search in it does not throw" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_page()?
+        page.set_content("<p>here</p>")?
+        assert page.by_text("here").count()? == 1
+        // As for a moment in every navigation.
+        page.run("document.documentElement.remove()")?
+        assert page.by_text("here").count()? == 0
+        assert page.by_text_exact("here").count()? == 0
+        assert page.by_role("button").count()? == 0
+        assert page.locator("p").count()? == 0
+        page.close()?
+    }
+}
