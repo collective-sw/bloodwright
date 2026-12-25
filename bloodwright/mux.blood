@@ -85,7 +85,7 @@ priv fn mux_page_state(mut m: Mux, session: str) -> PageState {
     let archives: Vec<Option<Archive>> = []
     for route in mut m.pages[i].routes { archives.push(std.mem.replace(mut route.archive, .None)) }
     let copy = m.pages[i].clone()
-    for route in mut m.pages[i].routes { route.archive = archives.remove(0) ?? .None }
+    for n in 0..archives.len() { m.pages[i].routes[n].archive = std.mem.replace(mut archives[n], .None) }
     if session.starts_with(CONTEXT_KEY) { copy.members = [page.session.clone() for page in m.pages if page.context == session] }
     m.pages[i].traffic.exchanges = exchanges
     copy

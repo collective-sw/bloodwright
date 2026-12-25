@@ -798,3 +798,32 @@ priv fn cdp_ignore_certificates(session: str, ignore: bool) needs { Browser } fa
 priv fn cdp_bypass_csp(session: str, bypass: bool) needs { Browser } fails { Error } {
     let _ = cdp_call(session, "Page.setBypassCSP", "{\"enabled\":$bypass}", COMMAND_TIMEOUT_MS)?
 }
+
+// ---- Cookies for requests of the test's own (0.3) --------------------------------------------
+
+/// The member that names a context. The default one has none.
+priv fn in_context(context: str) -> str { if context.is_empty() { "" } else { "\"browserContextId\":${json_string(context)}" } }
+
+/// All cookies of `context`, which can be the default one.
+priv fn cdp_context_cookies(context: str) -> Vec<Cookie> needs { Browser } fails { Error } {
+    let reply = cdp_command<CookiesReply>("", "Storage.getCookies", "{${in_context(context)}}", COMMAND_TIMEOUT_MS)?
+    [read_cookie(row) for row in reply.cookies]
+}
+
+/// Sets one cookie as a server would, or deletes it when its life is over.
+priv fn cdp_keep_cookie(context: str, cookie: Cookie) needs { Browser } fails { Error } {
+    let site = if cookie.same_site is .Some(chosen) { ",\"sameSite\":\"${same_site_name(chosen)}\"" } else { "" }
+    // Chrome takes 0 for a cookie that lasts as long as the context.
+    let expires = if cookie.expires is .Some(seconds) { ",\"expires\":${std.num.max(seconds, 1)}" } else { "" }
+    let fields = "\"name\":${json_string(cookie.name)},\"value\":${json_string(cookie.value)},\"domain\":${json_string(cookie.domain)},\"path\":${json_string(cookie.path)},\"httpOnly\":${cookie.http_only},\"secure\":${cookie.secure}$site$expires"
+    let owner = if context.is_empty() { "" } else { "${in_context(context)}," }
+    let _ = cdp_call("", "Storage.setCookies", "{$owner\"cookies\":[{$fields}]}", COMMAND_TIMEOUT_MS)?
+}
+
+@derive(std.Json)
+priv struct AgentReply { userAgent: str }
+
+/// What the browser calls itself.
+priv fn cdp_user_agent() -> str needs { Browser } fails { Error } {
+    cdp_command<AgentReply>("", "Browser.getVersion", "{}", COMMAND_TIMEOUT_MS)?.userAgent
+}

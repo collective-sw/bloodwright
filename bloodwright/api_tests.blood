@@ -1,0 +1,242 @@
+namespace bloodwright
+
+const NOW: u64 = 1_000_000
+
+fn jar_of(rows: Vec<(str, str)>) -> Vec<Cookie> {
+    let jar: Vec<Cookie> = []
+    for (url, row) in rows { if read_set_cookie(row, url, NOW) is .Some(cookie) { keep_cookie(mut jar, cookie, NOW) } }
+    jar
+}
+
+fn answer(status: u64, headers: Vec<(str, str)>, body: str) -> Result<HttpAnswer, HttpFailure> {
+    .Ok(HttpAnswer { status, headers: headers.clone(), body: std.bytes.of_str(body) })
+}
+
+fn failed_with<T>(r: Result<T, Error>) -> str { match r { .Ok(_) => "nothing failed", .Err(e) => e.message() } }
+
+/// The value of a header in the request with this number, or "-".
+fn sent_header(n: u64, name: str) -> str needs { Http.FakeControl } { value_of(Http.FakeControl.requests()[n].headers, name) ?? "-" }
+
+@tag("unit")
+test "which cookies a server may set, and what they are" {
+    let page = "http://a.shop.test/cart/item?x=/y"
+    let plain = Cookie { name: "a", value: "1", domain: "a.shop.test", path: "/cart" }
+    let cases: Vec<(str, Option<Cookie>)> = [
+        ("a=1", .Some(plain.clone())),
+        (" a = 1 ; HttpOnly; SameSite=lax", .Some(Cookie { http_only: true, same_site: .Some(.Lax), ..plain.clone() })),
+        ("a=1=2; Path=/", .Some(Cookie { value: "1=2", path: "/", ..plain.clone() })),
+        ("a=1; Path=relative", .Some(plain.clone())),
+        ("a=1; Domain=Shop.Test", .Some(Cookie { domain: ".shop.test", ..plain.clone() })),
+        ("a=1; Domain=.shop.test", .Some(Cookie { domain: ".shop.test", ..plain.clone() })),
+        ("a=1; Max-Age=60", .Some(Cookie { expires: .Some(NOW + 60), ..plain.clone() })),
+        ("a=1; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:09 GMT", .Some(Cookie { expires: .Some(NOW + 60), ..plain.clone() })),
+        ("a=1; Expires=Thu, 01 Jan 1970 00:00:09 GMT", .Some(Cookie { expires: .Some(9), ..plain.clone() })),
+        ("a=1; Max-Age=0", .Some(Cookie { expires: .Some(0), ..plain.clone() })),
+        ("a=1; Max-Age=-5", .Some(Cookie { expires: .Some(0), ..plain.clone() })),
+        ("a=1; Max-Age=soon", .Some(plain.clone())),
+        ("alone", .Some(Cookie { name: "", value: "alone", ..plain.clone() })),
+        // Those of other sites, of a whole top domain, and secure ones over plain http.
+        ("a=1; Domain=other.test", .None),
+        ("a=1; Domain=b.a.shop.test", .None),
+        ("a=1; Domain=hop.test", .None),
+        ("a=1; Domain=test", .None),
+        ("a=1; Secure", .None),
+        ("__Secure-a=1", .None),
+        ("", .None),
+    ]
+    for (row, expected) in cases { assert read_set_cookie(row, page, NOW) == expected }
+    assert read_set_cookie("a=1; Secure", "https://h.test/", NOW) == .Some(Cookie { name: "a", value: "1", domain: "h.test", secure: true })
+    assert read_set_cookie("a=1; Secure", "http://localhost:8080/", NOW) == .Some(Cookie { name: "a", value: "1", domain: "localhost", secure: true })
+    assert read_set_cookie("__Host-a=1; Secure; Path=/", "https://h.test/", NOW).is_some()
+    assert read_set_cookie("__Host-a=1; Secure; Path=/b", "https://h.test/", NOW).is_none()
+    assert read_set_cookie("__Host-a=1; Secure; Path=/; Domain=h.test", "https://h.test/", NOW).is_none()
+}
+
+@tag("unit")
+test "which cookies go along" {
+    let jar = jar_of([
+        ("http://shop.test/", "own=1; Path=/"), ("http://a.shop.test/", "all=2; Path=/; Domain=shop.test"), ("http://shop.test/", "deep=3; Path=/a/b"),
+        ("https://shop.test/", "safe=4; Path=/; Secure"), ("http://127.0.0.1:81/", "near=5; Path=/"), ("http://shop.test/", "old=6; Path=/; Max-Age=0"),
+        ("http://shop.test/", "short=7; Path=/; Max-Age=10"),
+    ])
+    let cases = [
+        ("http://shop.test/", "own=1; all=2; short=7"),
+        ("http://shop.test/a/b/c?q", "deep=3; own=1; all=2; short=7"),
+        ("http://shop.test/a/bc", "own=1; all=2; short=7"),
+        ("https://shop.test/", "own=1; all=2; safe=4; short=7"),
+        ("http://b.shop.test/", "all=2"),
+        ("http://notshop.test/", ""),
+        // A cookie does not look at the port.
+        ("http://127.0.0.1:82/", "near=5"),
+    ]
+    for (url, expected) in cases { assert (cookies_for(jar, url, NOW) ?? "") == expected }
+    assert cookies_for(jar, "http://shop.test/", NOW + 10) == .Some("own=1; all=2")
+    let changed = jar_of([("http://h/", "a=1"), ("http://h/", "a=2"), ("http://h/", "b=3"), ("http://h/", "b=; Max-Age=0")])
+    assert [cookie.value.clone() for cookie in changed] == ["2"]
+}
+
+@tag("unit")
+test "an API request: its URL, headers and body" {
+    provide { std.sys.Clock.Test, Http.Fake([answer(200, [], "") for _ in 0..9]) } {
+        let api = new_api_context(ApiOptions { base_url: "http://h:81/api/", headers: [("X-Key", "k"), ("Accept", "a/b")] })?
+        let _ = api.get("events", ApiCall { params: [("q", "a b&c"), ("é", "1")], headers: [("x-key", "own")] })?
+        let _ = api.get("/top?x=1#part", ApiCall { params: [("y", "2")] })?
+        let _ = api.post("http://other/", ApiCall { body: .Json("{}") })?
+        let _ = api.put("", ApiCall { body: .Form([("a", "1 2"), ("b", "&")]) })?
+        let _ = api.patch("x", ApiCall { body: .Text("hi"), headers: [("content-type", "text/x")] })?
+        let _ = api.delete("x")?
+        let _ = api.head("x")?
+        let _ = api.fetch("OPTIONS", "x", ApiCall { body: .Bytes([0, 1]) })?
+        let _ = api.post("x", ApiCall { body: .Multipart([ApiPart.text("a\"b", "1"), ApiPart { name: "f", value: std.bytes.of_str("----BloodwrightPart0"), file_name: "x\r\n.txt", content_type: "text/plain" }]) })?
+        let sent = Http.FakeControl.requests()
+        assert sent[0] == HttpRequest { method: "GET", url: "http://h:81/api/events?q=a+b%26c&%C3%A9=1", headers: [("User-Agent", "Bloodwright"), ("Accept", "a/b"), ("x-key", "own")], body: [], timeout_ms: 30_000 }
+        assert [r.url.clone() for r in sent.slice(1, 5)] == ["http://h:81/top?x=1&y=2", "http://other/", "http://h:81/api/", "http://h:81/api/x"]
+        assert [r.method.clone() for r in sent] == ["GET", "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "POST"]
+        assert [value_of(r.headers, "content-type") ?? "-" for r in sent.slice(2, 8)] == ["application/json", "application/x-www-form-urlencoded", "text/x", "-", "-", "application/octet-stream"]
+        assert sent[3].body == std.bytes.of_str("a=1+2&b=%26")
+        assert value_of(sent[8].headers, "content-type") == .Some("multipart/form-data; boundary=----BloodwrightPart1")
+        assert std.text.from_utf8_slice(sent[8].body)? == "------BloodwrightPart1\r\nContent-Disposition: form-data; name=\"a%22b\"\r\n\r\n1\r\n------BloodwrightPart1\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x%0D%0A.txt\"\r\nContent-Type: text/plain\r\n\r\n----BloodwrightPart0\r\n------BloodwrightPart1--\r\n"
+    }
+}
+
+@tag("unit")
+test "redirects: the method, the body, and what another site does not get" {
+    let cases: Vec<(u64, str, str, str)> = [
+        (301, "POST", "GET", ""), (302, "POST", "GET", ""), (303, "PUT", "GET", ""), (303, "HEAD", "HEAD", "b"),
+        (302, "PUT", "PUT", "b"), (307, "POST", "POST", "b"), (308, "POST", "POST", "b"),
+    ]
+    for (status, method, next, body) in cases {
+        provide { std.sys.Clock.Test, Http.Fake([answer(status, [("Location", "../b")], ""), answer(200, [], "end")]) } {
+            let api = new_api_context()?
+            let response = api.fetch(method, "http://h/x/a", ApiCall { body: .Text("b") })?
+            assert response.url == "http://h/b" && response.text()? == "end"
+            let last = Http.FakeControl.requests()[1].clone()
+            assert last.method == next && last.body == std.bytes.of_str(body)
+            assert value_of(last.headers, "content-type").is_none() == body.is_empty()
+        }
+    }
+    let away: Vec<Result<HttpAnswer, HttpFailure>> = [answer(302, [("location", "http://h/2")], ""), answer(302, [("location", "http://other/")], ""), answer(200, [], "")]
+    provide { std.sys.Clock.Test, Http.Fake(move away) } {
+        let api = new_api_context()?
+        let _ = api.get("http://h/1", ApiCall { headers: [("authorization", "secret"), ("Cookie", "own=1"), ("X-A", "1")] })?
+        assert sent_header(1, "authorization") == "secret" && sent_header(1, "cookie") == "own=1"
+        assert sent_header(2, "authorization") == "-" && sent_header(2, "cookie") == "-" && sent_header(2, "x-a") == "1"
+    }
+}
+
+@tag("unit")
+test "a limit of redirects, and none at all" {
+    provide { std.sys.Clock.Test, Http.Fake([answer(302, [("Location", "/again")], "") for _ in 0..9]) } {
+        let api = new_api_context(ApiOptions { max_redirects: 2 })?
+        assert failed_with(try api.get("http://h/")) == "api.get failed: http://h/: more than 2 redirects"
+        assert Http.FakeControl.requests().len() == 3
+        assert api.get("http://h/", ApiCall { max_redirects: .Some(0) })?.status == 302
+        assert Http.FakeControl.requests().len() == 4
+    }
+    provide { std.sys.Clock.Test, Http.Fake([answer(302, [("Location", "ftp://h/")], "")]) } {
+        let api = new_api_context()?
+        assert failed_with(try api.get("http://h/")) == "api.get failed: \"ftp://h/\" is not a URL with http:// or https://"
+    }
+}
+
+@tag("unit")
+test "a password goes to a server that asks, to its own site alone" {
+    let ask: Vec<(str, str)> = [("WWW-Authenticate", "Basic realm=x")]
+    let ada = HttpCredentials { username: "ada", password: "pw", origin: .Some("http://h") }
+    provide { std.sys.Clock.Test, Http.Fake([answer(401, ask, ""), answer(401, ask, "no"), answer(401, ask, "away"), answer(401, [("WWW-Authenticate", "Digest x")], "")]) } {
+        let api = new_api_context(ApiOptions { credentials: .Some(ada.clone()) })?
+        // Once is enough for a wrong one.
+        assert api.get("http://h/")?.text()? == "no"
+        assert sent_header(0, "authorization") == "-" && sent_header(1, "authorization") == "Basic YWRhOnB3"
+        assert api.get("http://h:81/")?.text()? == "away" && sent_header(2, "authorization") == "-"
+        assert api.get("http://h/")?.status == 401
+        assert Http.FakeControl.requests().len() == 4
+    }
+    let script: Vec<Result<HttpAnswer, HttpFailure>> = [answer(302, [("Location", "http://other/")], ""), answer(200, [], "")]
+    provide { std.sys.Clock.Test, Http.Fake(move script) } {
+        let api = new_api_context(ApiOptions { credentials: .Some(HttpCredentials { always: true, ..ada.clone() }) })?
+        let _ = api.get("http://h/")?
+        assert sent_header(0, "authorization") == "Basic YWRhOnB3" && sent_header(1, "authorization") == "-"
+    }
+}
+
+@tag("unit")
+test "a broken connection is tried again as often as asked, and the time is for the whole call" {
+    let script: Vec<Result<HttpAnswer, HttpFailure>> = [.Err(.Broken { detail: "reset" }), .Err(.Broken { detail: "reset" }), answer(200, [], ""), .Err(.Broken { detail: "reset" }), .Err(.Refused { detail: "nobody there" }), .Err(.TimedOut)]
+    provide { std.sys.Clock.Test, Http.Fake(move script) } {
+        let api = new_api_context()?
+        assert api.get("http://h/", ApiCall { max_retries: 2 })?.ok()
+        assert failed_with(try api.get("http://h/")) == "api.get failed: http://h/: the connection broke: reset"
+        assert failed_with(try api.get("http://h/", ApiCall { max_retries: 5 })) == "api.get failed: http://h/: nobody there"
+        let late = failed_with(try api.get("http://h/", ApiCall { timeout_ms: .Some(70) }))
+        assert late == "api.get http://h/: timed out after 70ms; there was no answer yet"
+        assert Http.FakeControl.requests()[5].timeout_ms == 70
+        let before = Http.FakeControl.requests().len()
+        assert failed_with(try api.get("http://h/", ApiCall { timeout_ms: .Some(0) })) == "api.get http://h/: timed out after 0ms; there was no answer yet"
+        assert Http.FakeControl.requests().len() == before
+    }
+}
+
+@tag("unit")
+test "what cannot be asked" {
+    provide { std.sys.Clock.Test, Http.Fake([]) } {
+        let api = new_api_context()?
+        assert failed_with(try api.get("/x")) == "api.get failed: \"/x\" is not a URL with http:// or https://, and there is no base URL"
+        assert failed_with(try api.fetch("get", "http://h/")) == "api.fetch failed: \"get\" is not GET, POST, PUT, PATCH, DELETE, HEAD or OPTIONS"
+        assert failed_with(try api.get("http://h/", ApiCall { headers: [("X\r\nY", "1")] })).starts_with("api.get failed: ")
+        assert failed_with(try api.get("http://h/", ApiCall { headers: [("X", "1\r\nY: 2")] })).starts_with("api.get failed: ")
+        assert Http.FakeControl.requests().is_empty()
+    }
+    assert failed_with(try new_api_context(ApiOptions { base_url: "h" })) == "new_api_context failed: the base URL \"h\" does not begin with http:// or https://"
+    assert failed_with(try new_api_context(ApiOptions { storage_state: "[" })) == "new_api_context failed: the storage state is not JSON text with a list of cookies"
+}
+
+@tag("unit")
+test "the storage state goes out and in again" {
+    let jar: Vec<Cookie> = [Cookie { name: "a\"", value: "1", domain: ".h", path: "/p", http_only: true, secure: true, same_site: .Some(.None), expires: .Some(9_000_000_000) }, Cookie { name: "b", value: "2", domain: "h", same_site: .Some(.Lax) }]
+    let state = new_api_context(ApiOptions { cookies: jar.clone() })?.storage_state()
+    assert state == r#"{"cookies":[{"name":"a\"","value":"1","domain":".h","path":"/p","expires":9000000000,"httpOnly":true,"secure":true,"sameSite":"None"},{"name":"b","value":"2","domain":"h","path":"/","expires":-1,"httpOnly":false,"secure":false,"sameSite":"Lax"}],"origins":[]}"#
+    assert new_api_context(ApiOptions { storage_state: state })?.cookies() == jar
+    // One that Playwright has written, with more in it.
+    let other = r#"{"origins":[{"origin":"http://h","localStorage":[]}],"cookies":[{"name":"c","value":"3","domain":"h","path":"/","expires":17.5,"new":{}}]}"#
+    assert new_api_context(ApiOptions { storage_state: other })?.cookies() == [Cookie { name: "c", value: "3", domain: "h", expires: .Some(17) }]
+}
+
+@tag("unit")
+test "an answer, and what expect_ok says of it" {
+    let response = ApiResponse { url: "http://h/a", status: 404, method: "GET", headers: [("Set-Cookie", "a=1"), ("X-A", "1"), ("set-cookie", "b=2"), ("x-a", "2")], body: std.bytes.of_str("no such thing") }
+    assert !response.ok() && response.status_text() == "Not Found"
+    assert response.headers() == [("set-cookie", "a=1\nb=2"), ("x-a", "1, 2")]
+    assert response.headers_array().len() == 4
+    assert response.header_values("SET-COOKIE") == ["a=1", "b=2"]
+    assert failed_with(try response.expect_ok()) == "expect_ok failed: GET http://h/a answered 404 Not Found: no such thing"
+    response.expect_not_ok()?
+    let fine = ApiResponse { url: "http://h/", status: 299, method: "GET", body: [255] }
+    fine.expect_ok()?
+    assert failed_with(try fine.expect_not_ok()) == "expect_not_ok failed: GET http://h/ answered 299: 1 bytes that are not text"
+    assert failed_with(try fine.text()).contains("http://h/")
+    let edges: Vec<(u64, bool)> = [(199, false), (200, true), (300, false)]
+    for (status, ok) in edges { assert ApiResponse { url: "", status }.ok() == ok }
+}
+
+@tag("unit")
+test "a request with the cookies of a context: the exact commands" {
+    let row = r#"{"name":"a","value":"1","domain":"h","path":"/","expires":-1,"httpOnly":true,"secure":false,"session":true}"#
+    let script: Vec<Canned> = [
+        Canned { method: "Storage.getCookies", events: [], result: "{\"cookies\":[$row]}" },
+        Canned { method: "Browser.getVersion", events: [], result: r#"{"product":"Chrome/1","userAgent":"Agent/1"}"# },
+        canned("Storage.setCookies"), canned("Storage.setCookies"),
+    ]
+    let replies: Vec<Result<HttpAnswer, HttpFailure>> = [answer(302, [("Location", "/b"), ("Set-Cookie", "a=2; Path=/; HttpOnly")], ""), answer(200, [("Set-Cookie", "gone=; Path=/; Max-Age=0")], "")]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live, Http.Fake(move replies) } {
+        let context = Context { id: "C", timeout_ms: 100 }
+        let _ = context.request().get("http://h/a")?
+        assert sent_header(0, "cookie") == "a=1" && sent_header(0, "user-agent") == "Agent/1"
+        assert sent_header(1, "cookie") == "a=2"
+        assert params_of("Storage.getCookies")? == [r#"{"browserContextId":"C"}"#]
+        assert params_of("Storage.setCookies")? == [
+            r#"{"browserContextId":"C","cookies":[{"name":"a","value":"2","domain":"h","path":"/","httpOnly":true,"secure":false}]}"#,
+            r#"{"browserContextId":"C","cookies":[{"name":"gone","value":"","domain":"h","path":"/","httpOnly":false,"secure":false,"expires":1}]}"#,
+        ]
+    }
+}
