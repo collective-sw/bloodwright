@@ -1,0 +1,55 @@
+// The example of docs/0.4-files-shots.md.
+
+namespace e2e
+
+const INVITE: str = r#"<!DOCTYPE html><title>Invitation</title><style>body { font: 16px sans-serif }</style>
+<div id="cookies" style="position: fixed; inset: 0; background: #eee">We use cookies <button>Fine</button></div>
+<label for="couple">Names</label> <input id="couple">
+<button id="photo">Add a photo</button> <p id="chosen">No photo</p>
+<script>
+    cookies.querySelector("button").onclick = () => cookies.remove()
+    photo.onclick = () => {
+        const input = document.createElement("input")
+        input.type = "file"
+        input.onchange = () => { chosen.textContent = input.files[0].name }
+        input.click()
+    }
+</script>"#
+
+@tag("chrome")
+test "an invitation gets a photo, and its page is kept for the next test" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let har = "${folder.path()}/invitation.har"
+
+        let first = bloodwright.new_context_with(bloodwright.ContextOptions { record_har: .Some(bloodwright.HarRecording { path: har.clone() }) })?
+        let page = first.new_page()?
+        page.route("https://invite.test/**", .Fulfill { status: 200, content_type: "text/html", body: INVITE })?
+        // Whenever the banner is there, click it away.
+        page.add_locator_handler(page.by_text("We use cookies"), .Click(page.by_text("Fine")))?
+        page.goto("https://invite.test/new")?
+        // The label stands for its field.
+        page.by_text("Names").fill("Ada and Bob")?
+        assert page.locator("#couple").value()? == "Ada and Bob"
+
+        page.catch_file_choosers()?
+        page.locator("#photo").click()?
+        page.wait_for_file_chooser()?.set_file_data([bloodwright.FileData { name: "us.jpg", mime_type: "image/jpeg", bytes: [1, 2, 3] }])?
+        page.locator("#chosen").expect(.Text("us.jpg"))?
+
+        // The whole page, one pixel for each pixel of CSS, without what is different each time.
+        let options = bloodwright.ShotOptions { full_page: true, scale: .Css, mask: [page.locator("#couple")], mask_color: "#cccccc" }
+        page.screenshot_jpeg(80, options)?.save("${folder.path()}/invitation.jpg")?
+        // `close` cannot write files. This writes the recording and closes.
+        first.close_and_save()?
+
+        // The next test needs no server: the recording answers.
+        let second = bloodwright.new_context()?
+        second.route_from_har(har)?
+        let again = second.new_page()?
+        again.goto("https://invite.test/new")?
+        assert again.title()? == "Invitation"
+        second.close()?
+    }
+}

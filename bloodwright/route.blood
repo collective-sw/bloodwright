@@ -449,7 +449,10 @@ priv fn mux_carry_out(mut m: Mux, at: u64, case: Case, verdict: Verdict, now_ms:
             .None
         },
         .Ask => .Some(.Ask { request: case_request(m.pages[at], case), case: case.clone() }),
-        _ => .Some(.Request { id: case.paused.id.clone(), verdict: verdict.clone() }),
+        _ => {
+            record_given(mut m.pages, at, case.paused.network, verdict)
+            .Some(.Request { id: case.paused.id.clone(), verdict: verdict.clone() })
+        },
     }
 }
 
@@ -678,6 +681,7 @@ priv fn read_answer(raw: str) -> Fulfillment fails { std.json.Bad } {
 
 /// Tells Chrome what becomes of the request. When Chrome refuses that, the request still waits.
 priv fn settle_paused(r: PausedRoute, verdict: Verdict) needs { Browser } fails { Error } {
+    note_given(r, verdict)
     cdp_answer_request(r.session, r.id, verdict)?
     Browser.change_page(r.session, .LetGo(r.id.clone()))
 }

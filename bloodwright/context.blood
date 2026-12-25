@@ -67,6 +67,8 @@ pub struct ContextOptions {
     pub downloads_dir: str = "",
     /// How long the pages of the context may take for a navigation.
     pub navigation_timeout_ms: u64 = 30_000,
+    /// Records what the pages load into a HAR file, which `Context.close_and_save` writes.
+    pub record_har: Option<HarRecording> = .None,
 }
 
 /// Opens a context of its own for a test or a login. It lasts until it is closed or our
@@ -104,6 +106,7 @@ priv fn set_up_context(context: Context, options: ContextOptions) needs { Browse
     }
     if !options.permissions.is_empty() { context.grant_permissions(options.permissions)? }
     if options.storage_state is .Some(state) { restore_storage(context, state)? }
+    if options.record_har is .Some(wanted) { record_context(context, wanted)? }
 }
 
 priv fn dispose_quietly(id: str) needs { Browser } { cdp_dispose_context(id) ?? return }
@@ -123,11 +126,16 @@ pub fn new_page() -> Page needs { Browser } fails { Error } { open_page("", DEFA
 pub fn Context.new_page(c: Context) -> Page needs { Browser } fails { Error } { open_page(c.id, c.timeout_ms, c.options)? }
 
 /// Closes every page of the context and forgets its cookies and storage.
+///
+/// It cannot write files. A context that records a HAR file is closed too, and then this fails:
+/// `close_and_save` is for those.
 pub fn Context.close(move c: Context) needs { Browser } fails { Error } {
+    let unsaved = unsaved_recordings(c)
     if c.lasting {
         for session in memory_of(c.id).pages { unless_gone(try cdp_close_page(session))? }
     } else { cdp_dispose_context(c.id)? }
     Browser.change_page(c.id, .ContextClosed)
     Browser.change_life(.ContextClosed(c.id.clone()))
     Browser.change_page(settings_key(c), .Gone)
+    if !unsaved.is_empty() { fail not_saved(unsaved) }
 }

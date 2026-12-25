@@ -20,8 +20,19 @@ pub enum DialogAnswer {
 }
 
 /// A dialog that a page has opened. `kind` is "alert", "confirm", "prompt" or "beforeunload".
-@derive(Eq, Show)
-pub struct Dialog { pub kind: str, pub message: str }
+///
+/// Two dialogs are equal when these two are, whatever `default_value` says.
+@derive(Show)
+pub struct Dialog {
+    pub kind: str,
+    pub message: str,
+    /// What a `prompt` had in its field to start with.
+    pub default_value: str = "",
+}
+
+impl std.Eq for Dialog {
+    fn eq(a: Self, b: Self) -> bool { a.kind == b.kind && a.message == b.message }
+}
 
 /// What the browser connection remembers of one page. Only the library can look inside.
 pub struct PageState {
@@ -76,6 +87,15 @@ pub struct PageState {
     /// The sessions of the pages of a context, in the copy that `Browser.page_state` gives of its
     /// state.
     priv members: Vec<str> = [],
+    /// Whether the page's requests for files come to the test.
+    priv catches_files: bool = false,
+    /// Those of `add_locator_handler`, the oldest first, and the id of the last one.
+    priv overlays: Vec<Overlay> = [],
+    priv last_overlay: u64 = 0,
+    /// Whether the action of one of them is under way.
+    priv overlay_runs: bool = false,
+    /// What a context records for HAR files, when this is the state of its settings.
+    priv recorder: Recorder = Recorder {},
 }
 
 /// One change of a `PageState`, made by a call of the library.
@@ -124,12 +144,20 @@ pub enum PageChange {
     Stops(Vec<str>),
     /// The context whose state this is was closed.
     Gone,
+    CatchFiles(bool),
+    /// `add_locator_handler` has made this one. It gets its id here.
+    OverlayAdded(Overlay),
+    OverlayGone(u64),
+    /// The handler with this id is about to run, and then it is done.
+    OverlayUsed(u64),
+    OverlayOver,
+    Recorder(RecorderChange),
 }
 
 /// What an event says that changes the state of its page.
 @derive(Eq, Show)
 priv enum News {
-    DialogOpened { kind: str, message: str },
+    DialogOpened { kind: str, message: str, default_value: str = "" },
     RequestSent(Sent),
     RequestAnswered(Answered),
     /// It is over. `failure` says why, when it came to a bad end.
@@ -217,6 +245,12 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .Stops(stops) => { s.stops = stops },
         // `mux_change_page` sees to this one.
         .Gone => {},
+        .CatchFiles(on) => { s.catches_files = on },
+        .OverlayAdded(overlay) => overlay_added(mut s, move overlay),
+        .OverlayGone(id) => s.overlays.retain({ known => known.id != id }),
+        .OverlayUsed(id) => overlay_used(mut s, id),
+        .OverlayOver => { s.overlay_runs = false },
+        .Recorder(news) => change_recorder(mut s.recorder, move news),
         .Again { id, changes } => {
             for held in s.paused {
                 if held.case.paused.id != id { continue }
@@ -245,13 +279,13 @@ priv fn hear(mut s: PageState, move news: News, now_ms: u64) -> Option<Answer> {
         },
         // The routes of its context count too, so `mux_hear` sees to these.
         .RequestPaused(_) | .AnswerPaused { .. } | .PasswordAsked(_) => {},
-        .DialogOpened { kind, message } => {
+        .DialogOpened { kind, message, default_value } => {
             let answer = answer_dialog(s.answer, kind)
             if s.dialogs.len() >= MAX_DIALOGS {
                 let _ = s.dialogs.remove(0) ?? return .Some(answer)
                 s.dialogs_told = s.dialogs_told.saturating_sub(1)
             }
-            s.dialogs.push(Dialog { kind: move kind, message: move message })
+            s.dialogs.push(Dialog { kind: move kind, message: move message, default_value: move default_value })
             return .Some(answer)
         },
     }

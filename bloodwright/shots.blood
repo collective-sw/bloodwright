@@ -1,0 +1,274 @@
+// How pictures are taken, of a page and of an element, for `screenshot` and `expect_screenshot`.
+//
+// The public options become one `Shot`. `dress` gets the page ready for it and `undress` puts it back,
+// whatever happened in between. `take` makes the picture.
+
+namespace bloodwright
+
+/// How many pixels a picture has.
+@derive(Copy, Eq, Show)
+pub enum ShotScale {
+    /// Those of the screen: with a `device_scale_factor` of 2, two for each CSS pixel.
+    Device,
+    /// One for each CSS pixel.
+    Css,
+}
+
+/// Image bytes of a JPEG screenshot. It has no baselines: they are PNG.
+pub struct Jpeg { pub bytes: Vec<u8> }
+
+/// The quality of a JPEG when the test does not say.
+priv const JPEG_QUALITY: u64 = 80
+
+/// A JPEG of the visible part of the page. `quality` is from 0 to 100.
+///
+/// The options are those of `Page.screenshot`. A JPEG has no transparent parts, so `omit_background`
+/// changes nothing.
+pub fn Page.screenshot_jpeg(p: Page, quality: u64 = JPEG_QUALITY, options: ShotOptions = ShotOptions {}) -> Jpeg needs { Browser } fails { Error } {
+    check_quality(quality)?
+    Jpeg { bytes: picture(.Page(p.clone()), Shot { quality: .Some(quality), ..shot_of(options) })? }
+}
+
+/// A JPEG of the element, as `Locator.screenshot` takes it. `quality` is from 0 to 100.
+pub fn Locator.screenshot_jpeg(l: Locator, quality: u64 = JPEG_QUALITY, options: ShotOptions = ShotOptions {}) -> Jpeg needs { Browser } fails { Error } {
+    check_quality(quality)?
+    Jpeg { bytes: picture(.Element(l.clone()), Shot { quality: .Some(quality), ..shot_of(options) })? }
+}
+
+priv fn check_quality(quality: u64) fails { Error } {
+    if quality > 100 { fail .Protocol { method: "screenshot_jpeg", detail: "a quality of $quality is not from 0 to 100" } }
+}
+
+/// Writes the image to a file, and makes the folders above it.
+pub fn Png.save(p: Png, path: str) needs { std.sys.Fs } fails { Error } { save_picture(p.bytes, path)? }
+
+/// Writes the image to a file, and makes the folders above it.
+pub fn Jpeg.save(j: Jpeg, path: str) needs { std.sys.Fs } fails { Error } { save_picture(j.bytes, path)? }
+
+priv fn save_picture(bytes: Vec<u8>, path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Protocol { method: "save", detail: "could not write $path: ${kind.message()}" },
+    }
+}
+
+/// What a picture is of.
+priv enum Subject { Page(Page), Element(Locator) }
+
+/// Everything about how a picture is taken. `quality` is there for a JPEG.
+priv struct Shot {
+    stop_motion: bool = false,
+    hide_caret: bool = false,
+    mask: Vec<Locator> = [],
+    mask_color: str = "",
+    style: str = "",
+    clear: bool = false,
+    scale: ShotScale = .Device,
+    clip: Option<Rect> = .None,
+    full_page: bool = false,
+    quality: Option<u64> = .None,
+}
+
+priv fn shot_of(o: ShotOptions) -> Shot {
+    Shot {
+        stop_motion: o.hold_still || o.stop_motion, hide_caret: o.hold_still || o.hide_caret, mask: o.mask.clone(), mask_color: o.mask_color.clone(),
+        style: o.style.clone(), clear: o.omit_background, scale: o.scale, clip: o.clip, full_page: o.full_page,
+    }
+}
+
+priv fn shot_of_snapshot(o: SnapshotOptions) -> Shot {
+    Shot {
+        stop_motion: !o.allow_motion, hide_caret: !o.show_caret, mask: o.mask.clone(), mask_color: o.mask_color.clone(),
+        style: o.style.clone(), clear: o.omit_background, scale: o.scale, clip: o.clip, full_page: o.full_page,
+    }
+}
+
+priv fn page_of(s: Subject) -> Page { whole_page(match s { .Page(p) => p, .Element(l) => l.owner }) }
+
+/// The one picture of `screenshot`.
+priv fn picture(s: Subject, shot: Shot) -> Vec<u8> needs { Browser } fails { Error } {
+    check_subject(s, shot)?
+    let page = page_of(s)
+    let wait = match s { .Page(p) => wait_start("screenshot", "", p.timeout_ms), .Element(l) => watching_wait(l, "screenshot") }
+    if !shot.stop_motion && !shot.hide_caret && shot.style.is_empty() { return take(s, mut wait, shot)? }
+    defer undress(page, shot)
+    dress(page, mut wait, shot)?
+    if shot.stop_motion || shot.hide_caret { hold_still(page, mut wait, shot)? }
+    take(s, mut wait, shot)?
+}
+
+/// What an element cannot have, and masks that are not on this page.
+priv fn check_subject(s: Subject, shot: Shot) fails { Error } {
+    let page = page_of(s)
+    let name = match s { .Page(_) => "screenshot", .Element(l) => locator_target(l) }
+    if s is .Element(_) && (shot.clip.is_some() || shot.full_page) { fail .Selector { target: name, detail: "clip and full_page are for a picture of a page, not of an element" } }
+    for hidden in shot.mask { if !same_page(page, hidden) { fail .Selector { target: name, detail: "a locator to mask belongs to another page" } } }
+}
+
+/// Gives the page and all its frames the style of the picture. Again and again does no harm.
+priv fn dress(p: Page, mut wait: Wait, shot: Shot) needs { Browser } fails { Error } {
+    if shot.style.is_empty() { return }
+    let js = "$STYLE_JS(${json_string(shot.style)})"
+    let _ = wait_ready(mut wait, p.session, js)?
+    in_child_frames(p, js)
+}
+
+/// Holds the page and all its frames still, and waits until the fonts of the page are there.
+priv fn hold_still(p: Page, mut wait: Wait, shot: Shot) needs { Browser } fails { Error } {
+    let freeze = freeze_js(shot, FONTS_PATIENCE_MS)
+    in_child_frames(p, freeze)
+    let _ = wait_ready(mut wait, p.session, "(async () => ({ state: await $freeze ? \"ready\" : \"waiting for the fonts of the page\" }))()")?
+}
+
+priv fn freeze_js(shot: Shot, patience: u64) -> str { "$FREEZE_JS(${shot.stop_motion}, ${shot.hide_caret}, $patience)" }
+
+/// Takes back what `dress` and `hold_still` did. Best effort: the page may be gone or stuck, and what it
+/// did before that matters more.
+priv fn undress(p: Page, shot: Shot) needs { Browser } {
+    let js = if shot.style.is_empty() { THAW_JS } else { "$THAW_JS; $UNSTYLE_JS" }
+    in_child_frames(p, js)
+    cdp_run(p.session, js, MIN_ANSWER_MS) ?? return
+}
+
+/// Runs this in every frame below the page. One that is on its way to another document goes without.
+priv fn in_child_frames(p: Page, js: str) needs { Browser } {
+    for frame in Browser.frames(p.session) {
+        if frame.id == p.target { continue }
+        cdp_run(frame_session(p.session, frame.id), js, MIN_ANSWER_MS) ?? continue
+    }
+}
+
+/// The picture itself. The boxes over what is masked, and the clear background, are there only for it.
+priv fn take(s: Subject, mut wait: Wait, shot: Shot) -> Vec<u8> needs { Browser } fails { Error } {
+    let page = page_of(s)
+    if !shot.clear && shot.mask.is_empty() { return shoot(s, mut wait, shot)? }
+    defer uncover(page, shot)
+    for hidden in shot.mask { let _ = wait_answer(mut wait, hidden.session, chain_js(hidden, .Every, LOOK_MASK, shot.mask_color))? }
+    if shot.clear && shot.quality.is_none() { cdp_clear_background(page.session, true, answer_time(wait))? }
+    shoot(s, mut wait, shot)?
+}
+
+priv fn uncover(p: Page, shot: Shot) needs { Browser } {
+    let sessions: Vec<str> = []
+    for hidden in shot.mask { if !sessions.contains(hidden.session) { sessions.push(hidden.session.clone()) } }
+    for session in sessions { cdp_run(session, UNMASK_JS, MIN_ANSWER_MS) ?? continue }
+    if shot.clear && shot.quality.is_none() { cdp_clear_background(p.session, false, MIN_ANSWER_MS) ?? return }
+}
+
+priv fn shoot(s: Subject, mut wait: Wait, shot: Shot) -> Vec<u8> needs { Browser } fails { Error } {
+    let session = page_of(s).session
+    let area: Option<Probe> = match s {
+        .Element(l) => {
+            let seen = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_SHOT, ""))?
+            .Some(if split_session(l.session).1.is_empty() { seen } else { in_window(l, seen, answer_time(wait))? })
+        },
+        // The usual picture of a page needs no measures.
+        .Page(_) => if shot.clip.is_none() && !shot.full_page && shot.scale == .Device { .None } else { .Some(wait_ready(mut wait, session, area_js(shot))?) },
+    }
+    let .Some(found) = area else {
+        if shot.quality.is_none() { return cdp_screenshot(session)? }
+        return cdp_picture(session, .None, false, shot.quality, answer_time(wait))?
+    }
+    let part = found.rect ?? fail .Decode { detail: "the element has no box" }
+    let zoom = (found.x ?? 1.0) / if shot.scale == .Css { found.y ?? 1.0 } else { 1.0 }
+    try { cdp_picture(session, .Some((part, zoom)), found.what == "beyond", shot.quality, answer_time(wait))? } catch { e => fail during(wait, e, "the browser had not drawn the page") }
+}
+
+/// What `LOOK_SHOT` said in a frame, as it is on the page. A look counts from the outermost document that
+/// its scripts can reach, and the picture from the top of the page.
+priv fn in_window(l: Locator, seen: Probe, timeout_ms: u64) -> Probe needs { Browser } fails { Error } {
+    let page = split_session(l.session).0
+    let main = l.owner.target.clone()
+    let frames = Browser.frames(page)
+    let own = read_numbers(l.session, "(() => { let up = 0, view = window; for (; view.frameElement; up++) view = view.parent; return [scrollX, scrollY, up, 0] })()", timeout_ms)?
+    let inner = split_session(l.session).1
+    for _ in 0..own[2].to_u64() { inner = frame_above(frames, inner) }
+    let (x, y) = (0.0 - own[0], 0.0 - own[1])
+    while !inner.is_empty() && inner != main {
+        // The process that has the `<iframe>` counts from the outermost frame that is its own.
+        let holder = frame_above(frames, inner)
+        let (dx, dy) = cdp_frame_corner(frame_name(page, holder, main), inner, timeout_ms)?
+        x += dx
+        y += dy
+        let process = home_of(page, holder, main)
+        while holder != main && home_of(page, frame_above(frames, holder), main) == process { holder = frame_above(frames, holder) }
+        inner = holder
+    }
+    let top = read_numbers(page, "[scrollX, scrollY, innerWidth, innerHeight]", timeout_ms)?
+    let part = seen.rect ?? return seen.clone()
+    let (left, up) = (part.x + x, part.y + y)
+    let fits = left >= 0.0 && up >= 0.0 && left + part.width <= top[2] && up + part.height <= top[3]
+    Probe { rect: .Some(Rect { x: left + top[0], y: up + top[1], ..part }), what: if fits { "" } else { "beyond" }, ..seen.clone() }
+}
+
+priv fn frame_name(page: str, frame: str, main: str) -> str { if frame == main { page.clone() } else { frame_session(page, frame) } }
+
+priv fn frame_above(frames: Vec<FrameState>, id: str) -> str {
+    for frame in frames { if frame.id == id { return frame.parent.clone() } }
+    ""
+}
+
+/// The session of the process that a frame is in.
+priv fn home_of(page: str, frame: str, main: str) -> str needs { Browser } {
+    if Browser.scope(frame_name(page, frame, main)) is .Some((session, _)) { session } else { "" }
+}
+
+/// Four numbers from a script.
+priv fn read_numbers(session: str, js: str, timeout_ms: u64) -> Vec<f64> needs { Browser } fails { Error } {
+    let json = cdp_evaluate(session, js, timeout_ms)? ?? "null"
+    try { std.json.decode<Vec<f64>>(json)? } catch { bad => fail .Decode { detail: bad.format() } }
+}
+
+priv fn area_js(shot: Shot) -> str {
+    let clip = if shot.clip is .Some(c) { "[${c.x},${c.y},${c.width},${c.height}]" } else { "null" }
+    "$AREA_JS($clip, ${shot.full_page})"
+}
+
+/// The part of the document that is wanted. `x` is how large a CSS pixel of it is on a page that was
+/// zoomed with two fingers, and `y` how many pixels of the screen it has.
+priv const AREA_JS: str = r#"((clip, whole) => {
+  const view = visualViewport, root = document.documentElement, body = document.body ?? root;
+  const most = name => Math.max(...["scroll", "offset", "client"].flatMap(kind => [root[kind + name], body[kind + name]]));
+  const area = whole ? { x: 0, y: 0, width: most("Width"), height: most("Height") }
+    // The window has scroll bars, and the view of a page that was zoomed with two fingers has none.
+    : { x: view.pageLeft, y: view.pageTop, width: Math.ceil(view.scale === 1 ? innerWidth : view.width), height: Math.ceil(view.scale === 1 ? innerHeight : view.height) };
+  const fits = !whole || area.width <= innerWidth && area.height <= innerHeight;
+  if (clip) {
+    const [x, y, width, height] = clip, cut = (value, end) => Math.max(0, Math.min(value, end));
+    const left = cut(x, area.width), top = cut(y, area.height);
+    const right = cut(x + width, area.width), bottom = cut(y + height, area.height);
+    if (right <= left || bottom <= top) return { state: "invalid", detail: "the clip is empty or outside of the picture" };
+    Object.assign(area, { x: area.x + left, y: area.y + top, width: right - left, height: bottom - top });
+  }
+  return { state: "ready", rect: area, x: whole ? 1 : view.scale, y: devicePixelRatio, what: fits ? "" : "beyond" };
+})"#
+
+/// Adds a style sheet to the document, to those of its frames that it can reach, and to open shadow
+/// trees. It is made by script, which no content security policy forbids.
+priv const STYLE_JS: str = r#"(css => {
+  const dressed = document[Symbol.for("bloodwright.style")] ??= new Map();
+  const visit = root => {
+    const doc = root.ownerDocument ?? root;
+    if (!dressed.has(root)) {
+      const sheet = new doc.defaultView.CSSStyleSheet();
+      sheet.replaceSync(css);
+      root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+      dressed.set(root, sheet);
+    }
+    for (const el of root.querySelectorAll("*")) {
+      if (el.shadowRoot) visit(el.shadowRoot);
+      if (el.localName === "iframe" && el.contentDocument?.defaultView) visit(el.contentDocument);
+    }
+  };
+  visit(document);
+  return { state: "ready" };
+})"#
+
+/// Undoes `STYLE_JS`.
+priv const UNSTYLE_JS: str = r#"(() => {
+  const key = Symbol.for("bloodwright.style"), dressed = document[key];
+  delete document[key];
+  for (const [root, sheet] of dressed ?? []) root.adoptedStyleSheets = root.adoptedStyleSheets.filter(other => other !== sheet);
+})()"#

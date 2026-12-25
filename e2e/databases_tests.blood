@@ -1,0 +1,83 @@
+// A storage state with the IndexedDB of its sites.
+
+namespace e2e
+
+const FILL_DATABASES: str = r#"(async () => {
+    const done = request => new Promise((good, bad) => { request.onsuccess = () => good(request.result); request.onerror = () => bad(request.error) })
+    const opening = indexedDB.open('login', 3)
+    opening.onupgradeneeded = () => {
+        const users = opening.result.createObjectStore('users', { keyPath: 'id', autoIncrement: true })
+        users.createIndex('by name', ['last', 'first'], { unique: true })
+        users.createIndex('by tag', 'tags', { multiEntry: true })
+        opening.result.createObjectStore('odd')
+        opening.result.createObjectStore('pairs', { keyPath: ['a', 'b'] })
+    }
+    const db = await done(opening)
+    const work = db.transaction(['users', 'odd', 'pairs'], 'readwrite')
+    const put = (store, value, key) => done(work.objectStore(store).put(value, key))
+    const loop = { name: 'loop', list: [undefined, NaN, -0, -Infinity] }
+    loop.self = loop
+    await Promise.all([
+        put('users', { first: 'Ada', last: 'L', tags: ['x', 'y'] }),
+        put('odd', new Date(5), new Date(7)), put('odd', new Uint8Array([0, 159, 255]), 1), put('odd', loop, 'loop'), put('odd', null, 'null'), put('odd', 0, 'zero'),
+        put('odd', 12345678901234567890n, [1, 'two']), put('odd', /a+/gi, 'exp'),
+        put('pairs', { a: 1, b: 'b', deep: { er: [null, false, ''] } }),
+    ])
+    db.close()
+    const empty = indexedDB.open('empty', 2)
+    await done(empty)
+    empty.result.close()
+})()"#
+
+/// Everything in the databases of a page, as text.
+const TELL_DATABASES: str = r#"(async () => {
+    const done = request => new Promise((good, bad) => { request.onsuccess = () => good(request.result); request.onerror = () => bad(request.error) })
+    const found = await indexedDB.databases(), names = found.map(one => one.name + one.version).sort().join()
+    if (!names.includes('login')) return names
+    const db = await done(indexedDB.open('login')), look = db.transaction(['users', 'odd', 'pairs'])
+    const [users, odd, pairs] = ['users', 'odd', 'pairs'].map(name => look.objectStore(name))
+    const get = key => done(odd.get(key))
+    const [byName, byTag, date, bytes, loop, none, zero, big, exp, pair, keys] = await Promise.all([
+        done(users.index('by name').get(['L', 'Ada'])), done(users.index('by tag').getAllKeys('y')), get(new Date(7)), get(1), get('loop'), get('null'), get('zero'), get([1, 'two']), get('exp'), done(pairs.get([1, 'b'])), done(odd.count())])
+    const told = [names, JSON.stringify(byName), byTag, users.autoIncrement, users.index('by name').unique, users.index('by tag').multiEntry, date.getTime(), bytes.constructor.name + bytes, loop.self === loop, loop.list.length,
+        loop.list[0] === undefined && 0 in loop.list, Number.isNaN(loop.list[1]), Object.is(loop.list[2], -0), loop.list[3], none, zero, typeof big + big, String(exp), JSON.stringify(pair), keys].join(' ')
+    db.close()
+    return told
+})()"#
+
+const TOLD: str = r#"empty2,login3 {"first":"Ada","last":"L","tags":["x","y"],"id":1} 1 true true true 5 Uint8Array0,159,255 true 4 true true true -Infinity  0 bigint12345678901234567890 /a+/gi {"a":1,"b":"b","deep":{"er":[null,false,""]}} 7"#
+
+@tag("chrome")
+test "the IndexedDB of a site goes along in a storage state when asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        with_site() { port =>
+            let site = "http://127.0.0.1:$port"
+            let context = bloodwright.new_context()?
+            let page = context.new_page()?
+            page.goto("$site/")?
+            page.run(FILL_DATABASES)?
+            assert page.eval<str>(TELL_DATABASES)? == TOLD
+            // Without the option the site has nothing to save.
+            assert context.storage_state()?.origins.is_empty()
+            let state = context.storage_state(bloodwright.StorageOptions { indexed_db: true })?
+            assert state.origins.len() == 1 && state.origins[0].origin == site && state.origins[0].local_storage.is_empty()
+            context.close()?
+
+            state.save("${folder.path()}/state.json")?
+            let saved = bloodwright.load_storage_state("${folder.path()}/state.json")?
+            assert saved == state
+            let later = bloodwright.new_context_with(bloodwright.ContextOptions { storage_state: .Some(saved) })?
+            let again = later.new_page()?
+            again.goto("$site/")?
+            assert again.eval<str>(TELL_DATABASES)? == TOLD
+            // Read once more, it is the same.
+            assert later.storage_state(bloodwright.StorageOptions { indexed_db: true })? == state
+            later.close()?
+
+            let bad = bloodwright.StorageState { origins: [bloodwright.OriginStorage { origin: site.clone(), indexed_db: "[{\"name\":\"a\",\"version\":0,\"stores\":[]}]" }] }
+            assert message(try bloodwright.new_context_with(bloodwright.ContextOptions { storage_state: .Some(bad) })).starts_with("storage_state failed: could not write the IndexedDB of $site/: ")
+        }?
+    }
+}

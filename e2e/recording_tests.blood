@@ -1,0 +1,348 @@
+// Recording HAR files and answering from them.
+
+namespace e2e
+
+const FAIR: str = r#"<!DOCTYPE html><title>Fair</title><p id=out></p><script src="/fair.js"></script>"#
+
+const FAIR_JS: str = r#"
+    const send = (body, type) => fetch('/vote?for=caf%C3%A9&n=1', { method: 'POST', body, headers: type ? { 'Content-Type': type } : {} }).then(r => r.text(), () => 'failed')
+    out.textContent = 'open'"#
+
+/// Three bytes that are no text.
+fn dot() -> Vec<u8> { [0, 159, 255] }
+
+layer Fair: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/fair", 0)?
+        b.add(.Get, "/fair.js", 1)?
+        b.add(.Post, "/vote", 2)?
+        b.add(.Get, "/dot", 3)?
+        b.add(.Get, "/go", 4)?
+        b.add(.Get, "/outer/{port}", 5)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id() {
+            0 => html(200, FAIR).with_header("Set-Cookie", "seat=12; Path=/; HttpOnly; SameSite=Lax"),
+            1 => script(FAIR_JS),
+            2 => http.Response.text(201, "{\"got\":${[byte for byte in req.body_bytes()]}}").with_content_type("application/json"),
+            3 => http.Response.bytes(200, dot()).with_content_type("image/x-dot"),
+            4 => http.Response.empty(302).with_header("Location", "/fair"),
+            5 => html(200, "<title>Outer</title><iframe src='http://localhost:${req.param(0) ?? ""}/fair'></iframe>"),
+            _ => html(404, "<title>Not here</title>"),
+        }
+    }
+}
+
+@derive(std.Json)
+struct HarPair { name: str, value: str }
+
+@derive(std.Json)
+struct HarPosted { mimeType: str, text: str, params: Vec<HarPair>, _file: Option<str>, encoding: Option<str> }
+
+@derive(std.Json)
+struct HarAsked { method: str, url: str, httpVersion: str, cookies: Vec<HarPair>, headers: Vec<HarPair>, queryString: Vec<HarPair>, headersSize: i64, bodySize: i64, postData: Option<HarPosted> }
+
+@derive(std.Json)
+struct HarBody { size: i64, mimeType: str, text: Option<str>, encoding: Option<str>, _file: Option<str> }
+
+@derive(std.Json)
+struct HarSetCookie { name: str, value: str, path: Option<str>, httpOnly: Option<bool>, sameSite: Option<str> }
+
+@derive(std.Json)
+struct HarAnswer { status: i64, statusText: str, cookies: Vec<HarSetCookie>, headers: Vec<HarPair>, content: HarBody, redirectURL: str, headersSize: i64, bodySize: i64, _failureText: Option<str> }
+
+@derive(std.Json, Copy)
+struct HarTimes { send: f64, wait: f64, receive: f64 }
+
+@derive(std.Json)
+struct HarRow { pageref: Option<str>, startedDateTime: str, time: f64, request: HarAsked, response: HarAnswer, timings: HarTimes, serverIPAddress: Option<str> }
+
+@derive(std.Json, Copy)
+struct HarPageTimes { onContentLoad: f64, onLoad: f64 }
+
+@derive(std.Json)
+struct HarPage { id: str, title: str, startedDateTime: str, pageTimings: HarPageTimes }
+
+@derive(std.Json)
+struct HarMaker { name: str, version: str }
+
+@derive(std.Json)
+struct HarLog { version: str, creator: HarMaker, browser: HarMaker, pages: Option<Vec<HarPage>>, entries: Vec<HarRow> }
+
+@derive(std.Json)
+struct HarFile { log: HarLog }
+
+fn har_at(path: str) -> HarLog needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } { std.json.decode<HarFile>(std.sys.Fs.read_text(path)?)?.log }
+
+/// The entry whose URL ends so.
+fn row_of(log: HarLog, end: str) -> HarRow fails { std.Malformed } {
+    for row in log.entries { if row.request.url.ends_with(end) { return row.clone() } }
+    fail std.Malformed { at: 0 }
+}
+
+fn recorded(path: str) -> bloodwright.ContextOptions { bloodwright.ContextOptions { record_har: .Some(bloodwright.HarRecording { path: path.clone() }) } }
+
+/// What the page says after a vote with bytes that are no text.
+const VOTE_BYTES: str = "send(new Uint8Array([0, 159, 255]))"
+
+@tag("chrome")
+test "a recording has everything that the pages of a context have loaded" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Fair, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = "${folder.path()}/new/fair.har"
+        let context = bloodwright.new_context_with(recorded(path))?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/go")?
+            assert page.eval<str>("send('a=1&b=%C3%A9', 'application/x-www-form-urlencoded')")? == "{\"got\":${std.bytes.of_str("a=1&b=%C3%A9")}}"
+            assert page.eval<str>(VOTE_BYTES)? == "{\"got\":${dot()}}"
+            page.run("fetch('/dot').then(r => r.arrayBuffer())")?
+            page.run("fetch('data:text/plain,no')")?
+            page.route("**/broken", .AbortWith(.ConnectionRefused))?
+            assert page.eval<str>("fetch('/broken').then(() => 'came', () => 'failed')")? == "failed"
+            // What is forgotten for `requests` is recorded all the same, and so is what comes after it.
+            page.forget_requests()?
+            page.goto("http://127.0.0.1:$port/fair")?
+        }?
+        context.close_and_save()?
+
+        let log = har_at(path)?
+        assert log.version == "1.2" && log.creator.name == "Bloodwright" && log.browser.name == "chromium" && log.browser.version.contains(".")
+        let pages = log.pages.clone() ?? []
+        let page_id: Option<str> = .Some(pages[0].id.clone())
+        assert pages.len() == 1 && pages[0].title == "Fair" && pages[0].pageTimings.onLoad >= pages[0].pageTimings.onContentLoad && pages[0].pageTimings.onContentLoad > 0.0
+        assert [row.request.url.split("/")[3].clone() for row in log.entries] == ["go", "fair", "fair.js", "vote?for=caf%C3%A9&n=1", "vote?for=caf%C3%A9&n=1", "dot", "broken", "fair", "fair.js"]
+        assert log.entries.all({ row => row.pageref == page_id && row.request.httpVersion == "HTTP/1.1" && row.startedDateTime.ends_with("Z") })
+
+        let go = row_of(log, "/go")?
+        assert go.response.status == 302 && go.response.redirectURL.ends_with("/fair") && go.response.content.text.is_none()
+        let fair = row_of(log, "/fair")?
+        assert fair.response.status == 200 && fair.response.statusText == "OK" && fair.response.content.text == .Some(FAIR) && fair.response.content.size == FAIR.len().to_i64()
+        assert fair.response.content.mimeType.starts_with("text/html") && fair.response.bodySize == FAIR.len().to_i64() && fair.response.headersSize > 50 && fair.request.headersSize > 50
+        assert fair.serverIPAddress == .Some("127.0.0.1") && fair.timings.wait >= 0.0 && fair.timings.receive >= 0.0 && fair.time >= fair.timings.wait
+        let cookie = fair.response.cookies[0].clone()
+        assert cookie.name == "seat" && cookie.value == "12" && cookie.path == .Some("/") && cookie.httpOnly == .Some(true) && cookie.sameSite == .Some("Lax")
+        // The headers as they went over the network, so with the cookie.
+        let vote = log.entries[3].clone()
+        assert vote.request.cookies.len() == 1 && vote.request.cookies[0].name == "seat" && vote.request.cookies[0].value == "12"
+        assert vote.request.headers.any({ one => one.name == "Cookie" && one.value == "seat=12" })
+        assert [one.value.clone() for one in vote.request.queryString] == ["café", "1"] && vote.request.queryString[0].name == "for"
+        let posted = vote.request.postData ?? return assert false
+        assert posted.text == "a=1&b=%C3%A9" && posted.params.len() == 2 && posted.params[1].value == "é" && vote.request.bodySize == 12
+        let bytes = log.entries[4].request.postData.clone() ?? return assert false
+        assert bytes.text == "AJ//" && bytes.encoding == .Some("base64")
+        let image = row_of(log, "/dot")?.response.content
+        assert image.text == .Some("AJ//") && image.encoding == .Some("base64") && image.size == 3 && image.mimeType == "image/x-dot"
+        let broken = row_of(log, "/broken")?
+        assert broken.response.status == -1 && broken.response._failureText == .Some("net::ERR_CONNECTION_REFUSED")
+        // Only its owner can read it: there are cookies in it.
+        assert std.sys.Fs.stat(path)?.mode % 512 == 384
+    }
+}
+
+@tag("chrome")
+test "what was recorded answers in place of the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Fair, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        for (content, minimal) in [(bloodwright.HarContent.Embed, false), (.Embed, true), (.Attach, true)] {
+            let path = "${folder.path()}/$content$minimal/fair.har"
+            let recording = bloodwright.HarRecording { path: path.clone(), content, minimal }
+            let context = bloodwright.new_context_with(bloodwright.ContextOptions { record_har: .Some(recording) })?
+            let page = context.new_page()?
+            let site = ""
+            with_site() { port =>
+                site = "http://127.0.0.1:$port"
+                page.goto("$site/go")?
+                page.run(VOTE_BYTES)?
+                page.run("send('two')")?
+                page.run("fetch('/dot').then(r => r.arrayBuffer())")?
+            }?
+            context.close_and_save()?
+
+            // The site is gone.
+            let later = bloodwright.new_context()?
+            let replay = later.new_page()?
+            replay.route_from_har(path)?
+            replay.goto("$site/go")?
+            assert replay.url()? == "$site/fair" && replay.locator("#out").text()? == "open"
+            assert replay.eval<str>(VOTE_BYTES)? == "{\"got\":${dot()}}"
+            assert replay.eval<str>("send('two')")? == "{\"got\":${std.bytes.of_str("two")}}"
+            assert replay.eval<str>("send('three')")? == "failed"
+            assert replay.eval<Vec<u8>>("fetch('/dot').then(r => r.arrayBuffer()).then(b => [...new Uint8Array(b)])")? == dot()
+            later.close()?
+
+            let log = har_at(path)?
+            let image = row_of(log, "/dot")?
+            assert log.pages.is_none() == minimal && image.pageref.is_none() == minimal && image.serverIPAddress.is_none() == minimal
+            if minimal { assert image.time == -1.0 && image.response.bodySize == -1 && image.request.cookies.is_empty() && image.timings.wait == -1.0 }
+            if content == .Attach {
+                let file = image.response.content._file ?? ""
+                assert file == "${std.enc.hex_str(std.crypto.sha1(dot()))}.dat" && image.response.content.text.is_none()
+                assert std.sys.Fs.read("${std.path.parent(path) ?? ""}/$file")? == dot()
+                assert (row_of(log, "/fair")?.response.content._file ?? "").ends_with(".html")
+            }
+        }
+    }
+}
+
+@tag("chrome")
+test "a recording can leave out bodies and requests, and close alone does not write it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Fair, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = "${folder.path()}/some.har"
+        let recording = bloodwright.HarRecording { path: path.clone(), url: "**/fair{,.js}", content: .Omit }
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { record_har: .Some(recording) })?
+        let page = context.new_page()?
+        with_site() { port => page.goto("http://127.0.0.1:$port/go")? }?
+        context.close_and_save()?
+        let log = har_at(path)?
+        assert log.entries.len() == 2 && log.entries.all({ row => row.response.status == 200 && row.response.content.text.is_none() && row.response.content.size == -1 })
+
+        let lost = "${folder.path()}/lost.har"
+        let second = bloodwright.new_context_with(recorded(lost))?
+        let tab = second.new_page()?
+        assert refusal(try second.close()) == "context.close failed: the recording \"$lost\" was not written; close the context with close_and_save, which can write files"
+        assert !std.sys.Fs.exists(lost)?
+        // It is closed all the same.
+        assert (try tab.eval<u64>("1")) is .Err(_)
+        assert refusal(try bloodwright.new_context_with(recorded("a.zip"))) == "record_har failed: \"a.zip\": a packed file cannot be written; name a .har file"
+        assert refusal(try bloodwright.new_context_with(recorded(""))) == "record_har failed: the path \"\" names no file"
+
+        // A folder cannot be written over. The context is closed, and its error is the one of the file.
+        let third = bloodwright.new_context_with(recorded(folder.path()))?
+        let last = third.new_page()?
+        assert refusal(try third.close_and_save()).starts_with("close_and_save failed: could not write ${folder.path()}: ")
+        assert (try last.eval<u64>("1")) is .Err(_)
+        // Without a recording it is only a close.
+        bloodwright.new_context()?.close_and_save()?
+    }
+}
+
+@tag("chrome")
+test "closed pages, pop ups and frames of other sites are recorded with their bodies" {
+    for launch in [bloodwright.LaunchOptions {}, isolated()] {
+        provide { std.sys.Host, std.tasks.PoolTasks, Fair, bloodwright.Wire.Launch(launch.clone()), bloodwright.Browser.Live } {
+            let folder = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let path = "${folder.path()}/all.har"
+            let context = bloodwright.new_context_with(recorded(path))?
+            let page = context.new_page()?
+            with_site() { port =>
+                page.goto("http://127.0.0.1:$port/outer/$port")?
+                let kid = page.frame_by_url("**/fair")? ?? return assert false
+                assert kid.eval<str>("send('kid')")?.starts_with("{")
+                page.run("window.open('/fair?popup')")?
+                let popup = page.wait_for_popup()?
+                popup.locator("#out").wait_for_text("open")?
+                popup.close()?
+                // The last page: nobody is left to ask for the bodies later.
+                page.close()?
+            }?
+            context.close_and_save()?
+            let log = har_at(path)?
+            assert [row.request.url.split("/")[3].clone() for row in log.entries] == ["outer", "fair", "fair.js", "vote?for=caf%C3%A9&n=1", "fair?popup", "fair.js"]
+            assert [row.request.url.clone() for row in log.entries if row.response.content.text.is_none()] == Vec.new<str>()
+            assert row_of(log, "/fair")?.response.content.text == .Some(FAIR) && row_of(log, "?popup")?.response.content.text == .Some(FAIR)
+            assert [one.title.clone() for one in log.pages ?? []] == ["Outer", "Fair"]
+            assert row_of(log, "/fair")?.pageref == .Some("page_1") && row_of(log, "?popup")?.pageref == .Some("page_2")
+        }
+    }
+}
+
+@tag("chrome")
+test "update writes a HAR file anew, for one page or for all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Fair, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let one = "${folder.path()}/one.har"
+        let all = "${folder.path()}/all.har"
+        std.sys.Fs.write(one, std.bytes.of_str("old"))?
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let other = context.new_page()?
+        with_site() { port =>
+            // From before the call, so it does not count.
+            page.goto("http://127.0.0.1:$port/go")?
+            page.route_from_har(one, bloodwright.HarOptions { update: true, url: "**/fair" })?
+            // The page is recorded by now, and the context is not.
+            other.goto("http://127.0.0.1:$port/go")?
+            context.route_from_har(all, bloodwright.HarOptions { update: true, update_content: .Embed, update_minimal: false })?
+            page.goto("http://127.0.0.1:$port/fair")?
+            other.goto("http://127.0.0.1:$port/fair")?
+        }?
+        context.close_and_save()?
+        let mine = har_at(one)?
+        assert mine.entries.len() == 1 && mine.pages.is_none() && mine.entries[0].response.content._file.is_some()
+        let both = har_at(all)?
+        assert both.entries.len() == 4 && (both.pages ?? []).len() == 2 && row_of(both, "/fair")?.response.content.text == .Some(FAIR)
+
+        let lone = bloodwright.new_page()?
+        assert refusal(try lone.route_from_har(one, bloodwright.HarOptions { update: true })) == "route_from_har failed: \"$one\": update needs a page of a context, because Context.close_and_save writes the file"
+        lone.close()?
+    }
+}
+
+@tag("chrome")
+test "a form is found again, though its mark is another one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Fair, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = "${folder.path()}/form.har"
+        let form = "(() => { const f = new FormData(); f.append('who', 'WHO'); f.append('more', 'é'); return fetch('/vote', { method: 'POST', body: f }).then(r => r.text().then(t => String(t.length > 100)), () => 'failed') })()"
+        let context = bloodwright.new_context_with(recorded(path))?
+        let page = context.new_page()?
+        let site = ""
+        with_site() { port =>
+            site = "http://127.0.0.1:$port/fair"
+            page.goto(site)?
+            assert page.eval<str>(form)? == "true"
+        }?
+        context.close_and_save()?
+        let later = bloodwright.new_context()?
+        let replay = later.new_page()?
+        replay.route_from_har(path)?
+        replay.goto(site)?
+        assert replay.eval<str>(form)? == "true"
+        assert replay.eval<str>(form.replace("'WHO'", "'who'"))? == "failed"
+        later.close()?
+    }
+}
+
+@tag("chrome")
+test "what routes answer is recorded, and can be read meanwhile" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = "${folder.path()}/routed.har"
+        let context = bloodwright.new_context_with(recorded(path))?
+        let page = context.new_page()?
+        context.route("http://routed.test/**", .Fulfill { status: 200, content_type: "text/html", body: "<title>Routed</title>" })?
+        page.route("**/json", .Json("{\"a\":1}"))?
+        page.route_manual("**/held")?
+        page.goto("http://routed.test/page")?
+        assert page.wait_for_response("**/page")?.text()? == "<title>Routed</title>"
+        page.run("window.got = []; for (const path of ['json', 'held']) fetch(path).then(r => r.text()).then(text => got.push(text)); null")?
+        let held = page.next_route()?
+        held.fulfill(bloodwright.Fulfillment { content_type: "image/x-dot", body: dot() })?
+        page.wait_for_function("got.length === 2")?
+        // Chrome alone could not tell them, now that the network keeps the bodies.
+        assert page.wait_for_response("**/json")?.text()? == "{\"a\":1}"
+        assert page.wait_for_response("**/held")?.body()? == dot()
+        page.close()?
+        context.close_and_save()?
+
+        let later = bloodwright.new_context()?
+        later.route_from_har(path)?
+        let again = later.new_page()?
+        again.goto("http://routed.test/page")?
+        assert again.title()? == "Routed"
+        assert again.eval<str>("fetch('json').then(r => r.text())")? == "{\"a\":1}"
+        assert again.eval<Vec<u8>>("fetch('held').then(r => r.arrayBuffer()).then(b => [...new Uint8Array(b)])")? == dot()
+        later.close()?
+    }
+}

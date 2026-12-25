@@ -1,0 +1,55 @@
+// What Chrome is asked for each kind of picture.
+
+namespace bloodwright
+
+const PICTURE: str = r#"{"data":"AAEC"}"#
+
+/// What the page says about the area of a picture, at two pixels of the screen for one of CSS.
+const AREA: str = r#"{"state":"ready","rect":{"x":0,"y":10,"width":30,"height":20},"x":1,"y":2,"what":""}"#
+
+fn drawn(looks: Vec<str>) -> Vec<Canned> {
+    let script = values(looks)
+    script.push(Canned { method: "Page.captureScreenshot", events: [], result: PICTURE })
+    script
+}
+
+fn raw_shot(n: u64, params: str) -> str { "{\"id\":$n,\"method\":\"Page.captureScreenshot\",\"sessionId\":\"S1\",\"params\":{$params}}" }
+
+@tag("unit")
+test "a plain JPEG is one command, and a bad quality is none" {
+    provide { std.sys.Clock.Test, Wire.Fake(drawn([])), Browser.Live } {
+        assert message(try test_page().screenshot_jpeg(101)).contains("a quality of 101 is not from 0 to 100")
+        assert Wire.FakeControl.sent().is_empty()
+        assert test_page().screenshot_jpeg(55)?.bytes == [0, 1, 2]
+        assert Wire.FakeControl.sent() == [raw_shot(1, r#""format":"jpeg","quality":55"#)]
+    }
+}
+
+@tag("unit")
+test "a part of the page goes along with its zoom" {
+    let options = ShotOptions { clip: .Some(Rect { x: 0.0, y: 10.0, width: 30.0, height: 20.0 }) }
+    provide { std.sys.Clock.Test, Wire.Fake(drawn([AREA])), Browser.Live } {
+        let _ = test_page().screenshot(options)?
+        assert Wire.FakeControl.sent()[1] == raw_shot(2, r#""format":"png","clip":{"x":0.0,"y":10.0,"width":30.0,"height":20.0,"scale":1.0},"captureBeyondViewport":false"#)
+    }
+    options.scale = .Css
+    provide { std.sys.Clock.Test, Wire.Fake(drawn([AREA.replace("\"what\":\"\"", "\"what\":\"beyond\"")])), Browser.Live } {
+        let _ = test_page().screenshot(options)?
+        assert Wire.FakeControl.sent()[1] == raw_shot(2, r#""format":"png","clip":{"x":0.0,"y":10.0,"width":30.0,"height":20.0,"scale":0.5},"captureBeyondViewport":true"#)
+    }
+}
+
+@tag("unit")
+test "the background is clear for one picture, also when that fails" {
+    for (method, fine) in [("Page.captureScreenshot", true), ("Page.other", false)] {
+        let script = plain_answers(["Emulation.setDefaultBackgroundColorOverride", "Emulation.setDefaultBackgroundColorOverride"])
+        script.push(Canned { method: method.clone(), events: [], result: PICTURE })
+        provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+            assert (try test_page().screenshot(ShotOptions { omit_background: true })).is_ok() == fine
+            let sent = Wire.FakeControl.sent()
+            assert sent.len() == 3
+            assert sent[0] == r#"{"id":1,"method":"Emulation.setDefaultBackgroundColorOverride","sessionId":"S1","params":{"color":{"r":0,"g":0,"b":0,"a":0}}}"#
+            assert sent[2] == r#"{"id":3,"method":"Emulation.setDefaultBackgroundColorOverride","sessionId":"S1","params":{}}"#
+        }
+    }
+}

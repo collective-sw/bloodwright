@@ -1,0 +1,55 @@
+// Script and style tags that can be read back, or that come from a file.
+
+namespace bloodwright
+
+/// Adds a `<script>` as `add_script_tag` does, and returns the element.
+pub fn Page.insert_script_tag(p: Page, tag: ScriptTag) -> JsHandle needs { Browser } fails { Error } {
+    match tag {
+        .Url(url) => insert_tag(p, "script", url, true, "")?,
+        .Content(js) => insert_tag(p, "script", js, false, "")?,
+        .ModuleUrl(url) => insert_tag(p, "script", url, true, "module")?,
+        .ModuleContent(js) => insert_tag(p, "script", js, false, "module")?,
+    }
+}
+
+/// Adds a style sheet as `add_style_tag` does, and returns its `<style>` or `<link>`.
+pub fn Page.insert_style_tag(p: Page, tag: StyleTag) -> JsHandle needs { Browser } fails { Error } {
+    match tag { .Url(url) => insert_tag(p, "style", url, true, "")?, .Content(css) => insert_tag(p, "style", css, false, "")? }
+}
+
+/// Adds the JavaScript of the file at `path` to the page, runs it, and returns its `<script>`.
+///
+/// Errors in it name the file. As a `module` it runs a moment later.
+pub fn Page.add_script_file(p: Page, path: str, module: bool = false) -> JsHandle needs { Browser, std.sys.Fs } fails { Error } {
+    insert_tag(p, "script", "${tag_file("add_script_file", path)?}\n//# sourceURL=${one_line(path)}", false, if module { "module" } else { "" })?
+}
+
+/// Adds the CSS of the file at `path` to the page, and returns its `<style>`.
+pub fn Page.add_style_file(p: Page, path: str) -> JsHandle needs { Browser, std.sys.Fs } fails { Error } {
+    insert_tag(p, "style", "${tag_file("add_style_file", path)?}\n/*# sourceURL=${one_line(path).replace("*/", "")}*/", false, "")?
+}
+
+priv fn one_line(path: str) -> str { path.replace("\n", "").replace("\r", "") }
+
+priv fn tag_file(call: str, path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail .Protocol { method: call.clone(), detail: "could not read $path: ${kind.message()}" },
+        std.Malformed { .. } => fail .Protocol { method: call.clone(), detail: "$path is not text" },
+    }
+}
+
+priv fn insert_tag(p: Page, what: str, text: str, address: bool, kind: str) -> JsHandle needs { Browser } fails { Error } {
+    p.eval_handle("$INSERT_TAG_JS(\"$what\", ${json_string(text)}, $address, \"$kind\")")?
+}
+
+/// As `ADD_TAG_JS`, with the element as its value.
+priv const INSERT_TAG_JS: str = r#"((what, text, address, kind) => new Promise((done, failed) => {
+  const tag = document.createElement(what === "style" && address ? "link" : what);
+  if (kind) tag.type = kind;
+  if (address) { if (what === "style") { tag.rel = "stylesheet"; tag.href = text; } else tag.src = text; }
+  else tag.textContent = text;
+  tag.onload = () => done(tag);
+  tag.onerror = () => failed(new Error(`the ${what} ${address ? `from ${text} ` : ""}could not be loaded`));
+  (document.head ?? document.documentElement).appendChild(tag);
+  if (!address) done(tag);
+}))"#

@@ -83,6 +83,7 @@ pub fn Locator.dblclick(l: Locator, options: ClickOptions = ClickOptions {}) nee
 
 priv fn click_as(l: Locator, action: str, options: ClickOptions, count: u64) needs { Browser } fails { Error } {
     let wait = watching_wait(l, action)
+    if options.force { wait.heeds = false }
     let act = if options.trial { "look" } else { "click" }
     let arg = if options.position.is_none() && !options.force && !options.trial { "click" } else { plan_js(act, options.position, options.force) }
     let js = chain_js(l, .One, LOOK_ACTIONABLE, arg)

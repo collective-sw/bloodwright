@@ -12,8 +12,8 @@ namespace bloodwright
 priv const MIN_ANSWER_MS: u64 = 1_000
 
 /// One wait: what it is for, when it ends, how long it pauses after the first two looks, how often it
-/// has looked and what it saw last.
-priv struct Wait { action: str, target: str, timeout_ms: u64, deadline: u64, pause_ms: u64 = 50, checks: u64, seen: str }
+/// has looked and what it saw last. `heeds`: the handlers of `overlays.blood` run before each look.
+priv struct Wait { action: str, target: str, timeout_ms: u64, deadline: u64, pause_ms: u64 = 50, checks: u64, seen: str, heeds: bool = false }
 
 /// Starts the clock. `target` is empty or reads like the call that made the locator.
 priv fn wait_start(action: str, target: str, timeout_ms: u64) -> Wait needs { Browser } {
@@ -23,6 +23,7 @@ priv fn wait_start(action: str, target: str, timeout_ms: u64) -> Wait needs { Br
 /// Runs the probe `js` until it is ready: at once, then after 20, 20 and from then on `pause_ms`.
 priv fn wait_ready(mut w: Wait, session: str, js: str) -> Probe needs { Browser } fails { Error } {
     loop {
+        if w.heeds { clear_overlays(w, session)? }
         let probe = wait_answer(mut w, session, js)?
         if probe.state == "ready" { return probe }
         wait_retry(mut w, not_yet(probe))?

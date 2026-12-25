@@ -1,0 +1,25 @@
+namespace bloodwright
+
+@tag("unit")
+test "requests for files are caught with one switch, which is thrown once" {
+    let answers = plain_answers(["Page.setInterceptFileChooserDialog", "Page.setInterceptFileChooserDialog"])
+    provide { std.sys.Clock.Test, Wire.Fake(move answers), Browser.Live } {
+        let page = test_page()
+        page.ignore_file_choosers()?
+        assert Wire.FakeControl.sent().is_empty()
+        page.catch_file_choosers()?
+        page.catch_file_choosers()?
+        page.ignore_file_choosers()?
+        assert Wire.FakeControl.sent() == [
+            r#"{"id":1,"method":"Page.setInterceptFileChooserDialog","sessionId":"S1","params":{"enabled":true}}"#,
+            r#"{"id":2,"method":"Page.setInterceptFileChooserDialog","sessionId":"S1","params":{"enabled":false}}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "the event of a file chooser names its input" {
+    assert cdp_seen("Page.fileChooserOpened", r#"{"params":{"frameId":"F","mode":"selectMultiple","backendNodeId":7}}"#) == .FilesAsked { node: 7, several: true }
+    assert cdp_seen("Page.fileChooserOpened", r#"{"params":{"frameId":"F","mode":"selectSingle","backendNodeId":8}}"#) == .FilesAsked { node: 8, several: false }
+    assert cdp_seen("Page.fileChooserOpened", r#"{"params":{"frameId":"F"}}"#) == .Nothing
+}

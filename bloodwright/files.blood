@@ -11,38 +11,82 @@ pub struct FileData { pub name: str, pub mime_type: str = "application/octet-str
 /// paths take away what was chosen. The page gets `input` and `change`. Waits until the element
 /// exists; most pages hide it. Works on the `<label>` of one too. Any other element, or several files
 /// where the input takes one, is `Error.Selector` at once.
+///
+/// An input with `webkitdirectory` takes the path of one folder, and gets all files in it.
 pub fn Locator.set_input_files(l: Locator, paths: Vec<str>) needs { Browser, std.sys.Fs } fails { Error } {
     // Before the page learns anything, because Chrome takes a path that leads nowhere as an empty file.
-    let files = [real_file(l, path)? for path in paths]
+    let choice = read_choice(locator_target(l), paths)?
     let wait = locator_wait(l, "set_input_files")
-    if files.is_empty() {
+    if choice.paths.is_empty() {
         // Chrome sends no events when it is told to choose nothing.
         let _ = wait_ready(mut wait, l.session, chain_js(l, .One, "$FILE_INPUT_JS($GIVE_FILES)", "[]"))?
         return
     }
-    let _ = wait_ready(mut wait, l.session, chain_js(l, .One, "$FILE_INPUT_JS($KEEP_INPUT)", "${files.len()}"))?
-    try { cdp_set_files(l.session, KEPT_INPUT_JS, files, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
+    let probe = wait_ready(mut wait, l.session, chain_js(l, .One, "$FILE_INPUT_JS($KEEP_INPUT)", "${choice.paths.len()}"))?
+    check_choice(locator_target(l), choice, probe.value == .Some(FOLDER_INPUT))?
+    if !choice.folder {
+        try { cdp_set_files(l.session, KEPT_INPUT_JS, choice.paths, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
+        return
+    }
+    let input = cdp_evaluate_remote(l.session, KEPT_INPUT_JS)?
+    try { choose_folder(l.session, input.object, choice.paths, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
 }
 
 /// Chooses files that are not on the disk. Otherwise as `set_input_files`.
 pub fn Locator.set_input_file_data(l: Locator, files: Vec<FileData>) needs { Browser } fails { Error } {
+    let _ = await_element(l, "set_input_file_data", "$FILE_INPUT_JS($GIVE_FILES)", file_rows(files))?
+}
+
+/// The files as `GIVE_FILES` reads them.
+priv fn file_rows(files: Vec<FileData>) -> str {
     let all: Vec<str> = []
     for file in files {
         all.push("[${json_string(file.name)},${json_string(file.mime_type)},\"${std.enc.base64_str(file.bytes, .Standard)}\"]")
     }
-    let _ = await_element(l, "set_input_file_data", "$FILE_INPUT_JS($GIVE_FILES)", "[${std.text.join(all, ",")}]")?
+    "[${std.text.join(all, ",")}]"
 }
 
-/// The whole path of a file that can be chosen.
-priv fn real_file(l: Locator, path: str) -> str needs { std.sys.Fs } fails { Error } {
+/// What is to be chosen, with whole paths. `named` is the folder as the test wrote it.
+priv struct Choice { paths: Vec<str>, folder: bool = false, named: str = "" }
+
+priv fn read_choice(target: str, paths: Vec<str>) -> Choice needs { std.sys.Fs } fails { Error } {
+    let choice = Choice { paths: [] }
+    for path in paths {
+        let (whole, folder) = real_path(target, path)?
+        if folder && paths.len() > 1 { fail .Selector { target: target.clone(), detail: "cannot choose $path with other files: it is a folder" } }
+        if folder { choice.folder = true; choice.named = path.clone() }
+        choice.paths.push(whole.clone())
+    }
+    choice
+}
+
+/// Whether what is to be chosen is of the kind that the input takes. `folders`: it takes a folder.
+priv fn check_choice(target: str, choice: Choice, folders: bool) fails { Error } {
+    if choice.folder && !folders { fail .Selector { target: target.clone(), detail: "cannot choose ${choice.named}: it is a folder" } }
+    // Chrome would say nothing, and choose nothing.
+    if folders && !choice.folder { fail .Selector { target: target.clone(), detail: "takes a folder, because it has webkitdirectory, and not a file" } }
+}
+
+/// The whole path of what can be chosen, and whether it is a folder.
+priv fn real_path(target: str, path: str) -> (str, bool) needs { std.sys.Fs } fails { Error } {
     let r = try {
         let whole = std.sys.Fs.resolve(path)?
         (whole.clone(), std.sys.Fs.stat(whole)?.kind == .Dir)
     }
     match move r {
-        .Ok((whole, false)) => whole,
-        .Ok((_, true)) => fail .Selector { target: locator_target(l), detail: "cannot choose $path: it is a folder" },
-        .Err(e) => fail .Selector { target: locator_target(l), detail: "cannot choose $path: ${e.kind.message()}" },
+        .Ok(found) => found,
+        .Err(e) => fail .Selector { target: target.clone(), detail: "cannot choose $path: ${e.kind.message()}" },
+    }
+}
+
+/// Chooses a folder. Chrome replies before it has read it, and the page hears of it after that.
+priv fn choose_folder(session: str, object: str, paths: Vec<str>, timeout_ms: u64) needs { Browser } fails { Error } {
+    let _ = cdp_call_on(session, object, "input => { input[Symbol.for('bloodwright.chosen')] = new Promise(done => input.addEventListener('input', () => done(1), { once: true })); }", true)?
+    cdp_choose_files(session, object, paths, timeout_ms)?
+    match try cdp_call_on(session, object, "input => input[Symbol.for('bloodwright.chosen')]", true) {
+        .Ok(_) => done_with(session, object)?,
+        // The page went elsewhere when it heard of it.
+        .Err(e) => if !is_input_gone(e) { fail e },
     }
 }
 
@@ -53,8 +97,11 @@ priv const FILE_INPUT_JS: str = r#"(use => (el, arg) => {
   const given = JSON.parse(arg), count = Array.isArray(given) ? given.length : given;
   if (count > 1 && !input.multiple) return { state: "unusable", detail: `takes only one file, not ${count}, because it is not multiple` };
   use(input, given);
-  return {};
+  return input.webkitdirectory ? { value: "folder" } : {};
 })"#
+
+/// What `FILE_INPUT_JS` says of an input that takes a folder.
+priv const FOLDER_INPUT: str = "folder"
 
 /// Keeps the input where `KEPT_INPUT_JS` finds it.
 priv const KEEP_INPUT: str = "input => { window[Symbol.for('bloodwright.input')] = input; }"
@@ -68,3 +115,102 @@ priv const GIVE_FILES: str = r#"(input, files) => {
   input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
   input.dispatchEvent(new Event("change", { bubbles: true }));
 }"#
+
+// ---- When the page asks for files -----------------------------------------------------------------
+
+/// A page has asked for files, and waits for them. No dialog is open.
+pub struct FileChooser { priv page: Page, priv session: str, priv node: u64, priv several: bool }
+
+/// From now on, when the page asks for files, `wait_for_file_chooser` gives that to the test, and
+/// Chrome opens no dialog.
+///
+/// Call it before the action that makes the page ask. It lasts until `ignore_file_choosers`, also
+/// over navigations. A page of which nobody asks this is as it always was, and so is a page that this
+/// one opens.
+pub fn Page.catch_file_choosers(p: Page) needs { Browser } fails { Error } { set_catching(p, true)? }
+
+/// Ends `catch_file_choosers`.
+pub fn Page.ignore_file_choosers(p: Page) needs { Browser } fails { Error } { set_catching(p, false)? }
+
+priv fn set_catching(p: Page, on: bool) needs { Browser } fails { Error } {
+    if Browser.page_state(p.session).catches_files == on { return }
+    cdp_catch_file_choosers(split_session(p.session).0, on)?
+    Browser.change_page(p.session, .CatchFiles(on))
+}
+
+/// The next time that the page has asked for files. Waits for it if it has not happened yet.
+///
+/// Fails at once with `Error.Protocol` when `catch_file_choosers` was not called before.
+pub fn Page.wait_for_file_chooser(p: Page) -> FileChooser needs { Browser } fails { Error } {
+    let action = "wait_for_file_chooser"
+    if !Browser.page_state(p.session).catches_files {
+        fail .Protocol { method: action, detail: "call page.catch_file_choosers() before the action that makes the page ask for files" }
+    }
+    let .FileChooser(chooser) = next_logged(p, action, query_page(p, .FileChooser))? else { fail wrong_event(action) }
+    chooser.clone()
+}
+
+/// Whether the input takes more than one file.
+pub fn FileChooser.is_multiple(c: FileChooser) -> bool { c.several }
+
+/// The page that has asked.
+pub fn FileChooser.page(c: FileChooser) -> Page { c.page.clone() }
+
+/// The `<input type="file">`. The page may have it nowhere in its document.
+pub fn FileChooser.element(c: FileChooser) -> JsHandle needs { Browser } fails { Error } {
+    let value = try { cdp_resolve_node(c.session, c.node)? } catch {
+        Error.Protocol { detail, .. } if detail.starts_with("No node") || detail.starts_with("Node with given id") => fail .Protocol { method: "file_chooser", detail: "the input is gone: the page has gone to another document" },
+        e => fail e,
+    }
+    JsHandle { session: c.session.clone(), value }
+}
+
+/// Chooses these files, or one folder, by the rules of `Locator.set_input_files`. No paths take away
+/// what was chosen.
+pub fn FileChooser.set_files(c: FileChooser, paths: Vec<str>) needs { Browser, std.sys.Fs } fails { Error } {
+    let choice = read_choice(CHOOSER, paths)?
+    let input = c.element()?
+    if paths.is_empty() { return give_chosen(input, "[]")? }
+    let folders = use_chosen(input, "() => {}", "${paths.len()}")?
+    check_choice(CHOOSER, choice, folders)?
+    if choice.folder { return choose_folder(c.session, input.value.object, choice.paths, COMMAND_TIMEOUT_MS)? }
+    cdp_choose_files(c.session, input.value.object, choice.paths, COMMAND_TIMEOUT_MS)?
+    done_with(c.session, input.value.object)?
+}
+
+/// Chooses files that are not on the disk.
+pub fn FileChooser.set_file_data(c: FileChooser, files: Vec<FileData>) needs { Browser } fails { Error } {
+    give_chosen(c.element()?, file_rows(files))?
+}
+
+/// What the messages call a `FileChooser`.
+priv const CHOOSER: str = "file chooser"
+
+priv fn give_chosen(input: JsHandle, rows: str) needs { Browser } fails { Error } {
+    let _ = use_chosen(input, GIVE_FILES, rows)?
+    done_with(input.session, input.value.object)?
+}
+
+/// Whether a command about an input failed because its document is no longer there.
+priv fn is_input_gone(e: Error) -> bool {
+    let .Protocol { detail, .. } = e else { return false }
+    for words in ["Cannot find context with specified id", "Could not find object with given id", "Inspected target navigated or closed", "Execution context was destroyed"] {
+        if detail.starts_with(words) { return true }
+    }
+    false
+}
+
+/// Lets the page forget an input. When the page has gone elsewhere, it has done so already.
+priv fn done_with(session: str, object: str) needs { Browser } fails { Error } {
+    match try cdp_release(session, object) { .Ok(_) => {}, .Err(e) => if !is_input_gone(e) { fail e } }
+}
+
+@derive(std.Json)
+priv struct ChosenReply { state: str = "", detail: str = "", value: str = "" }
+
+/// Runs `FILE_INPUT_JS` for the input. Returns whether it takes a folder.
+priv fn use_chosen(input: JsHandle, use: str, arg: str) -> bool needs { Browser } fails { Error } {
+    let reply = input.eval<ChosenReply>("el => $FILE_INPUT_JS($use)(el, ${json_string(arg)})")?
+    if !reply.state.is_empty() { fail .Selector { target: CHOOSER, detail: reply.detail } }
+    reply.value == FOLDER_INPUT
+}

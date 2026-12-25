@@ -117,17 +117,20 @@ priv fn page_index(mut m: Mux, session: str) -> u64 {
 priv fn mux_page_state(mut m: Mux, session: str) -> PageState {
     let i = page_index(mut m, session)
     let exchanges = std.mem.take(mut m.pages[i].traffic.exchanges)
+    let recorded = std.mem.take(mut m.pages[i].recorder.log.exchanges)
     let archives: Vec<Option<Archive>> = []
     for route in mut m.pages[i].routes { archives.push(std.mem.replace(mut route.archive, .None)) }
     let copy = m.pages[i].clone()
     for n in 0..archives.len() { m.pages[i].routes[n].archive = std.mem.replace(mut archives[n], .None) }
     if session.starts_with(CONTEXT_KEY) { copy.members = [page.session.clone() for page in m.pages if page.joined == session] }
     m.pages[i].traffic.exchanges = exchanges
+    m.pages[i].recorder.log.exchanges = recorded
     copy
 }
 
 priv fn mux_exchanges(mut m: Mux, session: str, query: TrafficQuery) -> Vec<Exchange> {
     let i = page_index(mut m, session)
+    if query is .Recorded { return m.pages[i].recorder.log.exchanges.clone() }
     find_exchanges(mut m.pages[i].traffic, query)
 }
 
@@ -165,6 +168,7 @@ priv fn mux_hear(mut m: Mux, session: str, move news: News, now_ms: u64) -> Opti
         if answer_noted(mut m.pages[i], id, raw, now_ms) { return .None }
         return .Some(.Request { id: id.clone(), verdict: .Pass { url: .None, method: .None, headers: .None, body: .None, stop_again: false } })
     }
+    record_news(mut m.pages, i, news, now_ms)
     hear(mut m.pages[i], move news, now_ms)
 }
 

@@ -129,6 +129,8 @@ priv enum Seen {
     /// JavaScript has called `CALL_BINDING`.
     Called { payload: str, scope: u64 },
     Nothing,
+    /// The page asks for files for the input `node`.
+    FilesAsked { node: u64, several: bool },
 }
 
 @derive(Eq, Show)
@@ -522,6 +524,7 @@ priv fn page_saw(mut l: Life, i: u64, from: str, worker: str, move seen: Seen) {
                 log_page(mut l, i, name, kind, .BindingCall(call))
             }
         },
+        .FilesAsked { node, several } => log_page(mut l, i, "", .FileChooser, .FileChooser(FileChooser { page: page.clone(), session: from.clone(), node, several })),
         .TargetMade(_) | .TargetAttached { .. } | .SessionGone { .. } | .Nothing => {},
     }
 }

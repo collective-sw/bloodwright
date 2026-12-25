@@ -41,6 +41,7 @@ priv fn join_context(session: str, context: str) needs { Browser } fails { Error
     Browser.change_page(session, .Joined(key.clone()))
     let owner = Browser.page_state(key)
     refresh_stops(session)?
+    if !owner.recorder.runs.is_empty() { cdp_keep_bodies(session)? }
     let has = owner.settings
     if !has.headers.is_empty() { send_headers(session)? }
     if has.offline { cdp_set_offline(session, true)? }

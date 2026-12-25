@@ -45,6 +45,8 @@ pub enum EventKind {
     /// The process of the page died.
     Crash,
     Close,
+    /// The page has asked for files, after `catch_file_choosers`.
+    FileChooser,
 }
 
 /// Something that has happened, with what there is to know about it.
@@ -74,6 +76,7 @@ pub enum Event {
     BindingCall(BindingCall),
     Crash,
     Close,
+    FileChooser(FileChooser),
 }
 
 /// A place in a script. Lines and columns count from 0.
@@ -214,6 +217,7 @@ pub fn Page.wait_for_event(p: Page, kind: EventKind) -> Event needs { Browser } 
         .Response => .Response(p.wait_for_response("**")?),
         .Download => .Download(p.wait_for_download()?),
         .Popup => .Popup(p.wait_for_popup()?),
+        .FileChooser => .FileChooser(p.wait_for_file_chooser()?),
         _ => next_logged(p, "wait_for_event(${kind_name(kind)})", query_page(p, kind))?,
     }
 }

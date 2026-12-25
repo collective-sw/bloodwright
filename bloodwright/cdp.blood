@@ -444,16 +444,6 @@ priv fn cdp_add_init_script(session: str, script: str) needs { Browser } fails {
     let _ = cdp_call(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${json_string(script)}}", COMMAND_TIMEOUT_MS)?
 }
 
-/// One mouse event at a place, with the state of the left button and Chrome's bits for the held
-/// modifier keys. Returns when the page has handled it.
-priv fn cdp_mouse_event(session: str, kind: str, x: f64, y: f64, down: bool, modifiers: u64, timeout_ms: u64) needs { Browser } fails { Error } {
-    let buttons: u64 = if down { 1 } else { 0 }
-    let button = if kind == "mouseMoved" && !down { "none" } else { "left" }
-    let clicks: u64 = if kind == "mouseMoved" { 0 } else { 1 }
-    let params = "{\"type\":\"$kind\",\"x\":$x,\"y\":$y,\"button\":\"$button\",\"buttons\":$buttons,\"clickCount\":$clicks,\"modifiers\":$modifiers}"
-    let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
-}
-
 /// Turns the wheel over a place. Returns when the page has handled the event, which can be before
 /// it has scrolled.
 priv fn cdp_mouse_wheel(session: str, x: f64, y: f64, dx: f64, dy: f64, modifiers: u64, timeout_ms: u64) needs { Browser } fails { Error } {
@@ -558,7 +548,7 @@ priv fn read_news(method: str, event: std.json.Cursor, raw: str) -> News fails {
     match method {
         "Page.javascriptDialogOpening" => {
             let dialog = event.field("params")?
-            .DialogOpened { kind: dialog.str_or("type", "")?, message: dialog.str_or("message", "")? }
+            .DialogOpened { kind: dialog.str_or("type", "")?, message: dialog.str_or("message", "")?, default_value: dialog.str_or("defaultPrompt", "")? }
         },
         "Network.requestWillBeSent" => read_sent(event.field("params")?, raw)?,
         "Network.responseReceived" => {
@@ -662,23 +652,6 @@ priv fn session_end(from: str, method: str, event: str) -> Option<SessionEnd> {
     .Some(SessionEnd { session, why: PAGE_CLOSED })
 }
 
-// ---- For the locator actions of 0.2 ----------------------------------------------------------
-
-/// Moves the mouse and waits until the page has handled that, which takes up to one frame.
-priv fn cdp_mouse_hover(session: str, x: f64, y: f64, timeout_ms: u64) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y}", timeout_ms)?
-}
-
-/// Presses and releases the left button a second time, so that the page sees a double click.
-/// `cdp_mouse_press` and `cdp_mouse_release` come first, at the same place.
-priv fn cdp_mouse_second_click(session: str, x: f64, y: f64, timeout_ms: u64) needs { Browser } fails { Error } {
-    let steps: Vec<(str, u64)> = [("mousePressed", 1), ("mouseReleased", 0)]
-    for (kind, buttons) in steps {
-        let params = "{\"type\":\"$kind\",\"x\":$x,\"y\":$y,\"button\":\"left\",\"buttons\":$buttons,\"clickCount\":2}"
-        let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
-    }
-}
-
 // ---- For the locators of 0.3 -----------------------------------------------------------------
 
 /// Presses or releases a mouse button, as the click number `count` of a row. Returns when the page
@@ -766,18 +739,6 @@ priv fn cdp_touch_end(session: str, held: u64, timeout_ms: u64) needs { Browser 
 /// Whether the page has a touch screen.
 priv fn cdp_set_touch(session: str, on: bool) needs { Browser } fails { Error } {
     let _ = cdp_call(session, "Emulation.setTouchEmulationEnabled", "{\"enabled\":$on}", COMMAND_TIMEOUT_MS)?
-}
-
-/// The bytes of a PNG of one part of the document, whose place is counted from the top left corner
-/// of the document. `beyond` also takes what is outside the window.
-priv fn cdp_clipped_screenshot(session: str, part: Rect, beyond: bool, timeout_ms: u64) -> Vec<u8> needs { Browser } fails { Error } {
-    let method = "Page.captureScreenshot"
-    let clip = "{\"x\":${part.x},\"y\":${part.y},\"width\":${part.width},\"height\":${part.height},\"scale\":1}"
-    let reply = cdp_call(session, method, "{\"format\":\"png\",\"clip\":$clip,\"captureBeyondViewport\":$beyond}", timeout_ms)?
-    try { std.enc.base64_decode_vec(std.json.Cursor.new(reply).field("data")?.as_str_raw()?, .Standard)? } catch {
-        std.json.Bad { at, field, expected, found } => fail unexpected_reply(method, std.json.Bad { at, field, expected, found }),
-        std.Malformed { .. } => fail .Protocol { method, detail: "the image is not base64" },
-    }
 }
 
 // ---- Contexts, emulation, clock and the browser (0.3) ------------------------------------------
@@ -1144,7 +1105,7 @@ priv fn cdp_is_setup(method: str) -> bool {
     if method.starts_with("Input.") || method == "Runtime.evaluate" { return false }
     if method.ends_with(".enable") || method.ends_with(".disable") { return true }
     if method.starts_with("Emulation.set") || method.starts_with("Network.set") || method.starts_with("Network.emulate") || cdp_adds_up(method) { return true }
-    method == "Page.setLifecycleEventsEnabled" || method == "Page.setBypassCSP" || method == "Page.setInterceptFileChooserDialog" || method == "Target.setAutoAttach"
+    method == "Page.setLifecycleEventsEnabled" || method == "Page.setBypassCSP" || method == "Network.configureDurableMessages" || method == "Page.setInterceptFileChooserDialog" || method == "Target.setAutoAttach"
 }
 
 /// Whether a set up command of this kind is about the requests of a page. A context makes these for
@@ -1512,6 +1473,7 @@ priv fn read_seen(method: str, event: std.json.Cursor) -> Seen fails { std.json.
             if params.str_or("name", "")? != CALL_BINDING { return .Nothing }
             .Called { payload: params.str_or("payload", "")?, scope: params.field("executionContextId")?.as_u64()? }
         },
+        "Page.fileChooserOpened" => .FilesAsked { node: params.field("backendNodeId")?.as_u64()?, several: params.str_or("mode", "")? == "selectMultiple" },
         _ => .Nothing,
     }
 }
@@ -1560,7 +1522,7 @@ priv struct BodyReply { body: str, base64Encoded: bool }
 /// The body of an answer that is all there.
 priv fn cdp_response_body(session: str, request: str, url: str) -> Vec<u8> needs { Browser } fails { Error } {
     let reply = try { cdp_command<BodyReply>(session, "Network.getResponseBody", "{\"requestId\":${json_string(request)}}", COMMAND_TIMEOUT_MS)? } catch {
-        Error.Protocol { method, detail } => fail .Protocol {
+        Error.Protocol { method, detail } => return given_body(session, request) ?? fail .Protocol {
             method: if detail.starts_with("No resource with") || detail.starts_with("No data found") { "response.body" } else { method },
             detail: if detail.starts_with("No resource with") || detail.starts_with("No data found") { "Chrome no longer has the body of $url; ask for it before the page goes elsewhere" } else { detail },
         },
@@ -1692,4 +1654,65 @@ priv struct AgentReply { userAgent: str }
 /// What the browser calls itself.
 priv fn cdp_user_agent() -> str needs { Browser } fails { Error } {
     cdp_command<AgentReply>("", "Browser.getVersion", "{}", COMMAND_TIMEOUT_MS)?.userAgent
+}
+
+// ---- Files that a page asks for (0.4) ----------------------------------------------------------
+
+/// Whether a request of the page for files comes to us, as an event, and no dialog opens.
+priv fn cdp_catch_file_choosers(session: str, on: bool) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.setInterceptFileChooserDialog", "{\"enabled\":$on}", COMMAND_TIMEOUT_MS)?
+}
+
+/// The object of a node that an event has named.
+priv fn cdp_resolve_node(session: str, node: u64) -> RemoteValue needs { Browser } fails { Error } {
+    let method = "DOM.resolveNode"
+    let reply = cdp_call(session, method, "{\"backendNodeId\":$node}", COMMAND_TIMEOUT_MS)?
+    try { read_remote(std.json.Cursor.new(reply).field("object")?)? } catch { bad => fail unexpected_reply(method, bad) }
+}
+
+/// Chooses files on the disk, or one folder, in the input `object`.
+priv fn cdp_choose_files(session: str, object: str, paths: Vec<str>, timeout_ms: u64) needs { Browser } fails { Error } {
+    let all = std.text.join([json_string(path) for path in paths], ",")
+    let _ = cdp_call(session, "DOM.setFileInputFiles", "{\"files\":[$all],\"objectId\":${json_string(object)}}", timeout_ms)?
+}
+
+// ---- Pictures (0.4) ----------------------------------------------------------------------------
+
+/// A picture of the visible part of the page, or of one part of the document, with its zoom. It is a JPEG
+/// when `quality` is there, and else a PNG. `beyond` also takes what is outside the window.
+priv fn cdp_picture(session: str, part: Option<(Rect, f64)>, beyond: bool, quality: Option<u64>, timeout_ms: u64) -> Vec<u8> needs { Browser } fails { Error } {
+    let params = if quality is .Some(n) { "\"format\":\"jpeg\",\"quality\":$n" } else { "\"format\":\"png\"" }
+    if part is .Some((area, zoom)) {
+        params.push(",\"clip\":{\"x\":${area.x},\"y\":${area.y},\"width\":${area.width},\"height\":${area.height},\"scale\":$zoom},\"captureBeyondViewport\":$beyond")
+    }
+    let method = "Page.captureScreenshot"
+    let reply = cdp_call(session, method, "{$params}", timeout_ms)?
+    // Read in place: the image can be many megabytes long.
+    try { std.enc.base64_decode_vec(std.json.Cursor.new(reply).field("data")?.as_str_raw()?, .Standard)? } catch {
+        std.json.Bad { at, field, expected, found } => fail unexpected_reply(method, std.json.Bad { at, field, expected, found }),
+        std.Malformed { .. } => fail .Protocol { method, detail: "the image is not base64" },
+    }
+}
+
+/// Whether a page without a background of its own is transparent, and not white.
+priv fn cdp_clear_background(session: str, on: bool, timeout_ms: u64) needs { Browser } fails { Error } {
+    let params = if on { r#"{"color":{"r":0,"g":0,"b":0,"a":0}}"# } else { "{}" }
+    let _ = cdp_call(session, "Emulation.setDefaultBackgroundColorOverride", params, timeout_ms)?
+}
+
+/// Where the document of `frame` starts, in the window of the session that has its `<iframe>`.
+priv fn cdp_frame_corner(session: str, frame: str, timeout_ms: u64) -> (f64, f64) needs { Browser } fails { Error } {
+    let ask = cdp_frame_owner_command(session, frame)
+    let owner = cdp_call(ask.session, ask.method, ask.params, timeout_ms)?
+    let box = try { cdp_owner_box_command(session, owner)? } catch { bad => fail unexpected_reply("DOM.getFrameOwner", bad) }
+    let reply = cdp_call(box.session, box.method, box.params, timeout_ms)?
+    try { cdp_box_corner(reply)? } catch { bad => fail unexpected_reply("DOM.getBoxModel", bad) }
+}
+
+// ---- Recording (0.4) ---------------------------------------------------------------------------
+
+/// Chrome keeps the bodies of all answers from now on, up to 100 MB each and 500 MB together, also when
+/// the page goes elsewhere.
+priv fn cdp_keep_bodies(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Network.configureDurableMessages", r#"{"maxTotalBufferSize":500000000,"maxResourceBufferSize":100000000}"#, COMMAND_TIMEOUT_MS)?
 }

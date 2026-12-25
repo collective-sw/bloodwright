@@ -19,19 +19,77 @@ pub struct SnapshotOptions {
     pub allow_motion: bool = false,
     /// Show the blinking text cursor on the screenshots of `expect_screenshot`.
     pub show_caret: bool = false,
+    // How `expect_screenshot` takes its picture, as in `ShotOptions`.
+    pub mask: Vec<Locator> = [],
+    pub mask_color: str = "#ff00ff",
+    pub style: str = "",
+    pub omit_background: bool = false,
+    pub scale: ShotScale = .Device,
+    pub clip: Option<Rect> = .None,
+    pub full_page: bool = false,
 }
 
 /// Fails unless the visible part of the page looks like the baseline `<name>.png`.
 ///
 /// Takes screenshots until two in a row are the same, for as long as the page's timeout. Meanwhile
 /// animations stand still and the text cursor is hidden. Then compares, with the rules of
-/// `Png.expect_snapshot`.
+/// `Png.expect_snapshot`. `SnapshotOptions` can also take the whole page, a part of it, or cover what is
+/// different each time.
 pub fn Page.expect_screenshot(p: Page, name: str, options: SnapshotOptions = SnapshotOptions {})
     needs { Browser, std.sys.Fs, std.sys.Env } fails { Error }
 {
     // Before the browser does anything, because a bad name or folder is found at once.
     let place = find_place(name, ".png", options)?
-    settle_image(place, steady_screenshot(p, name, options)?, options.compare)?
+    settle_image(place, steady_screenshot(p, name, shot_of_snapshot(options))?, options.compare)?
+}
+
+/// Fails unless the page looks different from the baseline `<name>.png`.
+///
+/// Takes screenshots, as `expect_screenshot` does, until one differs, for as long as the page's timeout.
+/// A missing baseline is an error, and this never writes one.
+pub fn Page.expect_not_screenshot(p: Page, name: str, options: SnapshotOptions = SnapshotOptions {})
+    needs { Browser, std.sys.Fs, std.sys.Env } fails { Error }
+{
+    let baseline = read_unwanted(find_place(name, ".png", options)?)?
+    let shot = shot_of_snapshot(options)
+    check_subject(.Page(p.clone()), shot)?
+    let wait = Wait { heeds: heeds_overlays(p.session, "expect_not_screenshot"), ..wait_start("expect_not_screenshot", json_string(name), p.timeout_ms) }
+    await_other(.Page(p.clone()), wait, shot, baseline, options.compare)?
+}
+
+/// The baseline that a picture must not look like.
+priv struct Unwanted { name: str, path: str, image: Image }
+
+priv fn read_unwanted(place: Place) -> Unwanted needs { std.sys.Fs } fails { Error } {
+    let stored = std.bytes.Bytes.new()
+    match try std.sys.Fs.read_into(place.baseline, mut stored) {
+        .Ok(_) => {},
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => fail .Snapshot { name: place.name.clone(), detail: "there is no baseline ${place.baseline}, and expect_not_screenshot does not write one" },
+        .Err(e) => fail .Snapshot { name: place.name.clone(), detail: "could not read ${place.baseline}: ${e.kind.message()}" },
+    }
+    let image = Png { bytes: stored.into_vec() }
+    match try image.decode() {
+        .Ok(image) => Unwanted { name: place.name.clone(), path: place.baseline.clone(), image },
+        .Err(_) => fail .Snapshot { name: place.name.clone(), detail: "the baseline ${place.baseline} is not a readable PNG image" },
+    }
+}
+
+/// Takes pictures until one differs from the baseline.
+priv fn await_other(s: Subject, move wait: Wait, shot: Shot, baseline: Unwanted, options: CompareOptions) needs { Browser } fails { Error } {
+    let page = page_of(s)
+    defer undress(page, shot)
+    loop {
+        if wait.heeds { clear_overlays(wait, page.session)? }
+        dress(page, mut wait, shot)?
+        if shot.stop_motion || shot.hide_caret { hold_still(page, mut wait, shot)? }
+        let taken = Png { bytes: take(s, mut wait, shot)? }.decode()?
+        if !compare(baseline.image, taken, options).equal { return }
+        match try wait_retry(mut wait, "") {
+            .Ok(_) => {},
+            .Err(.Timeout { waited_ms, .. }) => fail .Snapshot { name: baseline.name.clone(), detail: "the image looked like the baseline ${baseline.path} for ${waited_ms}ms, and it should not" },
+            .Err(e) => fail e,
+        }
+    }
 }
 
 /// Fails unless the image looks like the baseline `<name>.png`.
@@ -55,6 +113,38 @@ pub fn expect_snapshot(name: str, text: str, options: SnapshotOptions = Snapshot
     let count = if lines.changed == 1 { "1 line differs" } else { "${lines.changed} lines differ" }
     let why = "$count from the baseline (- is expected, + is actual):\n${first_lines(lines)}"
     reject(place, why, stored, actual, .Some(all_lines(lines)))?
+}
+
+/// Fails unless the element, as assistive technology sees it, fits the template in the baseline
+/// `<name>.aria.yml`.
+///
+/// Waits for that as `expect(.AriaSnapshot(text))` does, and a person may shorten the file by the same
+/// rules, or put patterns into it. Missing baselines, updates and mismatches go as in
+/// `Png.expect_snapshot`. An update writes the whole tree in place of a template that does not fit.
+pub fn Locator.expect_aria_snapshot(l: Locator, name: str, options: SnapshotOptions = SnapshotOptions {})
+    needs { Browser, std.sys.Fs, std.sys.Env } fails { Error }
+{
+    let place = find_place(name, ".aria.yml", options)?
+    if !(std.sys.Fs.exists(place.baseline) ?? true) {
+        let first = l.aria_snapshot()?
+        let _ = load_baseline(place, first)?
+        return
+    }
+    let .Some(stored) = load_baseline(place, "")? else { return }
+    let template = std.text.from_utf8_slice(stored) ?? fail .Snapshot { name: place.name.clone(), detail: "the baseline ${place.baseline} is not text" }
+    match try l.expect(.AriaSnapshot(template.clone())) {
+        .Ok(_) => return,
+        .Err(.Timeout { last, .. }) if last.starts_with("the aria snapshot was") => {},
+        // Then the element was never there.
+        .Err(.Timeout { action, target, waited_ms, last }) => fail .Timeout { action, target, waited_ms, last },
+        .Err(.Selector { detail, .. }) if detail.starts_with("not an aria snapshot") => {
+            fail .Snapshot { name: place.name.clone(), detail: "the baseline ${place.baseline} is ${detail}" }
+        },
+        .Err(e) => fail e,
+    }
+    let actual = l.aria_snapshot()?
+    let lines = diff_lines(template, actual)
+    reject(place, "the aria snapshot does not fit the baseline (- is expected, + is actual):\n${first_lines(lines)}", stored, actual, .Some(all_lines(lines)))?
 }
 
 /// Fails unless `bytes` equal the baseline `<name>.bin`. Missing baselines, updates and mismatches
@@ -185,17 +275,19 @@ priv fn percent(part: u64, total: u64) -> str {
 }
 
 /// Takes screenshots until two in a row are the same.
-priv fn steady_screenshot(p: Page, name: str, options: SnapshotOptions) -> Png needs { Browser } fails { Error } {
-    let wait = wait_start("expect_screenshot", json_string(name), p.timeout_ms)
-    defer thaw_quietly(p)
+priv fn steady_screenshot(p: Page, name: str, shot: Shot) -> Png needs { Browser } fails { Error } {
+    check_subject(.Page(p.clone()), shot)?
+    let wait = Wait { heeds: heeds_overlays(p.session, "expect_screenshot"), ..wait_start("expect_screenshot", json_string(name), p.timeout_ms) }
+    defer undress(p, shot)
     let previous: Vec<u8> = []
     loop {
         wait.checks += 1
-        let r = try still_screenshot(p, wait, options)
+        if wait.heeds { clear_overlays(wait, p.session)? }
+        let r = try still_screenshot(p, mut wait, shot)
         let unsteady = match move r {
-            .Ok(.Some(shot)) => {
-                if shot == previous { return Png { bytes: move shot } }
-                previous = move shot
+            .Ok(.Some(taken)) => {
+                if taken == previous { return Png { bytes: move taken } }
+                previous = move taken
                 "the page was still changing"
             },
             .Ok(.None) => { previous.clear(); "the page's fonts were still loading" },
@@ -217,19 +309,18 @@ priv const FIRST_PAUSE_MS: u64 = 20
 priv const FONTS_PATIENCE_MS: u64 = 250
 
 /// One screenshot with everything held still, or `None` while fonts are loading.
-priv fn still_screenshot(p: Page, wait: Wait, options: SnapshotOptions) -> Option<Vec<u8>> needs { Browser } fails { Error } {
+priv fn still_screenshot(p: Page, mut wait: Wait, shot: Shot) -> Option<Vec<u8>> needs { Browser } fails { Error } {
     // Again before every screenshot, because the page may have started something new.
+    dress(p, mut wait, shot)?
     let patience = std.num.min(wait.deadline.saturating_sub(Browser.now_ms()), FONTS_PATIENCE_MS)
-    let js = "$FREEZE_JS(${!options.allow_motion}, ${!options.show_caret}, $patience)"
+    let js = freeze_js(shot, patience)
+    in_child_frames(p, js)
     if cdp_evaluate(p.session, js, answer_time(wait))? != .Some("true") { return .None }
-    .Some(cdp_screenshot(p.session)?)
+    .Some(take(.Page(p.clone()), mut wait, shot)?)
 }
 
-/// Best effort: the page may be gone or stuck, and what it did before that matters more.
-priv fn thaw_quietly(p: Page) needs { Browser } { cdp_run(p.session, THAW_JS, MIN_ANSWER_MS) ?? return }
-
-/// Holds the page still, and says whether its fonts are there. Runs in the page's own frames too,
-/// except those of other sites, and in open shadow trees.
+/// Holds the page still, and says whether its fonts are there. Runs in the frames that the
+/// document can reach too, and in open shadow trees. `in_child_frames` sees to the frames of other sites.
 ///
 /// Running animations and transitions jump to their end. Those without an end go back to how the
 /// page looks without them, and `THAW_JS` lets them go on from where they were. An animation that
