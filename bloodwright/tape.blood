@@ -178,12 +178,15 @@ priv fn event_word(kind: EventKind) -> str {
     std.text.ascii_lower_str(kind_name(kind)).replace(".", "")
 }
 
+/// Playwright's method for every wait for an event.
+priv const WAITS_FOR_EVENT: str = "waitForEventInfo"
+
 /// Notes that a wait for an event begins, and gives its mark. `class` is that of what is asked.
 priv fn tape_hunt(class: str, session: str, context: str, kind: EventKind, action: str) -> str needs { Browser } {
     if !Browser.is_taping() { return "" }
     let mark = "$action ${split_session(session).0}$context ${Browser.now_ms()}"
     Browser.tape(.Begin(TapeStep {
-        call: "$class.waitForEventInfo", params: [("info", "{\"event\":${json_string(event_word(kind))}}")],
+        call: "$class.$WAITS_FOR_EVENT", params: [("info", "{\"event\":${json_string(event_word(kind))}}")],
         page: split_session(session).0, context: context.clone(), mark: mark.clone(),
     }))
     mark
@@ -197,7 +200,7 @@ priv fn tape_hunt_over(mark: str, why: str) needs { Browser } {
 priv fn wait_step(action: str, target: str) -> TapeStep {
     // Playwright waits for an address as for an event, but its viewer has no words for that one.
     if action == "wait_for_url_where" || action == "wait_for_url_glob" {
-        return TapeStep { call: "Page.waitForEventInfo", title: "Wait for URL", params: [("info", "{\"event\":\"framenavigated\"}")] }
+        return TapeStep { call: "Page.$WAITS_FOR_EVENT", title: "Wait for URL", params: [("info", "{\"event\":\"framenavigated\"}")] }
     }
     let call = viewer_call(action, if target.is_empty() || target.starts_with("\"") { .Page } else { .Locator })
     let title = if action.starts_with("expect") { action.clone() } else { "" }
@@ -517,7 +520,7 @@ priv fn studio_answers(mut m: Mux, session: str, answer: Answer, now: f64) {
     let params: Vec<(str, str)> = if text is .Some(words) { [("promptText", tape_value(words))] } else { [] }
     let group = innermost(m.studio.tapes[i])
     m.studio.tapes[i].steps.push(TapeStep {
-        call: if accept { "Dialog.accept" } else { "Dialog.dismiss" }, params, page: owner, context, target: m.life.pages[at].page.target.clone(),
+        call: "Dialog.${if accept { "accept" } else { "dismiss" }}", params, page: owner, context, target: m.life.pages[at].page.target.clone(),
         number: m.studio.count, group, start: now, end: now, fresh: false,
     })
 }
