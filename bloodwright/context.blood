@@ -109,7 +109,7 @@ priv fn set_up_context(context: Context, options: ContextOptions) needs { Browse
     if !options.permissions.is_empty() { context.grant_permissions(options.permissions)? }
     if options.storage_state is .Some(state) { restore_storage(context, state)? }
     if options.record_har is .Some(wanted) { record_context(context, wanted)? }
-    if options.record_video is .Some(wanted) { film_context(context, wanted)? }
+    if options.record_video is .Some(wanted) { record_videos(context, wanted)? }
 }
 
 priv fn dispose_quietly(id: str) needs { Browser } { cdp_dispose_context(id) ?? return }

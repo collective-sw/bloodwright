@@ -1,0 +1,26 @@
+// When a recording is made, and when it is kept.
+
+namespace bloodwright
+
+@tag("unit")
+test "a mode says in which tries there is a recording, and after which end it is kept" {
+    let rows: Vec<str> = []
+    for mode in [RecordingMode.Off, .On, .RetainOnFailure, .OnFirstRetry] {
+        let tries = std.text.join([if started_mode(mode, retry) == .Off { "-" } else { "r" } for retry in 0..3], "")
+        rows.push("$tries ${is_kept(mode, false)} ${is_kept(mode, true)}")
+    }
+    assert std.text.join(rows, "\n") == "--- false false\nrrr true true\nrrr false true\n-r- true true"
+}
+
+@tag("unit")
+test "a plan that records nothing tells Chrome nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        for plan in [RecordingPlan {}, RecordingPlan { trace: .OnFirstRetry, video: .OnFirstRetry }, RecordingPlan { trace: .OnFirstRetry, video: .OnFirstRetry, retry: 2 }] {
+            let recordings = Context { id: "C1", timeout_ms: 100 }.start_recordings(plan)?
+            let state = Browser.page_state(settings_key(Context { id: "C1", timeout_ms: 100 }))
+            assert state.taped.is_none() && state.filmed.is_none()
+            assert recordings.finish(.Failed { folder: "/out" })? == []
+        }
+        assert Wire.FakeControl.sent().is_empty() && !std.sys.Fs.exists("/out")?
+    }
+}

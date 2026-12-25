@@ -19,7 +19,12 @@ pub struct Video { priv owner: str, priv target: str, priv file: str }
 
 /// What a context records as videos, when this is the state of its settings.
 @derive(Eq, Show)
-priv struct VideoState { dir: str, width: u64, height: u64 }
+priv struct VideoState {
+    /// Empty when the videos are those of `start_recordings`, which writes them itself.
+    dir: str,
+    width: u64,
+    height: u64,
+}
 
 /// The pictures of one page so far. They stay in memory until they are written.
 priv struct Reel {
@@ -40,11 +45,16 @@ priv struct Reel {
 priv const VIDEO_SIDE: u64 = 800
 
 /// Starts what `ContextOptions.record_video` asks for.
-priv fn film_context(c: Context, wanted: VideoRecording) needs { Browser } fails { Error } {
+priv fn record_videos(c: Context, wanted: VideoRecording) needs { Browser } fails { Error } {
     if wanted.dir.is_empty() { fail .Protocol { method: "record_video", detail: "dir is empty; name a folder for the videos" } }
-    let size = wanted.size ?? Viewport { width: VIDEO_SIDE, height: VIDEO_SIDE }
+    film_context(c, wanted.size, wanted.dir)?
+}
+
+/// Films every page of a context. Without `dir`, closing the context does not write the videos.
+priv fn film_context(c: Context, wanted: Option<Viewport>, dir: str) needs { Browser } fails { Error } {
+    let size = wanted ?? Viewport { width: VIDEO_SIDE, height: VIDEO_SIDE }
     check_viewport("record_video", size)?
-    Browser.change_page(settings_key(c), .Filmed(.Some(VideoState { dir: wanted.dir.clone(), width: size.width, height: size.height })))
+    Browser.change_page(settings_key(c), .Filmed(.Some(VideoState { dir: dir.clone(), width: size.width, height: size.height })))
     for session in Browser.page_state(settings_key(c)).members { Browser.tape(.ReelBegun { owner: settings_key(c), session: session.clone() }) }
     film_pages(c)?
 }
@@ -59,9 +69,10 @@ pub fn Page.video(p: Page) -> Option<Video> needs { Browser } {
     .Some(Video { owner, target: p.target.clone(), file: video_path(state.dir, p.target) })
 }
 
-priv fn video_path(dir: str, target: str) -> str { std.path.join(dir, "$target.mov") }
+priv fn video_path(dir: str, target: str) -> str { if dir.is_empty() { "" } else { std.path.join(dir, "$target.mov") } }
 
-/// Where `Context.close_and_save` writes the video.
+/// Where `Context.close_and_save` writes the video. Empty when `Context.start_recordings` has started it,
+/// because `TestRecordings.finish` names the file.
 pub fn Video.path(v: Video) -> str { v.file.clone() }
 
 /// Writes the video to `path`, up to now or up to the end of the page. After the context was closed,
@@ -83,7 +94,7 @@ pub fn Video.save_as(v: Video, path: str) needs { Browser, std.sys.Fs } fails { 
 /// Deletes the video: what was recorded so far, what would still come, and the file if there is one.
 pub fn Video.delete(v: Video) needs { Browser, std.sys.Fs } fails { Error } {
     Browser.tape(.ReelDropped { owner: v.owner.clone(), target: v.target.clone() })
-    if !(std.sys.Fs.exists(v.file) ?? false) { return }
+    if v.file.is_empty() || !(std.sys.Fs.exists(v.file) ?? false) { return }
     try { std.sys.Fs.remove(v.file)? } catch {
         std.sys.IoError { kind, .. } => fail .Protocol { method: "video.delete", detail: "could not delete ${v.file}: ${kind.message()}" },
     }
@@ -113,6 +124,7 @@ priv fn write_video(call: str, path: str, bytes: Vec<u8>) needs { std.sys.Fs } f
 priv fn unsaved_videos(c: Context) -> Vec<str> needs { Browser } {
     let key = settings_key(c)
     let .Some(state) = Browser.page_state(key).filmed else { return [] }
+    if state.dir.is_empty() { return [] }
     [video_path(state.dir, target) for target in Browser.reel_names(key)]
 }
 
@@ -120,6 +132,7 @@ priv fn unsaved_videos(c: Context) -> Vec<str> needs { Browser } {
 priv fn save_videos(c: Context) needs { Browser, std.sys.Fs } fails { Error } {
     let key = settings_key(c)
     let .Some(state) = Browser.page_state(key).filmed else { return }
+    if state.dir.is_empty() { return }
     for target in Browser.reel_names(key) {
         await_picture(key, target)?
         for reel in Browser.reels(key, target, false) { if reel_file(reel) is .Some(bytes) { write_video("close_and_save", video_path(state.dir, target), bytes)? } }
