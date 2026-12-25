@@ -362,3 +362,55 @@ fn look_for_recorder() needs { bloodwright.Browser } fails { bloodwright.Error }
 test "a page cannot see the recorder or speak for it" {
     provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } { bloodwright.expect_ok(try look_for_recorder())? }
 }
+
+const FIELDS: str = r#"<input type=range aria-label=Loudness min=0 max=10 value=5><input type=time value=10:30 aria-label=Start><input type=file multiple aria-label=Photos>
+<div contenteditable><p>One</p></div><details><summary>More</summary>Text</details><input type=password aria-label=Secret><button id=b disabled>Off</button>"#
+
+fn use_fields() -> str needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    let page = context.new_page()?.with_timeout(2_000)
+    page.set_content(FIELDS)?
+    let recorder = context.record()?
+    page.by_label("Loudness").focus()?
+    page.press("ArrowRight")?
+    page.press("ArrowRight")?
+    // The hour is the first part of it in every language.
+    page.by_label("Start").focus()?
+    page.press("ArrowUp")?
+    page.by_label("Photos").set_input_files(["e2e/pages/news.html", "e2e/pages/market.html"])?
+    until(mut recorder, "set_input_files")?
+    page.locator("summary").click()?
+    page.by_label("Secret").press_sequentially("ab")?
+    page.by_label("Secret").press("Control+Enter")?
+    until(mut recorder, "Control+Enter")?
+    // A second page that no page has opened.
+    let other = context.new_page()?
+    recorder.goto(other, "data:text/html,<button>Two</button>")?
+    other.by_role("button").click()?
+    until(mut recorder, "Two\").click")?
+    assert recorder.pages().len() == 2
+    let steps = steps_of(recorder)
+    // An address that does not answer is recorded, and fails as goto does.
+    let r = try recorder.goto(other, "http://127.0.0.1:1/")
+    assert r is .Err(.Navigation { .. })
+    context.close()?
+    steps
+}
+
+@tag("chrome")
+test "fields that are set as a whole, files and a second page are recorded" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let steps = bloodwright.expect_ok(try use_fields())?
+        let wrong = difference(steps, r#"page.by_role("slider").named("Loudness").set_value("7")?
+page.by_role("textbox").named("Start").set_value("11:30")?
+// A page is not told where files are: put them in the folder that the test runs in.
+page.by_role("button").named("Photos").set_input_files(["news.html", "market.html"])?
+page.by_text("More").click()?
+page.by_role("textbox").named("Secret").fill("ab")?
+page.by_role("textbox").named("Secret").press("Control+Enter")?
+let page1 = context.new_page()?
+page1.goto("data:text/html,<button>Two</button>")?
+page1.by_role("button").named("Two").click()?"#)
+        assert wrong == ""
+    }
+}
