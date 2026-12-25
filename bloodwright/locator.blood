@@ -237,7 +237,7 @@ priv fn words_call(name: str, words: Words) -> str {
     }
 }
 
-priv fn locator_wait(l: Locator, action: str) -> Wait needs { Browser } { wait_start(action, locator_target(l), l.timeout_ms) }
+priv fn locator_wait(l: Locator, action: str) -> Wait needs { Browser } { Wait { heeds: heeds_overlays(l.session, action), ..wait_start(action, locator_target(l), l.timeout_ms) } }
 
 /// The wait of an action. It pauses only 20 ms, so that this and the two frames for which most of them
 /// watch the element stay below 60 ms together, once the element is ready.

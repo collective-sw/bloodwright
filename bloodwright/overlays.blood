@@ -1,0 +1,134 @@
+// What gets in the way: a cookie banner or a "Sign up" box that comes when it likes. A test says once
+// what to do about it, and `wait_ready` does that before each look of an action or a check.
+
+namespace bloodwright
+
+/// What to do when an overlay is there.
+pub enum OverlayAction {
+    /// Click this element, which can be the overlay itself.
+    Click(Locator),
+    /// Press a key, as `Page.press`.
+    Press(str),
+    /// Run JavaScript in the page, as `Page.run`.
+    Run(str),
+}
+
+/// How a handler of `add_locator_handler` goes about it.
+@derive(Copy)
+pub struct HandlerOptions {
+    /// Go on when the action is done, and do not wait until the overlay is hidden.
+    pub no_wait_after: bool = false,
+    /// How many times the handler may run. Without it, any number of times.
+    pub times: Option<u64> = .None,
+}
+
+/// A handler, as the page remembers it.
+pub struct Overlay { priv id: u64, priv locator: Locator, priv action: OverlayAction, priv no_wait_after: bool, priv left: Option<u64> }
+
+/// Does `action` whenever `overlay` is visible and a locator of this page is about to act.
+///
+/// It looks for the overlay before each look of an action that waits for its element (`click`, `fill`,
+/// `check`, `press`, `screenshot` and the like) and of `expect` and the `wait_for_*` calls of a locator.
+/// Reads such as `text`, actions with `force`, and `Page.press` and the mouse of the page do not. When
+/// the action is done, the call waits until the overlay is hidden, and then goes on. All of it counts
+/// towards the timeout of that call.
+///
+/// Several handlers run one after the other, in the order in which they were added, and never one inside
+/// another. They stay over navigations. The action moves the mouse and the focus.
+pub fn Page.add_locator_handler(p: Page, overlay: Locator, action: OverlayAction, options: HandlerOptions = HandlerOptions {}) needs { Browser } fails { Error } {
+    let foreign = "is a locator of another page"
+    if !same_page(p, overlay) { fail .Selector { target: locator_target(overlay), detail: foreign } }
+    if action is .Click(target) && !same_page(p, target) { fail .Selector { target: locator_target(target), detail: foreign } }
+    if action is .Press(key) { let _ = find_chord(key)? }
+    if options.times == .Some(0) { return }
+    Browser.change_page(p.session, .OverlayAdded(Overlay { id: 0, locator: overlay.clone(), action: action.clone(), no_wait_after: options.no_wait_after, left: options.times }))
+}
+
+/// Ends every handler for this locator: one that was made by the same calls.
+pub fn Page.remove_locator_handler(p: Page, overlay: Locator) needs { Browser } {
+    let wanted = overlay_key(overlay)
+    for known in Browser.page_state(p.session).overlays {
+        if overlay_key(known.locator) == wanted { Browser.change_page(p.session, .OverlayGone(known.id)) }
+    }
+}
+
+priv fn same_page(p: Page, l: Locator) -> bool { split_session(p.session).0 == split_session(l.session).0 }
+
+priv fn overlay_key(l: Locator) -> str { "${l.session} ${locator_target(l)}" }
+
+/// Takes in a change that the calls above make.
+priv fn overlay_added(mut s: PageState, move overlay: Overlay) {
+    s.last_overlay += 1
+    overlay.id = s.last_overlay
+    s.overlays.push(overlay)
+}
+
+/// One run of a handler begins. The last one that it may have is its end.
+priv fn overlay_used(mut s: PageState, id: u64) {
+    s.overlay_runs = true
+    for known in mut s.overlays { if known.id == id && known.left is .Some(n) { known.left = .Some(n.saturating_sub(1)) } }
+    s.overlays.retain({ known => known.id != id || known.left != .Some(0) })
+}
+
+/// The calls of a locator that only read or run a script. They do not care what is on top.
+priv const PLAIN_READS: [str; 11] = ["text", "attr", "value", "eval", "run", "text_content", "inner_html", "bounding_box", "wait_for_function", "dispatch_event", "scroll_into_view"]
+
+/// Whether the wait of `action` must look for overlays: when the page has a handler, and none runs.
+priv fn heeds_overlays(session: str, action: str) -> bool needs { Browser } {
+    for read in PLAIN_READS { if read == action { return false } }
+    let state = Browser.page_state(session)
+    !state.overlays.is_empty() && !state.overlay_runs && !action.starts_with("is_")
+}
+
+/// Runs the handler of each overlay that is visible.
+priv fn clear_overlays(w: Wait, session: str) needs { Browser } fails { Error } {
+    for overlay in Browser.page_state(session).overlays {
+        if !overlay_shows(w, overlay.locator)? { continue }
+        Browser.change_page(session, .OverlayUsed(overlay.id))
+        let r = try run_overlay(w, overlay)
+        // After a failure too, so that the next action has its handlers.
+        Browser.change_page(session, .OverlayOver)
+        r?
+    }
+}
+
+/// A look at the overlay itself, for as long as the action has.
+priv fn inner_wait(w: Wait, l: Locator) -> Wait { Wait { target: locator_target(l), heeds: false, checks: 0, seen: "", ..w.clone() } }
+
+priv fn overlay_shows(w: Wait, l: Locator) -> bool needs { Browser } fails { Error } {
+    let look = inner_wait(w, l)
+    match try wait_answer(mut look, l.session, chain_js(l, .One, LOOK_VISIBLE, "")) {
+        .Ok(probe) => probe.state == "ready",
+        .Err(.Protocol { detail, .. }) if detail == FRAME_DETACHED => false,
+        .Err(.Timeout { last, .. }) => fail overlay_timeout(w, last),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn run_overlay(w: Wait, overlay: Overlay) needs { Browser } fails { Error } {
+    let name = locator_target(overlay.locator)
+    let left = answer_time(w)
+    let r = try {
+        match overlay.action {
+            .Click(target) => target.clone().with_timeout(left).click()?,
+            .Press(key) => overlay.locator.owner.clone().with_timeout(left).press(key)?,
+            .Run(script) => overlay.locator.owner.clone().with_timeout(left).run(script)?,
+        }
+    }
+    match move r {
+        .Ok(_) => {},
+        .Err(.Timeout { action, target, last, .. }) => fail overlay_timeout(w, "the handler for $name was still at $action $target: $last"),
+        .Err(e) => fail e,
+    }
+    if overlay.no_wait_after { return }
+    let gone = inner_wait(w, overlay.locator)
+    match try wait_ready(mut gone, overlay.locator.session, chain_js(overlay.locator, .Every, LOOK_HIDDEN, "")) {
+        .Ok(_) => {},
+        .Err(.Timeout { .. }) => fail overlay_timeout(w, "$name was still visible after its handler"),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn overlay_timeout(w: Wait, last: str) -> Error {
+    .Timeout { action: w.action.clone(), target: w.target.clone(), waited_ms: w.timeout_ms, last: last.clone() }
+}

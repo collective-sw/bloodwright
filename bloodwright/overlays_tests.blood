@@ -1,0 +1,34 @@
+namespace bloodwright
+
+@tag("unit")
+test "only a page with a handler looks for its overlay" {
+    let ready = r#"{"count":1,"state":"ready"}"#
+    provide { std.sys.Clock.Test, Wire.Fake(values([ready.clone(), r#"{"count":0,"state":"missing"}"#, ready.clone(), ready])), Browser.Live } {
+        let page = test_page()
+        page.locator("#a").focus()?
+        assert Wire.FakeControl.sent().len() == 1
+        page.add_locator_handler(page.locator("#box"), .Press("Escape"))?
+        assert Wire.FakeControl.sent().len() == 1
+        page.locator("#a").focus()?
+        let sent = Wire.FakeControl.sent()
+        assert sent.len() == 3
+        assert sent[1].contains("#box") && sent[2].contains("#a")
+        page.remove_locator_handler(page.locator("#box"))
+        page.locator("#a").focus()?
+        assert Wire.FakeControl.sent().len() == 4
+    }
+}
+
+@tag("unit")
+test "a handler counts its runs and goes after the last" {
+    let state = PageState { session: "S1" }
+    let made = Overlay { id: 0, locator: test_page().locator("#a"), action: .Press("a"), no_wait_after: false, left: .Some(2) }
+    overlay_added(mut state, made.clone())
+    overlay_added(mut state, Overlay { left: .None, ..made })
+    overlay_used(mut state, 1)
+    overlay_used(mut state, 2)
+    assert [known.id for known in state.overlays] == [1, 2]
+    assert state.overlay_runs
+    overlay_used(mut state, 1)
+    assert [known.id for known in state.overlays] == [2]
+}

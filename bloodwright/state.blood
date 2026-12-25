@@ -78,6 +78,11 @@ pub struct PageState {
     priv members: Vec<str> = [],
     /// Whether the page's requests for files come to the test.
     priv catches_files: bool = false,
+    /// Those of `add_locator_handler`, the oldest first, and the id of the last one.
+    priv overlays: Vec<Overlay> = [],
+    priv last_overlay: u64 = 0,
+    /// Whether the action of one of them is under way.
+    priv overlay_runs: bool = false,
 }
 
 /// One change of a `PageState`, made by a call of the library.
@@ -127,6 +132,12 @@ pub enum PageChange {
     /// The context whose state this is was closed.
     Gone,
     CatchFiles(bool),
+    /// `add_locator_handler` has made this one. It gets its id here.
+    OverlayAdded(Overlay),
+    OverlayGone(u64),
+    /// The handler with this id is about to run, and then it is done.
+    OverlayUsed(u64),
+    OverlayOver,
 }
 
 /// What an event says that changes the state of its page.
@@ -221,6 +232,10 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         // `mux_change_page` sees to this one.
         .Gone => {},
         .CatchFiles(on) => { s.catches_files = on },
+        .OverlayAdded(overlay) => overlay_added(mut s, move overlay),
+        .OverlayGone(id) => s.overlays.retain({ known => known.id != id }),
+        .OverlayUsed(id) => overlay_used(mut s, id),
+        .OverlayOver => { s.overlay_runs = false },
         .Again { id, changes } => {
             for held in s.paused {
                 if held.case.paused.id != id { continue }

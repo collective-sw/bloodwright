@@ -1,0 +1,142 @@
+// Handlers for what gets in the way.
+
+namespace e2e
+
+/// A box over the whole page, which `show` brings back, and what it covers.
+const COVERED_PAGE: str = "<title>Covered</title><button id=go onclick='log.push(`go`)'>Go</button><input id=name><input id=agree type=checkbox><p id=p>text</p>
+    <div id=box hidden style='position: fixed; inset: 0; background: #ddd'>Sign up!<button id=no>No thanks</button></div>
+    <script>window.log = []; const show = () => { box.hidden = false; log.push('shown') };
+    no.onclick = () => { box.hidden = true; log.push('closed') };
+    addEventListener('keydown', e => { if (e.key === 'Escape') { box.hidden = true; log.push('escaped') } })</script>"
+
+@tag("chrome")
+test "a handler clears the way for actions and checks, and not for reads" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?.with_timeout(3_000)
+        page.set_content(COVERED_PAGE)?
+        page.add_locator_handler(page.by_text("Sign up!"), .Click(page.locator("#no")))?
+        page.locator("#go").click()?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["go"]
+        page.run("show()")?
+        page.locator("#go").click()?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["shown", "closed", "go"]
+        // Reads leave it alone.
+        page.run("show()")?
+        assert page.locator("#p").text()? == "text"
+        assert page.locator("#p").is_visible()?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["shown"]
+        page.locator("#name").fill("Ada")?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["closed"]
+        page.run("show()")?
+        page.locator("#p").expect(.Text("text"))?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["shown", "closed"]
+        page.run("show()")?
+        page.expect(.Title("Covered"))?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["shown", "closed"]
+        // It comes while an action waits.
+        page.run("go.disabled = true; setTimeout(show, 100); setTimeout(() => { go.disabled = false }, 200)")?
+        page.locator("#go").click()?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["shown", "closed", "go"]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a handler can press a key or run a script, some times or until it is removed" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?.with_timeout(3_000)
+        page.set_content(COVERED_PAGE)?
+        let go = page.locator("#go")
+        page.add_locator_handler(page.locator("#box"), .Press("Escape"), bloodwright.HandlerOptions { times: .Some(2) })?
+        for _ in 0..2 { page.run("show()")?; go.click()? }
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["shown", "escaped", "go", "shown", "escaped", "go"]
+        // It has run twice.
+        page.run("show()")?
+        assert message(try go.clone().with_timeout(150).click()).contains("element was covered by <div#box>")
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["shown"]
+
+        page.add_locator_handler(page.locator("#box"), .Run("box.hidden = true; log.push('ran')"))?
+        // Both handlers of one overlay go. The other stays.
+        page.add_locator_handler(page.locator("#box"), .Run("log.push('ran too')"))?
+        page.add_locator_handler(page.locator("#p"), .Run("log.push('p')"), bloodwright.HandlerOptions { no_wait_after: true, times: .Some(1) })?
+        go.click()?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["ran", "p", "go"]
+        page.remove_locator_handler(page.locator("#box"))
+        page.run("show()")?
+        assert message(try go.clone().with_timeout(150).click()).contains("element was covered by <div#box>")
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["shown"]
+        // Never.
+        page.add_locator_handler(page.locator("#p"), .Run("log.push('never')"), bloodwright.HandlerOptions { times: .Some(0) })?
+        page.locator("#p").expect(.Visible)?
+        assert page.eval<Vec<str>>("log")?.is_empty()
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a handler that may leave its overlay runs before every look" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?.with_timeout(3_000)
+        page.set_content(COVERED_PAGE)?
+        page.run("window.n = 0")?
+        page.add_locator_handler(page.locator("body"), .Run("if (++n === 3) p.textContent = 'three'"), bloodwright.HandlerOptions { no_wait_after: true })?
+        page.locator("#p").expect(.Text("three"))?
+        assert page.eval<u64>("n")? == 3
+        // An action with force does not wait for anything, so nothing is in its way.
+        page.locator("#go").click(bloodwright.ClickOptions { force: true })?
+        page.locator("#go").hover(bloodwright.HoverOptions { force: true })?
+        page.locator("#name").fill("x", bloodwright.ForceOptions { force: true })?
+        page.locator("#agree").check(bloodwright.CheckOptions { force: true })?
+        assert page.eval<u64>("n")? <= 4
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a handler that does not help is told as a timeout of the action" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(COVERED_PAGE)?
+        page.run("show()")?
+        let go = page.locator("#go").with_timeout(200)
+        page.add_locator_handler(page.locator("#box"), .Run("log.push('tried')"))?
+        assert message(try go.click()) == "click locator(\"#go\"): timed out after 200ms; locator(\"#box\") was still visible after its handler"
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["shown", "tried"]
+        page.remove_locator_handler(page.locator("#box"))
+        page.add_locator_handler(page.locator("#box"), .Click(page.locator("#none")))?
+        assert before_count(message(try go.click())) == "click locator(\"#go\"): timed out after 200ms; the handler for locator(\"#box\") was still at click locator(\"#none\"): element was missing"
+        // It is over, so the next action has its handler.
+        page.run("no.id = 'none'")?
+        page.locator("#go").click()?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["closed", "go"]
+        page.add_locator_handler(page.locator("button"), .Press("Escape"))?
+        assert message(try page.locator("#go").click()) == "locator(\"button\"): matched 2 elements; add .nth(i) or a narrower selector"
+        let other = context.new_page()?
+        assert message(try page.add_locator_handler(other.locator("#a"), .Press("Escape"))) == "locator(\"#a\"): is a locator of another page"
+        assert message(try page.add_locator_handler(page.locator("#a"), .Click(other.locator("#b")))) == "locator(\"#b\"): is a locator of another page"
+        assert message(try page.add_locator_handler(page.locator("#a"), .Press("Escap"))).contains("Escap")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a handler stays over navigations, and looks into frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port =>
+            let context = bloodwright.new_context()?
+            let page = context.new_page()?
+            page.add_locator_handler(page.frame_locator("iframe").locator("#go"), .Click(page.frame_locator("iframe").locator("#go")), bloodwright.HandlerOptions { no_wait_after: true, times: .Some(1) })?
+            page.goto("http://127.0.0.1:$port/links")?
+            page.locator("#blank").expect(.Visible)?
+            page.goto("http://localhost:$port/top")?
+            page.frame_locator("iframe").locator("#name").expect(.Visible)?
+            page.locator("div").hover()?
+            assert page.frame_locator("iframe").locator("button").text()? == "gone"
+            context.close()?
+        }?
+    }
+}
