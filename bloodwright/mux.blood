@@ -10,8 +10,9 @@ priv const MAX_EVENTS: u64 = 1_000
 priv struct BufferedEvent { session: str, frame: str }
 
 /// The changing state of one connection: the last command id, the events nobody has read yet, the
-/// sessions of open pages that have crashed, and what is remembered of each page.
-priv struct Mux { last_id: u64, last_told_id: u64 = 1_000_000_000, events: Vec<BufferedEvent>, crashed: Vec<str>, pages: Vec<PageState> }
+/// sessions of open pages that have crashed, what is remembered of each page, and what must be
+/// answered.
+priv struct Mux { last_id: u64, last_told_id: u64 = 1_000_000_000, events: Vec<BufferedEvent>, crashed: Vec<str>, pages: Vec<PageState>, answers: Vec<(str, Answer)> = [] }
 
 /// What an incoming frame means to the caller that waits for the reply to one command.
 @derive(Eq, Show)
@@ -110,7 +111,12 @@ priv fn mux_hear(mut m: Mux, session: str, move news: News, now_ms: u64) -> Opti
         for page in mut m.pages { let _ = hear(mut page, news.clone(), now_ms) }
         return .None
     }
+    if news is .RequestPaused(request) { return mux_rule(mut m, session, Case { paused: request.clone() }, now_ms) }
     let i = page_index(mut m, session)
+    if news is .AnswerPaused { id, raw } {
+        if answer_noted(mut m.pages[i], id, raw, now_ms) { return .None }
+        return .Some(.Request { id: id.clone(), verdict: .Pass { url: .None, method: .None, headers: .None, body: .None, stop_again: false } })
+    }
     hear(mut m.pages[i], move news, now_ms)
 }
 

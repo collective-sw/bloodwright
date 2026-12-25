@@ -42,6 +42,21 @@ pub struct PageState {
     priv traffic: Traffic = Traffic {},
     /// Those that `wait_for_download` has not returned.
     priv downloads: Vec<Loading> = [],
+    /// Where the settings of its context are, if any were made: another `PageState`.
+    priv context: str = "",
+    /// The serial of the last route.
+    priv last_serial: u64 = 0,
+    /// The requests that a route holds.
+    priv paused: Vec<Held> = [],
+    /// Those that the test has sent on to the routes before.
+    priv again: Vec<Case> = [],
+    /// The ids and URLs of those that were held for too long.
+    priv expired: Vec<str> = [],
+    /// What `HeldTold` has found.
+    priv next_held: Option<Request> = .None,
+    priv next_held_id: str = "",
+    /// Whether there is a `RouteHandler`. The layer says so in its copies.
+    priv asks: bool = false,
 }
 
 /// One change of a `PageState`, made by a call of the library.
@@ -59,6 +74,15 @@ pub enum PageChange {
     ForgetRequests,
     /// `wait_for_download` has returned the first download.
     DownloadTold,
+    UnrouteAll,
+    /// Lets go of every held request, because Chrome does.
+    HoldNone,
+    /// `next_route` takes the oldest held request that it has not returned.
+    HeldTold,
+    /// The held request with this id has its answer.
+    LetGo(str),
+    /// The held request with this id goes on to the routes before.
+    Again { id: str, changes: Overrides },
 }
 
 /// What an event says that changes the state of its page.
@@ -78,6 +102,8 @@ priv enum News {
     Nothing,
     /// The headers of a request (`sent`) or of its answer, as they went over the network.
     HeadersTold { id: str, sent: bool, raw: str },
+    /// The answer to a request that `PausedRoute.fetch` let go. The request stands still again.
+    AnswerPaused { id: str, raw: str },
 }
 
 /// A request that goes out, as its event tells it.
@@ -106,6 +132,8 @@ priv struct Answered { id: str, status: u64, raw: str = "", headers_told: bool =
 priv enum Answer {
     Dialog { accept: bool, text: Option<str> },
     Request { id: str, verdict: Verdict },
+    /// The `RouteHandler` decides.
+    Ask { request: Request, case: Case },
 }
 
 priv fn change_state(mut s: PageState, move change: PageChange) {
@@ -117,12 +145,27 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .KeyHeld(name) => if !s.held.contains(name) { s.held.push(name) },
         .KeyFree(name) => { s.held = [key.clone() for key in s.held if key != name] },
         .Route(route) => {
-            s.routes.retain({ known => known.pattern.text != route.pattern.text })
+            if !route_stacks(route) { s.routes.retain({ known => known.pattern.text != route.pattern.text }) }
+            s.last_serial += 1
+            route.serial = s.last_serial
             s.routes.push(route)
         },
         .Unroute(text) => s.routes.retain({ known => known.pattern.text != text }),
         .ForgetRequests => { s.traffic.exchanges = [] },
         .DownloadTold => { let _ = s.downloads.remove(0) ?? return },
+        .UnrouteAll => { s.routes = [] },
+        .HoldNone => { for held in s.paused.clone() { let_go(mut s, held.case.paused.id) } },
+        .HeldTold => tell_held(mut s),
+        .LetGo(id) => let_go(mut s, id),
+        .Again { id, changes } => {
+            for held in s.paused {
+                if held.case.paused.id != id { continue }
+                let case = held.case.clone()
+                case.changes = merged(case.changes, changes)
+                s.again.push(case)
+            }
+            let_go(mut s, id)
+        },
     }
 }
 
@@ -139,7 +182,8 @@ priv fn hear(mut s: PageState, move news: News, now_ms: u64) -> Option<Answer> {
         .DownloadEnded { id, path } => {
             for i in 0..s.downloads.len() { if s.downloads[i].id == id { s.downloads[i].end = .Some(path.clone()) } }
         },
-        .RequestPaused(request) => return .Some(.Request { id: request.id.clone(), verdict: judge(s.routes, request) }),
+        // The routes of its context count too, so `mux_hear` sees to these.
+        .RequestPaused(_) | .AnswerPaused { .. } => {},
         .DialogOpened { kind, message } => {
             let answer = answer_dialog(s.answer, kind)
             if s.dialogs.len() >= MAX_DIALOGS {

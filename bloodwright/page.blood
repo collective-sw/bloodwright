@@ -67,7 +67,7 @@ priv fn navigate(p: Page, url: str) -> Option<str> needs { Browser } fails { Err
     let started = try { cdp_navigate(p.session, url, GOTO_TIMEOUT_MS)? } catch {
         e => fail timed_out(e, "goto", url, GOTO_TIMEOUT_MS, "the server did not answer"),
     }
-    if started.errorText is .Some(why) { fail .Navigation { url: url.clone(), detail: why.clone() } }
+    if started.errorText is .Some(why) { fail .Navigation { url: url.clone(), detail: "$why${if why.ends_with("TIMED_OUT") { held_too_long(p.session, url) } else { "" }}" } }
     let wait = LoadWait { frame: started.frameId.clone(), loader: started.loaderId.clone(), arrived: false }
     if !wait_for_load(p.session, mut wait, Browser.take_events(p.session), deadline)? {
         fail .Timeout { action: "goto", target: url.clone(), waited_ms: GOTO_TIMEOUT_MS, last: STILL_LOADING }

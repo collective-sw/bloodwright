@@ -526,19 +526,24 @@ priv fn auto_reply(answer: Answer) -> AutoReply {
             AutoReply { method: "Page.handleJavaScriptDialog", params: "{\"accept\":$accept$typed}" }
         },
         .Request { id, verdict } => answer_request(id, verdict),
+        .Ask { case, .. } => answer_request(case.paused.id, .Ask),
     }
 }
 
 priv fn answer_request(id: str, verdict: Verdict) -> AutoReply {
     let request = "\"requestId\":${json_string(id)}"
     match verdict {
-        .Pass => AutoReply { method: "Fetch.continueRequest", params: "{$request}" },
-        .Refuse => AutoReply { method: "Fetch.failRequest", params: "{$request,\"errorReason\":\"Failed\"}" },
-        .Give { status, headers, body } => {
-            let all = std.text.join(["{\"name\":${json_string(name)},\"value\":${json_string(value)}}" for (name, value) in headers], ",")
-            let coded = std.enc.base64_str(std.bytes.of_str(body), .Standard)
-            AutoReply { method: "Fetch.fulfillRequest", params: "{$request,\"responseCode\":$status,\"responseHeaders\":[$all],\"body\":\"$coded\"}" }
+        .Pass { url, method, headers, body, stop_again } => {
+            let params = "{$request${changed_members(url, method, headers, body)}${if stop_again { ",\"interceptResponse\":true" } else { "" }}}"
+            AutoReply { method: "Fetch.continueRequest", params }
         },
+        .Refuse(reason) => AutoReply { method: "Fetch.failRequest", params: "{$request,\"errorReason\":\"${reason_word(reason)}\"}" },
+        .Give { status, headers, body } => {
+            let coded = std.enc.base64_str(body, .Standard)
+            AutoReply { method: "Fetch.fulfillRequest", params: "{$request,\"responseCode\":$status,\"responseHeaders\":${header_list(headers)},\"body\":\"$coded\"}" }
+        },
+        // These two never get here: the first is no answer, and `give_answer` replaces the second.
+        .Hold | .Ask => AutoReply { method: "Fetch.continueRequest", params: "{$request}" },
     }
 }
 
@@ -572,7 +577,7 @@ priv fn read_news(method: str, event: std.json.Cursor, raw: str) -> News fails {
         "Network.requestWillBeSentExtraInfo" | "Network.responseReceivedExtraInfo" => {
             .HeadersTold { id: event.field("params")?.field("requestId")?.as_str()?, sent: method == "Network.requestWillBeSentExtraInfo", raw: raw.clone() }
         },
-        "Fetch.requestPaused" => .RequestPaused(read_paused(event.field("params")?)?),
+        "Fetch.requestPaused" => read_pause(event.field("params")?, raw)?,
         "Page.frameNavigated" => {
             let frame = event.field("params")?.field("frame")?
             .DocumentShown { frame: frame.field("id")?.as_str()?, loader: frame.str_or("loaderId", "")?, top: frame.str_or("parentId", "")?.is_empty() }
@@ -627,6 +632,7 @@ priv fn read_paused(params: std.json.Cursor) -> Paused fails { std.json.Bad } {
         asks_for: if method == "OPTIONS" && wanted is .Some(asked) { .Some((asked.clone(), header_of(headers, "Access-Control-Request-Headers")? ?? "")) } else { .None },
         method,
         redirected: !params.str_or("redirectedRequestId", "")?.is_empty(),
+        network: params.str_or("networkId", "")?,
     }
 }
 
@@ -705,4 +711,47 @@ priv fn cdp_request_body(session: str, request: str) -> Option<Vec<u8>> needs { 
         e => fail e,
     }
     .Some(if reply.base64Encoded { decode_base64("request.post_data_bytes", reply.postData)? } else { std.bytes.of_str(reply.postData) })
+}
+
+// ---- Requests that a route changes or holds (0.3) --------------------------------------------
+
+/// Chrome has the same words for the reasons as `AbortReason`.
+priv fn reason_word(reason: AbortReason) -> str { "$reason".replace("AbortReason.", "") }
+
+/// Headers as the `Fetch` commands want them.
+priv fn header_list(headers: Vec<(str, str)>) -> str {
+    let all = std.text.join(["{\"name\":${json_string(name)},\"value\":${json_string(value)}}" for (name, value) in headers], ",")
+    "[$all]"
+}
+
+/// The members of `Fetch.continueRequest` that change the request, each with a comma before it.
+priv fn changed_members(url: Option<str>, method: Option<str>, headers: Option<Vec<(str, str)>>, body: Option<Vec<u8>>) -> str {
+    let all = ""
+    if url is .Some(new_url) { all.push(",\"url\":${json_string(new_url)}") }
+    if method is .Some(name) { all.push(",\"method\":${json_string(name)}") }
+    if body is .Some(bytes) { all.push(",\"postData\":\"${std.enc.base64_str(bytes, .Standard)}\"") }
+    if headers is .Some(rows) { all.push(",\"headers\":${header_list(rows)}") }
+    all
+}
+
+/// `Fetch.requestPaused`: before the request goes out, or when its answer is there.
+priv fn read_pause(params: std.json.Cursor, raw: str) -> News fails { std.json.Bad } {
+    if params.opt_field("responseStatusCode")?.is_some() || params.opt_field("responseErrorReason")?.is_some() {
+        return .AnswerPaused { id: params.field("requestId")?.as_str()?, raw: raw.clone() }
+    }
+    let request = read_paused(params)?
+    request.raw = raw.clone()
+    .RequestPaused(request)
+}
+
+/// Tells Chrome what becomes of a paused request.
+priv fn cdp_answer_request(session: str, id: str, verdict: Verdict) needs { Browser } fails { Error } {
+    let command = answer_request(id, verdict)
+    let _ = cdp_call(session, command.method, command.params, COMMAND_TIMEOUT_MS)?
+}
+
+/// The body of the answer that a paused request has.
+priv fn cdp_paused_body(session: str, id: str) -> Vec<u8> needs { Browser } fails { Error } {
+    let reply = cdp_command<BodyReply>(session, "Fetch.getResponseBody", "{\"requestId\":${json_string(id)}}", COMMAND_TIMEOUT_MS)?
+    if reply.base64Encoded { decode_base64("route.fetch", reply.body)? } else { std.bytes.of_str(reply.body) }
 }

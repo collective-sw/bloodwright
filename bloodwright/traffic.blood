@@ -18,6 +18,8 @@ pub struct Record {
     priv sent: str = "",
     /// The event that told the answer, in a `Response`.
     priv answer: str = "",
+    /// The headers that a route has given the request on its way.
+    priv changed: Option<Vec<(str, str)>> = .None,
 }
 
 impl std.Eq for Request {
@@ -151,6 +153,7 @@ priv fn exchange_when(record: Record, action: str, last: str, ready: Exchange ->
 pub fn Request.headers(r: Request) -> Vec<(str, str)> { joined_headers(provisional(r)) }
 
 priv fn provisional(r: Request) -> Vec<(str, str)> {
+    if r.record.changed is .Some(headers) { return headers.clone() }
     try { let params = kept(r.record.sent)?; header_rows(params.field("request")?.field("headers")?)? } catch { std.json.Bad { .. } => [] }
 }
 
