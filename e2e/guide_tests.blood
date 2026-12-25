@@ -1,0 +1,51 @@
+// The worked example of docs/0.2-page-network.md, word for word.
+
+namespace e2e
+
+const EVENTS_PAGE: str = r#"<title>Events</title>
+<ul id="list"></ul>
+<button id="add">Add</button>
+<script>
+    const show = async () => {
+        const { events } = await (await fetch("/api/events")).json()
+        list.innerHTML = events.map(e => `<li>${e.name}</li>`).join("")
+    }
+    add.onclick = async () => {
+        if (!confirm("Add the dinner?")) return
+        await fetch("/api/events", { method: "POST", body: JSON.stringify({ name: "Dinner", seats: 12 }) })
+        await show()
+    }
+    show()
+</script>"#
+
+@derive(std.Json, std.Eq, std.Show)
+struct SentEvent { name: str, seats: u64 }
+
+@tag("chrome")
+test "adding an event asks first and sends the right body" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let phone = bloodwright.Viewport { width: 390, height: 844 }
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { viewport: .Some(phone) })?
+        context.add_cookies([bloodwright.Cookie { name: "session", value: "abc", domain: "shop.test" }])?
+        let page = context.new_page()?
+
+        // No server is needed: the page and its API are both routes.
+        page.route("https://shop.test/events", .Fulfill { status: 200, content_type: "text/html", body: EVENTS_PAGE })?
+        page.route("GET **/api/events", .Json(r#"{"events":[{"name":"Wedding"}]}"#))?
+        assert page.goto_status("https://shop.test/events")? == 200
+        page.locator("li").wait_for_text("Wedding")?
+
+        // From now on the API knows one more event, and takes a new one.
+        page.route("GET **/api/events", .Json(r#"{"events":[{"name":"Wedding"},{"name":"Dinner"}]}"#))?
+        page.route("POST **/api/events", .Json("{}"))?
+        page.on_dialog(.Accept)?
+        page.locator("#add").click()?
+
+        // The waits come after the click.
+        assert page.wait_for_dialog()?.message == "Add the dinner?"
+        let sent = page.wait_for_request("POST **/api/events")?
+        assert sent.json<SentEvent>()? == SentEvent { name: "Dinner", seats: 12 }
+        page.locator("li").nth(1).wait_for_text("Dinner")?
+        context.close()?
+    }
+}
