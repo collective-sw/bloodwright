@@ -2,7 +2,7 @@
 
 ## After 0.1.0 (unreleased)
 
-The aim of this work is to cover as much of Playwright's API for Chrome as Blood allows. `docs/playwright-coverage.md` lists all 530 members: 453 are done, 56 partly, and 21 are not built. `docs/coverage-test-api.md` compares the test helpers and the runner with Playwright Test, and `docs/gaps.md` lists what is still open.
+The aim of this work is to cover as much of Playwright's API for Chrome as Blood allows. `docs/playwright-coverage.md` lists all 530 members: 473 are done, 37 partly, and 20 are not built. `docs/coverage-test-api.md` compares the test helpers and the runner with Playwright Test, and `docs/gaps.md` lists what is still open.
 
 ### New
 
@@ -29,6 +29,10 @@ The aim of this work is to cover as much of Playwright's API for Chrome as Blood
 - **A runner.** `bloodwright-test` runs tests through `blood test` and adds retries, projects with dependencies, shards, `--grep`, `--last-failed`, a web server, set up and tear down commands, a config file, a shared browser, and the reports list, line, dot, json, junit, github, html and blob.
 - **Trace files and videos.** `context.tracing()` writes a `trace.zip` that Playwright's trace viewer opens. `ContextOptions.record_video` and `page.video()` record pages. `page_test` keeps both as `TestOptions.trace` and `.video` or the project say, and `bloodwright-test --trace on` asks for them. HAR files can be a `.zip`.
 - **A code recorder.** `bloodwright-codegen` records clicks, typing and navigations into a Blood test, with a locator for each element. An inspector window shows the code, picks locators and adds checks. `page.pause()` opens it with Resume and Step. `locator.suggest()` gives the locator that the recorder would write.
+- **The runner's core.** Results are told while the tests run. `--workers`, serial groups, `only`, `skip` and `fixme` for groups by tags, `once` and `start_helper` for work that a group shares, and `test_info()` with the file, line, tags, id, worker, config and project of a test.
+- **Reports and UI mode.** A reporter can be a program that reads the events of a run as JSON lines. `show-report` serves the html report, which compares pictures and shows traces and videos. `--ui` opens a page on this machine with the tests, buttons to run them, live results and a watch mode. `captureGitInfo`.
+- **Settings of a project for the tests.** `snapshotPathTemplate`, `ignoreSnapshots`, `updateSnapshots` with four modes, and the `expect` section. `--headed` gives the browser a window and `--debug` or `PWDEBUG` pauses each test with the inspector. A step is a group in a trace. More checks of values, such as `expect_contains` and `expect_above`.
+- **More of the library.** API requests through a proxy, with client certificates or with `ignore_https_errors`. Context settings as options, `persistent_context`, `BrowserObject` and `BrowserType`, cookie patterns, `Download.read_part`, a test id attribute of your own. Traces name the calls of element handles, closure waits, dialog answers and CDP sessions.
 - **Element handles.** `page.query`, `query_all`, `eval_on`, `wait_for_selector` and `ElementHandle`. Waits that a closure decides, such as `wait_for_response_where`. `set_default_timeout` as a setting. Selector engines of your own. `locator.highlight()`. `launch_server`.
 
 ### Changed
@@ -43,6 +47,13 @@ The aim of this work is to cover as much of Playwright's API for Chrome as Blood
 - `fill`, `clear`, `select_text`, `set_value` and `select_option` take a `<label>` for its field.
 - A `webkitdirectory` input refuses plain files. Chrome used to ignore them without a word.
 - Routes and response bodies work for requests made inside frames of other sites.
+- Videos are WebM, encoded by the browser of the test. `VideoRecording { format: .MotionJpeg }` gives the `.mov` file of before. A picture that came within 0.04 s of the one before is no longer lost when the page then stands still.
+- `trace` and `video` of a test record every context that the test opens, also in `run_test`. A test that starts its own trace on such a context is told that it is recorded already.
+- `context.request()` and `page.request()` follow the proxy, the HTTP password and the `ignore_https_errors` setting of their context. Before, they went direct and always checked certificates.
+- `-u` alone writes the baselines that differ (`changed`). Before, it wrote all.
+- With the runner, `test_info().title_path` begins with the file.
+- `tls` is a dependency of the library itself. A project that fetches the library grants `["bloodwright", "tls"]` in place of `["bloodwright", "http", "tls"]`, and a workspace that holds it needs no grant for `tls`. The README has both forms.
+- `Browser.InTest` needs `std.sys.Fs`.
 - `ContextOptions` is no longer `Copy`.
 - Some calls need `std.sys.Fs`: snapshot baselines, saved logins, downloads and files for a file input. They say so in their `needs`.
 
@@ -50,7 +61,7 @@ The aim of this work is to cover as much of Playwright's API for Chrome as Blood
 
 - Callbacks. Blood cannot keep a function for later, so events are read from a log and nothing is called back.
 - Firefox and Safari.
-- WebM video, UI mode, live terminal reports, `beforeAll` and serial mode. `docs/gaps.md` has the list.
+- Picking of locators and source code in UI mode, reporters as a class in the language of the tests, `beforeAll` that shares a variable or a page. `docs/gaps.md` has the list.
 
 ## 0.1.0 (unreleased)
 
