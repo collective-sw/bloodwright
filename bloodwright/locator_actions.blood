@@ -30,7 +30,7 @@ pub struct PressOptions {
 ///
 /// Waits until the element is visible, enabled and not `readonly`. The page sees one edit by a
 /// person, with `beforeinput` and `input` events, and `change` when the element loses the focus or
-/// Enter is pressed in it. An empty `text` clears the element. An element that is not made for
+/// Enter is pressed in it. An empty `text` clears the element. A `<label>` stands for its field. An element that is not made for
 /// text, such as a checkbox or a date, is `Error.Selector` at once. `set_value` is for dates.
 pub fn Locator.fill(l: Locator, text: str, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } { fill_as(l, "fill", text, options)? }
 
@@ -41,9 +41,20 @@ priv fn fill_as(l: Locator, action: str, text: str, options: ForceOptions) needs
     let wait = locator_wait(l, action)
     if options.force { wait.heeds = false }
     let look = if options.force { "$FORCED_JS($LOOK_EDITABLE)" } else { LOOK_EDITABLE }
-    let _ = wait_ready(mut wait, l.session, chain_js(l, .One, look, text))?
+    let _ = wait_ready(mut wait, l.session, at_field(chain_js(l, .One, look, text)))?
     try { cdp_insert_text(l.session, text, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
 }
+
+/// A call of `PROBE_JS` that looks at the field of a `<label>`, when the element is one or is in one and
+/// is no field or button itself.
+priv fn at_field(call: str) -> str {
+    "((kind, want, index, every, look, ...rest) => $PROBE_JS(kind, want, index, every, $OF_FIELD_JS(look), ...rest))${call.strip_prefix(PROBE_JS) ?? return call.clone()}"
+}
+
+/// The same for a look.
+priv fn of_field(look: str) -> str { "$OF_FIELD_JS($look)" }
+
+priv const OF_FIELD_JS: str = r#"(look => (el, arg, tools) => look(el.isContentEditable || el.matches("a, input, textarea, button, select, [role=link], [role=button], [role=checkbox], [role=radio]") ? el : el.closest("label")?.control ?? el, arg, tools))"#
 
 /// Makes a look believe that every element is visible and enabled.
 priv const FORCED_JS: str = "(look => (el, arg, tools) => look(el, arg, { ...tools, hiddenWhy: () => \"\", isDisabled: () => false, force: true }))"
@@ -52,7 +63,7 @@ priv const FORCED_JS: str = "(look => (el, arg, tools) => look(el, arg, { ...too
 ///
 /// Waits as `fill` does. The value is written as HTML has it, such as `2026-12-24` or `#ff0000`, and
 /// one that the input does not take is `Error.Selector` at once. The page gets `input` and `change`.
-pub fn Locator.set_value(l: Locator, value: str) needs { Browser } fails { Error } { let _ = await_element(l, "set_value", LOOK_SET_VALUE, value)? }
+pub fn Locator.set_value(l: Locator, value: str) needs { Browser } fails { Error } { let _ = await_element(l, "set_value", of_field(LOOK_SET_VALUE), value)? }
 
 priv const LOOK_SET_VALUE: str = r#"(el, want, { hiddenWhy, isDisabled }) => {
   const unusable = detail => ({ state: "unusable", detail });
@@ -74,7 +85,7 @@ priv const LOOK_SET_VALUE: str = r#"(el, want, { hiddenWhy, isDisabled }) => {
 
 /// Selects all the text in the element, and gives it the focus if it takes it. Waits until it is visible.
 pub fn Locator.select_text(l: Locator, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } {
-    let _ = await_element(l, "select_text", if options.force { "$FORCED_JS($LOOK_SELECT_TEXT)" } else { LOOK_SELECT_TEXT }, "")?
+    let _ = await_element(l, "select_text", of_field(if options.force { "$FORCED_JS($LOOK_SELECT_TEXT)" } else { LOOK_SELECT_TEXT }), "")?
 }
 
 priv const LOOK_SELECT_TEXT: str = r#"(el, _, { hiddenWhy }) => {
@@ -233,7 +244,7 @@ pub enum OptionChoice {
 
 /// Picks an option of a `<select>`, by its `value`, or by its label when no value fits.
 ///
-/// Waits until the element is visible and enabled, and until it has such an option that is not
+/// A `<label>` stands for its `<select>`. Waits until the element is visible and enabled, and until it has such an option that is not
 /// disabled. It can be covered or in motion. The page gets an `input` and a `change` event. In a `<select multiple>` it becomes the
 /// only one that is picked. Any other element is `Error.Selector` at once.
 pub fn Locator.select_option(l: Locator, value: str, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } {
@@ -261,7 +272,7 @@ priv fn select_as(l: Locator, action: str, choices: Vec<OptionChoice>, options: 
     let wait = watching_wait(l, action)
     if options.force { wait.heeds = false }
     let arg = "{\"force\":${options.force},\"choices\":[${std.text.join(wanted, ",")}]}"
-    wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_SELECT, arg))?.texts
+    wait_ready(mut wait, l.session, at_field(chain_js(l, .One, LOOK_SELECT, arg)))?.texts
 }
 
 /// Makes sure that a checkbox, a radio button or a switch is checked, and clicks it if it is not.

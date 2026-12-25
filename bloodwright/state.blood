@@ -20,8 +20,19 @@ pub enum DialogAnswer {
 }
 
 /// A dialog that a page has opened. `kind` is "alert", "confirm", "prompt" or "beforeunload".
-@derive(Eq, Show)
-pub struct Dialog { pub kind: str, pub message: str }
+///
+/// Two dialogs are equal when these two are, whatever `default_value` says.
+@derive(Show)
+pub struct Dialog {
+    pub kind: str,
+    pub message: str,
+    /// What a `prompt` had in its field to start with.
+    pub default_value: str = "",
+}
+
+impl std.Eq for Dialog {
+    fn eq(a: Self, b: Self) -> bool { a.kind == b.kind && a.message == b.message }
+}
 
 /// What the browser connection remembers of one page. Only the library can look inside.
 pub struct PageState {
@@ -146,7 +157,7 @@ pub enum PageChange {
 /// What an event says that changes the state of its page.
 @derive(Eq, Show)
 priv enum News {
-    DialogOpened { kind: str, message: str },
+    DialogOpened { kind: str, message: str, default_value: str = "" },
     RequestSent(Sent),
     RequestAnswered(Answered),
     /// It is over. `failure` says why, when it came to a bad end.
@@ -268,13 +279,13 @@ priv fn hear(mut s: PageState, move news: News, now_ms: u64) -> Option<Answer> {
         },
         // The routes of its context count too, so `mux_hear` sees to these.
         .RequestPaused(_) | .AnswerPaused { .. } | .PasswordAsked(_) => {},
-        .DialogOpened { kind, message } => {
+        .DialogOpened { kind, message, default_value } => {
             let answer = answer_dialog(s.answer, kind)
             if s.dialogs.len() >= MAX_DIALOGS {
                 let _ = s.dialogs.remove(0) ?? return .Some(answer)
                 s.dialogs_told = s.dialogs_told.saturating_sub(1)
             }
-            s.dialogs.push(Dialog { kind: move kind, message: move message })
+            s.dialogs.push(Dialog { kind: move kind, message: move message, default_value: move default_value })
             return .Some(answer)
         },
     }

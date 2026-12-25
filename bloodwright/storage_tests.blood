@@ -94,3 +94,11 @@ test "a site is remembered for the context of the page that asked it for a docum
         assert memory_of("C2").origins.is_empty()
     }
 }
+
+@tag("unit")
+test "databases stay in a storage state as they are written" {
+    let text = r#"{"cookies":[],"origins":[{"origin":"https://a.test","localStorage":[]},{"origin":"https://b.test","localStorage":[{"name":"n","value":"v"}],"indexedDB":[{"name":"d","version":1,"stores":[]}]}]}"#
+    let state = read_storage_state(text)?
+    assert state.origins[0].indexed_db == "" && state.origins[1].indexed_db == r#"[{"name":"d","version":1,"stores":[]}]"#
+    assert state.to_json() == text
+}

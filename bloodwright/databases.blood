@@ -1,0 +1,122 @@
+// The IndexedDB databases of a site, as Playwright keeps them in a storage state.
+
+namespace bloodwright
+
+/// What `Context.storage_state` reads.
+@derive(Copy, Eq, Show)
+pub struct StorageOptions {
+    /// Whether the IndexedDB databases of the sites are part of it. Some logins are kept there, such as
+    /// those of Firebase.
+    pub indexed_db: bool = false,
+}
+
+/// The databases of the site that `page` shows, as a JSON list. Empty when it has none.
+priv fn read_databases(page: Page) -> str needs { Browser } fails { Error } {
+    let found = try { page.eval<str>("($DATABASES_JS).read().then(JSON.stringify)")? } catch {
+        Error.Script { detail } => fail .Protocol { method: "storage_state", detail: "could not read the IndexedDB of ${page.url()?}: $detail" },
+        e => fail e,
+    }
+    if found == "[]" { "" } else { found }
+}
+
+/// Makes the databases of `list` for the site that `page` shows.
+priv fn write_databases(page: Page, list: str) needs { Browser } fails { Error } {
+    try { page.run("($DATABASES_JS).write(JSON.parse(${json_string(list)}))")? } catch {
+        Error.Script { detail } => fail .Protocol { method: "storage_state", detail: "could not write the IndexedDB of ${page.url()?}: $detail" },
+        e => fail e,
+    }
+}
+
+/// What JSON cannot hold is written as `keyEncoded` and `valueEncoded`, in the code of Playwright: an
+/// object with one letter that says what it is. An object that is met again is a `ref`.
+priv const DATABASES_JS: str = r#"(() => {
+  const arrays = { i8: Int8Array, ui8: Uint8Array, ui8c: Uint8ClampedArray, i16: Int16Array, ui16: Uint16Array, i32: Int32Array, ui32: Uint32Array, f32: Float32Array, f64: Float64Array, bi64: BigInt64Array, bui64: BigUint64Array };
+  const done = request => new Promise((good, bad) => { request.onsuccess = () => good(request.result); request.onerror = () => bad(request.error); });
+  const pack = whole => {
+    let plain = whole !== null;
+    const seen = new Map();
+    const code = value => {
+      if (typeof value === "string" || typeof value === "boolean" || typeof value === "number" && Number.isFinite(value) && !Object.is(value, -0)) return value;
+      if (value !== null && !Array.isArray(value) && (typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype)) plain = false;
+      if (value === undefined || value === null) return { v: String(value) };
+      if (typeof value === "number") { plain = false; return { v: Object.is(value, -0) ? "-0" : String(value) }; }
+      if (typeof value === "bigint") return { bi: String(value) };
+      if (value instanceof Error) return { e: { n: value.name, m: value.message, s: value.stack ?? "" } };
+      if (value instanceof Date) return { d: value.toJSON() };
+      if (value instanceof RegExp) return { r: { p: value.source, f: value.flags } };
+      for (const [k, type] of Object.entries(arrays)) if (value instanceof type) {
+        let text = "";
+        for (const byte of new Uint8Array(value.buffer, value.byteOffset, value.byteLength)) text += String.fromCharCode(byte);
+        return { ta: { b: btoa(text), k } };
+      }
+      if (seen.has(value)) { plain = false; return { ref: seen.get(value) }; }
+      const id = seen.size + 1;
+      seen.set(value, id);
+      if (Array.isArray(value)) return { a: Array.from(value, code), id };
+      return { o: Object.keys(value).map(k => ({ k, v: code(value[k]) })), id };
+    };
+    const coded = code(whole);
+    return { plain, coded };
+  };
+  const unpack = (value, seen = new Map()) => {
+    if (typeof value !== "object" || value === null) return value;
+    if ("ref" in value) return seen.get(value.ref);
+    if ("v" in value) return { null: null, NaN: NaN, Infinity: Infinity, "-Infinity": -Infinity, "-0": -0 }[value.v];
+    if ("d" in value) return new Date(value.d);
+    if ("bi" in value) return BigInt(value.bi);
+    if ("r" in value) return new RegExp(value.r.p, value.r.f);
+    if ("e" in value) return Object.assign(new Error(value.e.m), { name: value.e.n, stack: value.e.s });
+    if ("ta" in value) return new arrays[value.ta.k](Uint8Array.from(atob(value.ta.b), c => c.charCodeAt(0)).buffer);
+    const made = "a" in value ? [] : {};
+    seen.set(value.id, made);
+    if ("a" in value) for (const one of value.a) made.push(unpack(one, seen));
+    else for (const { k, v } of value.o) if (k !== "__proto__") made[k] = unpack(v, seen);
+    return made;
+  };
+  const path = keyPath => Array.isArray(keyPath) ? { keyPathArray: keyPath } : typeof keyPath === "string" ? { keyPath } : {};
+  const part = (record, name, value) => { const { plain, coded } = pack(value); if (plain) record[name] = value; else record[`${name}Encoded`] = coded; };
+  const from = (record, name) => name in record ? record[name] : unpack(record[`${name}Encoded`]);
+  return {
+    read: async () => {
+      const all = [];
+      for (const { name, version } of await indexedDB.databases()) {
+        const db = await done(indexedDB.open(name)), stores = [];
+        if (db.objectStoreNames.length) {
+          const look = db.transaction(db.objectStoreNames, "readonly");
+          for (const storeName of db.objectStoreNames) {
+            const store = look.objectStore(storeName);
+            const [keys, values] = await Promise.all([done(store.getAllKeys()), done(store.getAll())]);
+            const records = keys.map((key, i) => { const record = {}; if (store.keyPath === null) part(record, "key", key); part(record, "value", values[i]); return record; });
+            const indexes = [...store.indexNames].map(one => store.index(one)).map(index => ({ name: index.name, ...path(index.keyPath), multiEntry: index.multiEntry, unique: index.unique }));
+            stores.push({ name: storeName, records, indexes, autoIncrement: store.autoIncrement, ...path(store.keyPath) });
+          }
+        }
+        db.close();
+        all.push({ name, version, stores });
+      }
+      return all;
+    },
+    write: async list => {
+      for (const { name, version, stores } of list) {
+        const opening = indexedDB.open(name, version);
+        opening.onupgradeneeded = () => {
+          for (const store of stores) {
+            const made = opening.result.createObjectStore(store.name, { autoIncrement: store.autoIncrement, keyPath: store.keyPathArray ?? store.keyPath });
+            for (const index of store.indexes) made.createIndex(index.name, index.keyPathArray ?? index.keyPath, { unique: index.unique, multiEntry: index.multiEntry });
+          }
+        };
+        const db = await done(opening);
+        if (db.objectStoreNames.length) {
+          const work = db.transaction(db.objectStoreNames, "readwrite");
+          const over = new Promise((good, bad) => { work.oncomplete = good; work.onabort = work.onerror = () => bad(work.error); });
+          for (const store of stores) for (const record of store.records) {
+            const value = from(record, "value");
+            if ("key" in record || "keyEncoded" in record) work.objectStore(store.name).put(value, from(record, "key")); else work.objectStore(store.name).put(value);
+          }
+          await over;
+        }
+        db.close();
+      }
+    },
+  };
+})()"#

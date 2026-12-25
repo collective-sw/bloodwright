@@ -12,14 +12,19 @@ pub struct StorageState { pub cookies: Vec<Cookie> = [], pub origins: Vec<Origin
 
 /// The local storage of one site, such as "https://shop.test": names and values.
 @derive(Eq, Show)
-pub struct OriginStorage { pub origin: str, pub local_storage: Vec<(str, str)> = [] }
+pub struct OriginStorage {
+    pub origin: str,
+    pub local_storage: Vec<(str, str)> = [],
+    /// Its IndexedDB databases, as the JSON list that Playwright writes. Empty: none, or not asked for.
+    pub indexed_db: str = "",
+}
 
 /// The cookies of the context, and the local storage of every site that its pages have visited.
 ///
 /// To read the storage, a page of its own goes to each site for a moment. No server is asked, and no
-/// script of the site runs. Sites without local storage are left out. Session storage and IndexedDB
-/// are not part of it.
-pub fn Context.storage_state(c: Context) -> StorageState needs { Browser } fails { Error } {
+/// script of the site runs. Sites without local storage are left out. IndexedDB is part of it only when
+/// `options` says so, and session storage never.
+pub fn Context.storage_state(c: Context, options: StorageOptions = StorageOptions {}) -> StorageState needs { Browser } fails { Error } {
     let cookies = c.cookies()?
     let known = memory_of(c.id).origins
     // A window that a page has opened has no page of ours. What it shows now is known.
@@ -33,7 +38,8 @@ pub fn Context.storage_state(c: Context) -> StorageState needs { Browser } fails
     for origin in known {
         page.goto("$origin/")?
         let items = page.eval<Vec<StorageItem>>("Object.entries(localStorage).map(([name, value]) => ({ name, value }))")?
-        if !items.is_empty() { origins.push(OriginStorage { origin: origin.clone(), local_storage: [(item.name.clone(), item.value.clone()) for item in items] }) }
+        let indexed_db = if options.indexed_db { read_databases(page)? } else { "" }
+        if !items.is_empty() || !indexed_db.is_empty() { origins.push(OriginStorage { origin: origin.clone(), local_storage: [(item.name.clone(), item.value.clone()) for item in items], indexed_db }) }
     }
     cdp_close_target(page.target)?
     StorageState { cookies, origins }
@@ -49,6 +55,7 @@ priv fn restore_storage(c: Context, state: StorageState) needs { Browser } fails
         let items = std.text.join(["[${json_string(name)}, ${json_string(value)}]" for (name, value) in site.local_storage], ", ")
         page.goto("${site.origin}/")?
         page.run("for (const [name, value] of [$items]) localStorage.setItem(name, value)")?
+        if !site.indexed_db.is_empty() { write_databases(page, site.indexed_db)? }
         note_in_context(c.id, .Visited(site.origin.clone()))
     }
     cdp_close_target(page.target)?
@@ -90,34 +97,52 @@ priv struct StorageFile { cookies: Vec<CookieEntry> = [], origins: Vec<OriginEnt
 
 /// The state as JSON, in Playwright's form.
 pub fn StorageState.to_json(s: StorageState) -> str {
-    std.json.encode(StorageFile {
-        cookies: [CookieEntry {
-            name: cookie.name.clone(),
-            value: cookie.value.clone(),
-            domain: cookie.domain.clone(),
-            path: cookie.path.clone(),
-            expires: if cookie.expires is .Some(seconds) { seconds.to_f64() } else { -1.0 },
-            httpOnly: cookie.http_only,
-            secure: cookie.secure,
-            // Playwright needs one, and this is the rule that Chrome goes by without.
-            sameSite: if cookie.same_site is .Some(site) { same_site_name(site) } else { "Lax" },
-        } for cookie in s.cookies],
-        origins: [OriginEntry { origin: site.origin.clone(), localStorage: [StorageItem { name: name.clone(), value: value.clone() } for (name, value) in site.local_storage] } for site in s.origins],
-    })
+    let origins: Vec<str> = []
+    for site in s.origins {
+        let one = std.json.encode(OriginEntry { origin: site.origin.clone(), localStorage: [StorageItem { name: name.clone(), value: value.clone() } for (name, value) in site.local_storage] })
+        // The databases are JSON already.
+        origins.push(if site.indexed_db.is_empty() { one } else { "${one[0..one.len() - 1]},\"indexedDB\":${site.indexed_db}}" })
+    }
+    let cookies = std.json.encode([CookieEntry {
+        name: cookie.name.clone(),
+        value: cookie.value.clone(),
+        domain: cookie.domain.clone(),
+        path: cookie.path.clone(),
+        expires: if cookie.expires is .Some(seconds) { seconds.to_f64() } else { -1.0 },
+        httpOnly: cookie.http_only,
+        secure: cookie.secure,
+        // Playwright needs one, and this is the rule that Chrome goes by without.
+        sameSite: if cookie.same_site is .Some(site) { same_site_name(site) } else { "Lax" },
+    } for cookie in s.cookies])
+    "{\"cookies\":$cookies,\"origins\":[${std.text.join(origins, ",")}]}"
 }
 
 /// Reads what `StorageState.to_json` or Playwright wrote. Members it does not know are passed over.
 pub fn read_storage_state(json: str) -> StorageState fails { Error } {
     let file = try { std.json.decode<StorageFile>(json)? } catch { bad => fail .Protocol { method: "read_storage_state", detail: "not a storage state: ${bad.format()}" } }
     let origins: Vec<OriginStorage> = []
-    for site in file.origins {
+    let databases = try { databases_in(json)? } catch { std.json.Bad { .. } => [] }
+    for i in 0..file.origins.len() {
+        let site = file.origins[i]
         if storage_site(site.origin) != .Some(site.origin.clone()) { fail .Protocol { method: "read_storage_state", detail: "${json_string(quoted(site.origin))} is not a site; write it as in \"https://shop.test\"" } }
-        origins.push(OriginStorage { origin: site.origin.clone(), local_storage: [(item.name.clone(), item.value.clone()) for item in site.localStorage] })
+        origins.push(OriginStorage { origin: site.origin.clone(), local_storage: [(item.name.clone(), item.value.clone()) for item in site.localStorage], indexed_db: if i < databases.len() { databases[i].clone() } else { "" } })
     }
     StorageState {
         cookies: [read_cookie(CookieRow { name: row.name.clone(), value: row.value.clone(), domain: row.domain.clone(), path: row.path.clone(), httpOnly: row.httpOnly, secure: row.secure, sameSite: .Some(row.sameSite.clone()), expires: row.expires }) for row in file.cookies],
         origins,
     }
+}
+
+/// The `indexedDB` of each origin in a storage state, as it stands there. Empty where there is none.
+priv fn databases_in(json: str) -> Vec<str> fails { std.json.Bad } {
+    let all: Vec<str> = []
+    let .Some(origins) = std.json.Cursor.new(json).opt_field("origins")? else { return all }
+    while origins.next_elem()? is .Some(origin) {
+        let list = ""
+        if origin.opt_field("indexedDB")? is .Some(found) { list = std.text.from_utf8_slice(found.raw()?) ?? "" }
+        all.push(if list == "[]" { "" } else { list })
+    }
+    all
 }
 
 /// Writes the state to a file that only its owner can read, in place of one that is there.

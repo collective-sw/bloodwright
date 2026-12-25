@@ -558,7 +558,7 @@ priv fn read_news(method: str, event: std.json.Cursor, raw: str) -> News fails {
     match method {
         "Page.javascriptDialogOpening" => {
             let dialog = event.field("params")?
-            .DialogOpened { kind: dialog.str_or("type", "")?, message: dialog.str_or("message", "")? }
+            .DialogOpened { kind: dialog.str_or("type", "")?, message: dialog.str_or("message", "")?, default_value: dialog.str_or("defaultPrompt", "")? }
         },
         "Network.requestWillBeSent" => read_sent(event.field("params")?, raw)?,
         "Network.responseReceived" => {

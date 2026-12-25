@@ -1,0 +1,95 @@
+// Fields by their labels, tags from files, and dialogs with a text to start with.
+
+namespace e2e
+
+@tag("chrome")
+test "a label stands for its field" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<label id=n for=name>Name <b>full</b></label> <input id=name>
+            <label id=c>Country <select id=country multiple><option value=at>Austria<option value=be>Belgium<option value=cl>Chile</select></label>
+            <label id=a><input id=agree type=checkbox> <i>Agree</i></label>
+            <label id=d>Day <input id=day type=date></label>
+            <label id=lone>Nothing</label> <label id=off>Off <input disabled></label> <label id=l>Go <a id=link href=#>there</a> <input id=beside></label>")?
+        page.locator("#n").fill("Ada")?
+        assert page.locator("#name").value()? == "Ada"
+        // What is in a label counts as the label does.
+        page.locator("#n b").fill("Bob")?
+        assert page.locator("#name").value()? == "Bob"
+        page.locator("#n").select_text()?
+        assert page.eval<str>("getSelection().toString()")? == "Bob"
+        page.locator("#n").clear()?
+        assert page.locator("#name").value()? == ""
+        page.locator("#d").set_value("2026-12-24")?
+        assert page.locator("#day").value()? == "2026-12-24"
+
+        page.locator("#c").select_option("Belgium")?
+        assert page.locator("#country").value()? == "be"
+        assert page.locator("#c").select_options([.Value("cl"), .Label("Austria"), .Index(1)])? == ["at", "be", "cl"]
+        assert page.eval<Vec<str>>("[...country.selectedOptions].map(o => o.value)")? == ["at", "be", "cl"]
+        page.locator("#a i").check()?
+        assert page.locator("#agree").is_checked()?
+        page.locator("#a").uncheck()?
+        assert !page.locator("#agree").is_checked()?
+
+        assert message(try page.locator("#lone").fill("x")).contains("cannot be filled")
+        assert message(try page.locator("#n").select_option("x")).contains("is not a <select>")
+        // The state is that of the field.
+        assert message(try page.locator("#off").with_timeout(100).fill("x")).contains("element was disabled")
+        // A link in a label is a link.
+        assert message(try page.locator("#link").fill("x")).contains("cannot be filled")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "tags come from files, and are given back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let js = "${folder.path()}/a.js"
+        let css = "${folder.path()}/a.css"
+        std.sys.Fs.write(js, std.bytes.of_str("window.said = 'é'; window.fail = () => { throw new Error('here') } // the end"))?
+        std.sys.Fs.write(css, std.bytes.of_str("p { color: rgb(4, 5, 6) } /* the end */"))?
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/top")?
+            let script = page.add_script_file(js)?
+            assert script.is_element() && script.eval<str>("el => el.localName + ' ' + said + ' ' + el.isConnected")? == "script é true"
+            assert page.eval<bool>("(() => { try { fail() } catch (e) { return e.stack.includes('/a.js:1:') } })()")?
+            let module = page.add_script_file(js, true)?
+            assert module.eval<str>("el => el.type")? == "module"
+            let style = page.add_style_file(css)?
+            assert style.eval<str>("el => { const p = document.createElement('p'); document.body.append(p); return el.localName + ' ' + getComputedStyle(p).color }")? == "style rgb(4, 5, 6)"
+            // Taken out again, it applies no more.
+            style.eval<Option<str>>("el => { el.remove(); return null }")?
+            assert page.eval<str>("getComputedStyle(document.querySelector('p:last-of-type')).color")? != "rgb(4, 5, 6)"
+
+            assert page.insert_script_tag(.Url("/lib.js"))?.eval<str>("el => new URL(el.src).pathname + ' ' + lib")? == "/lib.js loaded"
+            assert page.insert_script_tag(.ModuleContent("window.late = 1"))?.eval<str>("el => el.type")? == "module"
+            assert page.insert_style_tag(.Url("/lib.css"))?.eval<str>("el => el.localName + ' ' + el.rel")? == "link stylesheet"
+            assert page.insert_style_tag(.Content("p { margin: 3px }"))?.eval<str>("el => el.textContent")? == "p { margin: 3px }"
+            assert message(try page.insert_script_tag(.Url("/missing"))).contains("the script from /missing could not be loaded")
+        }?
+        let gone = "${folder.path()}/none"
+        assert message(try page.add_script_file(gone)).starts_with("add_script_file failed: could not read $gone: ")
+        std.sys.Fs.write(css, [0xFFu8])?
+        assert message(try page.add_style_file(css)) == "add_style_file failed: $css is not text"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a prompt tells the text that it starts with" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.run("prompt('name?', 'Ada \"A\"'); alert('hi')")?
+        let asked = page.wait_for_dialog()?
+        assert asked.message == "name?" && asked.default_value == "Ada \"A\""
+        assert page.wait_for_dialog()?.default_value == ""
+        context.close()?
+    }
+}
