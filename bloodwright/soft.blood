@@ -1,0 +1,95 @@
+// Checks for a test: of values, soft ones that let the test go on, and rules for a group of checks.
+
+namespace bloodwright
+
+/// Notes a check that has failed, and lets the test go on. The test fails at its end, with all of them.
+///
+/// It takes any check of the library: `soft(try page.expect(.Title("Inbox")))`.
+pub fn soft(r: Result<(), Error>) needs { Test } { if r is .Err(e) { Test.change(.Soft(e.message())) } }
+
+/// As `soft`, for a call that gives a value. `None` when it has failed.
+pub fn soft_value<T>(move r: Result<T, Error>) -> Option<T> needs { Test } {
+    match move r {
+        .Ok(value) => .Some(value),
+        .Err(e) => { Test.change(.Soft(e.message())); .None },
+    }
+}
+
+// ---- Values --------------------------------------------------------------------------------------
+
+/// Fails unless `holds`. `what` says what should be, and is the message.
+///
+/// An `assert` ends the process at once, so that `page_test` cannot say what the page looked like. This
+/// one fails like every other check, and can be soft.
+pub fn expect_true(holds: bool, what: str) fails { Error } { if !holds { fail .Check { detail: "it does not hold: $what" } } }
+
+/// Fails unless the two are equal, and shows both.
+pub fn expect_equal<T: std.Eq + std.Show>(what: str, got: T, want: T) fails { Error } {
+    if !std.Eq.eq(got, want) { fail .Check { detail: "$what: got ${std.text.show(got)}, not ${std.text.show(want)}" } }
+}
+
+/// Fails with this message. For a check of your own, which is a function that `fails { bloodwright.Error }`.
+pub fn fail_check(detail: str) fails { Error } { fail .Check { detail: detail.clone() } }
+
+/// The value of any other call, whose failure becomes one of the test: the body of a test can only fail
+/// with `Error`. `let text = bloodwright.must("the list", try std.sys.Fs.read_text(path))?`
+pub fn must<T, F: std.Show>(what: str, move r: Result<T, F>) -> T fails { Error } {
+    match move r {
+        .Ok(value) => value,
+        .Err(e) => fail .Check { detail: "$what: ${std.text.show(e)}" },
+    }
+}
+
+// ---- Rules for a group of checks -----------------------------------------------------------------
+
+/// Rules for a group of checks, as `expect.configure` of Playwright:
+///
+///     let quick = Checks { timeout_ms: .Some(500), soft: true }
+///     quick.locator(page.locator("#total"), .Text("12"))?
+///     quick.page(page, .Title("Bill"))?
+pub struct Checks {
+    /// How long a check waits. `None`: as long as its locator or page does.
+    pub timeout_ms: Option<u64> = .None,
+    /// Whether the test goes on when a check fails, as with `soft`.
+    pub soft: bool = false,
+    /// Goes before the message of a failure.
+    pub message: str = "",
+    pub options: ExpectOptions = ExpectOptions {},
+}
+
+/// Waits until `check` holds, as `Locator.expect` does.
+pub fn Checks.locator(c: Checks, l: Locator, check: Check) needs { Browser, Test } fails { Error } { settle_check(c, try timed_locator(c, l).expect(check, c.options))? }
+
+/// Waits until `check` does not hold, as `Locator.expect_not` does.
+pub fn Checks.not_locator(c: Checks, l: Locator, check: Check) needs { Browser, Test } fails { Error } { settle_check(c, try timed_locator(c, l).expect_not(check, c.options))? }
+
+/// Waits until `check` holds, as `Page.expect` does.
+pub fn Checks.page(c: Checks, p: Page, check: PageCheck) needs { Browser, Test } fails { Error } { settle_check(c, try timed_page(c, p).expect(check, c.options))? }
+
+/// Waits until `check` does not hold, as `Page.expect_not` does.
+pub fn Checks.not_page(c: Checks, p: Page, check: PageCheck) needs { Browser, Test } fails { Error } { settle_check(c, try timed_page(c, p).expect_not(check, c.options))? }
+
+/// Fails unless the server said that all is well, as `ApiResponse.expect_ok` does.
+pub fn Checks.response_ok(c: Checks, r: ApiResponse) needs { Test } fails { Error } { settle_check(c, try r.expect_ok())? }
+
+pub fn Checks.response_not_ok(c: Checks, r: ApiResponse) needs { Test } fails { Error } { settle_check(c, try r.expect_not_ok())? }
+
+/// As `expect_true`.
+pub fn Checks.that(c: Checks, holds: bool, what: str) needs { Test } fails { Error } { settle_check(c, try expect_true(holds, what))? }
+
+/// As `expect_equal`.
+pub fn Checks.equal<T: std.Eq + std.Show>(c: Checks, what: str, got: T, want: T) needs { Test } fails { Error } { settle_check(c, try expect_equal(what, got, want))? }
+
+/// The outcome of any other check by these rules, but not in their time: `c.outcome(try my_check())?`.
+pub fn Checks.outcome(c: Checks, r: Result<(), Error>) needs { Test } fails { Error } { settle_check(c, r)? }
+
+priv fn timed_locator(c: Checks, l: Locator) -> Locator { if c.timeout_ms is .Some(ms) { l.clone().with_timeout(ms) } else { l.clone() } }
+
+priv fn timed_page(c: Checks, p: Page) -> Page { if c.timeout_ms is .Some(ms) { p.clone().with_timeout(ms) } else { p.clone() } }
+
+priv fn settle_check(c: Checks, r: Result<(), Error>) needs { Test } fails { Error } {
+    let .Err(e) = r else { return }
+    let told: Error = if c.message.is_empty() { e.clone() } else { .Check { detail: "${c.message}: ${e.message()}" } }
+    if !c.soft { fail told }
+    Test.change(.Soft(told.message()))
+}
