@@ -250,6 +250,9 @@ pub fn ApiResponse.expect_ok(r: ApiResponse) fails { Error } { if !r.ok() { fail
 /// Fails if the status is from 200 to 299.
 pub fn ApiResponse.expect_not_ok(r: ApiResponse) fails { Error } { if r.ok() { fail unwanted("expect_not_ok", r) } }
 
+/// Lets go of the body. The compiler sees to it that nobody uses the answer after that.
+pub fn ApiResponse.dispose(move r: ApiResponse) { let _ = move r }
+
 priv fn unwanted(call: str, r: ApiResponse) -> Error {
     let text = std.text.from_utf8_slice(r.body) ?? "${r.body.len()} bytes that are not text"
     let words = r.status_text()

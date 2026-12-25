@@ -126,8 +126,8 @@ pub fn Page.set_content_with(p: Page, html: str, until: WaitUntil) needs { Brows
         },
         // Chrome answers once it has read all of it.
         .Commit | .DomContentLoaded => {
-            let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
-            let _ = try { replace_document(p.session, html, deadline)? } catch { e => fail timed_out(e, "set_content", "", p.timeout_ms, STILL_LOADING) }
+            let deadline = Browser.now_ms().saturating_add(page_time(p))
+            let _ = try { replace_document(p.session, html, deadline)? } catch { e => fail timed_out(e, "set_content", "", page_time(p), STILL_LOADING) }
         },
     }
 }
@@ -160,7 +160,7 @@ priv fn state_of(p: Page, frame: str) -> Option<FrameState> needs { Browser } {
 
 priv fn trip_start(p: Page, frame: str, action: str, target: str, options: NavigationOptions) -> Trip needs { Browser } fails { Error } {
     settle(whole_page(p))?
-    let timeout_ms = options.timeout_ms ?? p.navigation_ms
+    let timeout_ms = options.timeout_ms ?? load_time(p)
     let before = if state_of(p, frame) is .Some(state) { state.loader.clone() } else { "" }
     Trip { action: action.clone(), target: target.clone(), frame: frame.clone(), before, moves: moves_of(p, frame), until: options.until, timeout_ms, deadline: Browser.now_ms().saturating_add(timeout_ms) }
 }

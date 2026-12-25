@@ -1,0 +1,51 @@
+// The default times of a page and of a context.
+//
+// `with_timeout` gives a new handle with a time of its own. The settings here are kept by the connection, so
+// every handle sees them, also those that were made before: pages, frames, locators and element handles.
+//
+// The first of these that is there counts: the options of the call, `with_timeout` on the handle, the
+// setting of the page, the setting of its context, the time that the page was opened with.
+
+namespace bloodwright
+
+/// What the time 0 of a setting means: no limit.
+priv const NO_LIMIT_MS: u64 = 1_000_000_000_000
+
+/// Sets the default time of all actions and waits on the page, for every handle on it that is there already or
+/// will be. 0 is no limit. Sends nothing to Chrome.
+///
+/// It is also the time of navigations, unless `set_default_navigation_timeout` sets that. A handle that
+/// `with_timeout` has made keeps its own time, and so does a `Request`, `Response` or `Worker` that the test
+/// has already.
+pub fn Page.set_default_timeout(p: Page, ms: u64) needs { Browser } { set_times(split_session(p.session).0, Times { timeout_ms: .Some(ms) }) }
+
+/// Sets the time of all navigations of the page, as `set_default_timeout` does for the rest: `goto`, `reload`,
+/// `go_back`, `go_forward` and the waits for an address that have options.
+pub fn Page.set_default_navigation_timeout(p: Page, ms: u64) needs { Browser } { set_times(split_session(p.session).0, Times { load_ms: .Some(ms) }) }
+
+/// Sets the default time of the waits of the context and of all its pages, those that are open and those to
+/// come. The setting of a page counts more. 0 is no limit. Sends nothing to Chrome.
+pub fn Context.set_default_timeout(c: Context, ms: u64) needs { Browser } { set_times(c.id, Times { timeout_ms: .Some(ms) }) }
+
+/// Sets the time of all navigations of the pages of the context, as `set_default_timeout` does for the rest.
+pub fn Context.set_default_navigation_timeout(c: Context, ms: u64) needs { Browser } { set_times(c.id, Times { load_ms: .Some(ms) }) }
+
+priv fn set_times(key: str, times: Times) needs { Browser } { Browser.change_life(.TimesSet { key: key.clone(), times }) }
+
+/// A time that a setting gives, or `otherwise`.
+priv fn time_or(set: Option<u64>, otherwise: u64) -> u64 { if set is .Some(ms) { if ms == 0 { NO_LIMIT_MS } else { ms } } else { otherwise } }
+
+/// The time of an action or a wait on the page.
+priv fn page_time(p: Page) -> u64 needs { Browser } { if p.chosen { p.timeout_ms } else { time_or(Browser.times(p.session).timeout_ms, p.timeout_ms) } }
+
+/// The time of a navigation of the page.
+priv fn load_time(p: Page) -> u64 needs { Browser } { if p.chosen_load { p.navigation_ms } else { time_or(Browser.times(p.session).load_ms, p.navigation_ms) } }
+
+priv fn context_time(c: Context) -> u64 needs { Browser } { if c.chosen { c.timeout_ms } else { time_or(Browser.times(c.id).timeout_ms, c.timeout_ms) } }
+
+priv fn locator_time(l: Locator) -> u64 needs { Browser } { if l.chosen { l.timeout_ms } else { time_or(Browser.times(l.session).timeout_ms, l.timeout_ms) } }
+
+/// `other` with what was chosen for the handle `p`.
+priv fn with_times_of(p: Page, other: Page) -> Page {
+    Page { timeout_ms: p.timeout_ms, navigation_ms: p.navigation_ms, chosen: p.chosen, chosen_load: p.chosen_load, ..other.clone() }
+}

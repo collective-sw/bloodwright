@@ -37,6 +37,8 @@ pub enum By {
     Level(u64),
     Parent,
     Last,
+    /// The element of an `ElementHandle`.
+    Kept(KeptElement),
 }
 
 /// How a text is compared. All but `Pattern` ignore how it is spaced.
@@ -60,10 +62,10 @@ pub struct Step { priv by: By, priv index: Option<u64> }
 ///
 /// A plain value that makes no call to the browser until it is used. Unless `nth` picks a match,
 /// every use that needs one element fails with `Error.Selector` when several match.
-pub struct Locator { priv session: str, priv by: By, priv index: Option<u64>, priv timeout_ms: u64, priv before: Vec<Step> = [], priv owner: Page, priv about: str = "" }
+pub struct Locator { priv session: str, priv by: By, priv index: Option<u64>, priv timeout_ms: u64, priv before: Vec<Step> = [], priv owner: Page, priv about: str = "", priv chosen: bool = false }
 
 priv fn locate(p: Page, move by: By) -> Locator {
-    Locator { session: p.session.clone(), by: move by, index: .None, timeout_ms: p.timeout_ms, owner: p.clone() }
+    Locator { session: p.session.clone(), by: move by, index: .None, timeout_ms: p.timeout_ms, owner: p.clone(), chosen: p.chosen }
 }
 
 /// By CSS selector.
@@ -94,11 +96,11 @@ pub fn Locator.last(l: Locator) -> Locator { then_by(l, .Last) }
 priv fn then_by(l: Locator, move by: By) -> Locator {
     let before = l.before.clone()
     before.push(Step { by: l.by.clone(), index: l.index })
-    Locator { session: l.session.clone(), by: move by, index: .None, timeout_ms: l.timeout_ms, before, owner: l.owner.clone() }
+    Locator { session: l.session.clone(), by: move by, index: .None, timeout_ms: l.timeout_ms, before, owner: l.owner.clone(), chosen: l.chosen }
 }
 
 /// The same locator with another timeout. A new locator has the timeout of its page.
-pub fn Locator.with_timeout(move l: Locator, ms: u64) -> Locator { Locator { timeout_ms: ms, ..l } }
+pub fn Locator.with_timeout(move l: Locator, ms: u64) -> Locator { Locator { timeout_ms: ms, chosen: true, ..l } }
 
 // The page and a locator find with the same calls. A locator finds inside the elements that it
 // matches itself, all of them, and only what is meant in the end must be one element.
@@ -224,6 +226,7 @@ priv fn step_call(by: By, index: Option<u64>) -> str {
         .Last => "last()",
         .Enter => "content_frame()",
         .Owner => "owner()",
+        .Kept(kept) => kept.call.clone(),
     }
     if index is .Some(i) { "$call.nth($i)" } else { call }
 }
@@ -236,7 +239,7 @@ priv fn words_call(name: str, words: Words) -> str {
     }
 }
 
-priv fn locator_wait(l: Locator, action: str) -> Wait needs { Browser } { Wait { heeds: heeds_overlays(l.session, action), ..wait_start(action, locator_target(l), l.timeout_ms) } }
+priv fn locator_wait(l: Locator, action: str) -> Wait needs { Browser } { Wait { heeds: heeds_overlays(l.session, action), ..wait_start(action, locator_target(l), locator_time(l)) } }
 
 /// The wait of an action. It pauses only 20 ms, so that this and the two frames for which most of them
 /// watch the element stay below 60 ms together, once the element is ready.

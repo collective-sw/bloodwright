@@ -72,6 +72,9 @@ pub layer Browser.InTest: Browser needs { Browser, Test } {
     fn exchanges(session: str, query: TrafficQuery) -> Vec<Exchange> { Browser.exchanges(session, query) }
     fn change_life(move change: LifeChange) { Browser.change_life(move change) }
     fn events(query: EventQuery) -> Vec<Event> { Browser.events(query) }
+    fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)> { Browser.untold_events(query, after) }
+    fn times(key: str) -> Times { Browser.times(key) }
+    fn engine(name: str) -> Option<str> { Browser.engine(name) }
     fn next_event(query: EventQuery) -> Option<Event> { Browser.next_event(query) }
     fn frames(session: str) -> Vec<FrameState> { Browser.frames(session) }
     fn pages(context: str) -> Vec<Page> { Browser.pages(context) }
@@ -123,6 +126,9 @@ pub layer Browser.Nowhere: Browser needs { std.sys.Clock } {
     fn exchanges(session: str, query: TrafficQuery) -> Vec<Exchange> { [] }
     fn change_life(move change: LifeChange) {}
     fn events(query: EventQuery) -> Vec<Event> { [] }
+    fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)> { [] }
+    fn times(key: str) -> Times { Times {} }
+    fn engine(name: str) -> Option<str> { .None }
     fn next_event(query: EventQuery) -> Option<Event> { .None }
     fn frames(session: str) -> Vec<FrameState> { [] }
     fn pages(context: str) -> Vec<Page> { [] }

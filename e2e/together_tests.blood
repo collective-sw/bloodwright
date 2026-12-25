@@ -115,3 +115,26 @@ test "a script from a file runs before the scripts of every document, for a page
         bloodwright.expect_ok(try early_scripts_from_files())?
     }
 }
+
+// What only works when the parts of 0.5 work together.
+
+@tag("chrome")
+test "in a wrapped test, default times are settings, handles act, and a closure decides a wait" {
+    provide { bloodwright.ChromeTest } {
+        bloodwright.page_test("together > settings, handles and waits in a wrapped test") { page => try {
+            page.set_content("<p id=a>one</p><button onclick=\"a.textContent = 'two'; console.log('clicked')\">Go</button>")?
+            // The setting reaches a locator that was made before it.
+            let late = page.locator("#never")
+            page.set_default_timeout(150)
+            bloodwright.expect_equal("the time a wait takes", message(try late.text()).contains("timed out after 150ms"), true)?
+            page.set_default_timeout(5000)
+            // A handle keeps its element and acts as a locator does.
+            let button = bloodwright.must("the button", page.query("button")?.ok_or("no button"))?
+            button.click()?
+            bloodwright.expect_equal("the text", page.locator("#a").text()?, "two")?
+            let said = page.wait_for_event_where(.Console) { event => event is .Console(m) && m.text == "clicked" }?
+            bloodwright.expect_true(said is .Console(_), "the console message that the closure chose")?
+            button.dispose()?
+        } }?
+    }
+}

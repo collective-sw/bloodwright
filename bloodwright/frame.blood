@@ -83,7 +83,7 @@ pub fn Frame.children(f: Frame) -> Vec<Frame> needs { Browser } fails { Error } 
 /// Waits until a new frame has a document that scripts can run in.
 priv fn await_scripts(f: Frame) -> Page needs { Browser } fails { Error } {
     let page = f.document()
-    let wait = wait_start("eval", "in a frame", f.page.timeout_ms)
+    let wait = wait_start("eval", "in a frame", page_time(f.page))
     loop {
         match try cdp_evaluate(page.session, "0", answer_time(wait)) {
             .Ok(_) => return page,
@@ -111,7 +111,7 @@ pub fn Frame.content(f: Frame) -> str needs { Browser } fails { Error } { await_
 pub fn Frame.set_content(f: Frame, html: str) needs { Browser } fails { Error } {
     if f.id == f.page.target { return f.page.set_content(html)? }
     let page = await_scripts(f)?
-    cdp_set_document(page.session, f.id, html, f.page.timeout_ms)?
+    cdp_set_document(page.session, f.id, html, page_time(f.page))?
     page.wait_for_load_state(.Load)?
 }
 

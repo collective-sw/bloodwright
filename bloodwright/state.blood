@@ -72,6 +72,8 @@ pub struct PageState {
     priv again: Vec<Case> = [],
     /// The ids and URLs of those that were held for too long.
     priv expired: Vec<str> = [],
+    /// Held requests that `unroute_all_with(.IgnoreErrors)` let go. Their answers say nothing.
+    priv hushed: Vec<str> = [],
     /// What `HeldTold` has found.
     priv next_held: Option<Request> = .None,
     priv next_held_id: str = "",
@@ -152,6 +154,12 @@ pub enum PageChange {
     OverlayUsed(u64),
     OverlayOver,
     Recorder(RecorderChange),
+    /// `wait_for_download_where` has returned the download with this id.
+    DownloadPicked(str),
+    /// These held requests may be answered too late, and nobody is told.
+    Hushed(Vec<str>),
+    /// As `RawSession(true)`, for one that asks and answers by itself: `cdp_follow_up` says what.
+    RawFollowed(Follow),
 }
 
 /// What an event says that changes the state of its page.
@@ -235,8 +243,9 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .CoverageRuns(run) => s.coverage.push(run),
         .CoverageOver { css } => s.coverage.retain({ run => run.css != css }),
         // `mux_change_page` takes care of these.
-        .ContextClosed | .RawSession(_) | .RawBack(_) => {},
+        .ContextClosed | .RawSession(_) | .RawBack(_) | .RawFollowed(_) => {},
         .UnrouteAll => { s.routes = [] },
+        .Hushed(ids) => { for id in ids { s.hushed.push(id.clone()) } },
         .HoldNone => { for held in s.paused.clone() { let_go(mut s, held.case.paused.id) } },
         .HeldTold => tell_held(mut s),
         .LetGo(id) => let_go(mut s, id),
@@ -251,6 +260,7 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .OverlayUsed(id) => overlay_used(mut s, id),
         .OverlayOver => { s.overlay_runs = false },
         .Recorder(news) => change_recorder(mut s.recorder, move news),
+        .DownloadPicked(id) => s.downloads.retain({ one => one.id != id }),
         .Again { id, changes } => {
             for held in s.paused {
                 if held.case.paused.id != id { continue }

@@ -16,6 +16,9 @@ pub enum SocketReply {
     /// The server is connected, but no message goes on by itself. The test takes each one and sends
     /// on what it likes.
     Intercept,
+    /// The WebSocket stays closed until the test says what becomes of it, with `WebSocketRoute.mock`
+    /// or `connect_to_server`.
+    Ask,
 }
 
 /// A WebSocket of a page that a route is for.
@@ -54,7 +57,7 @@ pub fn Context.route_websocket(c: Context, pattern: str, reply: SocketReply) nee
 }
 
 priv fn route_script(pattern: str, reply: SocketReply) -> str fails { Error } {
-    let mode = match reply { .Mock => "mock", .PassThrough => "pass", .Intercept => "hold" }
+    let mode = match reply { .Mock => "mock", .PassThrough => "pass", .Intercept => "hold", .Ask => "ask" }
     "$ROUTE_JS(${json_string(pattern_regex(read_pattern("route_websocket", pattern)?))}, \"$mode\")"
 }
 
@@ -127,6 +130,39 @@ priv fn message_js(data: SocketData) -> str {
     }
 }
 
+/// What goes on by itself between the page and the server, in both directions.
+@derive(Copy, Eq, Show)
+pub struct SocketPass {
+    /// Without this, the test takes each message, and sends on what it likes.
+    pub messages: bool = true,
+    /// Without this, a side that closes is only told to the test. `close_page` and `close_server` pass
+    /// it on.
+    pub closes: bool = true,
+}
+
+/// Opens a WebSocket of a route with `.Ask`, without a server. The test is the server.
+pub fn WebSocketRoute.mock(r: WebSocketRoute) needs { Browser } fails { Error } { route_do(r, "mock", "\"mock\"")? }
+
+/// Connects a WebSocket of a route with `.Ask` to its server. It opens for the page when the server
+/// has opened it.
+pub fn WebSocketRoute.connect_to_server(r: WebSocketRoute, pass: SocketPass = SocketPass {}) needs { Browser } fails { Error } {
+    route_do(r, "connect_to_server", "\"connect\", ${pass.messages}, ${pass.closes}")?
+}
+
+/// Closes the WebSocket for the page alone. A page expects 1000, or a code from 3000 to 4999.
+pub fn WebSocketRoute.close_page(r: WebSocketRoute, code: u64, reason: str) needs { Browser } fails { Error } { route_do(r, "close_page", "\"endPage\", $code, ${json_string(reason)}")? }
+
+/// Closes the connection to the server alone, with 1000 or a code from 3000 to 4999. When closes pass, the
+/// page is told what the server answers to that.
+pub fn WebSocketRoute.close_server(r: WebSocketRoute, code: u64, reason: str) needs { Browser } fails { Error } { route_do(r, "close_server", "\"endServer\", $code, ${json_string(reason)}")? }
+
+/// Waits until the server has closed the WebSocket, for one that is connected with `closes: false`.
+/// There, `wait_for_close` tells of the page alone.
+pub fn WebSocketRoute.wait_for_server_close(r: WebSocketRoute) -> SocketClosed needs { Browser } fails { Error } {
+    let call = next_route_call(r.page, "wait_for_server_close", "socket server-close ${r.id}")?
+    SocketClosed { code: call.arg<u64>(0)?, reason: call.arg<str>(1)? }
+}
+
 /// Closes the WebSocket for the page, and for the server if there is one. A page expects 1000, or a
 /// code from 3000 to 4999.
 pub fn WebSocketRoute.close(r: WebSocketRoute, code: u64, reason: str) needs { Browser } fails { Error } { route_do(r, "close", "\"end\", $code, ${json_string(reason)}")? }
@@ -142,7 +178,7 @@ priv fn route_do(r: WebSocketRoute, action: str, what: str) needs { Browser } fa
     match try cdp_run_in(r.session, r.scope, "__bloodwright_sockets.act(${json_string(r.id)}, $what)") {
         .Ok(_) => {},
         .Err(.Script { detail }) => {
-            let why = if detail.contains("no server") { "a mocked WebSocket has no server" } else if detail.contains("not open") { "the WebSocket is not open" } else { detail.clone() }
+            let why = if detail.contains("no server") { "a mocked WebSocket has no server" } else if detail.contains("not open") { "the WebSocket is not open" } else if detail.contains("already decided") { "what becomes of the WebSocket is decided already" } else { detail.clone() }
             fail .Protocol { method: action.clone(), detail: why }
         },
         .Err(.Protocol { .. }) => fail .Protocol { method: action.clone(), detail: "the page that opened the WebSocket has gone to another document" },
@@ -168,22 +204,27 @@ priv const ROUTE_JS: str = r#"((pattern, mode) => {
   const bytesOf = data => ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
 
   class Routed extends EventTarget {
-    #state = 0; #url; #protocol = ""; #extensions = ""; #type = "blob"; #handlers = {}; #server; #mode; #id; #turn;
+    #state = 0; #url; #protocol = ""; #extensions = ""; #type = "blob"; #handlers = {}; #server; #mode; #id; #turn; #protocols; #closes = true;
     constructor(url, protocols, mode) {
       super();
       this.#url = url; this.#mode = mode; this.#id = `${mark}-${++last}`;
       open.set(this.#id, this);
       tell("open", this.#id, url);
       if (mode === "mock") return void setTimeout(() => this.#opened());
-      const server = this.#server = new Native(url, protocols);
+      this.#protocols = protocols;
+      if (mode !== "ask") this.#connect();
+    }
+    #connect() {
+      const server = this.#server = new Native(this.#url, this.#protocols);
       server.binaryType = "arraybuffer";
       server.onopen = () => { this.#protocol = server.protocol; this.#extensions = server.extensions; this.#opened(); };
       server.onmessage = ({ data }) => {
         this.#log("server", data);
-        if (mode === "pass") this.#deliver(data);
+        if (this.#mode === "pass") this.#deliver(data);
       };
       server.onerror = () => this.#fire(new Event("error"));
       server.onclose = e => {
+        if (!this.#closes && this.#state) return tell(`server-close ${this.#id}`, e.code, e.reason);
         if (this.#state < 2) tell(`close ${this.#id}`, e.code, e.reason);
         this.#closed(e.code, e.reason, e.wasClean);
       };
@@ -202,10 +243,22 @@ priv const ROUTE_JS: str = r#"((pattern, mode) => {
       this.#fire(new MessageEvent("message", { data, origin: new URL(this.#url).origin }));
     }
     act(what, a, b) {
-      if (what === "toServer" && !this.#server) throw new Error("no server");
-      if (this.#state !== 1) throw new Error("not open");
+      if (what === "mock" || what === "connect") {
+        if (this.#mode !== "ask") throw new Error("already decided");
+        if (this.#state) throw new Error("not open");
+        this.#mode = what === "mock" ? what : a ? "pass" : "hold";
+        if (what === "mock") return this.#opened();
+        this.#closes = b;
+        return this.#connect();
+      }
+      if (what === "endPage" && (this.#state === 1 || this.#state === 2)) return this.#closed(a, b, true);
+      if (/Server$/.test(what) && !this.#server) throw new Error("no server");
+      if (what === "endServer" && this.#server.readyState < 2) return this.#server.close(a, b);
+      const alone = what === "toServer" && !this.#closes;
+      if (alone ? this.#server.readyState !== 1 : this.#state !== 1) throw new Error("not open");
       if (what === "toPage") this.#deliver(a ? b : unpack(b));
       else if (what === "toServer") this.#server.send(a ? b : unpack(b));
+      else if (what === "endServer") throw new Error("not open");
       else { this.#server?.close(); this.#closed(a, b, true); }
     }
     get url() { return this.#url; }
@@ -237,6 +290,7 @@ priv const ROUTE_JS: str = r#"((pattern, mode) => {
       if (this.#state >= 2) return;
       this.#state = 2;
       tell(`close ${this.#id}`, code ?? 1005, reason);
+      if (this.#server && !this.#closes) return;
       if (this.#server) code === undefined ? this.#server.close() : this.#server.close(code, reason);
       else setTimeout(() => this.#closed(code ?? 1005, reason, true));
     }

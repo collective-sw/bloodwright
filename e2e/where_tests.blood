@@ -1,0 +1,224 @@
+// Waits that a closure decides.
+
+namespace e2e
+
+fn said_text(event: bloodwright.Event) -> str { if event is .Console(said) { said.text.clone() } else { "" } }
+
+@tag("chrome")
+test "wait_for_event_where gives the first event that the closure takes, and leaves the others" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.run("console.log('one'); console.error('two'); console.log('three')")?
+        let looked: Vec<str> = []
+        // What came before the call counts, and each event is shown once.
+        let found = page.wait_for_event_where(.Console) { event => looked.push(said_text(event)); event is .Console(said) && said.kind == "error" }?
+        assert said_text(found) == "two"
+        assert looked == ["one", "two"]
+        // The one that was taken is told. The one that was refused is not.
+        assert page.wait_for_console("")?.text == "one"
+        page.run("setTimeout(() => console.log('four'), 100)")?
+        let want = "four"
+        assert said_text(page.wait_for_event_where(.Console) { event => said_text(event) == want }?) == "four"
+        assert page.wait_for_console("")?.text == "three"
+
+        // The closure can use the page, and fail.
+        page.run("console.log('five'); window.ready = true")?
+        assert said_text(page.wait_for_event_where(.Console) { event => page.eval<bool>("window.ready")? && said_text(event) == "five" }?) == "five"
+        page.run("console.log('six')")?
+        assert refusal(try page.wait_for_event_where(.Console) { _ => page.eval<bool>("null.x")? }).contains("Cannot read properties of null")
+        assert page.wait_for_console("")?.text == "six"
+
+        page.run("console.log('seven'); console.log('eight')")?
+        let short = page.clone().with_timeout(100)
+        assert refusal(try short.wait_for_event_where(.Console) { _ => false }) == "wait_for_event_where(.Console): timed out after 100ms; none of 2 fits; the last one was \"eight\""
+        assert refusal(try short.wait_for_event_where(.Popup) { _ => true }) == "wait_for_event_where(.Popup): timed out after 100ms; there was none that no wait has returned before"
+        assert refusal(try short.wait_for_event_where(.Page) { _ => true }) == "wait_for_event_where(.Page) failed: a page has no events of this kind"
+
+        // A pop up is ready when the closure sees it.
+        page.run("open('about:blank#a'); open('about:blank#b')")?
+        let other = page.wait_for_event_where(.Popup) { event => event is .Popup(popup) && popup.url()?.ends_with("#b") }?
+        assert other is .Popup(popup) && popup.opener()?.is_some()
+        assert page.wait_for_popup()?.url()?.ends_with("#a")
+
+        // Dialogs, with the memory that `wait_for_dialog` has.
+        page.run("alert('x')")?
+        let asked = page.wait_for_event_where(.Dialog) { event => event is .Dialog(dialog) && dialog.message == "x" }?
+        assert asked is .Dialog(dialog) && dialog.kind == "alert"
+        assert refusal(try short.wait_for_dialog()).contains("no dialog opened")
+
+        // The context has a memory of its own.
+        let anywhere = context.wait_for_event_where(.Console) { event => said_text(event) == "four" }?
+        assert anywhere is .Console(said) && said.page().is_some()
+        assert context.wait_for_event(.Console)? is .Console(said) && said.text == "one"
+        let last = context.clone().with_timeout(100)
+        assert refusal(try last.wait_for_event_where(.Console) { _ => false }).starts_with("wait_for_event_where(.Console): timed out after 100ms; none of 6 fits")
+        assert refusal(try context.wait_for_event_where(.Load) { _ => true }) == "wait_for_event_where(.Load) failed: a context has no events of this kind"
+
+        let closed = page.clone()
+        page.close()?
+        assert refusal(try closed.wait_for_event_where(.Console) { _ => false }).contains("the page is closed")
+    }
+}
+
+@tag("chrome")
+test "wait_for_request_where, wait_for_response_where and wait_for_download_where" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try hunt_requests(port))? }?
+    }
+}
+
+fn hunt_requests(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context_with(bloodwright.ContextOptions { accept_downloads: true })?
+    let page = context.new_page()?
+    page.goto("http://127.0.0.1:$port/")?
+    page.run("fetch('/echo?a'); fetch('/missing'); fetch('/echo', { method: 'POST', body: 'sent' })")?
+    let sent = page.wait_for_request_where() { sent => sent.method == "POST" }?
+    assert sent.post_data == .Some("sent")
+    // The others are still to be told, in their order.
+    assert page.wait_for_request("**")?.url.ends_with("/")
+    assert page.wait_for_request("**")?.url.ends_with("/echo?a")
+    assert page.wait_for_request("**")?.url.ends_with("/missing")
+    assert page.wait_for_response_where() { answer => answer.status == 404 }?.url.ends_with("/missing")
+    // The closure can read the answer.
+    let echo = page.wait_for_response_where() { answer => answer.url.contains("/echo") && answer.json<Echo>()?.method == "POST" }?
+    assert echo.json<Echo>()?.body == "sent"
+    page.run("setTimeout(() => fetch('/echo?late'), 100)")?
+    assert page.wait_for_response_where() { answer => answer.url.ends_with("?late") }?.status == 200
+    let short = page.clone().with_timeout(100)
+    assert refusal(try short.wait_for_response_where() { answer => answer.status == 500 }).starts_with("wait_for_response_where: timed out after 100ms; none of ")
+    assert refusal(try short.wait_for_request_where() { sent => sent.method == "PUT" }) == "wait_for_request_where: timed out after 100ms; the only one did not fit; it was GET http://127.0.0.1:$port/echo?late"
+    page.forget_requests()?
+    assert refusal(try short.wait_for_request_where() { _ => true }) == "wait_for_request_where: timed out after 100ms; there was none that no wait has returned before"
+
+    // As events, with the two ends of a request.
+    page.run("fetch('/echo?good'); fetch('/half/1'); fetch('http://127.0.0.1:1/').catch(() => {})")?
+    let good = page.wait_for_event_where(.RequestFinished) { event => event is .RequestFinished(over) && over.url.ends_with("?good") }?
+    assert good is .RequestFinished(over) && over.failure()?.is_none()
+    assert page.wait_for_event(.RequestFailed)? is .RequestFailed(broken) && broken.url == "http://127.0.0.1:1/"
+    assert page.wait_for_event_where(.Request) { event => event is .Request(sent) && sent.url.contains("half") }? is .Request(_)
+    assert page.wait_for_event_where(.Response) { event => event is .Response(answer) && answer.url.contains("half") }? is .Response(_)
+    assert page.events(.RequestFailed)?.len() == 1
+
+    // On all pages of the context, with a memory of its own.
+    let other = context.new_page()?
+    other.goto("http://127.0.0.1:$port/second")?
+    assert context.wait_for_event_where(.Response) { event => event is .Response(answer) && answer.url.ends_with("/second") }? is .Response(_)
+    assert context.wait_for_event(.Request)? is .Request(first) && first.url.ends_with("?good")
+    assert context.wait_for_event(.RequestFailed)? is .RequestFailed(broken) && broken.url == "http://127.0.0.1:1/"
+    assert context.events(.Request)?.len() == page.events(.Request)?.len() + other.events(.Request)?.len()
+    assert other.wait_for_request("**")?.url.ends_with("/second")
+
+    // Downloads.
+    page.goto("http://127.0.0.1:$port/events")?
+    page.click("#save")?
+    page.click("#report")?
+    let report = page.wait_for_download_where() { file => file.suggested_name == "report.csv" }?
+    assert report.url.ends_with("/report.csv") && !report.path.is_empty()
+    assert page.wait_for_download()?.suggested_name == "seating chart.csv"
+    assert refusal(try page.clone().with_timeout(100).wait_for_download_where() { _ => true }) == "wait_for_download_where: timed out after 100ms; there was none that no wait has returned before"
+}
+
+@tag("chrome")
+test "waits for an address that a closure takes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try hunt_urls(port))? }?
+    }
+}
+
+fn hunt_urls(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = bloodwright.new_context()?.new_page()?
+    page.goto("http://127.0.0.1:$port/router/a")?
+    page.run("setTimeout(() => visit('/router/b'), 50); setTimeout(() => visit('/router/c'), 100)")?
+    let looked: Vec<str> = []
+    page.wait_for_url_where() { url => looked.push(url.clone()); url.ends_with("/c") }?
+    assert looked[0].ends_with("/a") && looked.len() <= 3
+    page.wait_for_url_glob("**/router/{b,c}")?
+    page.expect_url_where() { url => url.ends_with("/c") }?
+    page.expect_not_url_where() { url => url.ends_with("/a") }?
+    let short = page.clone().with_timeout(100).with_navigation_timeout(100)
+    assert refusal(try short.wait_for_url_where() { url => url.ends_with("/z") }).starts_with("wait_for_url_where: timed out after 100ms; the URL was http://127.0.0.1:$port/router/c")
+    assert refusal(try short.expect_url_where() { url => url.ends_with("/z") }).starts_with("expect_url_where: timed out after 100ms; the URL was http://127.0.0.1:$port/router/c")
+    assert refusal(try short.expect_not_url_where() { url => url.ends_with("/c") }).starts_with("expect_not_url_where: timed out after 100ms; the URL was ")
+    assert refusal(try page.wait_for_url_where() { _ => page.eval<bool>("null.x")? }).contains("Cannot read properties of null")
+
+    // How far the document must be. The picture never comes.
+    page.route("**/never.png", .Hold)?
+    page.run("location.href = '/half/$port'")?
+    page.wait_for_url_where(until: .Commit) { url => url.contains("/half/") }?
+    page.wait_for_url_glob("**/half/*", until: .Commit)?
+    assert refusal(try page.wait_for_url_glob("**/half/*", timeout_ms: .Some(100))).starts_with("wait_for_url_glob \"**/half/*\": timed out after 100ms; the page was still loading parts of itself")
+    page.wait_for_url_where(until: .DomContentLoaded) { url => url.contains("/half/") }?
+    assert refusal(try page.wait_for_url_where(timeout_ms: .Some(100)) { url => url.contains("/half/") }).contains("the page was still loading parts of itself")
+
+    let framed = nest_page(port, "<iframe name=kid src='NEAR/second'></iframe>")?
+    frame_of(framed, "kid")?.wait_for_url_where() { url => url.ends_with("/second") }?
+}
+
+@tag("chrome")
+test "wait_for_function_with looks as often as it is told" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content("<p id=a>x</p>")?
+        // True for one frame only, which a look now and then would miss.
+        page.run("window.looks = 0; let n = 0; const step = () => { window.now = ++n === 20; if (n < 40) requestAnimationFrame(step) }; requestAnimationFrame(step)")?
+        page.wait_for_function_with("(looks++, window.now)", polling: .EveryFrame)?
+        assert page.eval<u64>("looks")? >= 5
+        page.run("window.looks = 0")?
+        assert refusal(try page.wait_for_function_with("(looks++, false)", polling: .EveryMs(150), timeout_ms: .Some(400))).starts_with("wait_for_function_with \"(looks++, false)\": timed out after 400ms; the JavaScript gave false")
+        assert page.eval<u64>("looks")? <= 4
+        assert refusal(try page.wait_for_function_with("false", timeout_ms: .Some(100))).contains("timed out after 100ms; the JavaScript gave false")
+        assert refusal(try page.wait_for_function_with("null.x", polling: .EveryFrame)).contains("Cannot read properties of null")
+        // Over a navigation.
+        page.add_init_script("window.there = true")?
+        page.run("setTimeout(() => location.reload(), 50)")?
+        page.wait_for_function_with("window.there", polling: .EveryFrame)?
+        page.main_frame().wait_for_function_with("window.there", polling: .EveryMs(10))?
+    }
+}
+
+@tag("chrome")
+test "the events of a worker, and a closure for them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try hunt_worker(port))? }?
+    }
+}
+
+fn hunt_worker(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = bloodwright.new_context()?.new_page()?
+    page.goto("http://127.0.0.1:$port/leaf")?
+    page.run("window.w = new Worker('/worker.js'); window.v = new Worker('/worker.js')")?
+    let worker = page.wait_for_worker()?
+    assert said_text(worker.wait_for_event(.Console)?).starts_with("worker up")
+    worker.run("console.log('a'); console.log('b')")?
+    assert said_text(worker.wait_for_event_where(.Console) { event => said_text(event) == "b" }?) == "b"
+    assert said_text(worker.wait_for_event(.Console)?) == "a"
+    // Not those of the other one, nor of the page.
+    page.run("console.log('page')")?
+    assert worker.events(.Console)?.len() == 3
+    // The page has a memory of its own.
+    assert page.wait_for_console("b")?.text == "b"
+    worker.run("setTimeout(() => null.x)")?
+    assert worker.wait_for_event(.PageError)? is .PageError(thrown) && thrown.name == "TypeError"
+    assert refusal(try worker.wait_for_event(.Load)) == "wait_for_event(.Load) failed: a worker has no events of this kind"
+    page.run("setTimeout(() => w.terminate(), 50)")?
+    assert worker.wait_for_event(.WorkerClose)? is .WorkerClose
+    assert refusal(try worker.wait_for_event(.Console)) == "wait_for_event(.Console) failed: the worker is closed"
+}
+
+@tag("chrome")
+test "wait_for_event_where of a WebSocket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        with_echo() { port =>
+            page.run("window.s = new WebSocket('ws://127.0.0.1:$port/one'); s.onopen = () => { s.send('first'); s.send('second') }")?
+            let socket = page.wait_for_websocket()?
+            let _ = socket.wait_for_event_where(.FrameReceived) { event => event is .FrameReceived(.Text(text)) && text == "second" }?
+            assert socket.wait_for_received()? == .Text("hello")
+            assert socket.wait_for_received()? == .Text("first")
+            assert refusal(try socket.wait_for_event_where(.Console) { _ => true }) == "wait_for_event_where(.Console) failed: a WebSocket has no events of this kind"
+            page.run("s.send('bye')")?
+            socket.wait_for_close()?
+        }?
+    }
+}

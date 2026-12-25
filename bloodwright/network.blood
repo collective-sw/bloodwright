@@ -63,6 +63,8 @@ pub struct Exchange {
     priv end: End = .Running,
     /// A route holds it, for `next_route`.
     priv held: bool = false,
+    /// Whether waits of the context have returned the request, its answer and its end.
+    priv context_told: ContextTold = ContextTold {},
 }
 
 /// An event that comes beside those that tell a request and its answer, before or after them.
@@ -114,7 +116,20 @@ pub enum TrafficQuery {
     NextEnded(RequestPattern, bool),
     /// All that a context has recorded for a HAR file, oldest first.
     Recorded,
+    /// Those that a wait for `news` can still return, but for these numbers. `of_context`: a wait of the
+    /// context, which has a memory of its own.
+    Untold { news: TrafficNews, of_context: bool, but: Vec<u64> },
+    /// Marks the one with this number as returned to such a wait.
+    Tell { news: TrafficNews, of_context: bool, number: u64 },
 }
+
+/// What waits of the context have returned of a request.
+@derive(Copy, Eq, Show)
+priv struct ContextTold { sent: bool = false, answered: bool = false, ended: bool = false }
+
+/// What can be waited for of a request.
+@derive(Copy, Eq, Show)
+pub enum TrafficNews { Sent, Answered, Finished, Failed }
 
 priv fn find_exchanges(mut t: Traffic, query: TrafficQuery) -> Vec<Exchange> {
     let found: Vec<Exchange> = []
@@ -156,6 +171,27 @@ priv fn find_exchanges(mut t: Traffic, query: TrafficQuery) -> Vec<Exchange> {
         },
         // `mux_exchanges` sees to this one.
         .Recorded => {},
+        .Untold { news, of_context, but } => {
+            for one in t.exchanges {
+                let told = match news {
+                    .Sent => if of_context { one.context_told.sent } else { one.request_told },
+                    .Answered => one.status.is_none() || if of_context { one.context_told.answered } else { one.response_told },
+                    .Finished => !(one.end is .Finished { .. }) || if of_context { one.context_told.ended } else { one.end_told },
+                    .Failed => !(one.end is .Failed { .. }) || if of_context { one.context_told.ended } else { one.end_told },
+                }
+                if !told && !but.contains(one.request.record.number) { found.push(one.clone()) }
+            }
+        },
+        .Tell { news, of_context, number } => {
+            for i in 0..t.exchanges.len() {
+                if t.exchanges[i].request.record.number != number { continue }
+                match news {
+                    .Sent => if of_context { t.exchanges[i].context_told.sent = true } else { t.exchanges[i].request_told = true },
+                    .Answered => if of_context { t.exchanges[i].context_told.answered = true } else { t.exchanges[i].response_told = true },
+                    .Finished | .Failed => if of_context { t.exchanges[i].context_told.ended = true } else { t.exchanges[i].end_told = true },
+                }
+            }
+        },
     }
     found
 }
@@ -269,10 +305,10 @@ pub fn Page.forget_requests(p: Page) needs { Browser } fails { Error } {
 /// returned before, so each call gives another.
 pub fn Page.wait_for_request(p: Page, pattern: str) -> Request needs { Browser } fails { Error } {
     let wanted = read_pattern("wait_for_request", pattern)?
-    let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
+    let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         if first_of(Browser.exchanges(p.session, .NextRequest(wanted.clone()))) is .Some(one) { return request_of(p, one) }
-        if Browser.now_ms() >= deadline { fail .Timeout { action: "wait_for_request", target: json_string(pattern), waited_ms: p.timeout_ms, last: seen_requests(p, wanted) } }
+        if Browser.now_ms() >= deadline { fail .Timeout { action: "wait_for_request", target: json_string(pattern), waited_ms: page_time(p), last: seen_requests(p, wanted) } }
         Browser.pause(EVENT_WAIT_MS)?
     }
 }
@@ -283,10 +319,10 @@ pub fn Page.wait_for_request(p: Page, pattern: str) -> Request needs { Browser }
 /// status is known. What the page does with the answer can still be on its way.
 pub fn Page.wait_for_response(p: Page, pattern: str) -> Response needs { Browser } fails { Error } {
     let wanted = read_pattern("wait_for_response", pattern)?
-    let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
+    let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         if first_of(Browser.exchanges(p.session, .NextResponse(wanted.clone()))) is .Some(one) { return response_of(p, one) }
-        if Browser.now_ms() >= deadline { fail .Timeout { action: "wait_for_response", target: json_string(pattern), waited_ms: p.timeout_ms, last: seen_requests(p, wanted) } }
+        if Browser.now_ms() >= deadline { fail .Timeout { action: "wait_for_response", target: json_string(pattern), waited_ms: page_time(p), last: seen_requests(p, wanted) } }
         Browser.pause(EVENT_WAIT_MS)?
     }
 }
@@ -330,7 +366,7 @@ priv const IDLE_MS: u64 = 500
 /// Prefer to wait for what the page shows: a quiet network does not mean that it has drawn.
 pub fn Page.wait_for_load_state(p: Page, state: LoadState) needs { Browser } fails { Error } {
     let name = match state { .DomContentLoaded => ".DomContentLoaded", .Load => ".Load", .NetworkIdle => ".NetworkIdle" }
-    let wait = wait_start("wait_for_load_state", name, p.timeout_ms)
+    let wait = wait_start("wait_for_load_state", name, page_time(p))
     match state {
         .DomContentLoaded => { let _ = wait_ready(mut wait, p.session, READY_JS)? },
         .Load => { let _ = wait_ready(mut wait, p.session, LOADED_JS)? },
@@ -382,7 +418,7 @@ priv struct Loading { id: str, name: str, end: Option<Option<str>> = .None, url:
 /// Only for a page of a context with `accept_downloads`. Call it after the action that starts the
 /// download. Every download is returned once, oldest first.
 pub fn Page.wait_for_download(p: Page) -> Download needs { Browser } fails { Error } {
-    let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
+    let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         let state = Browser.page_state(p.session)
         if first_of(state.downloads) is .Some(Loading { name, end: .Some(end), url, .. }) {
@@ -393,7 +429,7 @@ pub fn Page.wait_for_download(p: Page) -> Download needs { Browser } fails { Err
         if Browser.now_ms() >= deadline {
             let last = if first_of(state.downloads) is .Some(begun) { "${json_string(quoted(begun.name))} was still loading" }
                 else { no_download(p) }
-            fail .Timeout { action: "wait_for_download", target: "", waited_ms: p.timeout_ms, last }
+            fail .Timeout { action: "wait_for_download", target: "", waited_ms: page_time(p), last }
         }
         Browser.pause(EVENT_WAIT_MS)?
     }

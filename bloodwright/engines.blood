@@ -1,0 +1,57 @@
+// Selector engines of the test's own: `locator("name=...")` with a search written in JavaScript.
+//
+// The script stays here until a document needs it. The first look with `name=` in a document says that the
+// engine is missing there, and then it is brought. So a page that never uses it costs nothing, and it does not
+// matter whether the page or the engine came first.
+
+namespace bloodwright
+
+/// The names that `locator` knows itself, and those of Playwright that mean something there.
+priv const TAKEN_ENGINES: [str; 13] = ["css", "xpath", "text", "id", "role", "nth", "visible", "data-testid", "data-test-id", "data-test", "_react", "_vue", "aria-ref"]
+
+/// Adds a way to find elements, for all pages and frames of this browser connection.
+///
+/// `script` is a JavaScript expression that gives an object with `queryAll(root, selector)`, and with
+/// `query(root, selector)` or only that. `root` is a document or an element, and `selector` is what
+/// follows `name=`:
+///
+/// ```blood
+/// bloodwright.register_selector("tag", "({ queryAll: (root, name) => root.querySelectorAll(name) })")?
+/// page.locator("tag=button").nth(1).click()?
+/// ```
+///
+/// It works wherever a selector does, and in every step of a locator. It runs in the page, beside the
+/// page's own scripts. A name has letters, digits, `_` and `-`, and can be given once.
+pub fn register_selector(name: str, script: str) needs { Browser } fails { Error } {
+    let call = "register_selector"
+    let plain = !name.is_empty()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let fits = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 45
+        if !fits { plain = false }
+    }
+    if !plain { fail .Protocol { method: call, detail: "the name ${json_string(quoted(name))} may only have the characters a-z, A-Z, 0-9, _ and -" } }
+    for taken in TAKEN_ENGINES { if taken == name { fail .Protocol { method: call, detail: "\"$name\" is a predefined selector engine" } } }
+    if Browser.engine(name).is_some() { fail .Protocol { method: call, detail: "\"$name\" selector engine has been already registered" } }
+    Browser.change_life(.EngineAdded { name: name.clone(), script: script.clone() })
+}
+
+/// As `register_selector`, with the script of the file at `path`.
+pub fn register_selector_file(name: str, path: str) needs { Browser, std.sys.Fs } fails { Error } {
+    register_selector(name, tag_file("register_selector_file", path)?)?
+}
+
+/// Gives the document of `session` the engine. A script that is no engine is `Error.Script`.
+priv fn bring_engine(session: str, name: str, script: str) needs { Browser } fails { Error } {
+    try { cdp_run(session, "$ENGINE_JS(${json_string(name)}, () => ($script\n))", COMMAND_TIMEOUT_MS)? } catch {
+        Error.Script { detail } => fail .Script { detail: "the selector engine \"$name\": $detail" },
+        e => fail e,
+    }
+}
+
+priv const ENGINE_JS: str = r#"((name, make) => {
+  let engine = make();
+  if (typeof engine === "function") engine = engine();
+  if (typeof engine?.queryAll !== "function" && typeof engine?.query !== "function") throw new Error("the script gives no object with queryAll or query");
+  (globalThis[Symbol.for("bloodwright.engines")] ??= new Map()).set(name, engine);
+})"#

@@ -91,7 +91,7 @@ priv fn page_of(s: Subject) -> Page { whole_page(match s { .Page(p) => p, .Eleme
 priv fn picture(s: Subject, shot: Shot) -> Vec<u8> needs { Browser } fails { Error } {
     check_subject(s, shot)?
     let page = page_of(s)
-    let wait = match s { .Page(p) => wait_start("screenshot", "", p.timeout_ms), .Element(l) => watching_wait(l, "screenshot") }
+    let wait = match s { .Page(p) => wait_start("screenshot", "", page_time(p)), .Element(l) => watching_wait(l, "screenshot") }
     if !shot.stop_motion && !shot.hide_caret && shot.style.is_empty() { return take(s, mut wait, shot)? }
     defer undress(page, shot)
     dress(page, mut wait, shot)?

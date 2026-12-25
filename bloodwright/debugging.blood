@@ -1,0 +1,84 @@
+// For a person who looks at the page while a test runs: marks on elements, and a stop.
+
+namespace bloodwright
+
+/// Draws a frame around every element that the locator matches now, with the locator beside it.
+///
+/// The frames follow their elements until the page goes to another document, `hide_highlight` or the next
+/// `highlight` in the same document. They take no clicks and are on screenshots. For work on a test: do not
+/// leave it in. No match is no error.
+pub fn Locator.highlight(l: Locator) needs { Browser } fails { Error } {
+    let wait = wait_start("highlight", locator_target(l), locator_time(l))
+    let _ = wait_answer(mut wait, l.session, chain_js(l, .Every, LOOK_HIGHLIGHT, locator_target(l)))?
+}
+
+/// Takes away the frames of `Locator.highlight`, in every frame of the page.
+pub fn Page.hide_highlight(p: Page) needs { Browser } fails { Error } {
+    for frame in p.frames()? {
+        match try cdp_run(frame.document().session, "globalThis[Symbol.for('bloodwright.highlight')]?.remove()", COMMAND_TIMEOUT_MS) {
+            .Ok(_) => {},
+            // A document that is gone has none.
+            .Err(e) => if !is_context_lost(e) && !is_detached_error(e) { fail e },
+        }
+    }
+}
+
+priv const LOOK_HIGHLIGHT: str = r##"(found, label) => {
+  const key = Symbol.for("bloodwright.highlight");
+  globalThis[key]?.remove();
+  if (!found.length) return {};
+  const host = globalThis[key] = document.createElement("bloodwright-highlight");
+  host.style.cssText = "all: initial; position: fixed; inset: 0; pointer-events: none; z-index: 2147483647";
+  const root = host.attachShadow({ mode: "closed" });
+  const marks = found.map(el => {
+    const box = document.createElement("div"), name = document.createElement("div");
+    box.style.cssText = "position: absolute; box-sizing: border-box; background: #6fa8dc7f; outline: 1px solid #3879d9";
+    name.style.cssText = "position: absolute; font: 12px monospace; color: white; background: #3879d9; padding: 1px 4px; white-space: nowrap";
+    name.textContent = label;
+    root.append(box, name);
+    return { el, box, name };
+  });
+  const place = () => {
+    for (const { el, box, name } of marks) {
+      const at = el.getBoundingClientRect(), shown = el.isConnected && at.width > 0 && at.height > 0;
+      box.style.display = name.style.display = shown ? "block" : "none";
+      Object.assign(box.style, { left: `${at.x}px`, top: `${at.y}px`, width: `${at.width}px`, height: `${at.height}px` });
+      Object.assign(name.style, { left: `${at.x}px`, top: `${at.bottom + 2}px` });
+    }
+  };
+  document.documentElement.append(host);
+  place();
+  const frame = globalThis.__bloodwrightClock?.frame ?? requestAnimationFrame;
+  const follow = () => { if (host.isConnected) { place(); frame(follow); } };
+  frame(follow);
+  return {};
+}"##
+
+/// Stops the test here, for a person to look at the page.
+///
+/// In a browser without a window this returns at once and does nothing, as in Playwright: nobody could go on.
+/// With a window (`LaunchOptions.headless: false`) it waits, without a limit, until `bloodwright.resume()` is
+/// called in the console of the page. There is no inspector. When the page is closed, this fails.
+pub fn Page.pause(p: Page) needs { Browser } fails { Error } {
+    // Both kinds of headless Chrome say so here, and `Browser.getVersion` does not for one of them.
+    if cdp_user_agent()?.contains("Headless") { return }
+    loop {
+        match try cdp_evaluate(split_session(p.session).0, PAUSE_JS, COMMAND_TIMEOUT_MS) {
+            .Ok(state) => if state == .Some("true") { return },
+            // The next document can be asked too.
+            .Err(e) => if !is_context_lost(e) { fail e },
+        }
+        Browser.pause(PAUSE_LOOK_MS)?
+    }
+}
+
+/// How long to wait between two looks whether the test may go on.
+priv const PAUSE_LOOK_MS: u64 = 100
+
+/// Whether `resume` was called. Then it goes, for the next pause.
+priv const PAUSE_JS: str = r#"(() => {
+  const own = globalThis.bloodwright ??= {};
+  if (own.resumed) { delete globalThis.bloodwright; return true; }
+  own.resume ??= () => { own.resumed = true; };
+  return false;
+})()"#

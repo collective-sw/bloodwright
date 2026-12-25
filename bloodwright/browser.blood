@@ -43,6 +43,13 @@ pub service Browser {
     fn contexts() -> Vec<ContextLife>
     /// Whether the connection is gone.
     fn is_lost() -> bool
+    /// The logged events that fit, that `next_event` would still give, and whose serial is more than
+    /// `after`. `LifeChange.EventTold` marks one as given.
+    fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)>
+    /// The default times that count for a page, a frame or a context, as far as a test has set them.
+    fn times(key: str) -> Times
+    /// The script of a selector engine.
+    fn engine(name: str) -> Option<str>
 }
 
 priv fn shared_mux() -> std.sync.Shared<std.sync.Mutex<Mux>> { std.sync.Shared.new_mutex(mux_new()) }
@@ -105,6 +112,15 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     }
     fn is_lost() -> bool {
         std.sync.Shared.with_mutex(mux) { mut m => m.life.lost }
+    }
+    fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)> {
+        std.sync.Shared.with_mutex(mux) { mut m => life_untold(m.life, query, after) }
+    }
+    fn times(key: str) -> Times {
+        std.sync.Shared.with_mutex(mux) { mut m => life_times(m.life, key) }
+    }
+    fn engine(name: str) -> Option<str> {
+        std.sync.Shared.with_mutex(mux) { mut m => life_engine(m.life, name) }
     }
 }
 
@@ -233,7 +249,7 @@ priv const COVERED_WAIT_MS: u64 = 50
 priv fn reach_frame(mux: std.sync.Shared<std.sync.Mutex<Mux>>, place: Spot, method: str, params: str, timeout_ms: u64) -> (f64, f64) needs { Wire, std.sys.Clock } fails { Error } {
     let frame = outer_frame(mux, place)?
     let look = cdp_is_approach(params)
-    let patience = std.sync.Shared.with_mutex(mux) { mut m => if life_page(m.life, place.page) is .Some(i) { m.life.pages[i].page.timeout_ms } else { DEFAULT_TIMEOUT_MS } }
+    let patience = std.sync.Shared.with_mutex(mux) { mut m => if life_page(m.life, place.page) is .Some(i) { time_or(life_times(m.life, place.page).timeout_ms, m.life.pages[i].page.timeout_ms) } else { DEFAULT_TIMEOUT_MS } }
     let deadline = deadline_after(if timeout_ms > 0 { timeout_ms } else { patience })
     loop {
         if frame_corner(mux, place.page, frame, cdp_aim(params), look)? is .Some(corner) { return corner }
@@ -333,7 +349,7 @@ priv fn page_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, metho
             .Reply { result } => return result,
             .Refused { detail, .. } => fail .Protocol { method: method.clone(), detail },
             .Malformed { detail } => fail .Protocol { method: method.clone(), detail },
-            .LateReply { .. } => {},
+            .LateReply { id: late } => std.sync.Shared.with_mutex(mux) { mut m => mux_keep_reply(mut m, late, frame) },
             .Event { session: from, method: event } => {
                 if on_event(mux, from, event, frame, now)? is .Some(end) && end.session == session {
                     fail .Protocol { method: method.clone(), detail: end.why.clone() }
@@ -357,7 +373,8 @@ priv fn live_pause(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ms: u64, asking: b
         match classify(frame, 0) {
             .Event { session, method } => { let _ = on_event(mux, session, method, frame, now)? },
             .Malformed { detail } => fail .Protocol { method: "pause", detail },
-            .Reply { .. } | .Refused { .. } | .LateReply { .. } => {},
+            .LateReply { id } => std.sync.Shared.with_mutex(mux) { mut m => mux_keep_reply(mut m, id, frame) },
+            .Reply { .. } | .Refused { .. } => {},
         }
     }
 }
@@ -370,6 +387,8 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
     // What a user's own session hears, our session of the same page hears too.
     let raw = std.sync.Shared.with_mutex(mux) { mut m => mux_keep_raw(mut m, session, frame) }
     if raw {
+        let asks = std.sync.Shared.with_mutex(mux) { mut m => mux_follow_up(mut m, session, method, frame) }
+        for (id, ask) in asks { Wire.send(encode_command(id, session, ask.method, ask.params))? }
         let ended = session_end(session, method, frame)
         if ended is .Some(end) { std.sync.Shared.with_mutex(mux) { mut m => mux_end_session(mut m, end) } }
         return ended

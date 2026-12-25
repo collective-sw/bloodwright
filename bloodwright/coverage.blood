@@ -7,6 +7,16 @@ namespace bloodwright
 pub struct JsCoverageOptions {
     /// Whether scripts without an address count too, such as those that `eval` runs.
     pub report_anonymous: bool = false,
+    /// `false` also returns the documents that the page has left. Each stands still for a moment when it is
+    /// left, while its counts are read.
+    pub reset_on_navigation: bool = true,
+}
+
+/// How `start_css_coverage` counts.
+@derive(Copy, Eq, Show)
+pub struct CssCoverageOptions {
+    /// As in `JsCoverageOptions`.
+    pub reset_on_navigation: bool = true,
 }
 
 /// The use of one script.
@@ -40,20 +50,21 @@ pub struct CssCoverage {
 ///
 /// It slows the page down. A script that is running already is counted from its next call on.
 pub fn Page.start_js_coverage(p: Page, options: JsCoverageOptions = JsCoverageOptions {}) needs { Browser } fails { Error } {
-    start_coverage(p, false, options.report_anonymous)?
+    start_coverage(p, false, options.report_anonymous, !options.reset_on_navigation)?
 }
 
 /// Ends what `start_js_coverage` began and returns the use of each script.
 ///
-/// Only the document that the page shows now counts: Chrome forgets the scripts of one that it left.
+/// Only the document that the page shows now counts: Chrome forgets the scripts of one that it left. With
+/// `reset_on_navigation: false` those are there too, oldest first, each script of each document for itself.
 pub fn Page.stop_js_coverage(p: Page) -> Vec<JsCoverage> needs { Browser } fails { Error } {
     let run = stop_coverage(p, false)?
     let session = run.session
     let r: Result<Vec<JsCoverage>, Error> = try {
         let found: Vec<JsCoverage> = []
-        for row in cdp_take_js_coverage(session)? {
+        for (row, kept_source) in if run.follows { followed_scripts(session)? } else { [(row.clone(), "") for row in cdp_take_js_coverage(session)?] } {
             if row.url.is_empty() && !run.anonymous { continue }
-            let source = cdp_script_source(session, row.scriptId)?
+            let source = if run.follows { kept_source.clone() } else { cdp_script_source(session, row.scriptId)? }
             let places = byte_places(source)
             found.push(JsCoverage {
                 url: row.url.clone(),
@@ -71,28 +82,34 @@ pub fn Page.stop_js_coverage(p: Page) -> Vec<JsCoverage> needs { Browser } fails
 }
 
 /// Begins to note which CSS rules are used, in all documents that the page opens from now on.
-pub fn Page.start_css_coverage(p: Page) needs { Browser } fails { Error } {
-    start_coverage(p, true, false)?
+pub fn Page.start_css_coverage(p: Page, options: CssCoverageOptions = CssCoverageOptions {}) needs { Browser } fails { Error } {
+    start_coverage(p, true, false, !options.reset_on_navigation)?
 }
 
 /// Ends what `start_css_coverage` began and returns the use of each style sheet, also of those that
 /// nothing matched.
 ///
 /// Only the document that the page shows now counts, and only sheets that came with a document or
-/// from an address, not those that a script has made.
+/// from an address, not those that a script has made. With `reset_on_navigation: false` the sheets of the
+/// documents that it left are there too.
 pub fn Page.stop_css_coverage(p: Page) -> Vec<CssCoverage> needs { Browser } fails { Error } {
-    let session = stop_coverage(p, true)?.session
+    let run = stop_coverage(p, true)?
+    let session = run.session
     let r: Result<Vec<CssCoverage>, Error> = try {
         let rules = cdp_stop_css_coverage(session)?
+        let texts: Vec<(str, str)> = []
         let sheets: Vec<SheetRow> = []
         for frame in Browser.take_events(session) {
             if cdp_sheet_added(frame) is .Some(sheet) { sheets.push(sheet) }
-            if cdp_sheet_removed(frame) is .Some(id) { sheets.retain({ sheet => sheet.styleSheetId != id }) }
+            if run.follows {
+                if cdp_kept_text(frame) is .Some((id, text)) { texts.push((id.clone(), text.clone())) }
+                for rule in cdp_kept_rules(frame) { rules.push(rule.clone()) }
+            } else if cdp_sheet_removed(frame) is .Some(id) { sheets.retain({ sheet => sheet.styleSheetId != id }) }
         }
         let found: Vec<CssCoverage> = []
         for sheet in sheets {
             if sheet.sourceURL.is_empty() { continue }
-            let text = cdp_sheet_text(session, sheet.styleSheetId)?
+            let text = if run.follows { value_of(texts, sheet.styleSheetId) ?? continue } else { cdp_sheet_text(session, sheet.styleSheetId)? }
             let places = byte_places(text)
             let used: Vec<(u64, u64)> = [(rule.startOffset.to_u64(), rule.endOffset.to_u64()) for rule in rules if rule.used && rule.styleSheetId == sheet.styleSheetId]
             found.push(CssCoverage { url: sheet.sourceURL.clone(), text, used: [(place_of(places, from), place_of(places, to)) for (from, to) in merged_parts(used)] })
@@ -105,19 +122,20 @@ pub fn Page.stop_css_coverage(p: Page) -> Vec<CssCoverage> needs { Browser } fai
 
 /// A coverage that is running, in a session of its own.
 @derive(Eq, Show)
-priv struct CoverageRun { css: bool, session: str, anonymous: bool }
+priv struct CoverageRun { css: bool, session: str, anonymous: bool, follows: bool }
 
 priv fn coverage_name(css: bool) -> str { if css { "css_coverage" } else { "js_coverage" } }
 
-priv fn start_coverage(p: Page, css: bool, anonymous: bool) needs { Browser } fails { Error } {
+priv fn start_coverage(p: Page, css: bool, anonymous: bool, follows: bool) needs { Browser } fails { Error } {
     for run in Browser.page_state(p.session).coverage {
         if run.css == css { fail .Protocol { method: "start_${coverage_name(css)}", detail: "it is running already" } }
     }
     let session = cdp_attach(p.target)?
     errdefer detach_quietly(session)
-    Browser.change_page(session, .RawSession(true))
+    Browser.change_page(session, if follows { .RawFollowed(Follow { css, anonymous }) } else { .RawSession(true) })
     if css { cdp_start_css_coverage(session)? } else { cdp_start_js_coverage(session)? }
-    Browser.change_page(p.session, .CoverageRuns(CoverageRun { css, session, anonymous }))
+    if follows { cdp_follow_documents(session)? }
+    Browser.change_page(p.session, .CoverageRuns(CoverageRun { css, session, anonymous, follows }))
 }
 
 priv fn stop_coverage(p: Page, css: bool) -> CoverageRun needs { Browser } fails { Error } {
@@ -127,6 +145,74 @@ priv fn stop_coverage(p: Page, css: bool) -> CoverageRun needs { Browser } fails
         return run.clone()
     }
     fail .Protocol { method: "stop_${coverage_name(css)}", detail: "start_${coverage_name(css)} was not called on this page" }
+}
+
+/// Every script that the session has met, with its counts of all times and its source.
+priv fn followed_scripts(session: str) -> Vec<(ScriptRow, str)> needs { Browser } fails { Error } {
+    let last = cdp_take_counts(session)?
+    scripts_of(Browser.take_events(session), last)
+}
+
+/// Puts the replies that were kept together, and the `last` look.
+priv fn scripts_of(frames: Vec<str>, last: Vec<ScriptRow>) -> Vec<(ScriptRow, str)> {
+    let all: Vec<(ScriptRow, str)> = []
+    // A look that was asked for just before a script came has the script already, and its source comes later.
+    let early: Vec<ScriptRow> = []
+    for frame in frames {
+        // A page that goes to another process has the same numbers for other scripts. So the last one of a
+        // number is meant.
+        if cdp_kept_source(frame) is .Some((script, source)) {
+            all.push((script.clone(), source.clone()))
+            early.retain({ row => !add_counts(mut all, row) })
+        }
+        for row in cdp_kept_counts(frame) { if !add_counts(mut all, row) { early.push(row.clone()) } }
+    }
+    for row in last { let _ = add_counts(mut all, row) }
+    [(row.clone(), source.clone()) for (row, source) in all if !row.functions.is_empty()]
+}
+
+/// Adds the counts of one look to those before it. `false`: the script is not known.
+priv fn add_counts(mut all: Vec<(ScriptRow, str)>, row: ScriptRow) -> bool {
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        if all[i].0.scriptId != row.scriptId || all[i].0.url != row.url { continue }
+        for f in row.functions {
+            let known: Option<u64> = for n in 0..all[i].0.functions.len() {
+                let old = all[i].0.functions[n].ranges[0]
+                if old.startOffset == f.ranges[0].startOffset && old.endOffset == f.ranges[0].endOffset { break .Some(n) }
+            } else { .None }
+            if known is .Some(n) { all[i].0.functions[n].ranges = added_ranges(all[i].0.functions[n].ranges, f.ranges) } else { all[i].0.functions.push(f.clone()) }
+        }
+        return true
+    }
+    false
+}
+
+/// The counts of the same function from two looks, as one. The first range stays all of it.
+priv fn added_ranges(one: Vec<RangeRow>, two: Vec<RangeRow>) -> Vec<RangeRow> {
+    let whole = RangeRow { startOffset: one[0].startOffset, endOffset: one[0].endOffset, count: one[0].count + two[0].count }
+    let places: Vec<u64> = []
+    for r in one { places.push(r.startOffset); places.push(r.endOffset) }
+    for r in two { places.push(r.startOffset); places.push(r.endOffset) }
+    places.sort()
+    let all: Vec<RangeRow> = [whole]
+    for i in 1..places.len() {
+        let (start, end) = (places[i - 1], places[i])
+        if start == end { continue }
+        let count = count_at(one, start) + count_at(two, start)
+        let n = all.len() - 1
+        if count == whole.count { continue }
+        if n > 0 && all[n].endOffset == start && all[n].count == count { all[n].endOffset = end } else { all.push(RangeRow { startOffset: start, endOffset: end, count }) }
+    }
+    all
+}
+
+/// The count of the innermost range around `at`. An inner one comes after those around it.
+priv fn count_at(ranges: Vec<RangeRow>, at: u64) -> u64 {
+    let count: u64 = 0
+    for r in ranges { if r.startOffset <= at && at < r.endOffset { count = r.count } }
+    count
 }
 
 /// Sorted, and with those that touch or lie in each other made one.

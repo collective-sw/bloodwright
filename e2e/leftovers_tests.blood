@@ -1,0 +1,234 @@
+// Small members: servers to connect to, answers fetched from here, routes that go, arguments as handles.
+
+namespace e2e
+
+@tag("chrome")
+test "a launched server is a browser for more than one connection" {
+    provide { std.sys.Host } {
+        let endpoint = {
+            let server = bloodwright.launch_server()?
+            defer server.close()
+            let address = server.ws_endpoint()
+            provide { bloodwright.Wire.Connect(address.clone()), bloodwright.Browser.Live } {
+                let page = bloodwright.new_context()?.new_page()?
+                page.set_content("<h1>Hi</h1>")?
+                assert page.text("h1")? == "Hi"
+            }
+            provide { bloodwright.Wire.Connect(address.clone()), bloodwright.Browser.Live } { assert bloodwright.new_context()?.new_page()?.eval<u64>("6 * 7")? == 42 }
+            address
+        }
+        assert endpoint.starts_with("ws://127.0.0.1:")
+        let after = try {
+            provide { bloodwright.Wire.Connect(endpoint.clone()), bloodwright.Browser.Live } { bloodwright.version()? }
+        }
+        assert refusal(move after).starts_with("could not connect to $endpoint: ")
+        let none = try { bloodwright.launch_server(bloodwright.LaunchOptions { executable: "/nowhere/chrome" })?.close() }
+        assert refusal(move none).contains("/nowhere/chrome")
+    }
+}
+
+@tag("chrome")
+test "console arguments are handles on what the page has" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content("<b id=x>Hi</b>")?
+        page.run("window.o = { n: 1 }; console.log('see', o, x, 7); o.n = 2")?
+        let args = page.wait_for_console("see")?.arg_handles()
+        assert args.len() == 4
+        assert args[0].json<str>()? == "see" && args[3].json<u64>()? == 7
+        assert args[1].eval<u64>("o => o.n")? == 2
+        assert args[1].eval<bool>("o => o === window.o")?
+        assert sure(args[2].as_element()?)?.text()? == "Hi"
+        assert args[1].as_element()?.is_none()
+        page.goto("about:blank")?
+        assert refusal(try args[1].eval<u64>("o => o.n")) == "eval failed: the value is gone: it was disposed, or the page has gone to another document"
+    }
+}
+
+@tag("chrome")
+test "fetch_with asks from here, follows redirects and keeps cookies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Http.Live, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            page.goto("$base/")?
+            page.route_manual("**/{echo,hop}")?
+            page.run("ask('/hop'); undefined")?
+            let hop = page.next_route()?
+            let answer = hop.fetch_with()?
+            assert answer.status == 200 && answer.content_type == "application/json" && answer.body_json<Count>()? == Count { n: 7 }
+            // The page still waits, and is told that its own address has answered.
+            assert page.eval<str>("out.textContent")? == ""
+            answer.status = 201
+            hop.fulfill(answer)?
+            page.locator("#out").wait_for_text("201 {\"n\":7}")?
+            assert [c.name.clone() for c in context.cookies()?].contains("hop")
+
+            page.run("ask('/hop'); undefined")?
+            let again = page.next_route()?
+            assert again.fetch_with(max_redirects: 0)?.status == 302
+            assert refusal(try again.fetch_with(max_redirects: 1)) == "route.fetch_with failed: $base/hop: more than 1 redirects"
+            again.abort()?
+
+            page.run("ask('/echo', { method: 'POST', body: 'zoë', headers: { 'X-Mine': '1', 'Content-Type': 'text/plain' } }); undefined")?
+            let echo = page.next_route()?
+            let seen = echo.fetch_with()?.body_json<Seen>()?
+            assert seen.method == "POST" && seen.body == "zoë" && seen.mine == "1" && seen.content_type == "text/plain" && seen.cookie.contains("hop=1")
+            assert seen.agent.contains("Chrome")
+            let changed = echo.fetch_with(bloodwright.FetchOptions {}, bloodwright.Overrides { set_headers: [("X-Mine", "2")], post_data: .Some(std.bytes.of_str("new")) })?.body_json<Seen>()?
+            assert changed.body == "new" && changed.mine == "2"
+            echo.continue_with()?
+            assert refusal(try echo.fetch_with()) == "route.fetch_with failed: POST $base/echo was answered before, or let go with its route"
+        }?
+    }
+}
+
+@tag("chrome")
+test "fetch_with tries again, and has a time of its own" {
+    let script: Vec<Result<bloodwright.HttpAnswer, bloodwright.HttpFailure>> = [
+        .Err(.Broken { detail: "reset" }), .Ok(bloodwright.HttpAnswer { status: 200, headers: [("Content-Encoding", "gzip"), ("X-Own", "1")], body: std.bytes.of_str("late") }),
+        .Err(.Broken { detail: "reset" }), .Err(.TimedOut), .Err(.TimedOut),
+    ]
+    provide { std.sys.Host, bloodwright.Http.Fake(move script), bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.route_manual("**/slow")?
+        page.run("fetch('http://127.0.0.1:1/slow').catch(() => {}); undefined")?
+        let route = page.next_route()?
+        let answer = route.fetch_with(max_retries: 1)?
+        assert std.text.from_utf8_lossy(answer.body) == "late"
+        assert has_header(answer.headers, "X-Own", "1") && !has_header(answer.headers, "Content-Encoding", "gzip")
+        assert refusal(try route.fetch_with()) == "route.fetch_with failed: http://127.0.0.1:1/slow: the connection broke: reset"
+        assert refusal(try route.fetch_with(timeout_ms: .Some(700))).contains("timed out after 700ms")
+        // 0 is no limit, so the request goes out with a long time.
+        assert refusal(try route.fetch_with(timeout_ms: .Some(0))).contains("timed out")
+        let sent = bloodwright.Http.FakeControl.requests()
+        assert sent.len() == 5 && sent[3].timeout_ms <= 700 && sent[4].timeout_ms > 100_000_000
+        route.abort()?
+    }
+}
+
+@tag("chrome")
+test "unroute_all_with says what becomes of held requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            page.goto("$base/")?
+            let answered = "200 {\"n\":7}"
+            page.route_manual("**/data")?
+            page.run("ask('/data'); undefined")?
+            let first = page.next_route()?
+            page.unroute_all_with(.Default)?
+            page.locator("#out").wait_for_text(answered)?
+            assert refusal(try first.fulfill(bloodwright.Fulfillment.text("x"))) == "route.fulfill failed: GET $base/data was answered before, or let go with its route"
+
+            page.run("out.textContent = ''")?
+            page.route_manual("**/data")?
+            page.run("ask('/data'); undefined")?
+            let second = page.next_route()?
+            page.unroute_all_with(.IgnoreErrors)?
+            page.locator("#out").wait_for_text(answered)?
+            second.fulfill(bloodwright.Fulfillment.text("x"))?
+            second.abort()?
+            second.continue_with()?
+            second.fallback()?
+            assert page.locator("#out").text()? == answered
+
+            // Nobody answers this one, so its time runs out before the route goes.
+            let short = page.clone().with_timeout(300)
+            short.route_manual("**/data")?
+            page.run("ask('/data'); undefined")?
+            let third = page.next_route()?
+            page.unroute_all_with(.Wait)?
+            page.locator("#out").wait_for_text("failed")?
+            assert refusal(try third.abort()) == "route.abort failed: nobody answered GET $base/data in time, so it has failed"
+
+            // A page leaves those of its context alone.
+            context.route_manual("**/data")?
+            page.run("out.textContent = ''; ask('/data'); undefined")?
+            let shared = page.next_route()?
+            page.unroute_all_with(.IgnoreErrors)?
+            shared.fulfill(bloodwright.Fulfillment.text("own"))?
+            page.locator("#out").wait_for_text("200 own")?
+            page.run("ask('/data'); undefined")?
+            let last = page.next_route()?
+            context.unroute_all_with(.IgnoreErrors)?
+            page.locator("#out").wait_for_text(answered)?
+            last.fulfill(bloodwright.Fulfillment.text("x"))?
+        }?
+    }
+}
+
+@tag("chrome")
+test "a frame of another site has a session, and others do not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port =>
+            let page = nest_page(port, "$NEST_ONE<iframe name=near srcdoc='<i>1</i>'></iframe>")?
+            let session = frame_of(page, "kid")?.new_cdp_session()?
+            assert session.send("Runtime.evaluate", r#"{"expression":"!!document.querySelector('#b')","returnByValue":true}"#)?.contains("\"value\":true")
+            session.detach()?
+            assert refusal(try frame_of(page, "near")?.new_cdp_session()) == "new_cdp_session failed: the frame has no session of its own; it belongs to the session of its page"
+        }?
+    }
+}
+
+@tag("chrome")
+test "a WebSocket that waits for the test to say what becomes of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?.with_timeout(5_000)
+        page.route_websocket("**/*", .Ask)?
+        with_echo() { port =>
+            open_socket(page, "ws://127.0.0.1:$port/one")?
+            let mocked = page.wait_for_websocket_route()?
+            assert page.eval<u64>("s.readyState")? == 0
+            assert refusal(try mocked.send(.Text("x"))) == "send failed: the WebSocket is not open"
+            mocked.mock()?
+            assert socket_log(page)? == "open"
+            assert refusal(try mocked.connect_to_server()) == "connect_to_server failed: what becomes of the WebSocket is decided already"
+            assert refusal(try mocked.close_server(1000, "")) == "close_server failed: a mocked WebSocket has no server"
+            mocked.close_page(3001, "own")?
+            assert socket_log(page)? == "open; close 3001own"
+
+            open_socket(page, "ws://127.0.0.1:$port/two")?
+            let passed = page.wait_for_websocket_route()?
+            passed.connect_to_server()?
+            page.wait_for_function("log.length === 2")?
+            assert socket_log(page)? == "open; message hello"
+            page.run("s.close()")?
+            page.wait_for_function("log.length === 3")?
+            assert passed.wait_for_close()?.code == 1005
+
+            // Nothing goes on by itself.
+            open_socket(page, "ws://127.0.0.1:$port/three")?
+            let held = page.wait_for_websocket_route()?
+            held.connect_to_server(messages: false, closes: false)?
+            assert held.wait_for_server_message()? == .Text("hello")
+            assert socket_log(page)? == "open"
+            page.run("s.close(3005, 'mine')")?
+            assert held.wait_for_close()? == bloodwright.SocketClosed { code: 3005, reason: "mine" }
+            // The server has not heard of it, and still answers.
+            held.send_to_server(.Text("still"))?
+            assert held.wait_for_server_message()? == .Text("still")
+            assert page.eval<u64>("s.readyState")? == 2
+            held.close_server(3006, "done")?
+            held.wait_for_server_close()?
+            assert page.eval<u64>("s.readyState")? == 2
+            held.close_page(3007, "end")?
+            assert socket_log(page)? == "open; close 3007end"
+            assert refusal(try held.close_server(1000, "")) == "close_server failed: the WebSocket is not open"
+
+            // The other way round: the server closes, and the page goes on.
+            open_socket(page, "ws://127.0.0.1:$port/four")?
+            let left = page.wait_for_websocket_route()?
+            left.connect_to_server(closes: false)?
+            page.wait_for_function("log.length === 2")?
+            page.run("s.send('bye')")?
+            left.wait_for_server_close()?
+            assert page.eval<u64>("s.readyState")? == 1
+            left.send(.Text("from here"))?
+            assert socket_log(page)?.ends_with("; message from here")
+        }?
+    }
+}

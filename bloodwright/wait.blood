@@ -13,7 +13,8 @@ priv const MIN_ANSWER_MS: u64 = 1_000
 
 /// One wait: what it is for, when it ends, how long it pauses after the first two looks, how often it
 /// has looked and what it saw last. `heeds`: the handlers of `overlays.blood` run before each look.
-priv struct Wait { action: str, target: str, timeout_ms: u64, deadline: u64, pause_ms: u64 = 50, checks: u64, seen: str, heeds: bool = false }
+/// `steady`: the first two pauses are as long as the others.
+priv struct Wait { action: str, target: str, timeout_ms: u64, deadline: u64, pause_ms: u64 = 50, checks: u64, seen: str, heeds: bool = false, steady: bool = false }
 
 /// Starts the clock. `target` is empty or reads like the call that made the locator.
 priv fn wait_start(action: str, target: str, timeout_ms: u64) -> Wait needs { Browser } {
@@ -48,7 +49,7 @@ priv fn wait_answer(mut w: Wait, session: str, js: str) -> Probe needs { Browser
 /// Runs the probe `js` once. When the steps of its locator lead into a frame of another site, goes on in
 /// that one, at any depth. Every look takes the whole way again, because a frame can be replaced.
 priv fn look_across(w: Wait, session: str, js: str) -> Probe needs { Browser } fails { Error } {
-    let probe = read_probe(w, cdp_evaluate(session, js, answer_time(w))? ?? "null")?
+    let probe = look_in(w, session, js)?
     probe.session = session.clone()
     while probe.state == "another site" {
         let frame = match try cdp_frame_of(probe.session, KEPT_FRAME_JS, answer_time(w)) {
@@ -61,8 +62,8 @@ priv fn look_across(w: Wait, session: str, js: str) -> Probe needs { Browser } f
                 else { Error.Selector { target: w.target.clone(), detail: "${probe.element} is not a frame" } }
         }
         let inside = frame_session(split_session(session).0, frame)
-        let next = match try cdp_evaluate(inside, steps_from(js, probe.detail), answer_time(w)) {
-            .Ok(json) => read_probe(w, json ?? "null")?,
+        let next = match try look_in(w, inside, steps_from(js, probe.detail)) {
+            .Ok(found) => found.clone(),
             // It was taken out of the page, or no event has told of it yet.
             .Err(e) => fail if is_detached_error(e) { cdp_context_lost() } else { e.clone() },
         }
@@ -70,6 +71,16 @@ priv fn look_across(w: Wait, session: str, js: str) -> Probe needs { Browser } f
         probe.session = inside
     }
     probe
+}
+
+/// Runs the probe `js` in one document. A selector engine that it asks for is brought there first.
+priv fn look_in(w: Wait, session: str, js: str) -> Probe needs { Browser } fails { Error } {
+    loop {
+        let probe = read_probe(w, cdp_evaluate(session, js, answer_time(w))? ?? "null")?
+        if probe.state != "no engine" { return probe }
+        let .Some(script) = Browser.engine(probe.what) else { fail .Selector { target: w.target.clone(), detail: probe.detail } }
+        bring_engine(session, probe.what, script)?
+    }
 }
 
 /// How long the page gets for the next answer.
@@ -94,7 +105,7 @@ priv fn wait_retry(mut w: Wait, last: str) needs { Browser } fails { Error } {
         fail .Timeout { action: w.action.clone(), target: w.target.clone(), waited_ms: w.timeout_ms, last: "$last (checked ${w.checks} $times)" }
     }
     w.seen = last.clone()
-    Browser.pause(std.num.min(if w.checks <= 2 { 20 } else { w.pause_ms }, w.deadline - now))?
+    Browser.pause(std.num.min(if w.checks <= 2 && !w.steady { 20 } else { w.pause_ms }, w.deadline - now))?
 }
 
 /// Decodes a probe. The states that no waiting can mend are errors.
