@@ -23,6 +23,7 @@ The aim of this work is to cover as much of Playwright's API for Chrome as Blood
 
 ### More
 
+- **An example with a real app.** `examples/shadcn-admin` has 38 tests of shadcn-admin, a React dashboard built with shadcn/ui. A script fetches and builds the app, and the tests run against it on this machine.
 - **Assertions.** `expect` and `expect_not` on locators and pages, with about 45 checks: state, text, value, attributes, classes, CSS, role, accessible name, count, viewport, URL and title.
 - **Locators.** By role and accessible name, label, placeholder, alt text, title and XPath. Chained locators, `first`, `last`, `filter_*`, `and`, `or`, patterns, and frames. Open shadow roots are searched.
 - **Actions.** Hover, double click, right and middle click, modifiers, positions, `force` and `trial`, `check`, `select_option`, `press_sequentially`, key combinations, files for a file input, drag and drop, touch `tap`, `dispatch_event`.
