@@ -1,0 +1,103 @@
+namespace e2e
+
+// Roles, accessible names and labels. `pages/roles.html` says of each element what Chrome's own
+// accessibility tree calls it.
+
+@derive(std.Json)
+struct Expected { id: str, role: str, name: str }
+
+@tag("chrome")
+test "every element is found by the role and the name that Chrome gives it" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.goto(page_file("roles.html")?)?
+        page.run("document.querySelectorAll('[data-role]').forEach((el, i) => { el.dataset.n = i })")?
+        let expected = page.eval<Vec<Expected>>("[...document.querySelectorAll('[data-role]')].map(el => ({ id: el.dataset.n, role: el.dataset.role, name: el.dataset.name }))")?
+        assert expected.len() == 74
+        let roles: Vec<str> = []
+        for one in expected {
+            if !roles.contains(one.role) { roles.push(one.role.clone()) }
+            assert page.by_role(one.role).named_exact(one.name).attr("data-n")? == .Some(one.id.clone())
+        }
+        // And nothing else has such a role.
+        for role in roles {
+            let same = [one.id.clone() for one in expected if one.role == role]
+            assert page.by_role(role).count()? == same.len()
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a name is a part in any case, the whole, or a pattern" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.goto(page_file("roles.html")?)?
+        assert page.by_role("link").named("SEATING  chart").attr("href")? == .Some("#s")
+        assert page.by_role("link").named_matching("^Seating chart").attr("href")? == .Some("#s")
+        assert page.by_role("link").named_exact("Seating chart").count()? == 0
+        assert page.by_role("link").named_exact("Details").count()? == 1
+        assert page.by_role("link").named_exact("details").count()? == 0
+        assert page.by_role("link").named_matching("^details$").count()? == 0
+        assert page.by_role("link").named_matching("(?i)^details$").count()? == 1
+        assert page.by_role("heading").level(1).named("gallery").text()? == "Photo gallery"
+        assert page.by_role("heading").level(3).text()? == "Drawn by hand"
+        assert page.by_role("heading").level(2).named("gallery").count()? == 0
+        // Chrome's word for the same role.
+        assert page.by_role("image").named("QR").count()? == 1
+        // The name can be asked of whatever another step found.
+        assert page.locator("nav a").named("details").count()? == 1
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a role that is wrong or matches several fails at once, and one that is missing is waited for" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<button>Save</button><button>Save all</button>")?
+        assert message(try page.by_role("buton").named("Save").click()) == r#"by_role("buton").named("Save"): "buton" is not an ARIA role"#
+        assert message(try page.by_role("button").named("Save").click()) == r#"by_role("button").named("Save"): matched 2 elements; add .nth(i) or a narrower selector"#
+        assert message(try page.by_role("button").named_matching("(").click()) == r#"by_role("button").named_matching("("): not a valid pattern: Invalid regular expression: /(/: Unterminated group"#
+        let said = message(try page.by_role("dialog").with_timeout(60).wait_for())
+        assert said.starts_with(r#"wait_for by_role("dialog"): timed out after 60ms; element was missing (checked "#)
+        page.run("setTimeout(() => { document.body.innerHTML += '<div role=dialog>Hi</div>' }, 150)")?
+        assert page.by_role("dialog").text()? == "Hi"
+        context.close()?
+    }
+}
+
+const LABELS: str = r#"
+    <label for="a">Edit <b>passcode</b></label><input id="a">
+    <label>Event name <input id="b" value="Picnic"></label>
+    <label>Country <select id="c"><option>Austria</option></select></label>
+    <input id="d" aria-label="Seat for Alice"><span id="one">To confirm, type</span> <span id="two">Test Event</span><input id="e" aria-labelledby="one two">
+    <section id="f" aria-label="Plan">x</section>
+    <label for="g">First</label><label for="g">Second</label><textarea id="g"></textarea>
+    <label>No control</label>"#
+
+@tag("chrome")
+test "by_label takes labels around and beside a control, and the ARIA ones" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(LABELS)?
+        for (text, id) in [("edit passcode", "a"), ("Event name", "b"), ("seat for", "d"), ("Test Event", "e"), ("Plan", "f"), ("First", "g"), ("Second", "g")] {
+            assert page.by_label(text).attr("id")? == .Some(id.clone())
+        }
+        // The choices are not a part of the label.
+        assert page.by_label_exact("Country").attr("id")? == .Some("c")
+        assert page.by_label("Austria").count()? == 0
+        assert page.by_label_exact("Event").count()? == 0
+        assert page.by_label_exact("event name").count()? == 0
+        assert page.by_label_matching("^To confirm, type").attr("id")? == .Some("e")
+        assert page.by_label("No control").count()? == 0
+        page.by_label("Edit passcode").fill("changed")?
+        assert page.by_label("Edit passcode").value()? == "changed"
+        assert message(try page.by_label("e").wait_for()) == r#"by_label("e"): matched 5 elements; add .nth(i) or a narrower selector"#
+        context.close()?
+    }
+}
