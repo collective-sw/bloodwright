@@ -189,6 +189,8 @@ test "a page that has crashed is told of" {
         provide { bloodwright.ChromeTest, std.sys.Env.Overlay(kept_in(temp.path())?) } {
             let result = bloodwright.attempt_page_test("crash") { page => try { page.goto("chrome://crash")? } }
             assert result.status == .Failed && result.message.contains("\n  page 1: it does not answer\n")
+            // Nothing more is asked of it.
+            assert !result.message.contains("no picture")
             assert kept(result) == "page-1.txt"
         }
     }
@@ -230,7 +232,7 @@ test "headers, passwords, cookies and the like of the project reach the server" 
         let state = "${temp.path()}/state.json"
         std.sys.write_text(state, r#"{"cookies":[{"name":"sid","value":"7","domain":"127.0.0.1","path":"/","expires":-1,"httpOnly":false,"secure":false,"sameSite":"Lax"}],"origins":[]}"#)?
         with_site() { port =>
-            let settings = "{\"baseURL\":\"http://127.0.0.1:$port\",\"extraHTTPHeaders\":{\"X-Mine\":\"blue\"},\"httpCredentials\":{\"username\":\"ada\",\"password\":\"pw\"},\"bypassCSP\":true,\"storageState\":\"$state\"}"
+            let settings = "{\"baseURL\":\"http://127.0.0.1:$port\",\"extraHTTPHeaders\":{\"X-Mine\":\"blue\"},\"httpCredentials\":{\"username\":\"ada\",\"password\":\"pw\"},\"bypassCSP\":true,\"serviceWorkers\":\"block\",\"storageState\":\"$state\"}"
             provide { bloodwright.ChromeTest, std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODWRIGHT_PROJECT_OPTIONS", settings)?) } {
                 bloodwright.page_test("all of them") { page => try {
                     bloodwright.expect_equal("the private page", page.goto_status("/private")?, 200)?
@@ -239,6 +241,11 @@ test "headers, passwords, cookies and the like of the project reach the server" 
                     let seen = page.eval<Seen>("fetch('/echo').then(r => r.json())")?
                     bloodwright.expect_equal("the header", seen.mine, "blue")?
                     bloodwright.expect_equal("the cookie", seen.cookie, "sid=7")?
+                    page.goto("/")?
+                    page.run("window.done = navigator.serviceWorker.register('/sw.js').then(() => 'yes'); undefined")?
+                    // The browser works on one after the other, so the second is over only after the first.
+                    let worker = page.eval<str>("Promise.race([done, ServiceWorkerContainer.prototype.register.call(navigator.serviceWorker, '/sw.js?2').then(() => 'no')])")?
+                    bloodwright.expect_equal("the service worker", worker, "no")?
                 } }?
                 // A state of the test's own takes the place of the file.
                 let own = bloodwright.ContextOptions { storage_state: .Some(bloodwright.StorageState {}) }

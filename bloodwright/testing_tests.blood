@@ -211,6 +211,8 @@ test "to_pass tries a block until nothing in it fails" {
         let gone: u64 = 0
         let lost: Result<(), Error> = try to_pass() { gone += 1; .Err(.Closed { during: "click" }) }
         assert lost.err() == .Some(.Closed { during: "click" }) && gone == 1
+        let skipped: Result<(), Error> = try to_pass() { .Err(.Skipped { reason: "no phone" }) }
+        assert skipped.err() == .Some(.Skipped { reason: "no phone" })
     }
 }
 
