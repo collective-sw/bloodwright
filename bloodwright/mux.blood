@@ -11,7 +11,7 @@ priv struct BufferedEvent { session: str, frame: str }
 
 /// The changing state of one connection: the last command id, the events nobody has read yet, the
 /// sessions of open pages that have crashed, and what is remembered of each page.
-priv struct Mux { last_id: u64, events: Vec<BufferedEvent>, crashed: Vec<str>, pages: Vec<PageState> }
+priv struct Mux { last_id: u64, last_told_id: u64 = 1_000_000_000, events: Vec<BufferedEvent>, crashed: Vec<str>, pages: Vec<PageState> }
 
 /// What an incoming frame means to the caller that waits for the reply to one command.
 @derive(Eq, Show)
@@ -34,6 +34,13 @@ priv fn mux_new() -> Mux { Mux { last_id: 0, events: [], crashed: [], pages: [] 
 priv fn mux_next_id(mut m: Mux) -> u64 {
     m.last_id += 1
     m.last_id
+}
+
+/// An id for a command whose reply nobody waits for. These have numbers of their own, so that a
+/// script for `Wire.Fake` can count the others.
+priv fn mux_next_told_id(mut m: Mux) -> u64 {
+    m.last_told_id += 1
+    m.last_told_id
 }
 
 /// Stores an event frame until its session asks for it.
@@ -69,10 +76,25 @@ priv fn page_index(mut m: Mux, session: str) -> u64 {
     m.pages.len() - 1
 }
 
-/// A copy of what is remembered of `session`.
+/// A copy of what is remembered of `session`, but for its exchanges: waits ask for this every
+/// millisecond, and there can be a thousand of them.
 priv fn mux_page_state(mut m: Mux, session: str) -> PageState {
     let i = page_index(mut m, session)
-    m.pages[i].clone()
+    let exchanges = std.mem.take(mut m.pages[i].traffic.exchanges)
+    let copy = m.pages[i].clone()
+    m.pages[i].traffic.exchanges = exchanges
+    copy
+}
+
+priv fn mux_exchanges(mut m: Mux, session: str, query: TrafficQuery) -> Vec<Exchange> {
+    let i = page_index(mut m, session)
+    find_exchanges(mut m.pages[i].traffic, query)
+}
+
+/// Notes a mouse or key event, which can make the page send something.
+priv fn mux_touch(mut m: Mux, session: str, now_ms: u64) {
+    let i = page_index(mut m, session)
+    m.pages[i].traffic.changed_ms = now_ms
 }
 
 priv fn mux_change_page(mut m: Mux, session: str, move change: PageChange) {
@@ -81,10 +103,15 @@ priv fn mux_change_page(mut m: Mux, session: str, move change: PageChange) {
 }
 
 /// Takes in what an event of `session` says, and returns what must be answered, if anything.
-priv fn mux_hear(mut m: Mux, session: str, move news: News) -> Option<Answer> {
+priv fn mux_hear(mut m: Mux, session: str, move news: News, now_ms: u64) -> Option<Answer> {
     if news is .Nothing { return .None }
+    // The browser says when a download is over, and not for which page it was.
+    if news is .DownloadEnded { .. } {
+        for page in mut m.pages { let _ = hear(mut page, news.clone(), now_ms) }
+        return .None
+    }
     let i = page_index(mut m, session)
-    hear(mut m.pages[i], move news)
+    hear(mut m.pages[i], move news, now_ms)
 }
 
 /// The JSON frame of one command. `params` must already be a JSON object: it is copied as is.

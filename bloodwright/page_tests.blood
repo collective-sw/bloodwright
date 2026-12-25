@@ -45,7 +45,8 @@ test "new_page opens, attaches and listens, in the default context" {
     provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
         let page = new_page()?
         assert page.session == "S1" && page.target == "T1" && page.timeout_ms == 5000
-        assert Wire.FakeControl.sent().len() == 4
+        assert Wire.FakeControl.sent().len() == 5
+        assert Wire.FakeControl.sent()[4] == r#"{"id":1000000001,"method":"Network.enable","sessionId":"S1","params":{"maxPostDataSize":1048576}}"#
         assert !Wire.FakeControl.sent()[0].contains("browserContextId")
     }
 }
@@ -66,7 +67,7 @@ test "a context opens pages in itself and closes by its id" {
         context.close()?
         let sent = Wire.FakeControl.sent()
         assert sent[1].contains(r#""browserContextId":"C1""#)
-        assert sent[5].contains(r#""browserContextId":"C1""#)
+        assert sent[6].contains(r#""browserContextId":"C1""#)
     }
 }
 

@@ -1,0 +1,458 @@
+// The network of a page: answers in place of the server, the requests it has sent, whether it is
+// quiet, downloads, and requests of the test's own.
+//
+// Everything is remembered as its events arrive, whatever call reads them. So a wait can come after
+// the action that causes what it waits for.
+
+namespace bloodwright
+
+// ---- Answers in place of the server ------------------------------------------------------------
+
+/// What a page gets for a request that a `route` is for.
+@derive(Eq, Show)
+pub enum Reply {
+    /// Status 200 with this JSON text.
+    Json(str),
+    /// Exactly this answer.
+    Fulfill { status: u64, content_type: str, body: str },
+    /// No answer: the request fails, as when the network is down.
+    Abort,
+    /// The answer of the server, as if there was no route.
+    Continue,
+}
+
+/// One rule of a page.
+@derive(Eq, Show)
+priv struct Route { pattern: RequestPattern, reply: Reply }
+
+/// Answers every request that fits `pattern` with `reply`, from now on.
+///
+/// The pattern is a URL glob, with a method before it if the route is for that one alone:
+/// "**/api/events" or "DELETE **/api/events/*". It must match the whole URL. `*` is anything but a
+/// slash, `**` anything at all, `{a,b}` one of both, and a `\` takes the next character as it is.
+///
+/// When several routes fit, the last one that was set counts. The same pattern again replaces its
+/// route. A request that no route is for goes to the server. Requests are answered during any call
+/// that talks to the browser.
+pub fn Page.route(p: Page, pattern: str, reply: Reply) needs { Browser } fails { Error } {
+    let route = Route { pattern: read_pattern("route", pattern)?, reply: reply.clone() }
+    if reply_fault(reply) is .Some(why) { fail bad_pattern("route", pattern, why) }
+    let before = route_globs(Browser.page_state(p.session).routes)
+    Browser.change_page(p.session, .Route(route))
+    let after = route_globs(Browser.page_state(p.session).routes)
+    if after != before { cdp_intercept(p.session, after)? }
+}
+
+/// Takes back the route that was set for `pattern`, which must be written the same.
+pub fn Page.unroute(p: Page, pattern: str) needs { Browser } fails { Error } {
+    let routes = Browser.page_state(p.session).routes
+    let known = [route.pattern.text.clone() for route in routes]
+    if !known.contains(pattern) {
+        let have = if known.is_empty() { "the page has no routes" } else { "the page has routes for ${std.text.join([json_string(text) for text in known], ", ")}" }
+        fail bad_pattern("unroute", pattern, "no such route; $have")
+    }
+    Browser.change_page(p.session, .Unroute(pattern.clone()))
+    let left = route_globs(Browser.page_state(p.session).routes)
+    if left.is_empty() { cdp_stop_intercepting(p.session)? } else if left != route_globs(routes) { cdp_intercept(p.session, left)? }
+}
+
+/// What Chrome would refuse only once a request waits for it, or a page would stumble over.
+priv fn reply_fault(reply: Reply) -> Option<str> {
+    match reply {
+        .Json(text) => if (try std.json.decode<std.json.Value>(text)) is .Err(bad) { .Some("the reply is not JSON: ${bad.format()}") } else { .None },
+        .Fulfill { status, content_type, .. } => {
+            if status < 200 || status > 599 { return .Some("the status $status is not between 200 and 599") }
+            for i in 0..content_type.len() {
+                if content_type.byte(i) < ' ' || content_type.byte(i) > '~' { return .Some("the content type ${json_string(content_type)} has characters that a header cannot have") }
+            }
+            .None
+        },
+        .Abort | .Continue => .None,
+    }
+}
+
+/// The URL patterns that Chrome must stop at, each once.
+priv fn route_globs(routes: Vec<Route>) -> Vec<str> {
+    let all: Vec<str> = []
+    for route in routes {
+        for glob in route.pattern.globs {
+            let wide = wider_glob(glob)
+            if !all.contains(wide) { all.push(wide) }
+        }
+    }
+    all
+}
+
+/// A request that stands still until it is answered.
+@derive(Eq, Show)
+priv struct Paused {
+    id: str,
+    method: str,
+    url: str,
+    /// The site that asks, when it is another one.
+    origin: Option<str>,
+    /// For the question of the browser whether another site may be asked: the method and the headers
+    /// that it asks for.
+    asks_for: Option<(str, str)>,
+    /// The server sent it here from another URL.
+    redirected: bool,
+}
+
+/// What becomes of a paused request. `headers` are complete.
+@derive(Eq, Show)
+priv enum Verdict {
+    Pass,
+    Refuse,
+    Give { status: u64, headers: Vec<(str, str)>, body: str },
+}
+
+priv fn judge(routes: Vec<Route>, request: Paused) -> Verdict {
+    // A route is for what the page asks for, not for where the server sends it on to.
+    if request.redirected { return .Pass }
+    let method = if request.asks_for is .Some((wanted, _)) { wanted.clone() } else { request.method.clone() }
+    let reply: Reply = .Continue
+    for route in routes {
+        if pattern_fits(route.pattern, method, request.url) { reply = route.reply.clone() }
+    }
+    let shared: Vec<(str, str)> = []
+    // The page may read the answer of another site only if that site says so.
+    if request.origin is .Some(origin) {
+        shared.push(("Access-Control-Allow-Origin", origin.clone()))
+        shared.push(("Access-Control-Allow-Credentials", "true"))
+    }
+    let (status, content_type, body): (u64, str, str) = match move reply {
+        .Continue => return .Pass,
+        .Abort => return .Refuse,
+        .Json(text) => (200, "application/json", text),
+        .Fulfill { status, content_type, body } => (status, content_type, body),
+    }
+    if request.asks_for is .Some((wanted, headers)) {
+        shared.push(("Access-Control-Allow-Methods", wanted.clone()))
+        if !headers.is_empty() { shared.push(("Access-Control-Allow-Headers", headers.clone())) }
+        return .Give { status: 204, headers: shared, body: "" }
+    }
+    if !content_type.is_empty() { shared.push(("Content-Type", content_type)) }
+    .Give { status, headers: shared, body }
+}
+
+// ---- What the page has sent ----------------------------------------------------------------------
+
+/// A request that the page has sent.
+@derive(Eq, Show)
+pub struct Request {
+    pub url: str,
+    pub method: str,
+    /// The body as text. `None` when there is none, and also when it is larger than 1 MiB or was
+    /// sent as a file or blob, which Chrome does not tell.
+    pub post_data: Option<str>,
+}
+
+/// The JSON body of the request. Fails with `Error.Decode` when it has none or does not fit `T`.
+pub fn Request.json<T: std.Json>(r: Request) -> T fails { Error } {
+    let .Some(body) = r.post_data else { fail .Decode { detail: "the request ${r.method} ${r.url} has no body to read" } }
+    try { std.json.decode<T>(body)? } catch { bad => fail .Decode { detail: "the body of ${r.method} ${r.url}: ${bad.format()}" } }
+}
+
+/// The answer to a request, from the server or from a `route`.
+@derive(Eq, Show)
+pub struct Response { pub url: str, pub status: u64 }
+
+/// How many requests of one page are remembered. When one more is sent, the oldest is forgotten.
+priv const MAX_EXCHANGES: u64 = 1_000
+
+/// A request and what became of it.
+@derive(Eq, Show)
+pub struct Exchange {
+    priv id: str,
+    priv request: Request,
+    /// Whether it asks for a document, of the page or of a frame.
+    priv navigation: bool = false,
+    priv status: Option<u64> = .None,
+    /// Whether `wait_for_request` and `wait_for_response` have returned it.
+    priv request_told: bool = false,
+    priv response_told: bool = false,
+}
+
+/// A request that is still running.
+@derive(Eq, Show)
+priv struct Flight { id: str, frame: str, loader: str, what: str }
+
+/// What the browser connection remembers of the requests of one page.
+priv struct Traffic { exchanges: Vec<Exchange> = [], flights: Vec<Flight> = [], changed_ms: u64 = 0 }
+
+/// A question about the remembered requests of a page.
+pub enum TrafficQuery {
+    /// All that fit, oldest first.
+    Every(RequestPattern),
+    /// The oldest that fits and was not returned to this question before.
+    NextRequest(RequestPattern),
+    /// The same, among those that were answered.
+    NextResponse(RequestPattern),
+    /// The one that brought this document.
+    Document(str),
+}
+
+priv fn find_exchanges(mut t: Traffic, query: TrafficQuery) -> Vec<Exchange> {
+    let found: Vec<Exchange> = []
+    match query {
+        .Every(pattern) => {
+            for one in t.exchanges { if pattern_fits(pattern, one.request.method, one.request.url) { found.push(one.clone()) } }
+        },
+        .NextRequest(pattern) => {
+            for i in 0..t.exchanges.len() {
+                if t.exchanges[i].request_told || !pattern_fits(pattern, t.exchanges[i].request.method, t.exchanges[i].request.url) { continue }
+                t.exchanges[i].request_told = true
+                return [t.exchanges[i].clone()]
+            }
+        },
+        .NextResponse(pattern) => {
+            for i in 0..t.exchanges.len() {
+                if t.exchanges[i].response_told || t.exchanges[i].status.is_none() || !pattern_fits(pattern, t.exchanges[i].request.method, t.exchanges[i].request.url) { continue }
+                t.exchanges[i].response_told = true
+                return [t.exchanges[i].clone()]
+            }
+        },
+        // The last one: a redirect keeps the id.
+        .Document(id) => {
+            for one in t.exchanges { if one.id == id { found = [one.clone()] } }
+        },
+    }
+    found
+}
+
+/// Notes a request.
+priv fn request_sent(mut t: Traffic, move sent: Sent, now_ms: u64) {
+    // The same id again: the server answered with a redirect.
+    if sent.redirect_status is .Some(status) { request_answered(mut t, sent.id, status) }
+    request_ended(mut t, sent.id, now_ms)
+    let what = "${sent.request.method} ${sent.request.url}"
+    if sent.counts { t.flights.push(Flight { id: sent.id.clone(), frame: sent.frame.clone(), loader: sent.loader.clone(), what }) }
+    if t.exchanges.len() >= MAX_EXCHANGES {
+        // The documents stay, for `goto_status`.
+        let oldest: u64 = 0
+        for i in 0..t.exchanges.len() { if !t.exchanges[i].navigation { oldest = i; break } }
+        let _ = t.exchanges.remove(oldest) ?? return
+    }
+    t.exchanges.push(Exchange { id: sent.id.clone(), request: sent.request.clone(), navigation: sent.id == sent.loader })
+}
+
+priv fn request_answered(mut t: Traffic, id: str, status: u64) {
+    let last: Option<u64> = .None
+    for i in 0..t.exchanges.len() { if t.exchanges[i].id == id { last = .Some(i) } }
+    if last is .Some(i) { t.exchanges[i].status = .Some(status) }
+}
+
+priv fn request_ended(mut t: Traffic, id: str, now_ms: u64) {
+    t.flights.retain({ flight => flight.id != id })
+    t.changed_ms = now_ms
+}
+
+/// `frame` shows a new document. What the one before was still loading is of no interest, and Chrome
+/// does not always say that it was given up. The top frame takes its frames along.
+priv fn document_shown(mut t: Traffic, frame: str, loader: str, top: bool, now_ms: u64) {
+    t.flights.retain({ flight => flight.loader == loader || (!top && flight.frame != frame) })
+    t.changed_ms = now_ms
+}
+
+/// Every request of the page so far that fits `pattern`, oldest first. Does not wait for more.
+///
+/// The pattern is as in `route`; "**" is for all of them. Up to 1000 requests are remembered, over
+/// all navigations, until `forget_requests`.
+pub fn Page.requests(p: Page, pattern: str) -> Vec<Request> needs { Browser } fails { Error } {
+    let wanted = read_pattern("requests", pattern)?
+    settle(p)?
+    [one.request.clone() for one in Browser.exchanges(p.session, .Every(wanted.clone()))]
+}
+
+/// Forgets all requests so far, so that `requests` and the waits see only those to come.
+///
+/// Call it before an action when the page has sent the same request already.
+pub fn Page.forget_requests(p: Page) needs { Browser } fails { Error } {
+    settle(p)?
+    Browser.change_page(p.session, .ForgetRequests)
+}
+
+/// The next request that fits `pattern`. Waits for it if it was not sent yet.
+///
+/// Call it after the action that causes the request. It returns the oldest one that it has not
+/// returned before, so each call gives another.
+pub fn Page.wait_for_request(p: Page, pattern: str) -> Request needs { Browser } fails { Error } {
+    let wanted = read_pattern("wait_for_request", pattern)?
+    let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
+    loop {
+        if first_of(Browser.exchanges(p.session, .NextRequest(wanted.clone()))) is .Some(one) { return one.request.clone() }
+        if Browser.now_ms() >= deadline { fail .Timeout { action: "wait_for_request", target: json_string(pattern), waited_ms: p.timeout_ms, last: seen_requests(p, wanted) } }
+        Browser.pause(EVENT_WAIT_MS)?
+    }
+}
+
+/// The answer to the next request that fits `pattern`. Waits for it if it is not there yet.
+///
+/// As `wait_for_request`: call it after the action, and each call gives another. It returns once the
+/// status is known. What the page does with the answer can still be on its way.
+pub fn Page.wait_for_response(p: Page, pattern: str) -> Response needs { Browser } fails { Error } {
+    let wanted = read_pattern("wait_for_response", pattern)?
+    let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
+    loop {
+        if first_of(Browser.exchanges(p.session, .NextResponse(wanted.clone()))) is .Some(one) { return Response { url: one.request.url.clone(), status: one.status ?? 0 } }
+        if Browser.now_ms() >= deadline { fail .Timeout { action: "wait_for_response", target: json_string(pattern), waited_ms: p.timeout_ms, last: seen_requests(p, wanted) } }
+        Browser.pause(EVENT_WAIT_MS)?
+    }
+}
+
+priv fn first_of<T: std.Clone>(all: Vec<T>) -> Option<T> { if all.is_empty() { .None } else { .Some(all[0].clone()) } }
+
+/// What a wait saw instead of what it waited for.
+priv fn seen_requests(p: Page, wanted: RequestPattern) -> str needs { Browser } {
+    let fitting = Browser.exchanges(p.session, .Every(wanted.clone()))
+    if fitting.is_empty() {
+        let any = RequestPattern { text: "**", method: .None, globs: [[.Any]] }
+        let all = Browser.exchanges(p.session, .Every(any))
+        if all.is_empty() { return "the page has sent no request" }
+        let last = all[all.len() - 1].clone()
+        return "no request fits; the last one was ${last.request.method} ${quoted(last.request.url)}"
+    }
+    let open = ["" for one in fitting if one.status.is_none()].len()
+    if open > 0 { "$open of ${fitting.len()} fitting requests had no answer" } else { "all ${fitting.len()} fitting requests were returned before" }
+}
+
+// ---- Whether the page is quiet -------------------------------------------------------------------
+
+/// How far a page has come.
+@derive(Copy, Eq, Show)
+pub enum LoadState {
+    /// The document is there in full. Images and other late parts may be missing.
+    DomContentLoaded,
+    /// So are its images and other parts: the `load` event has fired.
+    Load,
+    /// No request is running, and none was for 500 ms.
+    NetworkIdle,
+}
+
+/// How long the network must have been quiet.
+priv const IDLE_MS: u64 = 500
+
+/// Waits until the page has come this far. Returns at once if it has already.
+///
+/// `NetworkIdle` counts from the last request that began or ended and from the last mouse or key
+/// event, so it can follow a click. Streams of server events and beacons do not count as requests.
+/// Prefer to wait for what the page shows: a quiet network does not mean that it has drawn.
+pub fn Page.wait_for_load_state(p: Page, state: LoadState) needs { Browser } fails { Error } {
+    let name = match state { .DomContentLoaded => ".DomContentLoaded", .Load => ".Load", .NetworkIdle => ".NetworkIdle" }
+    let wait = wait_start("wait_for_load_state", name, p.timeout_ms)
+    match state {
+        .DomContentLoaded => { let _ = wait_ready(mut wait, p.session, READY_JS)? },
+        .Load => { let _ = wait_ready(mut wait, p.session, LOADED_JS)? },
+        .NetworkIdle => wait_idle(wait, p)?,
+    }
+}
+
+priv const READY_JS: str = "({ state: document.readyState === 'loading' ? 'loading' : 'ready', count: 1 })"
+priv const LOADED_JS: str = "({ state: document.readyState === 'complete' ? 'ready' : 'loading', count: 1 })"
+
+priv fn wait_idle(wait: Wait, p: Page) needs { Browser } fails { Error } {
+    settle(p)?
+    loop {
+        let state = Browser.page_state(p.session)
+        let now = Browser.now_ms()
+        let quiet = now.saturating_sub(state.traffic.changed_ms)
+        if state.traffic.flights.is_empty() && quiet >= IDLE_MS { return }
+        if now >= wait.deadline {
+            let running = state.traffic.flights.len()
+            let last = if running == 0 { "the last request was ${quiet}ms ago" }
+                else if running == 1 { "1 request was still running: ${quoted(state.traffic.flights[0].what)}" }
+                else { "$running requests were still running, the oldest of them ${quoted(state.traffic.flights[0].what)}" }
+            fail .Timeout { action: wait.action.clone(), target: wait.target.clone(), waited_ms: wait.timeout_ms, last }
+        }
+        Browser.pause(EVENT_WAIT_MS)?
+    }
+}
+
+// ---- Downloads -----------------------------------------------------------------------------------
+
+/// A file that the page has made the browser download.
+@derive(Eq, Show)
+pub struct Download {
+    /// The name that the page or the server gave it. It is their text: do not use it as a path.
+    pub suggested_name: str,
+    /// Where the file is, under a name that Chrome made up. It is deleted with the browser's profile
+    /// when the browser is closed.
+    pub path: str,
+}
+
+/// A download that has begun. `end` is known once it is over: its path, or `None` when it failed.
+@derive(Eq, Show)
+priv struct Loading { id: str, name: str, end: Option<Option<str>> = .None }
+
+/// The next file that the page downloads. Waits until all of it is there.
+///
+/// Only for a page of a context with `accept_downloads`. Call it after the action that starts the
+/// download. Every download is returned once, oldest first.
+pub fn Page.wait_for_download(p: Page) -> Download needs { Browser } fails { Error } {
+    let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
+    loop {
+        let state = Browser.page_state(p.session)
+        if first_of(state.downloads) is .Some(Loading { name, end: .Some(end), .. }) {
+            Browser.change_page(p.session, .DownloadTold)
+            let .Some(path) = end else { fail .Protocol { method: "wait_for_download", detail: "the download of ${json_string(quoted(name))} was broken off" } }
+            return Download { suggested_name: name.clone(), path: path.clone() }
+        }
+        if Browser.now_ms() >= deadline {
+            let last = if first_of(state.downloads) is .Some(begun) { "${json_string(quoted(begun.name))} was still loading" }
+                else if p.downloads { "no download has begun" }
+                else { "the context of this page refuses downloads; open it with new_context_with and accept_downloads: true" }
+            fail .Timeout { action: "wait_for_download", target: "", waited_ms: p.timeout_ms, last }
+        }
+        Browser.pause(EVENT_WAIT_MS)?
+    }
+}
+
+/// Lets `context` download files, into a folder of the browser's temporary profile.
+priv fn accept_downloads(context: str) needs { Browser } fails { Error } {
+    let line = cdp_command_line()?
+    let .Some(profile) = profile_folder(line) else {
+        fail .Protocol { method: "new_context_with", detail: "accept_downloads needs a browser that Bloodwright started, whose temporary profile takes the files" }
+    }
+    cdp_accept_downloads(context, "$profile/bloodwright-downloads")?
+}
+
+/// The profile folder on Chrome's command line, if it is one of ours. Any other would keep the files.
+priv fn profile_folder(line: str) -> Option<str> {
+    let flag = "--user-data-dir="
+    let .Some(at) = index_of(line, flag) else { return .None }
+    let rest = line[at + flag.len()..line.len()].clone()
+    // The path can have spaces in it.
+    let path = if index_of(rest, " --") is .Some(end) { rest[0..end].clone() } else { rest }
+    let parts = path.split("/")
+    let name = parts.pop() ?? return .None
+    if path.starts_with("/") && name.starts_with("bloodwright-") { .Some(path) } else { .None }
+}
+
+// ---- Requests of the test's own -------------------------------------------------------------------
+
+/// A request that a test sends from inside a page.
+@derive(Eq, Show)
+pub struct Fetch {
+    /// Taken from the URL of the page if it is relative, such as "/api/events".
+    pub url: str,
+    pub method: str = "GET",
+    pub headers: Vec<(str, str)> = [],
+    pub body: Option<str> = .None,
+}
+
+/// The answer to a `Fetch`. `url` is where it came from in the end, after redirects.
+@derive(std.Json, Eq, Show)
+pub struct Fetched { pub status: u64, pub url: str, pub body: str }
+
+/// Sends a request as a script of the page would, with the cookies of the context, and returns the
+/// answer whatever its status.
+///
+/// So the page must be on a site, not on `about:blank`, and the rules for scripts hold: another
+/// site must allow the request, redirects are followed, and headers such as `Cookie` cannot be set.
+/// Routes apply to it, and `requests` shows it. When there is no answer, `Error.Script`.
+pub fn Page.fetch(p: Page, request: Fetch) -> Fetched needs { Browser } fails { Error } {
+    let headers = std.text.join(["[${json_string(name)}, ${json_string(value)}]" for (name, value) in request.headers], ", ")
+    let body = if request.body is .Some(text) { ", body: ${json_string(text)}" } else { "" }
+    let options = "{ method: ${json_string(request.method)}, headers: [$headers]$body }"
+    p.eval<Fetched>("fetch(${json_string(request.url)}, $options).then(async r => ({ status: r.status, url: r.url, body: await r.text() }))")?
+}

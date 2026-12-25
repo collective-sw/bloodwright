@@ -30,6 +30,30 @@ const ROUTER: str = r#"<!DOCTYPE html><title>Router</title><p id=view></p><scrip
     show()
 </script>"#
 
+/// A page with the calls of an app: a list that it loads, a form that posts, a file to save.
+const EVENTS: str = r#"<!DOCTYPE html><title>Events</title><ul id=list></ul><p id=said></p>
+<button id=add>Add</button> <button id=drop>Delete</button> <button id=save>Save</button> <a id=report href="/report.csv">Report</a><script>
+    const show = async () => {
+        const answer = await fetch('/api/events').catch(() => null)
+        said.textContent = answer ? String(answer.status) : 'offline'
+        const events = answer?.ok ? await answer.json() : []
+        list.replaceChildren(...events.map(e => { const li = document.createElement('li'); li.textContent = e.name; return li }))
+    }
+    // The answers arrive after the click is over.
+    add.onclick = () => setTimeout(async () => {
+        await fetch('/api/events', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Zoë & Bob', seats: 2 }) })
+        await show()
+    }, 30)
+    drop.onclick = async () => { await fetch('/api/events/7', { method: 'DELETE' }); await show() }
+    save.onclick = () => {
+        const link = document.createElement('a')
+        link.href = URL.createObjectURL(new Blob(['name\nZoë\n']))
+        link.download = 'seating chart.csv'
+        link.click()
+    }
+    show()
+</script>"#
+
 layer Site: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
@@ -40,6 +64,9 @@ layer Site: http.App {
         b.add(.Get, "/moved", 5)?
         b.add(.Get, "/report.csv", 6)?
         b.add(.Get, "/sign-in", 7)?
+        b.add(.Get, "/events", 8)?
+        b.add(.Get, "/moved-api", 9)?
+        b.add(.Get, "/half/{port}", 15)?
         // Each route needs a number of its own.
         b.add(.Get, "/echo", 10)?
         b.add(.Post, "/echo", 11)?
@@ -59,6 +86,10 @@ layer Site: http.App {
             5 => http.Response.empty(302).with_header("Location", "/second"),
             6 => http.Response.text(200, "name,seat\r\nAda,1\r\n").with_header("Content-Disposition", "attachment; filename=\"report.csv\""),
             7 => html(200, HOME).with_header("Set-Cookie", "from=server; Path=/; HttpOnly"),
+            8 => html(200, EVENTS),
+            // With an image from another port, where nobody answers.
+            15 => html(200, "<title>Half</title><img src=\"http://127.0.0.1:${req.param(0) ?? ""}/never.png\">"),
+            9 => http.Response.empty(302).with_header("Location", "/echo"),
             _ => http.Response.json(200, Echo {
                 method: http.Method.name(req.method()),
                 cookie: req.header("Cookie") ?? "",

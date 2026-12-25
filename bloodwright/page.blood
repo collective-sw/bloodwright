@@ -19,19 +19,20 @@ priv const EVENT_WAIT_MS: u64 = 1
 /// One tab.
 ///
 /// A plain value: it can be cloned, and it does not close the tab when it is dropped.
-pub struct Page { priv session: str, priv target: str, priv timeout_ms: u64 }
+pub struct Page { priv session: str, priv target: str, priv timeout_ms: u64, priv downloads: bool = false }
 
 /// Image bytes of a PNG screenshot.
 pub struct Png { pub bytes: Vec<u8> }
 
 /// Opens an empty tab in `context` (empty: the default one) and gets it ready for commands.
-priv fn open_page(context: str, timeout_ms: u64, viewport: Option<Viewport>) -> Page needs { Browser } fails { Error } {
+priv fn open_page(context: str, timeout_ms: u64, options: ContextOptions) -> Page needs { Browser } fails { Error } {
     let target = cdp_create_target(context)?
     errdefer close_target_quietly(target)
     let session = cdp_attach(target)?
     cdp_enable_page_events(session)?
-    if viewport is .Some(size) { cdp_set_viewport(session, size)? }
-    Page { session, target, timeout_ms }
+    cdp_enable_network(session)?
+    if options.viewport is .Some(size) { cdp_set_viewport(session, size)? }
+    Page { session, target, timeout_ms, downloads: options.accept_downloads }
 }
 
 priv fn close_target_quietly(target: str) needs { Browser } { cdp_close_target(target) ?? return }
@@ -45,7 +46,22 @@ pub fn Page.with_timeout(move p: Page, ms: u64) -> Page { Page { timeout_ms: ms,
 ///
 /// When the page sends itself on to another one before that, waits for that one. A URL that
 /// differs only in its `#fragment` does not load anything, so there is no `load` to wait for.
-pub fn Page.goto(p: Page, url: str) needs { Browser } fails { Error } {
+pub fn Page.goto(p: Page, url: str) needs { Browser } fails { Error } { let _ = navigate(p, url)? }
+
+/// Navigates as `goto` does, and returns the HTTP status of the page that arrived in the end, after
+/// all redirects.
+///
+/// 0 when no server was asked: for `file:`, `data:` and `about:` URLs, and when only the `#fragment`
+/// changes.
+pub fn Page.goto_status(p: Page, url: str) -> u64 needs { Browser } fails { Error } {
+    let .Some(loader) = navigate(p, url)? else { return 0 }
+    let .Some(document) = first_of(Browser.exchanges(p.session, .Document(loader))) else { return 0 }
+    // Chrome says 200 for a local file too.
+    if document.request.url.starts_with("http:") || document.request.url.starts_with("https:") { document.status ?? 0 } else { 0 }
+}
+
+/// Goes to `url` and waits for `load`. Returns Chrome's id of the document, if there is a new one.
+priv fn navigate(p: Page, url: str) -> Option<str> needs { Browser } fails { Error } {
     let deadline = Browser.now_ms().saturating_add(GOTO_TIMEOUT_MS)
     let _ = Browser.take_events(p.session)
     let started = try { cdp_navigate(p.session, url, GOTO_TIMEOUT_MS)? } catch {
@@ -56,6 +72,7 @@ pub fn Page.goto(p: Page, url: str) needs { Browser } fails { Error } {
     if !wait_for_load(p.session, mut wait, Browser.take_events(p.session), deadline)? {
         fail .Timeout { action: "goto", target: url.clone(), waited_ms: GOTO_TIMEOUT_MS, last: STILL_LOADING }
     }
+    wait.loader
 }
 
 /// Replaces the document with `html` and waits for `load`.

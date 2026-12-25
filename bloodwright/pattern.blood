@@ -1,0 +1,202 @@
+// Patterns for requests, such as "DELETE **/api/events/*". Pure functions.
+//
+// The URL part follows the rules of Playwright's globs. A pattern is read once, into one or more
+// plain sequences of `Piece`: braces and `/**/` stand for alternatives, and each gets a sequence.
+
+namespace bloodwright
+
+/// One step of a URL glob.
+@derive(Copy, Eq, Show)
+priv enum Piece {
+    /// Exactly this byte.
+    Byte(u8),
+    /// Any one byte.
+    One,
+    /// Any run of bytes without a slash, also an empty one.
+    Run,
+    /// Any run of bytes, also an empty one.
+    Any,
+}
+
+/// A pattern that was read. `globs` are its alternatives.
+@derive(Eq, Show)
+pub struct RequestPattern { priv text: str, priv method: Option<str>, priv globs: Vec<Vec<Piece>> }
+
+/// How many alternatives one pattern may stand for.
+priv const MAX_GLOBS: u64 = 64
+
+/// Reads `text`. `call` is the function that got it, for the error.
+priv fn read_pattern(call: str, text: str) -> RequestPattern fails { Error } {
+    let method: Option<str> = .None
+    let url = text.clone()
+    if index_of(text, " ") is .Some(at) {
+        method = .Some(text[0..at].clone())
+        url = text[at + 1..text.len()].clone()
+        if !is_method(text[0..at].clone()) { fail bad_pattern(call, text, "what is before the space is not a method in capitals, such as POST") }
+    }
+    if url.is_empty() || url.contains(" ") { fail bad_pattern(call, text, "not a URL pattern; use one such as \"**/api/events\" or \"POST **/api/events\"") }
+    // Every URL has a scheme, so that anything else could never match.
+    if !url.starts_with("*") && !url.contains("://") { fail bad_pattern(call, text, "a URL starts with its scheme; use \"**\" in front") }
+    // The browser writes a site without a path with a slash.
+    if index_of(url, "://") is .Some(at) && !url[at + 3..url.len()].clone().contains("/") && !url.ends_with("*") { url = "$url/" }
+    let globs = try { read_globs(url)? } catch { BadGlob { why } => fail bad_pattern(call, text, why) }
+    RequestPattern { text: text.clone(), method: move method, globs }
+}
+
+/// Where `part` begins in `text`.
+priv fn index_of(text: str, part: str) -> Option<u64> { .Some(text.find(part) ?? return .None) }
+
+priv fn is_method(word: str) -> bool {
+    if word.is_empty() { return false }
+    for i in 0..word.len() {
+        if word.byte(i) < 'A' || word.byte(i) > 'Z' { return false }
+    }
+    true
+}
+
+priv fn bad_pattern(call: str, text: str, why: str) -> Error { .Selector { target: "$call(${json_string(text)})", detail: why.clone() } }
+
+/// Why a glob cannot be read.
+@derive(Eq, Show)
+priv struct BadGlob { why: str }
+
+/// The alternatives that `glob` stands for.
+priv fn read_globs(glob: str) -> Vec<Vec<Piece>> fails { BadGlob } {
+    // What was read so far: complete up to the open brace, and since then the alternatives in it.
+    let before: Vec<Vec<Piece>> = [[]]
+    let inside: Vec<Vec<Piece>> = []
+    let current: Vec<Vec<Piece>> = [[]]
+    let in_braces = false
+    let i: u64 = 0
+    while i < glob.len() {
+        let byte = glob.byte(i)
+        let here = i
+        i += 1
+        match byte {
+            '\\' if i < glob.len() => {
+                extend(mut current, .Byte(glob.byte(i)))
+                i += 1
+            },
+            '*' => {
+                while i < glob.len() && glob.byte(i) == '*' { i += 1 }
+                if i - here == 1 { extend(mut current, .Run) }
+                else if i < glob.len() && glob.byte(i) == '/' {
+                    // "**/" also stands for nothing at all, when a slash is before it.
+                    let whole_part = here > 0 && glob.byte(here - 1) == '/'
+                    i += 1
+                    if whole_part {
+                        let without = current.clone()
+                        extend(mut current, .One)
+                        extend(mut current, .Any)
+                        extend(mut current, .Byte('/'))
+                        for one in move without { current.push(one) }
+                    } else {
+                        extend(mut current, .Any)
+                        extend(mut current, .Byte('/'))
+                    }
+                } else { extend(mut current, .Any) }
+            },
+            '{' => {
+                if in_braces { fail BadGlob { why: "braces in braces are not supported" } }
+                in_braces = true
+                before = current
+                inside = []
+                current = [[]]
+            },
+            ',' if in_braces => {
+                for one in move current { inside.push(one) }
+                current = [[]]
+            },
+            '}' => {
+                if !in_braces { fail BadGlob { why: "a } without its {" } }
+                in_braces = false
+                for one in move current { inside.push(one) }
+                if before.len() * inside.len() > MAX_GLOBS { fail BadGlob { why: "it stands for more than $MAX_GLOBS patterns" } }
+                current = joined(before, inside)
+                before = [[]]
+                inside = []
+            },
+            _ => extend(mut current, .Byte(byte)),
+        }
+        if current.len() > MAX_GLOBS { fail BadGlob { why: "it stands for more than $MAX_GLOBS patterns" } }
+    }
+    if in_braces { fail BadGlob { why: "a { without its }" } }
+    current
+}
+
+/// Puts `piece` at the end of each of `globs`.
+priv fn extend(mut globs: Vec<Vec<Piece>>, piece: Piece) {
+    for glob in mut globs { glob.push(piece) }
+}
+
+/// Each of `starts` with each of `ends` after it.
+priv fn joined(starts: Vec<Vec<Piece>>, ends: Vec<Vec<Piece>>) -> Vec<Vec<Piece>> {
+    let all: Vec<Vec<Piece>> = []
+    for start in starts {
+        for end in ends {
+            let whole = start.clone()
+            for piece in end { whole.push(piece) }
+            all.push(whole)
+        }
+    }
+    all
+}
+
+/// Whether the pattern is for a request with this method and URL.
+priv fn pattern_fits(p: RequestPattern, method: str, url: str) -> bool {
+    if p.method is .Some(wanted) && wanted != method { return false }
+    for glob in p.globs {
+        if glob_matches(glob, url) { return true }
+    }
+    false
+}
+
+/// Whether `glob` matches the whole of `url`. Follows all ways to match at once, so that no glob
+/// takes more time than the product of both lengths.
+priv fn glob_matches(glob: Vec<Piece>, url: str) -> bool {
+    // `open[i]`: the pieces before `i` match what was read of the URL.
+    let open = [false for _ in 0..glob.len() + 1]
+    open[0] = true
+    skip_empty(glob, mut open)
+    for at in 0..url.len() {
+        let byte = url.byte(at)
+        let next = [false for _ in 0..glob.len() + 1]
+        for i in 0..glob.len() {
+            if !open[i] { continue }
+            match glob[i] {
+                .Byte(wanted) => if wanted == byte { next[i + 1] = true },
+                .One => { next[i + 1] = true },
+                .Run => if byte != '/' { next[i] = true },
+                .Any => { next[i] = true },
+            }
+        }
+        skip_empty(glob, mut next)
+        open = next
+    }
+    open[glob.len()]
+}
+
+/// Opens what comes after a piece that may match nothing.
+priv fn skip_empty(glob: Vec<Piece>, mut open: Vec<bool>) {
+    for i in 0..glob.len() {
+        if open[i] && (glob[i] == .Run || glob[i] == .Any) { open[i + 1] = true }
+    }
+}
+
+/// `glob` in the form of Chrome's own URL patterns, which know only `*` and `?`. It matches all that
+/// `glob` matches, and can match more.
+priv fn wider_glob(glob: Vec<Piece>) -> str {
+    let out: Vec<u8> = []
+    let starred = false
+    for piece in glob {
+        if piece is .Byte(byte) {
+            if byte == '*' || byte == '?' || byte == '\\' { out.push('\\') }
+            out.push(byte)
+            starred = false
+        } else if !starred {
+            out.push('*')
+            starred = true
+        }
+    }
+    std.text.from_utf8_slice(out) ?? "*"
+}

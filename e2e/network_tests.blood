@@ -1,0 +1,295 @@
+namespace e2e
+
+@derive(std.Json, std.Eq, std.Show)
+struct NewEvent { name: str, seats: u64 }
+
+fn items(page: bloodwright.Page) -> Vec<str> needs { bloodwright.Browser } fails { bloodwright.Error } {
+    page.eval<Vec<str>>("[...document.querySelectorAll('li')].map(li => li.textContent)")?
+}
+
+@tag("chrome")
+test "routes stand in for the server, one method at a time, and can change between steps" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.route("GET **/api/events", .Json("[{\"name\":\"Wedding\"}]"))?
+            page.goto("http://127.0.0.1:$port/events")?
+            page.locator("li").wait_for_text("Wedding")?
+            // No route is for a POST, and the site has no such place.
+            page.route("GET **/api/events", .Json("[{\"name\":\"Wedding\"},{\"name\":\"Zoë & Bob\"}]"))?
+            page.locator("#add").click()?
+            assert page.wait_for_response("POST **/api/events")? == bloodwright.Response { url: "http://127.0.0.1:$port/api/events", status: 404 }
+            page.locator("li").nth(1).wait_for_text("Zoë & Bob")?
+            // The answer changes before the click that deletes.
+            page.route("DELETE **/api/events/*", .Fulfill { status: 204, content_type: "", body: "" })?
+            page.route("GET **/api/events", .Json("[]"))?
+            page.locator("#drop").click()?
+            assert page.wait_for_response("DELETE **")?.status == 204
+            page.wait_for_load_state(.NetworkIdle)?
+            assert items(page)?.is_empty()
+            page.route("**/api/events", .Fulfill { status: 503, content_type: "text/plain", body: "down" })?
+            page.reload()?
+            page.locator("#said").wait_for_text("503")?
+            page.route("**/api/events", .Abort)?
+            page.reload()?
+            page.locator("#said").wait_for_text("offline")?
+            page.unroute("**/api/events")?
+            page.reload()?
+            // The first route is still there.
+            page.locator("#said").wait_for_text("200")?
+            page.unroute("GET **/api/events")?
+            page.unroute("DELETE **/api/events/*")?
+            page.reload()?
+            page.locator("#said").wait_for_text("404")?
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the last route that fits counts, and Continue makes a hole in one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let other = context.new_page()?
+        with_site() { port =>
+            for p in [page.clone(), other.clone()] { p.goto("http://127.0.0.1:$port/")? }
+            page.route("**/echo**", .Json("\"mocked\""))?
+            page.route("**/echo?real=*", .Continue)?
+            let ask = "Promise.all(['/echo', '/echo?a=1', '/echo?real=1'].map(url => fetch(url).then(r => r.json()).then(j => j.method ?? j)))"
+            assert page.eval<Vec<str>>(ask)? == ["mocked", "mocked", "GET"]
+            // Only this page has routes.
+            assert other.eval<Vec<str>>(ask)? == ["GET", "GET", "GET"]
+            // Where the server sends a request on to is not a question of the page.
+            assert page.eval<str>("fetch('/moved-api').then(r => r.json()).then(j => j.method)")? == "GET"
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a route can be the whole site, also one that does not exist, and another site's API" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.route("https://demo.invalid", .Fulfill { status: 201, content_type: "text/html; charset=utf-8", body: "<title>Démo</title>" })?
+        assert page.goto_status("https://demo.invalid/")? == 201
+        assert page.title()? == "Démo"
+        page.route("https://api.invalid/{guests,tables}", .Json("{\"n\":3}"))?
+        // A method and a header for which the browser asks the other site first.
+        let ask = "fetch('https://api.invalid/tables', { method: 'PUT', headers: { 'X-Mine': '1' }, credentials: 'include', body: 'x' }).then(async r => [r.status, (await r.json()).n])"
+        assert page.eval<Vec<u64>>(ask)? == [200, 3]
+        // The browser's own question is not one of the page's requests.
+        assert [r.method.clone() for r in page.requests("https://api.invalid/**")?] == ["PUT"]
+        page.route("https://api.invalid/{guests,tables}", .Abort)?
+        assert refusal(try page.eval<Vec<u64>>(ask)) == "JavaScript threw: TypeError: Failed to fetch"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "routes that cannot work are refused at once" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        assert refusal(try page.route("/api/events", .Abort)) == "route(\"/api/events\"): a URL starts with its scheme; use \"**\" in front"
+        assert refusal(try page.route("**/a", .Json("{a:1}"))).starts_with("route(\"**/a\"): the reply is not JSON: ")
+        assert refusal(try page.route("**/a", .Fulfill { status: 42, content_type: "", body: "" })) == "route(\"**/a\"): the status 42 is not between 200 and 599"
+        assert refusal(try page.unroute("**/a")) == "unroute(\"**/a\"): no such route; the page has no routes"
+        page.route("**/b", .Abort)?
+        assert refusal(try page.unroute("**/a")) == "unroute(\"**/a\"): no such route; the page has routes for \"**/b\""
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "requests can be looked at after the click that sent them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            page.route("**/api/events", .Json("[]"))?
+            page.goto("$base/events")?
+            page.locator("#add").click()?
+            let sent = page.wait_for_request("POST **/api/events")?
+            assert sent == bloodwright.Request { url: "$base/api/events", method: "POST", post_data: .Some("{\"name\":\"Zoë & Bob\",\"seats\":2}") }
+            assert sent.json<NewEvent>()? == NewEvent { name: "Zoë & Bob", seats: 2 }
+            page.wait_for_load_state(.NetworkIdle)?
+            // Now both are long over, and still there.
+            assert page.wait_for_response("POST **/api/events")?.status == 200
+            assert [r.method.clone() for r in page.requests("**/api/events")?] == ["GET", "POST", "GET"]
+            assert [r.url.clone() for r in page.requests("**")?][0] == "$base/events"
+            // Each call gives the next one.
+            assert page.wait_for_request("GET **/api/events")?.post_data == .None
+            assert page.wait_for_request("GET **/api/events")?.method == "GET"
+            let impatient = page.clone().with_timeout(60)
+            assert refusal(try impatient.wait_for_request("GET **/api/events")) == "wait_for_request \"GET **/api/events\": timed out after 60ms; all 2 fitting requests were returned before"
+            page.forget_requests()?
+            assert page.requests("**")?.is_empty()
+            assert refusal(try impatient.wait_for_response("**/api/events")) == "wait_for_response \"**/api/events\": timed out after 60ms; the page has sent no request"
+            page.locator("#drop").click()?
+            assert page.wait_for_request("**/api/events")?.method == "GET"
+            assert refusal(try impatient.wait_for_request("PATCH **")) == "wait_for_request \"PATCH **\": timed out after 60ms; no request fits; the last one was GET $base/api/events"
+            let get = page.requests("GET **")?[0].clone()
+            assert refusal(try get.json<NewEvent>()) == "JavaScript result has the wrong shape: the request GET $base/api/events has no body to read"
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "goto_status is the status of the page that arrives" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            let cases: Vec<(str, u64)> = [("/", 200), ("/missing", 404), ("/missing-empty", 404), ("/moved", 200), ("/second#there", 0), ("/second#here", 0), ("/no-such-place", 404)]
+            for (path, status) in cases {
+                assert page.goto_status("http://127.0.0.1:$port$path")? == status
+            }
+            assert [r.url.clone() for r in page.requests("**/{moved,second}")?] == ["http://127.0.0.1:$port/moved", "http://127.0.0.1:$port/second"]
+        }?
+        assert page.goto_status(page_file("plain.html")?)? == 0
+        assert page.goto_status("about:blank")? == 0
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "NetworkIdle waits for what is running, and then 500 ms more" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/")?
+            // A chain of requests, each of them 200 ms after the one before.
+            page.run("window.left = 4; const next = () => fetch('/echo').then(() => { if (--left) setTimeout(next, 200) }); next(); undefined")?
+            page.wait_for_load_state(.NetworkIdle)?
+            assert page.eval<u64>("left")? == 0
+            // It is idle still, so this returns at once.
+            let again = bloodwright.Browser.now_ms()
+            page.wait_for_load_state(.NetworkIdle)?
+            assert bloodwright.Browser.now_ms() - again < 400
+        }?
+        // This server takes the connection and never answers.
+        let silent = http.listen(0)?
+        defer std.sys.Net.close_quiet(move silent)
+        let port = std.sys.Net.local_port(silent)?
+        page.run("fetch('http://127.0.0.1:$port/never').catch(() => {}); undefined")?
+        let r = try page.clone().with_timeout(700).wait_for_load_state(.NetworkIdle)
+        assert refusal(move r) == "wait_for_load_state .NetworkIdle: timed out after 700ms; 1 request was still running: GET http://127.0.0.1:$port/never"
+        assert refusal(try page.clone().with_timeout(60).wait_for_response("**/never")) == "wait_for_response \"**/never\": timed out after 60ms; 1 of 1 fitting requests had no answer"
+        // It is of no interest once its page is left.
+        page.goto(page_file("plain.html")?)?
+        page.wait_for_load_state(.NetworkIdle)?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "load states of the document" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let silent = http.listen(0)?
+        defer std.sys.Net.close_quiet(move silent)
+        let port = std.sys.Net.local_port(silent)?
+        with_site() { site =>
+            page.goto("http://127.0.0.1:$site/")?
+            page.wait_for_load_state(.Load)?
+            // An image that never comes: the document is there, and its `load` event is not.
+            page.run("location.href = '/half/$port'")?
+            page.wait_for_url("/half/")?
+            page.wait_for_load_state(.DomContentLoaded)?
+            assert page.title()? == "Half"
+            let r = try page.clone().with_timeout(60).wait_for_load_state(.Load)
+            assert refusal(move r).starts_with("wait_for_load_state .Load: timed out after 60ms; the page was still loading")
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "downloads land in the temporary profile under the name that the page gave" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { accept_downloads: true })?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/events")?
+            page.locator("#save").click()?
+            let made = page.wait_for_download()?
+            assert made.suggested_name == "seating chart.csv"
+            assert std.sys.Fs.read_text(made.path)? == "name\nZoë\n"
+            assert made.path.contains("/bloodwright-") && made.path.contains("/bloodwright-downloads/")
+            page.locator("#report").click()?
+            let sent = page.wait_for_download()?
+            assert sent.suggested_name == "report.csv"
+            assert std.sys.Fs.read_text(sent.path)? == "name,seat\r\nAda,1\r\n"
+            // The page is where it was.
+            assert page.title()? == "Events"
+        }?
+        assert refusal(try page.clone().with_timeout(60).wait_for_download()) == "wait_for_download: timed out after 60ms; no download has begun"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "without accept_downloads nothing is saved, and the wait says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/events")?
+            page.locator("#save").click()?
+            let r = try page.clone().with_timeout(60).wait_for_download()
+            assert refusal(move r) == "wait_for_download: timed out after 60ms; the context of this page refuses downloads; open it with new_context_with and accept_downloads: true"
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "fetch asks with the cookies of the context and gives any status back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        context.add_cookies([bloodwright.Cookie { name: "session", value: "abc", domain: "127.0.0.1", http_only: true }])?
+        let page = context.new_page()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            page.goto("$base/")?
+            assert page.fetch(bloodwright.Fetch { url: "/missing" })? == bloodwright.Fetched { status: 404, url: "$base/missing", body: "<title>Not here</title>" }
+            let posted = page.fetch(bloodwright.Fetch { url: "/echo", method: "POST", headers: [("Content-Type", "application/json")], body: .Some("{\"a\":\"é\"}") })?
+            assert std.json.decode<Echo>(posted.body)? == Echo { method: "POST", cookie: "session=abc", content_type: "application/json", body: "{\"a\":\"é\"}" }
+            for method in ["PUT", "PATCH", "DELETE"] {
+                assert std.json.decode<Echo>(page.fetch(bloodwright.Fetch { url: "/echo", method: method.clone() })?.body)?.method == method
+            }
+            let moved = page.fetch(bloodwright.Fetch { url: "/moved" })?
+            assert moved.status == 200 && moved.url == "$base/second"
+        }?
+        assert refusal(try page.fetch(bloodwright.Fetch { url: "/echo" })) == "JavaScript threw: TypeError: Failed to fetch"
+        context.close()?
+    }
+}
+
+/// What `page.fetch` cannot do: set a `Cookie` header, and look at a redirect. `pkg/http` can, with no
+/// browser at all.
+@tag("chrome")
+test "a request with a Cookie header of its own, and a redirect that is not followed, are for pkg/http" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site } {
+        with_site() { port =>
+            provide { std.sys.TlsRoots.Empty, http.LiteralLookup } {
+                provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                    let asked = http.ClientRequest.get("http://127.0.0.1:$port/echo").with_header("Cookie", "session=forged")?
+                    let answer = http.Client.execute(asked)?
+                    assert answer.status == 200
+                    assert std.json.decode<Echo>(std.text.from_utf8_slice(answer.body) ?? "")?.cookie == "session=forged"
+                    // It does not follow redirects by itself.
+                    let moved = http.Client.execute(http.ClientRequest.get("http://127.0.0.1:$port/moved"))?
+                    assert moved.status == 302 && moved.headers.get("Location") == .Some("/second")
+                }
+            }
+        }?
+    }
+}

@@ -471,7 +471,49 @@ priv fn cdp_key_event(session: str, key: Key, down: bool, modifiers: u64, comman
     let _ = cdp_call(session, "Input.dispatchKeyEvent", "{\"type\":\"$kind\",$members$text$commands}", timeout_ms)?
 }
 
+// ---- Network (0.2) ---------------------------------------------------------------------------
+
+/// Turns on the events about requests, with bodies of up to 1 MiB.
+priv fn cdp_enable_network(session: str) needs { Browser } fails { Error } {
+    // It cannot fail, and `new_page` is faster without its reply.
+    Browser.tell(session, "Network.enable", r#"{"maxPostDataSize":1048576}"#)?
+}
+
+/// Stops every request that fits one of `patterns` until it is answered. Those of before no longer
+/// count.
+priv fn cdp_intercept(session: str, patterns: Vec<str>) needs { Browser } fails { Error } {
+    let all = std.text.join(["{\"urlPattern\":${json_string(pattern)}}" for pattern in patterns], ",")
+    let _ = cdp_call(session, "Fetch.enable", "{\"patterns\":[$all]}", COMMAND_TIMEOUT_MS)?
+}
+
+/// Lets every request go, also those that are stopped.
+priv fn cdp_stop_intercepting(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Fetch.disable", "{}", COMMAND_TIMEOUT_MS)?
+}
+
+/// Lets `context` download into `folder`, under names that Chrome makes up.
+priv fn cdp_accept_downloads(context: str, folder: str) needs { Browser } fails { Error } {
+    let params = "{\"behavior\":\"allowAndName\",\"browserContextId\":${json_string(context)},\"downloadPath\":${json_string(folder)},\"eventsEnabled\":true}"
+    let _ = cdp_call("", "Browser.setDownloadBehavior", params, COMMAND_TIMEOUT_MS)?
+}
+
+@derive(std.Json)
+priv struct SystemReply { commandLine: str }
+
+/// The command line that Chrome was started with.
+priv fn cdp_command_line() -> str needs { Browser } fails { Error } {
+    cdp_command<SystemReply>("", "SystemInfo.getInfo", "{}", COMMAND_TIMEOUT_MS)?.commandLine
+}
+
 // ---- Events that Browser.Live must act on ----------------------------------------------------
+
+/// Whether `method` moves the mouse or presses a key.
+priv fn cdp_is_input(method: str) -> bool { method.starts_with("Input.") }
+
+/// Whether events of type `method` say nothing beyond what `cdp_news` reads.
+priv fn cdp_is_only_news(method: str) -> bool {
+    method.starts_with("Network.") || method.starts_with("Fetch.") || method.starts_with("Page.download") || method.starts_with("Browser.download")
+}
 
 /// A command that answers an event, sent to the session the event came from.
 priv struct AutoReply { method: str, params: str }
@@ -482,6 +524,20 @@ priv fn auto_reply(answer: Answer) -> AutoReply {
         .Dialog { accept, text } => {
             let typed = if text is .Some(words) { ",\"promptText\":${json_string(words)}" } else { "" }
             AutoReply { method: "Page.handleJavaScriptDialog", params: "{\"accept\":$accept$typed}" }
+        },
+        .Request { id, verdict } => answer_request(id, verdict),
+    }
+}
+
+priv fn answer_request(id: str, verdict: Verdict) -> AutoReply {
+    let request = "\"requestId\":${json_string(id)}"
+    match verdict {
+        .Pass => AutoReply { method: "Fetch.continueRequest", params: "{$request}" },
+        .Refuse => AutoReply { method: "Fetch.failRequest", params: "{$request,\"errorReason\":\"Failed\"}" },
+        .Give { status, headers, body } => {
+            let all = std.text.join(["{\"name\":${json_string(name)},\"value\":${json_string(value)}}" for (name, value) in headers], ",")
+            let coded = std.enc.base64_str(std.bytes.of_str(body), .Standard)
+            AutoReply { method: "Fetch.fulfillRequest", params: "{$request,\"responseCode\":$status,\"responseHeaders\":[$all],\"body\":\"$coded\"}" }
         },
     }
 }
@@ -498,8 +554,88 @@ priv fn read_news(method: str, event: std.json.Cursor) -> News fails { std.json.
             let dialog = event.field("params")?
             .DialogOpened { kind: dialog.str_or("type", "")?, message: dialog.str_or("message", "")? }
         },
+        "Network.requestWillBeSent" => read_sent(event.field("params")?)?,
+        "Network.responseReceived" => {
+            let params = event.field("params")?
+            .RequestAnswered { id: params.field("requestId")?.as_str()?, status: params.field("response")?.field("status")?.as_u64()? }
+        },
+        "Network.loadingFinished" | "Network.loadingFailed" => .RequestEnded { id: event.field("params")?.field("requestId")?.as_str()? },
+        "Fetch.requestPaused" => .RequestPaused(read_paused(event.field("params")?)?),
+        "Page.frameNavigated" => {
+            let frame = event.field("params")?.field("frame")?
+            .DocumentShown { frame: frame.field("id")?.as_str()?, loader: frame.str_or("loaderId", "")?, top: frame.str_or("parentId", "")?.is_empty() }
+        },
+        "Page.downloadWillBegin" => {
+            let params = event.field("params")?
+            .DownloadBegun { id: params.field("guid")?.as_str()?, name: params.str_or("suggestedFilename", "")? }
+        },
+        "Browser.downloadProgress" => {
+            let params = event.field("params")?
+            let state = params.str_or("state", "")?
+            if state == "inProgress" { return .Nothing }
+            let path = params.str_or("filePath", "")?
+            .DownloadEnded { id: params.field("guid")?.as_str()?, path: if state == "completed" && !path.is_empty() { .Some(path) } else { .None } }
+        },
         _ => .Nothing,
     }
+}
+
+/// `Network.requestWillBeSent`, for the requests that a page would say it has sent.
+priv fn read_sent(params: std.json.Cursor) -> News fails { std.json.Bad } {
+    let request = params.field("request")?
+    let url = request.field("url")?.as_str()?
+    let kind = params.str_or("type", "")?
+    let cause = if params.opt_field("initiator")? is .Some(initiator) { initiator.str_or("type", "")? } else { "" }
+    // The question whether another site may be asked is the browser's own. The other two never
+    // leave the page.
+    if cause == "preflight" || url.starts_with("data:") || url.starts_with("blob:") { return .Nothing }
+    let details = std.json.decode<SentDetails>(raw_json(params)?)?
+    .RequestSent(Sent {
+        id: params.field("requestId")?.as_str()?,
+        request: Request { url, method: request.field("method")?.as_str()?, post_data: details.request.postData },
+        frame: params.str_or("frameId", "")?,
+        loader: params.str_or("loaderId", "")?,
+        redirect_status: if details.redirectResponse is .Some(answer) { .Some(answer.status) } else { .None },
+        counts: kind != "Ping" && kind != "EventSource" && kind != "CSPViolationReport",
+    })
+}
+
+@derive(std.Json)
+priv struct SentBody { postData: Option<str> }
+
+@derive(Copy, std.Json)
+priv struct SentRedirect { status: u64 }
+
+/// The members of `Network.requestWillBeSent` that are not always there.
+@derive(std.Json)
+priv struct SentDetails { request: SentBody, redirectResponse: Option<SentRedirect> }
+
+/// `Fetch.requestPaused`.
+priv fn read_paused(params: std.json.Cursor) -> Paused fails { std.json.Bad } {
+    let request = params.field("request")?
+    let method = request.field("method")?.as_str()?
+    let headers = raw_json(request.field("headers")?)?
+    let wanted = header_of(headers, "Access-Control-Request-Method")?
+    Paused {
+        id: params.field("requestId")?.as_str()?,
+        url: request.field("url")?.as_str()?,
+        origin: header_of(headers, "Origin")?,
+        asks_for: if method == "OPTIONS" && wanted is .Some(asked) { .Some((asked.clone(), header_of(headers, "Access-Control-Request-Headers")? ?? "")) } else { .None },
+        method,
+        redirected: !params.str_or("redirectedRequestId", "")?.is_empty(),
+    }
+}
+
+/// The value of the header `name`, in any mix of small letters and capitals.
+priv fn header_of(headers: str, name: str) -> Option<str> fails { std.json.Bad } {
+    let all = std.json.Cursor.new(headers)
+    let wanted = std.text.ascii_upper_str(name)
+    while all.next_field()? is .Some(member) {
+        let key = std.text.from_utf8_slice(member.key_raw) ?? continue
+        let value = member.value.as_str()?
+        if std.text.ascii_upper_str(key) == wanted { return .Some(value) }
+    }
+    .None
 }
 
 /// A session that will answer no more commands, and why.

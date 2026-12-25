@@ -189,7 +189,7 @@ test "wait_for_dialog returns each dialog once and then times out" {
 test "only the newest dialogs are kept, and none is returned twice" {
     let state = PageState { session: "S1" }
     for i in 0..MAX_DIALOGS + 2 {
-        let _ = hear(mut state, .DialogOpened { kind: "alert", message: "$i" })
+        let _ = hear(mut state, .DialogOpened { kind: "alert", message: "$i" }, 0)
         if i == 0 { change_state(mut state, .DialogTold) }
     }
     assert state.dialogs.len() == MAX_DIALOGS

@@ -7,6 +7,9 @@ namespace bloodwright
 pub service Browser {
     /// Sends one CDP command and returns its `result` object as JSON text.
     fn call(session: str, method: str, params: str, timeout_ms: u64) -> str fails { Error }
+    /// Sends one CDP command and does not wait for its reply, which nobody gets to see. Commands are
+    /// run in order, so the next one finds it done.
+    fn tell(session: str, method: str, params: str) fails { Error }
     /// Removes and returns buffered events for `session`, oldest first.
     fn take_events(session: str) -> Vec<str>
     /// Milliseconds on the driver's clock.
@@ -17,6 +20,9 @@ pub service Browser {
     fn page_state(session: str) -> PageState
     /// Changes what is remembered of the page behind `session`. Sends nothing to Chrome.
     fn change_page(session: str, move change: PageChange)
+    /// Looks at the requests of the page behind `session`, as far as its events have been read.
+    /// `NextRequest` and `NextResponse` give each one only once.
+    fn exchanges(session: str, query: TrafficQuery) -> Vec<Exchange>
 }
 
 priv fn shared_mux() -> std.sync.Shared<std.sync.Mutex<Mux>> { std.sync.Shared.new_mutex(mux_new()) }
@@ -31,6 +37,10 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     fn call(session: str, method: str, params: str, timeout_ms: u64) -> str fails { Error } {
         try { live_call(mux, session, method, params, timeout_ms)? } catch { e => fail closed_during(e, method) }
     }
+    fn tell(session: str, method: str, params: str) fails { Error } {
+        let id = std.sync.Shared.with_mutex(mux) { mut m => mux_next_told_id(mut m) }
+        try { Wire.send(encode_command(id, session, method, params))? } catch { e => fail closed_during(e, method) }
+    }
     fn take_events(session: str) -> Vec<str> {
         std.sync.Shared.with_mutex(mux) { mut m => mux_take_events(mut m, session) }
     }
@@ -43,6 +53,9 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     }
     fn change_page(session: str, move change: PageChange) {
         std.sync.Shared.with_mutex(mux) { mut m => mux_change_page(mut m, session, move change) }
+    }
+    fn exchanges(session: str, query: TrafficQuery) -> Vec<Exchange> {
+        std.sync.Shared.with_mutex(mux) { mut m => mux_exchanges(mut m, session, query) }
     }
 }
 
@@ -72,21 +85,26 @@ priv fn live_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, metho
     let crashed = std.sync.Shared.with_mutex(mux) { mut m => m.crashed.contains(session) }
     if crashed { fail .Protocol { method: method.clone(), detail: PAGE_CRASHED } }
     let deadline = deadline_after(timeout_ms)
+    if cdp_is_input(method) {
+        let now_ms = std.sys.Clock.now() / NS_PER_MS
+        std.sync.Shared.with_mutex(mux) { mut m => mux_touch(mut m, session, now_ms) }
+    }
     let id = send_command(mux, session, method, params)?
     while Wire.recv(deadline)? is .Some(frame) {
+        let now = std.sys.Clock.now()
         match classify(frame, id) {
             .Reply { result } => return result,
             .Refused { detail, .. } => fail .Protocol { method: method.clone(), detail },
             .Malformed { detail } => fail .Protocol { method: method.clone(), detail },
             .LateReply { .. } => {},
             .Event { session: from, method: event } => {
-                if on_event(mux, from, event, frame)? is .Some(end) && end.session == session {
+                if on_event(mux, from, event, frame, now)? is .Some(end) && end.session == session {
                     fail .Protocol { method: method.clone(), detail: end.why.clone() }
                 }
             },
         }
         // A steady stream of events must not keep a command alive past its deadline.
-        if std.sys.Clock.now() >= deadline { break }
+        if now >= deadline { break }
     }
     fail .Timeout { action: method.clone(), target: "", waited_ms: timeout_ms, last: "" }
 }
@@ -94,11 +112,13 @@ priv fn live_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, metho
 /// Reads the wire until `ms` have passed. No command is waiting, so every reply is a late one.
 priv fn live_pause(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ms: u64) needs { Wire, std.sys.Clock } fails { Error } {
     let deadline = deadline_after(ms)
-    while std.sys.Clock.now() < deadline {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return }
         let .Some(frame) = Wire.recv(deadline)? else { return }
         // Ids start at 1, so 0 matches no command.
         match classify(frame, 0) {
-            .Event { session, method } => { let _ = on_event(mux, session, method, frame)? },
+            .Event { session, method } => { let _ = on_event(mux, session, method, frame, now)? },
             .Malformed { detail } => fail .Protocol { method: "pause", detail },
             .Reply { .. } | .Refused { .. } | .LateReply { .. } => {},
         }
@@ -106,16 +126,19 @@ priv fn live_pause(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ms: u64) needs { W
 }
 
 /// Every event passes here once, on arrival: remembered if it is about the state of its page,
-/// answered if the page stands still until then, and buffered. Returns the session that it ended,
-/// if any.
-priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, frame: str) -> Option<SessionEnd> needs { Wire } fails { Error } {
+/// answered if the page stands still until then, and buffered unless that is all it is for. Returns the session that it ended,
+/// if any. `now` is the time on the clock.
+priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, frame: str, now: u64) -> Option<SessionEnd> needs { Wire } fails { Error } {
     let news = cdp_news(method, frame)
-    let answer = std.sync.Shared.with_mutex(mux) { mut m => mux_hear(mut m, session, news.clone()) }
+    let now_ms = now / NS_PER_MS
+    let answer = std.sync.Shared.with_mutex(mux) { mut m => mux_hear(mut m, session, news.clone(), now_ms) }
     if answer is .Some(needed) {
         let reply = auto_reply(needed)
         // Nobody waits for the reply to this command. It is dropped as a late one.
         let _ = send_command(mux, session, reply.method, reply.params)?
     }
+    // There can be thousands of these, and they would push out those that somebody waits for.
+    if cdp_is_only_news(method) { return .None }
     let ended = session_end(session, method, frame)
     // The browser itself says that a page was closed. The page's own events are where that is
     // looked for.
