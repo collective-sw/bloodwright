@@ -1,5 +1,5 @@
-// The waits and reads that 0.2 adds. Each is one probe that `wait_ready` repeats, like those in
-// `locator.blood`.
+// The waits and reads that 0.2 adds. The waits that `expect` has a check for are that check under
+// their own name.
 
 namespace bloodwright
 
@@ -7,12 +7,6 @@ namespace bloodwright
 /// left corner of the visible part of the page.
 @derive(Copy, std.Json, std.Eq, std.Show)
 pub struct Rect { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
-
-/// Waits until `look` finds all the matches as they should be.
-priv fn await_all(l: Locator, action: str, look: str, arg: str) needs { Browser } fails { Error } {
-    let wait = locator_wait(l, action)
-    let _ = wait_ready(mut wait, l.session, chain_js(l, .Every, look, arg))?
-}
 
 /// The JSON array of a name and a value that is JSON already.
 priv fn pair_js(name: str, value: str) -> str { "[${json_string(name)},$value]" }
@@ -22,36 +16,34 @@ priv fn pair_js(name: str, value: str) -> str { "[${json_string(name)},$value]" 
 /// Waits until the element is hidden or not there at all.
 ///
 /// Hidden is the opposite of what `wait_for` waits for. Several matches are `Error.Selector`.
-pub fn Locator.wait_for_hidden(l: Locator) needs { Browser } fails { Error } { await_all(l, "wait_for_hidden", LOOK_HIDDEN, "")? }
+pub fn Locator.wait_for_hidden(l: Locator) needs { Browser } fails { Error } { expect_as(l, "wait_for_hidden", .Hidden, ExpectOptions {}, true)? }
+
+/// Waits until the element exists, visible or not.
+pub fn Locator.wait_for_attached(l: Locator) needs { Browser } fails { Error } { expect_as(l, "wait_for_attached", .Attached, ExpectOptions {}, true)? }
+
+/// Waits until the element is not in the document any more.
+pub fn Locator.wait_for_detached(l: Locator) needs { Browser } fails { Error } { expect_as(l, "wait_for_detached", .Attached, ExpectOptions {}, false)? }
 
 /// Waits until exactly `n` elements match. Zero is a count too.
-pub fn Locator.wait_for_count(l: Locator, n: u64) needs { Browser } fails { Error } { await_all(l, "wait_for_count", LOOK_COUNT, "$n")? }
+pub fn Locator.wait_for_count(l: Locator, n: u64) needs { Browser } fails { Error } { expect_as(l, "wait_for_count", .Count(n), ExpectOptions {}, true)? }
 
 /// Waits until the element has the attribute `name` with exactly this `value`.
-pub fn Locator.wait_for_attr(l: Locator, name: str, value: str) needs { Browser } fails { Error } {
-    let _ = await_element(l, "wait_for_attr", LOOK_FOR_ATTR, pair_js(name, json_string(value)))?
-}
+pub fn Locator.wait_for_attr(l: Locator, name: str, value: str) needs { Browser } fails { Error } { expect_as(l, "wait_for_attr", .AttrIs(name.clone(), value.clone()), ExpectOptions {}, true)? }
 
 /// Waits until the current value of a form control is exactly `want`.
-pub fn Locator.wait_for_value(l: Locator, want: str) needs { Browser } fails { Error } { let _ = await_element(l, "wait_for_value", LOOK_FOR_VALUE, want)? }
+pub fn Locator.wait_for_value(l: Locator, want: str) needs { Browser } fails { Error } { expect_as(l, "wait_for_value", .Value(want.clone()), ExpectOptions {}, true)? }
 
 /// Waits until the element's text is `want` and nothing more, in the same case.
 ///
 /// Line breaks and runs of space count as one space, on both sides.
-pub fn Locator.wait_for_text_exact(l: Locator, want: str) needs { Browser } fails { Error } {
-    let _ = await_element(l, "wait_for_text_exact", LOOK_FOR_WORDS, words_js(.Exact(want.clone())))?
-}
+pub fn Locator.wait_for_text_exact(l: Locator, want: str) needs { Browser } fails { Error } { expect_as(l, "wait_for_text_exact", .Text(want.clone()), ExpectOptions {}, true)? }
 
 /// Waits until a part of the element's text matches a pattern, as in `Page.by_text_matching`.
-pub fn Locator.wait_for_text_matching(l: Locator, pattern: str) needs { Browser } fails { Error } {
-    let _ = await_element(l, "wait_for_text_matching", LOOK_FOR_WORDS, words_js(.Pattern(pattern.clone())))?
-}
+pub fn Locator.wait_for_text_matching(l: Locator, pattern: str) needs { Browser } fails { Error } { expect_as(l, "wait_for_text_matching", .TextMatching(pattern.clone()), ExpectOptions {}, true)? }
 
 /// Waits until the JavaScript property `name` of the element is `want`, compared as JSON:
 /// `wait_for_property("paused", true)`.
-pub fn Locator.wait_for_property<T: std.Json>(l: Locator, name: str, want: T) needs { Browser } fails { Error } {
-    let _ = await_element(l, "wait_for_property", LOOK_FOR_PROPERTY, pair_js(name, std.json.encode(want)))?
-}
+pub fn Locator.wait_for_property<T: std.Json>(l: Locator, name: str, want: T) needs { Browser } fails { Error } { expect_as(l, "wait_for_property", property_is(name, want), ExpectOptions {}, true)? }
 
 /// Waits until a JavaScript expression about the element is truthy. The element is `el` in it:
 /// `wait_for_function("el === document.activeElement")`.
@@ -60,12 +52,10 @@ pub fn Locator.wait_for_property<T: std.Json>(l: Locator, name: str, want: T) ne
 pub fn Locator.wait_for_function(l: Locator, js: str) needs { Browser } fails { Error } { let _ = await_element(l, "wait_for_function", look_for_result(js), "")? }
 
 /// Waits until any part of the element is in the visible part of the page. Does not scroll to it.
-pub fn Locator.wait_in_viewport(l: Locator) needs { Browser } fails { Error } { let _ = await_element(l, "wait_in_viewport", LOOK_IN_VIEWPORT, "0")? }
+pub fn Locator.wait_in_viewport(l: Locator) needs { Browser } fails { Error } { expect_as(l, "wait_in_viewport", .InViewport, ExpectOptions {}, true)? }
 
 /// Waits until at least this part of the element's area, from 0 to 1, is in the visible part of the page.
-pub fn Locator.wait_in_viewport_ratio(l: Locator, least: f64) needs { Browser } fails { Error } {
-    let _ = await_element(l, "wait_in_viewport_ratio", LOOK_IN_VIEWPORT, "$least")?
-}
+pub fn Locator.wait_in_viewport_ratio(l: Locator, least: f64) needs { Browser } fails { Error } { expect_as(l, "wait_in_viewport_ratio", .InViewportRatio(least), ExpectOptions {}, true)? }
 
 /// Waits until no part of the element is in the visible part of the page. It must exist.
 pub fn Locator.wait_outside_viewport(l: Locator) needs { Browser } fails { Error } { let _ = await_element(l, "wait_outside_viewport", LOOK_IN_VIEWPORT, "none")? }

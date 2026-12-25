@@ -288,7 +288,7 @@ pub fn Locator.is_visible(l: Locator) -> bool needs { Browser } fails { Error } 
 ///
 /// That is, until it has a box that is not empty and its computed `visibility` is `visible`. It
 /// can still be transparent, covered by another element or outside the window.
-pub fn Locator.wait_for(l: Locator) needs { Browser } fails { Error } { let _ = await_element(l, "wait_for", LOOK_VISIBLE, "")? }
+pub fn Locator.wait_for(l: Locator) needs { Browser } fails { Error } { expect_as(l, "wait_for", .Visible, ExpectOptions {}, true)? }
 
 /// Waits until the element's text contains `want`.
 ///

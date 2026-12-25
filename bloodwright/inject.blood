@@ -167,6 +167,7 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
   // Whether a text is the one that `how` and `want` ask for.
   const matcher = ([how, want, flags]) => {
     const wanted = squeeze(want);
+    if (how === "same" && !flags) return text => text === want;
     if (flags && how !== "pattern") {
       const test = matcher([how, want.toLowerCase()]);
       return text => test(text.toLowerCase());
@@ -540,40 +541,48 @@ priv const LOOK_HIDDEN: str = r#"(found, _, { hiddenWhy, nameOf }) => {
   return found.length === 0 || hiddenWhy(found[0]) ? {} : { state: "visible", element: nameOf(found[0]) };
 }"#
 
-/// For all matches.
-priv const LOOK_COUNT: str = r#"(found, want) => found.length === Number(want) ? {} : { state: "other count", detail: String(found.length), value: want }"#
+// A look that is ready also says what it saw, as `what` and `detail`, for the message of the opposite
+// check. `plain` means that the detail is not a text of the page and gets no quotes.
 
-/// The argument is what `words_js` gives.
+/// For all matches.
+priv const LOOK_COUNT: str = r#"(found, want) => found.length === Number(want) ? { what: "count", detail: want, plain: true } : { state: "other count", detail: String(found.length), value: want }"#
+
+/// The argument is what `words_js` gives. A fourth member `content` asks for all the text in the
+/// element, seen or not.
 priv const LOOK_FOR_WORDS: str = r#"(el, words, { textOf, squeeze, cut, matcher }) => {
-  const [how, want, flags] = JSON.parse(words), text = textOf(el);
-  if (matcher([how, want, flags])(text)) return {};
-  return how === "pattern" ? { state: "no match", detail: cut(squeeze(text), 201), value: `/${want}/${flags}` } : { state: "other text", detail: cut(squeeze(text), 201), value: squeeze(want) };
+  const [how, want, flags = "", source] = JSON.parse(words), text = source === "content" ? el.textContent : textOf(el);
+  const what = "element text", detail = cut(squeeze(text), 201);
+  if (matcher([how, want, flags])(text)) return { what, detail };
+  if (how === "pattern") return { state: "no match", detail, value: `/${want}/${flags}` };
+  return how === "has" ? { state: "no part of", what, detail, value: squeeze(want) } : { state: "other text", detail, value: squeeze(want) };
 }"#
 
 /// The argument is the name and the value, as a JSON array.
 priv const LOOK_FOR_ATTR: str = r#"(el, arg, { cut }) => {
   const [name, want] = JSON.parse(arg), value = el.getAttribute(name), what = `attribute ${JSON.stringify(name)}`;
-  if (value === want) return {};
-  return value === null ? { state: "without it", what } : { state: "other value", what, detail: cut(value, 201), value: want };
+  if (value === null) return { state: "without it", what };
+  return value === want ? { what, detail: cut(value, 201) } : { state: "other value", what, detail: cut(value, 201), value: want };
 }"#
 
 priv const LOOK_FOR_VALUE: str = r#"(el, want, { cut }) => {
   if (typeof el.value !== "string") return { state: "unusable", detail: "is not a form control and has no value" };
-  return el.value === want ? {} : { state: "other value", what: "value", detail: cut(el.value, 201), value: want };
+  const what = "value", detail = cut(el.value, 201);
+  return el.value === want ? { what, detail } : { state: "other value", what, detail, value: want };
 }"#
 
 /// The argument is the name and the value, as a JSON array. Both sides are written by the page, so
 /// that `1` and `1.0` are the same.
 priv const LOOK_FOR_PROPERTY: str = r#"(el, arg, { cut }) => {
   const [name, value] = JSON.parse(arg), want = JSON.stringify(value), now = JSON.stringify(el[name]) ?? "undefined";
-  return now === want ? {} : { state: "other json", what: `property ${JSON.stringify(name)}`, detail: cut(now, 201), value: want };
+  const what = `property ${JSON.stringify(name)}`, detail = cut(now, 201);
+  return now === want ? { what, detail, plain: true } : { state: "other json", what, detail, value: want };
 }"#
 
 /// The argument is the least part that must be in the window, or `none`.
 priv const LOOK_IN_VIEWPORT: str = r#"async (el, least, { ratioOf }) => {
-  const ratio = await ratioOf(el);
-  if (least === "none" ? ratio === 0 : ratio > 0 && ratio > Number(least) - 1e-6) return {};
-  return { state: ratio === 0 ? "outside the viewport" : `${Math.round(100 * ratio)}% inside the viewport` };
+  const ratio = await ratioOf(el), now = ratio === 0 ? "outside the viewport" : `${Math.round(100 * ratio)}% inside the viewport`;
+  if (least === "none" ? ratio === 0 : ratio > 0 && ratio > Number(least) - 1e-6) return { what: "element", detail: now, plain: true };
+  return { state: now };
 }"#
 
 priv const LOOK_BOX: str = r#"(el, _, { boxOf, hiddenWhy }) => {

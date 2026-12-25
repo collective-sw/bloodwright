@@ -1,0 +1,290 @@
+namespace e2e
+
+// `expect` and `expect_not`. Every check is tried on an element that passes it and on one that does
+// not, both ways round, so that neither a check that always holds nor one that never does gets by.
+
+const CHECKED_PAGE: str = r##"
+    <style>#text { color: rgb(1, 2, 3); --gap: 4px } #tall { height: 3000px } #upper { text-transform: uppercase }</style>
+    <p id=text class="a  b" data-x="X y" title="Tip">Ready  to
+      send?</p>
+    <p id=other class=c>Draft</p>
+    <p id=gone hidden>gone</p>
+    <button id=on title="Tip">On</button><button id=off disabled>Off</button>
+    <input id=yes type=checkbox checked><input id=no type=checkbox><input id=half type=checkbox>
+    <input id=name value=Ann aria-describedby=hint aria-invalid=true aria-errormessage=wrong><input id=fixed value=x readonly><input id=blank>
+    <span id=hint>As in your passport</span><span id=wrong>Too short</span>
+    <select id=many multiple><option value=1 selected>One<option value=2>Two<option value=3 selected>Three</select>
+    <ul><li class="row odd">Ann</li><li class="row even">Bob</li><li class="row odd">Cid</li></ul>
+    <h2 id=upper>loud</h2>
+    <div id=tall></div><p id=below>below</p>
+    <script>half.indeterminate = true; name_ = document.getElementById('name'); name_.focus()</script>"##
+
+/// The parts of a check: the selector of an element that passes, that of one that does not, and what
+/// the messages of the two failures say. `<gone>` stands for an element that is not there.
+fn check_cases() -> Vec<(bloodwright.Check, str, str, str, str)> {
+    [
+        (.Attached, "#gone", "#none", "element was missing", "element was attached"),
+        (.Visible, "#text", "#gone", "element was hidden: <p#gone> is not displayed", "element was visible: <p#text>"),
+        (.Hidden, "#gone", "#text", "element was visible: <p#text>", "element was hidden: <p#gone> is not displayed"),
+        (.Enabled, "#on", "#off", "element was disabled", "element was enabled"),
+        (.Disabled, "#off", "#on", "element was enabled", "element was disabled"),
+        (.Editable, "#name", "#fixed", "element was readonly", "element was editable"),
+        (.Checked, "#yes", "#no", "element was unchecked", "element was checked"),
+        (.Unchecked, "#no", "#yes", "element was checked", "element was unchecked"),
+        (.Indeterminate, "#half", "#yes", "element was checked", "element was indeterminate"),
+        (.Focused, "#name", "#blank", "element was not focused, but <input#name> was", "element was focused"),
+        (.Empty, "#blank", "#name", "element was not empty: \"Ann\"", "element was empty"),
+        (.InViewport, "#text", "#below", "element was outside the viewport", "element was 100% inside the viewport"),
+        (.InViewportRatio(0.9), "#text", "#below", "element was outside the viewport", "element was 100% inside the viewport"),
+        (.Text("Ready to send?"), "#text", "#other", "element text was \"Draft\", not \"Ready to send?\"", "element text was \"Ready to send?\""),
+        (.ContainsText("to send"), "#text", "#other", "element text was \"Draft\" and did not contain \"to send\"", "element text was \"Ready to send?\""),
+        (.TextMatching("(?i)^READY"), "#text", "#other", "element text was \"Draft\" and did not match /^READY/i", "element text was \"Ready to send?\""),
+        (.Value("Ann"), "#name", "#fixed", "value was \"x\", not \"Ann\"", "value was \"Ann\""),
+        (.ValueMatching("^A"), "#name", "#fixed", "value was \"x\" and did not match /^A/", "value was \"Ann\""),
+        (.Attr("title"), "#text", "#other", "element had no attribute \"title\"", "attribute \"title\" was \"Tip\""),
+        (.AttrIs("class", "c"), "#other", "#text", "attribute \"class\" was \"a  b\", not \"c\"", "attribute \"class\" was \"c\""),
+        (.AttrMatching("data-x", "^X"), "#text", "#other", "element had no attribute \"data-x\"", "attribute \"data-x\" was \"X y\""),
+        (.Class("a b"), "#text", "#other", "class was \"c\", not \"a b\"", "class was \"a  b\""),
+        (.ClassMatching("b$$"), "#text", "#other", "class was \"c\" and did not match /b$$/", "class was \"a  b\""),
+        (.ContainsClass("b a"), "#text", "#other", "class was \"c\" and did not contain \"b a\"", "class was \"a  b\""),
+        (.Css("color", "rgb(1, 2, 3)"), "#text", "#other", "CSS property \"color\" was \"rgb(0, 0, 0)\", not \"rgb(1, 2, 3)\"", "CSS property \"color\" was \"rgb(1, 2, 3)\""),
+        (.CssMatching("--gap", "4"), "#text", "#other", "CSS property \"--gap\" was \"\" and did not match /4/", "CSS property \"--gap\" was \"4px\""),
+        (.Id("text"), "p:nth-of-type(1)", "#other", "id was \"other\", not \"text\"", "id was \"text\""),
+        (.IdMatching("^te"), "p:nth-of-type(1)", "#other", "id was \"other\" and did not match /^te/", "id was \"text\""),
+        (bloodwright.property_is("hidden", true), "#gone", "#text", "property \"hidden\" was false, not true", "property \"hidden\" was true"),
+        (.Role("button"), "#on", "#name", "role was \"textbox\", not \"button\"", "role was \"button\""),
+        (.Name("On"), "#on", "#off", "accessible name was \"Off\", not \"On\"", "accessible name was \"On\""),
+        (.NameMatching("n$$"), "#on", "#off", "accessible name was \"Off\" and did not match /n$$/", "accessible name was \"On\""),
+        (.Description("As in your passport"), "#name", "#text", "accessible description was \"\", not \"As in your passport\"", "accessible description was \"As in your passport\""),
+        (.DescriptionMatching("^Tip"), "#on", "#other", "accessible description was \"\" and did not match /^Tip/", "accessible description was \"Tip\""),
+        (.ErrorMessage("Too short"), "#name", "#blank", "accessible error message was \"\", not \"Too short\"", "accessible error message was \"Too short\""),
+        (.ErrorMessageMatching("short"), "#name", "#blank", "accessible error message was \"\" and did not match /short/", "accessible error message was \"Too short\""),
+        (.Values(["1", "3"]), "#many", "#many option", "", "the picked values were [\"1\",\"3\"]"),
+        (.ValuesMatching(["1", "[2-4]"]), "#many", "#many option", "", "the picked values were [\"1\",\"3\"]"),
+        (.Count(3), "li", "p", "4 elements matched, not 3", "count was 3"),
+        (.Texts(["Ann", "Bob", "Cid"]), "li", ".odd", "the texts were [\"Ann\",\"Cid\"], not [\"Ann\",\"Bob\",\"Cid\"]", "the texts were [\"Ann\",\"Bob\",\"Cid\"]"),
+        (.TextsMatching(["^A", "b", "d"]), "li", ".odd", "the texts were [\"Ann\",\"Cid\"], not [\"/^A/\",\"/b/\",\"/d/\"]", "the texts were [\"Ann\",\"Bob\",\"Cid\"]"),
+        (.ContainsTexts(["An", "id"]), "li", ".even", "the texts were [\"Bob\"] and did not contain [\"An\",\"id\"] in this order", "the texts were [\"Ann\",\"Bob\",\"Cid\"]"),
+        (.Classes(["row odd", "row odd"]), ".odd", ".even", "the classes were [\"row even\"], not [\"row odd\",\"row odd\"]", "the classes were [\"row odd\",\"row odd\"]"),
+        (.ClassesMatching(["odd", "odd"]), ".odd", ".even", "the classes were [\"row even\"], not [\"/odd/\",\"/odd/\"]", "the classes were [\"row odd\",\"row odd\"]"),
+        (.ContainsClasses(["odd", "row"]), ".odd", ".even", "the classes were [\"row even\"], not [\"odd\",\"row\"]", "the classes were [\"row odd\",\"row odd\"]"),
+    ]
+}
+
+@tag("chrome")
+test "every check passes where it holds, and says what it saw where it does not" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(CHECKED_PAGE)?
+        let quick = page.clone().with_timeout(0)
+        for (check, good, bad, seen, still) in check_cases() {
+            page.locator(good).expect(check)?
+            assert before_count(message(try quick.locator(good).expect_not(check))) == "expect_not(${check.to_string()}) locator(\"$good\"): timed out after 0ms; $still"
+            // `Values` cannot be asked of anything but a list of several.
+            if seen.is_empty() { continue }
+            page.locator(bad).expect_not(check)?
+            assert before_count(message(try quick.locator(bad).expect(check))) == "expect(${check.to_string()}) locator(\"$bad\"): timed out after 0ms; $seen"
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "expect waits until the check holds, and expect_not until it does not" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<p id=a class=x>Draft</p><script>window.later = change => { changed = false; setTimeout(() => { change(); changed = true }, 120) }; window.changed = false</script>")?
+        let a = page.locator("#a")
+        page.run("later(() => { a.textContent = 'Sent' })")?
+        a.expect(.Text("Sent"))?
+        assert page.eval<bool>("changed")?
+        page.run("later(() => { a.textContent = 'Read' })")?
+        a.expect_not(.Text("Sent"))?
+        assert page.eval<bool>("changed")?
+        page.run("later(() => { a.remove() })")?
+        a.expect_not(.Attached)?
+        assert page.eval<bool>("changed")?
+        page.run("later(() => { document.body.innerHTML = '<p id=a>new</p>' })")?
+        a.expect(.Attached)?
+        assert page.eval<bool>("changed")?
+        page.run("later(() => { document.title = 'Inbox' })")?
+        page.expect(.Title("Inbox"))?
+        assert page.eval<bool>("changed")?
+        page.run("later(() => { document.title = '' })")?
+        page.expect_not(.Title("Inbox"))?
+        assert page.eval<bool>("changed")?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a missing element fails the opposite of most checks, but not of being there" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<p class=two>a</p><p class=two>b</p>")?
+        let none = page.locator("#none").with_timeout(0)
+        for check in none_cases() { none.expect_not(check)? }
+        none.expect(.Hidden)?
+        none.expect(.Count(0))?
+        none.expect(.Texts([]))?
+        assert before_count(message(try none.expect_not(.Text("x")))) == "expect_not(Text(\"x\")) locator(\"#none\"): timed out after 0ms; element was missing"
+        assert before_count(message(try none.expect_not(.Hidden))) == "expect_not(Hidden) locator(\"#none\"): timed out after 0ms; element was missing"
+        assert before_count(message(try none.expect_not(.Checked))).ends_with("element was missing")
+        // Several matches are a mistake in the locator, whatever the check.
+        for check in none_cases() {
+            assert message(try page.locator(".two").expect(check)) == "locator(\".two\"): matched 2 elements; add .nth(i) or a narrower selector"
+            assert message(try page.locator(".two").expect_not(check)) == "locator(\".two\"): matched 2 elements; add .nth(i) or a narrower selector"
+        }
+        assert message(try page.locator(".two").expect_not(.Text("a"))) == "locator(\".two\"): matched 2 elements; add .nth(i) or a narrower selector"
+        context.close()?
+    }
+}
+
+/// The checks that a missing element is allowed not to pass.
+fn none_cases() -> Vec<bloodwright.Check> { [.Attached, .Visible, .InViewport, .InViewportRatio(0.5)] }
+
+@tag("chrome")
+test "what a check cannot be asked of fails at once, both ways" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(CHECKED_PAGE)?
+        let text = page.locator("#text")
+        let started = bloodwright.Browser.now_ms()
+        let cases: Vec<(bloodwright.Check, str)> = [
+            (.Checked, "<p#text> is not a checkbox, a radio button or a switch"),
+            (.Editable, "<p#text> is nothing that can be edited"),
+            (.Value("x"), "<p#text> is not a form control and has no value"),
+            (.ValueMatching("x"), "<p#text> is not a form control and has no value"),
+            (.Values(["x"]), "<p#text> is not a <select multiple>"),
+            (.TextMatching("("), "not a valid pattern: Invalid regular expression: /(/: Unterminated group"),
+            (.TextsMatching(["("]), "not a valid pattern: Invalid regular expression: /(/: Unterminated group"),
+        ]
+        for (check, why) in cases {
+            assert message(try text.expect(check)) == "locator(\"#text\"): $why"
+            assert message(try text.expect_not(check)) == "locator(\"#text\"): $why"
+        }
+        assert message(try page.expect(.TitleMatching("("))) == "expect(TitleMatching(\"(\")): not a valid pattern: Invalid regular expression: /(/: Unterminated group"
+        assert bloodwright.Browser.now_ms() - started < 3_000
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "case, and text that is not displayed, count only when asked to" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(CHECKED_PAGE)?
+        let any_case = bloodwright.ExpectOptions { ignore_case: true }
+        let content = bloodwright.ExpectOptions { text_content: true }
+        let text = page.locator("#text").with_timeout(0)
+        let cases: Vec<bloodwright.Check> = [
+            .Text("READY to send?"), .ContainsText("SEND"), .TextMatching("^READY"), .Id("TEXT"), .Class("A B"), .AttrIs("title", "TIP"), .AttrMatching("title", "^TIP"),
+            .Texts(["READY to send?"]), .ContainsTexts(["SEND"]), .TextsMatching(["READY"]),
+        ]
+        for check in cases {
+            text.expect_not(check)?
+            text.expect(check, any_case)?
+        }
+        page.locator("#on").with_timeout(0).expect(.Description("TIP"), any_case)?
+        page.locator("#name").with_timeout(0).expect(.Value("ANN"), any_case)?
+        // The style writes capitals, and the document does not.
+        let loud = page.locator("#upper").with_timeout(0)
+        loud.expect(.Text("LOUD"))?
+        loud.expect(.Text("loud"), content)?
+        loud.expect_not(.Text("LOUD"), content)?
+        loud.expect(.Texts(["loud"]), content)?
+        loud.expect(.Text("LOUD"), bloodwright.ExpectOptions { ignore_case: true, text_content: true })?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the order and the number of the texts count" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(CHECKED_PAGE)?
+        let rows = page.locator("li").with_timeout(0)
+        rows.expect_not(.Texts(["Ann", "Bob"]))?
+        rows.expect_not(.Texts(["Bob", "Ann", "Cid"]))?
+        rows.expect_not(.Texts(["An", "Bo", "Ci"]))?
+        rows.expect(.ContainsTexts(["Bo"]))?
+        rows.expect_not(.ContainsTexts(["Cid", "Ann"]))?
+        rows.expect_not(.ContainsTexts(["Ann", "Ann"]))?
+        page.locator("#many").with_timeout(0).expect_not(.Values(["3", "1"]))?
+        page.locator("#many").with_timeout(0).expect_not(.Values(["1"]))?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the address and the title of the page, in every form" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let url = page_file("news.html")?
+        page.goto(url)?
+        page.run("document.title = 'The  News'")?
+        let page = page.with_timeout(0)
+        let holds: Vec<bloodwright.PageCheck> = [
+            .Title("The News"), .TitleMatching("(?i)news$$"), .Url(url.clone()), .UrlContains("/news"), .UrlMatching(r"news\.html$"), .UrlGlob("**/pages/*.html"), .UrlGlob("**/{old,news}.html"),
+        ]
+        for check in holds {
+            page.expect(check)?
+            let seen = if check.to_string().starts_with("Title") { "the title was \"The News\"" } else { "the URL was $url" }
+            assert before_count(message(try page.expect_not(check))) == "expect_not(${check.to_string()}): timed out after 0ms; $seen"
+        }
+        let fails: Vec<bloodwright.PageCheck> = [
+            .Title("The"), .TitleMatching("^News"), .Url("news.html"), .UrlContains("/News"), .UrlMatching("^news"), .UrlGlob("*/news.html"), .UrlGlob("**/news"), .UrlGlob("**/new?.html"),
+        ]
+        for check in fails {
+            page.expect_not(check)?
+            let seen = if check.to_string().starts_with("Title") { "the title was \"The News\"" } else { "the URL was $url" }
+            assert before_count(message(try page.expect(check))) == "expect(${check.to_string()}): timed out after 0ms; $seen"
+        }
+        page.expect(.Title("the news"), bloodwright.ExpectOptions { ignore_case: true })?
+        page.expect(.UrlContains("/News"), bloodwright.ExpectOptions { ignore_case: true })?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the states right now wait only for the element" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(CHECKED_PAGE)?
+        let page = page.with_timeout(60)
+        assert page.locator("#yes").is_checked()? && !page.locator("#no").is_checked()?
+        assert page.locator("#off").is_disabled()? && !page.locator("#on").is_disabled()?
+        assert page.locator("#on").is_enabled()? && !page.locator("#off").is_enabled()?
+        assert page.locator("#name").is_editable()? && !page.locator("#fixed").is_editable()?
+        assert message(try page.locator("#text").is_editable()) == "locator(\"#text\"): <p#text> is nothing that can be edited"
+        assert before_count(message(try page.locator("#none").is_checked())) == "is_checked locator(\"#none\"): timed out after 60ms; element was missing"
+        assert message(try page.locator("#text").is_checked()) == "locator(\"#text\"): <p#text> is not a checkbox, a radio button or a switch"
+        page.run("setTimeout(() => document.body.insertAdjacentHTML('beforeend', '<input id=late disabled>'), 100)")?
+        assert page.with_timeout(5000).locator("#late").is_disabled()?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "waiting for an element to be attached or detached" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<p id=a hidden>a</p>")?
+        let a = page.locator("#a")
+        a.wait_for_attached()?
+        assert before_count(message(try a.clone().with_timeout(0).wait_for_detached())) == "wait_for_detached locator(\"#a\"): timed out after 0ms; element was attached"
+        page.run("a.remove()")?
+        a.wait_for_detached()?
+        assert before_count(message(try a.with_timeout(0).wait_for_attached())) == "wait_for_attached locator(\"#a\"): timed out after 0ms; element was missing"
+        context.close()?
+    }
+}
