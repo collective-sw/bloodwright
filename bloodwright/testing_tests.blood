@@ -68,6 +68,25 @@ test "a boxed step hides the steps in it, and a failure that was caught is not t
 }
 
 @tag("unit")
+test "a step whose failure was caught is not blamed for a later one" {
+    let env = run_env([("BLOODWRIGHT_OUTPUT", "/out")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        let result = attempt_test("later") { => try {
+            let _: Result<(), Error> = try step("a try", StepOptions { timeout_ms: 5 }) { Browser.pause(5)?; fail_check("a try")? }
+            Browser.pause(1)?
+            fail Error.Timeout { action: "click", target: "", waited_ms: 7, last: "x" }
+        } }
+        assert result.message == "later: click: timed out after 7ms; x\n  files: /out/later"
+        assert result_text("/out/later").contains("\"steps\":[{\"name\":\"a try\",\"duration_ms\":5,\"error\":\"it failed, and the test went on\",\"steps\":[]}]")
+        let tries = attempt_test("tries") { => try {
+            to_pass(PollOptions { timeout_ms: .Some(10) }) { try { step("look") { fail_check("no")? }? } }?
+        } }
+        assert tries.error == "to_pass: timed out after 10ms; no (tried 2 times)"
+        assert tries.message.starts_with("tries: to_pass: ")
+    }
+}
+
+@tag("unit")
 test "soft checks fail the test at its end, all of them" {
     let env = run_env([("BLOODWRIGHT_OUTPUT", "/out")])?
     provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
@@ -135,6 +154,13 @@ test "the test and its steps have time limits" {
             Browser.pause(100)?
         } }
         assert stepped.status == .Passed && stepped.duration_ms == 140
+    }
+    // A body that is over too late has failed, and one that asks nothing of the browser too.
+    provide { std.sys.Clock.Test, std.sys.Env.Empty, std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        let late = attempt_test("late", TestOptions { timeout_ms: .Some(100) }) { => std.sys.Clock.sleep(std.time.nanos(101 * NS_PER_MS)); .Ok(()) }
+        assert late.message == "late: the test: timed out after 100ms"
+        let skipped = attempt_test("skipped", TestOptions { timeout_ms: .Some(100) }) { => std.sys.Clock.sleep(std.time.nanos(101 * NS_PER_MS)); .Err(.Skipped { reason: "" }) }
+        assert skipped.status == .Skipped
     }
     let env = run_env([("BLOOD_TEST_TIMEOUT_MS", "60000")])?
     provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {

@@ -38,30 +38,35 @@ pub layer Test.Live: Test needs { std.sys.Clock, std.sys.Env } {
     fn state() -> TestState { std.sync.Shared.with_mutex(cell) { mut t => t.clone() } }
     fn limit() -> Option<TimeLimit> {
         let now = std.sys.Clock.now() / NS_PER_MS
-        std.sync.Shared.with_mutex(cell) { mut t => first_limit(t.limits, now) }
+        std.sync.Shared.with_mutex(cell) { mut t =>
+            // The browser asks. So the test goes on, and has caught the failure of a step before.
+            if t.unexplained { explain_steps(mut t, CAUGHT) }
+            first_limit(t.limits, now)
+        }
     }
 }
 
-/// `Browser.Live` with the time limits of the test and its steps: when one is over, the next command to
-/// the browser, or the one that is under way, fails. Put it after `Browser.Live`.
+/// `Browser.Live` with the time limits of the test and its steps. Put it after `Browser.Live`.
+///
+/// When a limit is over, the clock of the browser jumps ahead. So whatever waits comes to its own end, and
+/// can still say what it saw last. `overdue` then makes the limit the reason.
 pub layer Browser.InTest: Browser needs { Browser, Test } {
     fn call(session: str, method: str, params: str, timeout_ms: u64) -> str fails { Error } {
         let .Some(limit) = Test.limit() else { return Browser.call(session, method, params, timeout_ms)? }
-        if limit.left_ms == 0 { fail time_is_up(limit) }
-        match try Browser.call(session, method, params, std.num.min(timeout_ms, limit.left_ms)) {
-            .Ok(reply) => reply.clone(),
-            .Err(.Timeout { .. }) if limit.left_ms < timeout_ms => fail time_is_up(limit),
-            .Err(e) => fail e,
-        }
+        if limit.over_ms > GRACE_MS { fail time_is_up(limit) }
+        Browser.call(session, method, params, std.num.min(timeout_ms, limit.left_ms + GRACE_MS - limit.over_ms))?
     }
     fn pause(ms: u64) fails { Error } {
         let .Some(limit) = Test.limit() else { return Browser.pause(ms)? }
         if limit.left_ms == 0 { fail time_is_up(limit) }
         Browser.pause(std.num.min(ms, limit.left_ms))?
     }
+    fn now_ms() -> u64 {
+        let now = Browser.now_ms()
+        if Test.limit() is .Some(limit) && limit.left_ms == 0 { now.saturating_add(AHEAD_MS) } else { now }
+    }
     fn tell(session: str, method: str, params: str) fails { Error } { Browser.tell(session, method, params)? }
     fn take_events(session: str) -> Vec<str> { Browser.take_events(session) }
-    fn now_ms() -> u64 { Browser.now_ms() }
     fn page_state(session: str) -> PageState { Browser.page_state(session) }
     fn change_page(session: str, move change: PageChange) { Browser.change_page(session, move change) }
     fn exchanges(session: str, query: TrafficQuery) -> Vec<Exchange> { Browser.exchanges(session, query) }
@@ -76,6 +81,12 @@ pub layer Browser.InTest: Browser needs { Browser, Test } {
     fn contexts() -> Vec<ContextLife> { Browser.contexts() }
     fn is_lost() -> bool { Browser.is_lost() }
 }
+
+/// How long after the end of a limit the page is still asked, for a last look.
+priv const GRACE_MS: u64 = 250
+
+/// Further ahead than any wait goes: a year.
+priv const AHEAD_MS: u64 = 31_536_000_000
 
 priv fn time_is_up(limit: TimeLimit) -> Error { .Timeout { action: limit.what.clone(), target: "", waited_ms: limit.allowed_ms, last: "" } }
 
@@ -167,22 +178,28 @@ priv fn read_setup() -> TestSetup needs { std.sys.Env } {
     }
 }
 
-/// How long something may still take.
+/// How long something may still take, or for how long it should have been over.
 @derive(Eq, Show)
-pub struct TimeLimit { pub what: str, pub allowed_ms: u64, pub left_ms: u64 }
+pub struct TimeLimit { pub what: str, pub allowed_ms: u64, pub left_ms: u64, pub over_ms: u64 }
 
 /// A limit of the test (`step` is `None`) or of a step.
 @derive(Eq, Show)
 priv struct Limit { what: str, allowed_ms: u64, ends: u64, step: Option<u64> = .None }
 
 priv fn first_limit(limits: Vec<Limit>, now: u64) -> Option<TimeLimit> {
-    let first: Option<TimeLimit> = .None
+    let first: Option<Limit> = .None
     for one in limits {
-        let left = one.ends.saturating_sub(now)
-        let sooner = if first is .Some(known) { left < known.left_ms } else { true }
-        if sooner { first = .Some(TimeLimit { what: one.what.clone(), allowed_ms: one.allowed_ms, left_ms: left }) }
+        let sooner = if first is .Some(known) { one.ends < known.ends } else { true }
+        if sooner { first = .Some(one.clone()) }
     }
-    first
+    let .Some(limit) = first else { return .None }
+    .Some(TimeLimit { what: limit.what.clone(), allowed_ms: limit.allowed_ms, left_ms: limit.ends.saturating_sub(now), over_ms: now.saturating_sub(limit.ends) })
+}
+
+/// The limit that ends first, if it is over.
+priv fn over_limit(limits: Vec<Limit>, now: u64) -> Option<TimeLimit> {
+    let .Some(limit) = first_limit(limits, now) else { return .None }
+    if limit.left_ms == 0 { .Some(limit) } else { .None }
 }
 
 /// What came of a test, or is expected of it.
@@ -229,6 +246,11 @@ pub struct TestState {
     priv allowed_ms: u64 = 0,
     priv expected: TestStatus = .Passed,
     priv steps: Vec<TestStep> = [],
+    /// Whether a step has failed, and nobody has said why.
+    priv unexplained: bool = false,
+    /// The limit that was over when that step failed, and the one that was over at the end of the body.
+    priv late_step: Option<TimeLimit> = .None,
+    priv late: Option<TimeLimit> = .None,
     /// The steps that are under way, the innermost last.
     priv open: Vec<u64> = [],
     priv soft: Vec<str> = [],
@@ -257,7 +279,8 @@ pub enum TestChange {
     /// It is an error if it passes.
     ExpectFailure,
     SnapshotNamed,
-    /// The body is over. What is left gets this long.
+    BodyEnds,
+    /// What is done after the body gets this long.
     WrapUp(u64),
     Over,
 }
@@ -298,6 +321,10 @@ priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
         .StepEnds(outcome) => {
             let at = t.open.pop() ?? return
             if outcome == .Done { explain_steps(mut t, CAUGHT) }
+            if outcome == .Failed {
+                t.unexplained = true
+                if t.late_step.is_none() { t.late_step = over_limit(t.limits, now) }
+            }
             t.steps[at].end = match outcome { .Done => .Done, .Failed => .Failed, .Skipped => .Skipped }
             t.steps[at].duration_ms = now.saturating_sub(t.steps[at].began)
             t.limits.retain({ limit => limit.step != .Some(at) })
@@ -312,6 +339,7 @@ priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
         .Allow(ms) => allow(mut t, ms),
         .ExpectFailure => { t.expected = .Failed },
         .SnapshotNamed => { t.unnamed += 1 },
+        .BodyEnds => { t.late = over_limit(t.limits, now) },
         .WrapUp(ms) => { t.limits = [Limit { what: "what is done after the test", allowed_ms: ms, ends: now.saturating_add(ms) }] },
         .Over => { t.running = false; t.limits = [] },
     }
@@ -325,6 +353,8 @@ priv fn allow(mut t: TestState, ms: u64) {
 
 /// Tells the steps that have failed, and do not know why yet, that this is why.
 priv fn explain_steps(mut t: TestState, why: str) {
+    t.unexplained = false
+    t.late_step = .None
     for step in mut t.steps { if step.end == .Failed && step.error.is_empty() { step.error = why.clone() } }
 }
 
@@ -527,10 +557,13 @@ priv const WRAP_UP_MS: u64 = 4_000
 
 /// Ends the test: finds out what came of it, keeps the files that are wanted, and writes the report.
 priv fn finish_test(plan: TestPlan, move outcome: Result<(), Error>, own: Option<Context>) -> TestResult needs { Test, Browser, std.sys.Fs } {
-    Test.change(.WrapUp(WRAP_UP_MS))
+    Test.change(.BodyEnds)
     let state = Test.state()
+    let ended = verdict(state, overdue(move outcome, state.late_step, state.late))
+    // The steps around the failure have failed for the same reason.
+    Test.change(.Because(if ended.error.is_empty() { CAUGHT } else { ended.error.clone() }))
+    Test.change(.WrapUp(WRAP_UP_MS))
     let took = Browser.now_ms().saturating_sub(state.began)
-    let ended = verdict(state, outcome)
     let failed = ended.status == .Failed
     let notes: Vec<str> = []
     let pages: Vec<Page> = []
@@ -544,8 +577,6 @@ priv fn finish_test(plan: TestPlan, move outcome: Result<(), Error>, own: Option
         if closed is .Err(e) { add_fault(mut ended, "the context could not be closed: ${e.message()}") }
     }
     if end_recordings(plan.recordings, failed) is .Some(why) { add_fault(mut ended, why) }
-    // A step that has failed on the way has failed for the same reason.
-    Test.change(.Because(if ended.error.is_empty() { CAUGHT } else { ended.error.clone() }))
     if ended.status == .Failed && state.writes { notes.push("files: ${state.folder}") }
     let after = Test.state()
     let result = TestResult {
@@ -565,6 +596,19 @@ priv fn finish_test(plan: TestPlan, move outcome: Result<(), Error>, own: Option
     }
     Test.change(.Over)
     result
+}
+
+/// The outcome of the body, with the limit that was over as the reason: the one at the failure of its step,
+/// or the one at its end.
+priv fn overdue(move outcome: Result<(), Error>, late_step: Option<TimeLimit>, late: Option<TimeLimit>) -> Result<(), Error> {
+    let known = if late_step.is_some() && outcome.is_err() { late_step.clone() } else { late.clone() }
+    let .Some(over) = known else { return outcome }
+    match move outcome {
+        .Ok(_) => .Err(time_is_up(over)),
+        .Err(.Timeout { action, target, last, .. }) if action != over.what =>
+            .Err(.Timeout { action: over.what.clone(), target: "", waited_ms: over.allowed_ms, last: "$action${if target.is_empty() { "" } else { " $target" }} went on${if last.is_empty() { "" } else { ": $last" }}" }),
+        .Err(e) => .Err(e),
+    }
 }
 
 /// What came of a test, and the words for it.
