@@ -49,6 +49,13 @@ pub service Browser {
     fn tape(move note: TapeNote)
     /// Takes out what was recorded of a context since the last time.
     fn take_tape(context: str) -> Option<Tape>
+    /// The video of a page so far, in the context whose settings are under `owner`. None, or one. Without
+    /// `keep`, it is taken out.
+    fn reels(owner: str, target: str, keep: bool) -> Vec<Reel>
+    /// The pages of that context of which there is a video.
+    fn reel_names(owner: str) -> Vec<str>
+    /// Whether the first picture of such a page is still to come.
+    fn lacks_picture(owner: str, target: str) -> bool
 }
 
 priv fn shared_mux() -> std.sync.Shared<std.sync.Mutex<Mux>> { std.sync.Shared.new_mutex(mux_new()) }
@@ -115,6 +122,12 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     fn is_taping() -> bool { live_taping(mux) }
     fn tape(move note: TapeNote) { live_tape(mux, move note) }
     fn take_tape(context: str) -> Option<Tape> { std.sync.Shared.with_mutex(mux) { mut m => studio_take(mut m, context) } }
+    fn reels(owner: str, target: str, keep: bool) -> Vec<Reel> {
+        let now = exact_ms()
+        std.sync.Shared.with_mutex(mux) { mut m => reels_of(mut m.studio, owner, target, keep, now) }
+    }
+    fn reel_names(owner: str) -> Vec<str> { std.sync.Shared.with_mutex(mux) { mut m => reel_names(m.studio, owner) } }
+    fn lacks_picture(owner: str, target: str) -> bool { std.sync.Shared.with_mutex(mux) { mut m => lacks_picture(m.studio, owner, target) } }
 }
 
 /// As `closed_during`, and remembers that the connection is gone.
@@ -387,7 +400,7 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
         return ended
     }
     if cdp_is_picture(method) {
-        let answer = std.sync.Shared.with_mutex(mux) { mut m => mux_films(mut m, session, frame) }
+        let answer = std.sync.Shared.with_mutex(mux) { mut m => mux_films(mut m, session, frame, now.to_f64() / 1_000_000.0) }
         if answer is .Some(one) {
             send_told(mux, one.session, one.method, one.params)?
             return .None
@@ -416,7 +429,10 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
     // looked for.
     let owner = if ended is .Some(end) { end.session.clone() } else { session.clone() }
     std.sync.Shared.with_mutex(mux) { mut m =>
-        if ended is .Some(end) { mux_end_session(mut m, end) }
+        if ended is .Some(end) {
+            mux_end_session(mut m, end)
+            end_reel(mut m.studio, end.session, now.to_f64() / 1_000_000.0)
+        }
         // Nobody looks for the events of a frame or a worker.
         if !of_kid { mux_keep_event(mut m, owner.clone(), frame.clone()) }
     }

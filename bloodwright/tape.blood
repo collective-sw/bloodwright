@@ -87,6 +87,8 @@ priv struct Studio {
     depth: u64 = 0,
     count: u64 = 0,
     now: f64 = 0.0,
+    /// The videos, which are there without a tape too.
+    reels: Vec<Reel> = [],
 }
 
 /// Something to note.
@@ -110,6 +112,12 @@ pub enum TapeNote {
     /// The step that runs is over, because the recording is about to be.
     Cut,
     Looked { session: str, frames: str, took: f64 },
+    /// There is a video of the page of `session` from now on.
+    ReelBegun { owner: str, session: str },
+    /// The video of a page is not wanted.
+    ReelDropped { owner: str, target: str },
+    /// The context is closed.
+    ReelsOver(str),
 }
 
 // ---- What the library says -----------------------------------------------------------------------
@@ -328,7 +336,7 @@ priv fn studio_note(mut m: Mux, move note: TapeNote, now: f64, wall: f64) {
         },
         .Over(context) => {
             m.studio.tapes.retain({ tape => tape.context != context })
-            if m.studio.tapes.is_empty() { m.studio = Studio { count: m.studio.count } }
+            if m.studio.tapes.is_empty() { m.studio = Studio { count: m.studio.count, reels: std.mem.take(mut m.studio.reels) } }
         },
         .Begin(step) => begin_step(mut m, move step),
         .End(why) => {
@@ -374,6 +382,9 @@ priv fn studio_note(mut m: Mux, move note: TapeNote, now: f64, wall: f64) {
         },
         .Cut => cut_step(mut m),
         .Looked { session, frames, took } => studio_looked(mut m, session, move frames, took),
+        .ReelBegun { owner, session } => begin_reel(mut m, owner, session),
+        .ReelDropped { owner, target } => drop_reel(mut m.studio, owner, target),
+        .ReelsOver(owner) => m.studio.reels.retain({ reel => reel.owner != owner }),
     }
 }
 

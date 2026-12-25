@@ -1,0 +1,175 @@
+// Videos of pages. An own reader takes the files apart, so that no test needs ffmpeg.
+
+namespace e2e
+
+/// Something on it moves for as long as `run` is set.
+const DANCE: str = r#"<!DOCTYPE html><title>Dance</title><style>
+    @keyframes go { from { left: 0 } to { left: 300px } }
+    div { position: absolute; top: 20px; width: 50px; height: 50px; background: #f00 }
+    .run { animation: go 0.5s linear infinite }
+</style><div id=box></div>"#
+
+/// What a file says: how many pictures, for how long, and the bytes of each.
+struct Movie { clock: u64, length: u64, times: Vec<u64>, sizes: Vec<(u64, u64)>, pictures: Vec<Vec<u8>> }
+
+fn number_at(bytes: Vec<u8>, at: u64, width: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..width { n = n * 256 + bytes[at + i].to_u64() }
+    n
+}
+
+/// Where the content of the box at the end of `path` begins, from `from` on. 0: it is not there.
+fn box_at(bytes: Vec<u8>, path: Vec<str>, from: u64, until: u64) -> u64 {
+    let at = from
+    while at + 8 <= until {
+        let size = number_at(bytes, at, 4)
+        let head: u64 = 8
+        if size == 1 { size = number_at(bytes, at + 8, 8); head = 16 }
+        if size < head { return 0 }
+        if (std.text.from_utf8_slice(bytes[at + 4..at + 8]) ?? "") == path[0] {
+            if path.len() == 1 { return at + head }
+            return box_at(bytes, [name.clone() for name in path[1..path.len()]], at + head, at + size)
+        }
+        at += size
+    }
+    0
+}
+
+fn read_movie(path: str) -> Movie needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let all = bytes.len()
+    let head = box_at(bytes, ["moov", "mvhd"], 0, all)
+    let times_at = box_at(bytes, ["moov", "trak", "mdia", "minf", "stbl", "stts"], 0, all)
+    let lengths_at = box_at(bytes, ["moov", "trak", "mdia", "minf", "stbl", "stsz"], 0, all)
+    let places_at = box_at(bytes, ["moov", "trak", "mdia", "minf", "stbl", "co64"], 0, all)
+    let kinds_at = box_at(bytes, ["moov", "trak", "mdia", "minf", "stbl", "stsd"], 0, all)
+    assert head > 0 && times_at > 0 && lengths_at > 0 && places_at > 0 && kinds_at > 0
+    let movie = Movie { clock: number_at(bytes, head + 12, 4), length: number_at(bytes, head + 16, 4), times: [], sizes: [], pictures: [] }
+    for i in 0..number_at(bytes, times_at + 4, 4) { movie.times.push(number_at(bytes, times_at + 12 + i * 8, 4)) }
+    for i in 0..number_at(bytes, lengths_at + 8, 4) {
+        let place = number_at(bytes, places_at + 8 + i * 8, 8)
+        movie.pictures.push([byte for byte in bytes[place..place + number_at(bytes, lengths_at + 12 + i * 4, 4)]])
+    }
+    let at = kinds_at + 8
+    for _ in 0..number_at(bytes, kinds_at + 4, 4) {
+        movie.sizes.push((number_at(bytes, at + 32, 2), number_at(bytes, at + 34, 2)))
+        at += number_at(bytes, at, 4)
+    }
+    movie
+}
+
+fn filmed(dir: str) -> bloodwright.ContextOptions { bloodwright.ContextOptions { viewport: .Some(bloodwright.Viewport { width: 800, height: 400 }), record_video: .Some(bloodwright.VideoRecording { dir: dir.clone(), size: .Some(bloodwright.Viewport { width: 400, height: 400 }) }) } }
+
+@tag("chrome")
+test "every page of a context is a video, with the times at which it changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = "${folder.path()}/videos"
+        let context = bloodwright.new_context_with(filmed(dir))?
+        let page = context.new_page()?
+        let .Some(video) = page.video() else { assert "a video" == ""; return }
+        assert std.path.parent(video.path())? == dir && video.path().ends_with(".mov")
+        page.set_content(DANCE)?
+        let start = std.sys.Clock.now()
+        page.run("box.className = 'run'")?
+        page.wait_ms(600)?
+        page.run("box.className = ''")?
+        // Nothing moves, and the video goes on.
+        page.wait_ms(700)?
+        let took = (std.sys.Clock.now() - start) / 1_000_000
+        let early = "${folder.path()}/early.mov"
+        video.save_as(early)?
+        // A pop up is a page too.
+        page.run("window.kid = open('about:blank')")?
+        let kid = page.wait_for_popup()?
+        kid.set_content("<h1>Kid</h1>")?
+        kid.wait_ms(100)?
+        let .Some(of_kid) = kid.video() else { assert "a video of the pop up" == ""; return }
+        kid.close()?
+        assert !std.sys.Fs.exists(video.path())?
+        context.close_and_save()?
+
+        for path in [early.clone(), video.path()] {
+            let movie = read_movie(path)?
+            assert movie.clock == 1_000 && movie.pictures.len() == movie.times.len() && movie.pictures.len() >= 5
+            let whole: u64 = 0
+            for ms in movie.times { whole += ms }
+            assert whole == movie.length && movie.length >= took - 50
+            assert movie.sizes == [(400, 200)]
+            for picture in movie.pictures { assert picture[0] == 0xFF && picture[1] == 0xD8 && picture[picture.len() - 2] == 0xFF && picture[picture.len() - 1] == 0xD9 }
+        }
+        // The last picture stays until the end.
+        let early_film = read_movie(early)?
+        assert early_film.times[early_film.times.len() - 1] >= 600
+        assert read_movie(video.path())?.length >= early_film.length
+        assert read_movie(of_kid.path())?.pictures.len() >= 1
+
+        // After the end, the file is what is left of it.
+        let late = "${folder.path()}/late.mov"
+        video.save_as(late)?
+        assert std.sys.Fs.read(late)? == std.sys.Fs.read(video.path())?
+        video.delete()?
+        assert !std.sys.Fs.exists(video.path())?
+        assert refusal(try video.save_as(late)) == "video.save_as failed: there is no video of the page: it was deleted, or the context was closed without close_and_save"
+    }
+}
+
+@tag("chrome")
+test "a video that is not wanted is not written, and close alone writes none" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = "${folder.path()}/videos"
+        let plain = bloodwright.new_context()?
+        assert plain.new_page()?.video().is_none()
+        plain.close()?
+        assert refusal(try bloodwright.new_context_with(filmed(""))) == "record_video failed: dir is empty; name a folder for the videos"
+
+        let context = bloodwright.new_context_with(filmed(dir))?
+        let page = context.new_page()?
+        page.set_content(DANCE)?
+        let _ = page.screenshot()?
+        let .Some(video) = page.video() else { assert "a video" == ""; return }
+        assert refusal(try video.save_as("${folder.path()}/")) == "video.save_as failed: the path \"${folder.path()}/\" names no file"
+        video.delete()?
+        // Nor what comes after it.
+        page.run("box.className = 'run'")?
+        page.wait_ms(100)?
+        context.close_and_save()?
+        assert !std.sys.Fs.exists(video.path())?
+
+        let lost = bloodwright.new_context_with(filmed(dir))?
+        let last = lost.new_page()?
+        last.set_content(DANCE)?
+        let _ = last.screenshot()?
+        let .Some(gone) = last.video() else { assert "a video" == ""; return }
+        assert refusal(try lost.close()) == "context.close failed: the recording \"${gone.path()}\" was not written; close the context with close_and_save, which can write files"
+        assert !std.sys.Fs.exists(gone.path())?
+    }
+}
+
+@tag("chrome")
+test "a video and a film strip share their pictures, and a page of another size stays in the video" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let context = bloodwright.new_context_with(filmed("${folder.path()}/videos"))?
+        let page = context.new_page()?
+        page.set_content(DANCE)?
+        page.run("box.className = 'run'")?
+        page.wait_ms(200)?
+        context.tracing().start(bloodwright.TraceRecording { screenshots: true })?
+        page.set_viewport(400, 800)?
+        page.wait_ms(200)?
+        context.tracing().stop("${folder.path()}/film.zip")?
+        // The video goes on without the film strip.
+        page.set_viewport(300, 300)?
+        page.wait_ms(200)?
+        let .Some(video) = page.video() else { assert "a video" == ""; return }
+        context.close_and_save()?
+        assert trace_lines(unzipped("${folder.path()}/film.zip")?)?.any({ line => line.r#type == "screencast-frame" })
+        let sizes = read_movie(video.path())?.sizes
+        assert sizes == [(200, 400), (300, 300), (400, 200)]
+    }
+}

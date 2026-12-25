@@ -188,7 +188,9 @@ priv fn mux_see(mut m: Mux, session: str, move seen: Seen) -> Vec<Command> {
         m.pages[i].answer = answer
         m.pages[i].joined = joined.clone()
         if !joined.is_empty() {
-            let plan = film_plan(m.pages[page_index(mut m, joined)])
+            let by_all = page_index(mut m, joined)
+            if m.pages[by_all].filmed.is_some() { begin_reel(mut m, joined, m.life.pages[before].page.session.clone()) }
+            let plan = film_plan(m.pages[by_all])
             if plan is .Some(wanted) { commands.push(cdp_film_command(m.life.pages[before].page.session, wanted)) }
         }
     }

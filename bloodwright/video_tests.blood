@@ -1,0 +1,74 @@
+// The files that videos are, and what is kept for them.
+
+namespace bloodwright
+
+/// The parts of a JPEG that say how large it is, after a table that must be passed over.
+fn tiny_jpeg(width: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xC4, 0, 4, 1, 2, 0xFF, 0xC0, 0, 11, 8]
+    out.append_copy(number_bytes(height, 2))
+    out.append_copy(number_bytes(width, 2))
+    out.append_copy([1u8, 1, 0x11, 0, 0xFF, 0xD9])
+    out
+}
+
+fn reel_picture(width: u64, height: u64, at: f64) -> FilmFrame { FilmFrame { target: "T1", at, width, height, data: std.enc.base64_str(tiny_jpeg(width, height), .Standard) } }
+
+fn hex_between(bytes: Vec<u8>, name: str, after: u64, len: u64) -> str {
+    let mark = std.bytes.of_str(name)
+    for i in 0..bytes.len() - mark.len() {
+        if bytes[i..i + mark.len()] == mark { return std.enc.hex_str(bytes[i + mark.len() + after..i + mark.len() + after + len]) }
+    }
+    "none"
+}
+
+@tag("unit")
+test "a JPEG says how large it is, and other bytes do not" {
+    assert jpeg_size(tiny_jpeg(640, 360)) == .Some((640, 360))
+    assert jpeg_size([]).is_none() && jpeg_size([0xFF, 0xD8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_none() && jpeg_size(std.bytes.of_str("GIF89a, and more of it")).is_none()
+    assert movie_file([]).is_none() && movie_file([MoviePicture { jpeg: [1, 2, 3], ms: 1 }]).is_none()
+}
+
+@tag("unit")
+test "a film says how long each picture is shown, how large it is and where it is" {
+    let (wide, high) = (tiny_jpeg(400, 200), tiny_jpeg(200, 400))
+    let .Some(file) = movie_file([MoviePicture { jpeg: wide.clone(), ms: 40 }, MoviePicture { jpeg: wide.clone(), ms: 260 }, MoviePicture { jpeg: high.clone(), ms: 1_700 }]) else { assert "a file" == ""; return }
+    // `ftyp` is 20 bytes, and the head of `mdat` is 16.
+    assert std.enc.hex_str(file[0..36]) == "0000001466747970717420200000020071742020000000016d6461740000000000000055"
+    assert file[36..36 + wide.len()] == wide && file[36 + 2 * wide.len()..36 + 3 * wide.len()] == high
+    assert hex_between(file, "mvhd", 12, 8) == "000003e8000007d0" && hex_between(file, "mdhd", 12, 8) == "000003e8000007d0"
+    assert hex_between(file, "stts", 4, 28) == "000000030000000100000028000000010000010400000001000006a4"
+    assert hex_between(file, "stsz", 8, 16) == "00000003000000170000001700000017"
+    assert hex_between(file, "co64", 4, 28) == "000000030000000000000024000000000000003b0000000000000052"
+    // The highest first. The first two pictures are of the second kind.
+    assert hex_between(file, "stsd", 4, 4) == "00000002" && hex_between(file, "stsd", 40, 4) == "00c80190"
+    assert hex_between(file, "stsc", 4, 28) == "00000002000000010000000100000002000000030000000100000001"
+    assert hex_between(file, "tkhd", 76, 8) == "0190000001900000"
+    // Every box ends where it says.
+    let at: u64 = 20 + 85
+    assert file.len() == at + (file[at + 2].to_u64() * 256 + file[at + 3].to_u64())
+}
+
+@tag("unit")
+test "the last picture is shown until the page was closed, and no error adds up" {
+    let frames: Vec<FilmFrame> = [reel_picture(4, 4, 10.0), reel_picture(4, 4, 10.0004), reel_picture(4, 4, 10.1006), reel_picture(4, 4, 10.2004)]
+    let reel = Reel { owner: "c", session: "S1", target: "T1", frames, heard: 500.0, over: 1_300.0 }
+    let .Some(file) = reel_file(reel) else { assert "a file" == ""; return }
+    // 1 ms at least, then 101 and 200 since the start, and 800 more.
+    assert hex_between(file, "stts", 4, 36) == "000000040000000100000001000000010000006400000001000000630000000100000320"
+    assert reel_file(Reel { owner: "c", session: "S1", target: "T1" }).is_none()
+}
+
+@tag("unit")
+test "pictures go to the video of their page until that is dropped or closed" {
+    let studio = Studio { reels: [Reel { owner: "c", session: "S1", target: "T1" }, Reel { owner: "d", session: "S1", target: "T1" }] }
+    assert lacks_picture(studio, "c", "T1") && !lacks_picture(studio, "c", "T2")
+    film_reel(mut studio, "c", reel_picture(4, 4, 1.0), 5.0)
+    assert !lacks_picture(studio, "c", "T1") && lacks_picture(studio, "d", "T1")
+    end_reel(mut studio, "S1", 9.0)
+    let kept = reels_of(mut studio, "c", "T1", true, 20.0)
+    assert kept.len() == 1 && kept[0].frames.len() == 1 && kept[0].heard == 5.0 && kept[0].over == 9.0
+    assert reels_of(mut studio, "c", "T1", false, 20.0).len() == 1 && reel_names(studio, "c").is_empty()
+    drop_reel(mut studio, "d", "T1")
+    film_reel(mut studio, "d", reel_picture(4, 4, 1.0), 5.0)
+    assert reel_names(studio, "d").is_empty() && reels_of(mut studio, "d", "T1", true, 1.0).is_empty()
+}

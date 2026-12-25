@@ -164,15 +164,18 @@ priv fn start_recording(call: str, context: str, only: str, wanted: HarRecording
 // ---- The end -------------------------------------------------------------------------------------
 
 /// Closes the context as `close` does, and first writes the files that it has recorded, for
-/// `ContextOptions.record_har` and for `HarOptions.update`.
+/// `ContextOptions.record_har`, `ContextOptions.record_video` and `HarOptions.update`.
 ///
 /// The files have the cookies and passwords of the requests in them, unless `minimal` or `url` leaves
 /// them out, so only their owner can read them. The context is closed also when they cannot be written.
 pub fn Context.close_and_save(move c: Context) needs { Browser, std.sys.Fs } fails { Error } {
     let saved = try save_recordings(c)
     Browser.change_page(settings_key(c), .Recorder(.Over))
+    let filmed = try save_videos(c)
+    Browser.change_page(settings_key(c), .Filmed(.None))
     let closed = try c.close()
     saved?
+    filmed?
     closed?
 }
 

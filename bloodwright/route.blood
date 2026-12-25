@@ -763,4 +763,10 @@ pub layer Browser.Answering: Browser needs { Wire, std.sys.Clock, RouteHandler }
     fn is_taping() -> bool { live_taping(mux) }
     fn tape(move note: TapeNote) { live_tape(mux, move note) }
     fn take_tape(context: str) -> Option<Tape> { std.sync.Shared.with_mutex(mux) { mut m => studio_take(mut m, context) } }
+    fn reels(owner: str, target: str, keep: bool) -> Vec<Reel> {
+        let now = exact_ms()
+        std.sync.Shared.with_mutex(mux) { mut m => reels_of(mut m.studio, owner, target, keep, now) }
+    }
+    fn reel_names(owner: str) -> Vec<str> { std.sync.Shared.with_mutex(mux) { mut m => reel_names(m.studio, owner) } }
+    fn lacks_picture(owner: str, target: str) -> bool { std.sync.Shared.with_mutex(mux) { mut m => lacks_picture(m.studio, owner, target) } }
 }
