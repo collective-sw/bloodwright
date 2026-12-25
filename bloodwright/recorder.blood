@@ -1,0 +1,695 @@
+// The code recorder: what a person does in the pages of a context, as a list of actions.
+//
+// `RECORDER_JS` runs in every document, in a world of its own: the page shares its elements with it, but
+// cannot see its names, and none of its scripts can stop it from hearing an event first. It changes nothing
+// while it records. It tells what it hears through the binding of `binding.blood`, and the log of the
+// connection keeps that in order with the pop ups and dialogs that came of it. `CodeRecorder.poll` reads the
+// log and makes actions of it. `codegen.blood` makes a test of those.
+
+namespace bloodwright
+
+/// The world of the recorder in each document.
+priv const RECORDER_WORLD: str = "bloodwright recorder"
+
+/// The name that the recorder's calls have. No function of a page can have it.
+priv const RECORDER_CALL: str = "recorder of bloodwright"
+
+/// `(start, withTools)`: starts in the mode `start`. `withTools(tools => ...)` runs a function with the
+/// tools of `PROBE_JS` and `pick`.
+///
+/// `record` tells what the person does. `off` tells only of documents. `pick`, `visible`, `text` and `value`
+/// keep the mouse and the keys from the page, and show what is under the mouse until something is clicked.
+priv const RECORDER_JS: str = r#"((start, withTools) => {
+  const send = globalThis.__bloodwright_call;
+  if (globalThis.__bloodwrightRecorder || !send) return;
+  const now = () => performance.timeOrigin + performance.now();
+  const tell = said => send(JSON.stringify({ name: "recorder of bloodwright", id: 0, args: [{ main: window === top, at: now(), ...said }] }));
+  // Numbers for the elements, so that two events about one can be told from events about two.
+  const numbers = new WeakMap();
+  let last = 0, mode = start, pressed = null, typing = null, waiting = null, keyed = null, box = null;
+  const numberOf = el => { if (!numbers.has(el)) numbers.set(el, ++last); return numbers.get(el); };
+  const placeOf = (el, plain = false) => withTools(({ pick }) => {
+    const { steps, up, rest } = pick.frames(el.ownerDocument);
+    return { code: pick.code([...steps, ...pick.own(el, plain)]), up, rest, node: numberOf(el) };
+  });
+  const climb = (el, css) => {
+    for (let at = el; at; at = at.getRootNode().host) { const found = at.closest?.(css); if (found) return found; }
+    return null;
+  };
+  // What a person means by a click: the button, and not the picture in it.
+  const ACTIVE = "a, button, input, label, option, select, summary, textarea, [contenteditable]:not([contenteditable=false]), " +
+    ["button", "checkbox", "link", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "radio", "switch", "tab"].map(role => `[role=${role}]`).join(", ");
+  const meantBy = el => climb(el, ACTIVE) ?? el;
+  const targetOf = event => { const el = event.composedPath()[0]; return el?.nodeType === Node.ELEMENT_NODE ? el : null; };
+  const isInput = (el, ...types) => el.localName === "input" && types.includes(el.type);
+  const isCheck = el => isInput(el, "checkbox", "radio");
+  const isText = el => el.localName === "textarea" || isInput(el, "text", "email", "password", "search", "number", "tel", "url");
+  // An input whose value is set as a whole.
+  const isSet = el => isInput(el, "color", "date", "datetime-local", "month", "range", "time", "week");
+  const hostOf = el => el.isContentEditable ? climb(el, "[contenteditable]:not([contenteditable=false])") : null;
+
+  const report = (kind, place, more = {}) => {
+    if (typing && typing.place !== place) typing = null;
+    tell({ kind, ...place, ...more });
+  };
+  // Where the element was before the mouse went down. The answer to that can change its name.
+  const placeNow = el => pressed?.el === el ? pressed.place : placeOf(el);
+  const modifiersOf = event => [["Alt", event.altKey], ["Control", event.ctrlKey], ["Meta", event.metaKey], ["Shift", event.shiftKey]].filter(([, on]) => on).map(([name]) => name);
+  // A box that a page draws by itself is there, but nobody can see or click it. Its label can be clicked.
+  const shownFor = el => withTools(({ hiddenWhy }) => hiddenWhy(el) ? [...el.labels ?? []].find(label => !hiddenWhy(label)) ?? el : el);
+
+  const clicked = (event, button) => {
+    const target = targetOf(event), el = target && meantBy(target);
+    if (!el || ["html", "body"].includes(el.localName) || ["select", "option", "optgroup"].includes(el.localName) || isInput(el, "file") || isSet(el)) return;
+    const more = { button, count: event.detail || 1, modifiers: modifiersOf(event) };
+    if (button === "left") {
+      // The click that a key makes, or that Enter in a field makes on its button.
+      if (event.detail === 0 && !isCheck(el) && keyed && now() - keyed < 1000) return;
+      if (el.localName === "label" && el.control && el.control !== target) return expectMore(el, more);
+      if (isCheck(el)) return expectMore(el, more);
+    }
+    waiting = null;
+    if (el.localName === "canvas") { more.x = event.offsetX; more.y = event.offsetY; }
+    report("click", placeNow(el), more);
+  };
+  // The click on a label clicks its control, and that on a checkbox changes it. If nothing comes of it,
+  // because the page has kept it from that, it was only a click.
+  const expectMore = (el, more) => {
+    const mine = waiting = { place: placeNow(el) };
+    setTimeout(() => { if (waiting === mine) { waiting = null; report("click", mine.place, more); } }, 0);
+  };
+  const typed = event => {
+    const target = targetOf(event), el = target && (isText(target) ? target : hostOf(target));
+    if (el && typing?.el !== el) typing = { el, place: placeNow(el) };
+  };
+  const input = event => {
+    const target = targetOf(event);
+    if (!target) return;
+    if (isSet(target)) return target.value ? report("set", typing?.el === target ? typing.place : (typing = { el: target, place: placeNow(target) }).place, { value: target.value }) : undefined;
+    typed(event);
+    if (typing && typing.el === (isText(target) ? target : hostOf(target))) report("fill", typing.place, { value: typing.el.isContentEditable ? typing.el.innerText : typing.el.value });
+  };
+  const changed = event => {
+    const el = targetOf(event);
+    if (!el) return;
+    if (isCheck(el)) { waiting = null; return report(el.checked ? "check" : "uncheck", placeNow(shownFor(el))); }
+    if (el.localName === "select") {
+      const options = [...el.options];
+      const choices = [...el.selectedOptions].map(option => options.find(one => one.value === option.value) === option ? { value: option.value } : { value: "", index: options.indexOf(option) });
+      return report("select", placeNow(el), { choices, several: el.multiple });
+    }
+    if (isInput(el, "file")) report("files", placeNow(shownFor(el)), { files: [...el.files].map(file => file.name) });
+  };
+  const MARKS = ["Alt", "AltGraph", "CapsLock", "Control", "Fn", "Meta", "NumLock", "Shift"];
+  const down = event => {
+    const target = targetOf(event), { key } = event;
+    if (!target || event.isComposing || MARKS.includes(key) || ["Dead", "Process", "Unidentified"].includes(key)) return;
+    if (key === "Enter" || key === " ") keyed = now();
+    const marks = modifiersOf(event), field = isText(target) || !!hostOf(target), char = [...key].length === 1;
+    const command = event.ctrlKey || event.metaKey;
+    // What only edits the text is told by the text.
+    if (field) {
+      const lines = !isInput(target, "text", "email", "password", "search", "number", "tel", "url");
+      if (command ? "acvxyz".includes(key.toLowerCase()) || /^(Arrow|Home|End|Backspace|Delete)/.test(key) : char) return;
+      if (/^(ArrowLeft|ArrowRight|Home|End|Backspace|Delete)$/.test(key) || lines && !command && /^(Enter|Arrow|Page)/.test(key)) return;
+    }
+    if (isSet(target) && (char || /^(Arrow|Home|End|Page|Backspace|Delete)/.test(key))) return;
+    if (target.localName === "select" && !["Tab", "Escape"].includes(key)) return;
+    if (isCheck(target) && (key === " " || target.type === "radio" && key.startsWith("Arrow"))) return;
+    if (isInput(target, "file") && ["Enter", " "].includes(key)) return;
+    const name = key === " " ? "Space" : char && marks.some(mark => mark !== "Shift") ? key.toUpperCase() : key;
+    // The character has Shift in it already.
+    const held = char && key !== " " && marks.every(mark => mark === "Shift") ? [] : marks;
+    const page = ["html", "body"].includes(target.localName);
+    const el = hostOf(target) ?? target;
+    report("press", page ? { code: "", node: 0, up: 0, rest: window !== top } : typing?.el === el ? typing.place : placeOf(el), { key: [...held, name].join("+") });
+  };
+
+  // ---- The tools that take one element.
+  const isPicking = () => !["record", "off"].includes(mode);
+  const show = (el, text) => {
+    if (!box) {
+      const host = document.createElement("bloodwright-box"), root = host.attachShadow({ mode: "closed" });
+      box = { host, frame: document.createElement("div"), tip: document.createElement("div"), el: null };
+      Object.assign(host.style, { all: "initial", position: "fixed", inset: "0", zIndex: "2147483647", pointerEvents: "none" });
+      Object.assign(box.frame.style, { position: "fixed", boxSizing: "border-box", background: "rgba(200, 30, 45, 0.18)", outline: "2px solid #c81e2d", pointerEvents: "none" });
+      Object.assign(box.tip.style, { position: "fixed", maxWidth: "90vw", padding: "3px 7px", background: "rgb(42, 15, 18)", color: "white", font: "12px/1.5 ui-monospace, Menlo, monospace", borderRadius: "3px", overflowWrap: "anywhere", pointerEvents: "none" });
+      root.append(box.frame, box.tip);
+    }
+    if (!box.host.isConnected) document.documentElement.append(box.host);
+    const { x, y, width, height } = el.getBoundingClientRect();
+    Object.assign(box.frame.style, { left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px` });
+    box.tip.textContent = text;
+    const below = y + height + 30 < innerHeight;
+    Object.assign(box.tip.style, { left: `${Math.max(0, Math.min(x, innerWidth - 200))}px`, top: below ? `${y + height + 4}px` : `${Math.max(0, y - 26)}px` });
+    box.el = el;
+  };
+  const hide = () => { box?.host.remove(); if (box) box.el = null; };
+  const candidateOf = event => {
+    const target = targetOf(event);
+    if (!target || target === document.documentElement) return null;
+    if (mode === "text") return target;
+    if (mode !== "value") { const meant = meantBy(target); return meant.localName === "label" ? target : meant; }
+    const el = climb(target, "input, select, textarea") ?? climb(target, "label")?.control;
+    return el && ["input", "select", "textarea"].includes(el.localName) ? el : null;
+  };
+  // The browser has changed a box by the time that the page hears of the click, and changes it back.
+  let wasChecked = null;
+  const pick = event => {
+    if (event.type === "pointerdown") wasChecked = candidateOf(event)?.checked;
+    if (event.type === "keydown") { if (event.key === "Escape") tell({ kind: "cancel" }); return; }
+    if (event.type !== "click") return;
+    const el = candidateOf(event);
+    if (!el) return;
+    const text = mode === "text" ? withTools(({ squeeze, fullText }) => squeeze(fullText(el))) : "", place = placeOf(el, mode === "text" && !!text);
+    if (mode === "pick") tell({ kind: "picked", ...place });
+    else if (mode === "text" && text) tell({ kind: "expect", what: "text", ...place, value: text });
+    else if (mode === "value") tell({ kind: "expect", ...place, ...isCheck(el) ? { what: wasChecked ?? el.checked ? "checked" : "unchecked" } : { what: "value", value: el.value } });
+    else tell({ kind: "expect", what: "visible", ...place });
+  };
+  const hover = event => {
+    if (!isPicking()) return;
+    const el = candidateOf(event);
+    if (!el) return hide();
+    if (box?.el !== el || !box.host.isConnected) show(el, placeOf(el, mode === "text").code);
+  };
+
+  const ears = [];
+  const on = (type, act = () => {}, kept = true) => ears.push([type, event => {
+    if (!event.isTrusted) return;
+    if (!isPicking() || !kept) { if (mode === "record") act(event); return; }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    pick(event);
+  }]);
+  on("pointerdown", event => { const target = targetOf(event), el = target && meantBy(target); pressed = el ? { el, place: placeOf(el) } : null; });
+  for (const type of ["mousedown", "pointerup", "mouseup", "dblclick", "keyup", "keypress"]) on(type);
+  on("click", event => clicked(event, "left"));
+  on("auxclick", event => { if (event.button === 1) clicked(event, "middle"); });
+  // On macOS a click with Control is one with the right button.
+  on("contextmenu", event => { if (event.button === 2 || event.ctrlKey) clicked(event.button === 2 ? event : { composedPath: () => event.composedPath(), detail: 1, offsetX: event.offsetX, offsetY: event.offsetY }, "right"); });
+  on("keydown", down);
+  on("beforeinput", typed);
+  on("input", input, false);
+  on("change", changed, false);
+  ears.push(["mousemove", hover], ["mouseout", event => { if (!event.relatedTarget) hide(); }], ["scroll", hide]);
+  // `document.open` takes all listeners away. Adding one that is still there does nothing.
+  const listen = () => { for (const [type, ear] of ears) addEventListener(type, ear, true); };
+  listen();
+  new MutationObserver(listen).observe(document, { childList: true });
+
+  const hello = type => tell({ kind: "hello", url: location.href, how: type, at: type === "back_forward" ? now() : performance.timeOrigin, rest: withTools(({ pick }) => pick.frames(document).rest) });
+  if (window === top) {
+    // Only what the page or a click in it starts comes here, and not what is typed in the address bar. A step
+    // in the history does too, now and then, whoever makes it.
+    globalThis.navigation?.addEventListener("navigate", event => {
+      if (event.navigationType !== "traverse" && !event.destination.sameDocument && !event.hashChange && event.downloadRequest === null) tell({ kind: "leave" });
+    });
+    addEventListener("pageshow", event => { if (event.persisted) hello("back_forward"); });
+  }
+  globalThis.__bloodwrightRecorder = { mode(next) { mode = next; if (!isPicking()) hide(); pressed = typing = waiting = null; } };
+  hello(performance.getEntriesByType("navigation")[0]?.type ?? "navigate");
+})"#
+
+/// Runs a function with the tools of `PROBE_JS`, at once, and returns what it returns.
+priv const WITH_TOOLS_JS: str = r#"((probe, makePick, roles) => use => {
+  let done, thrown;
+  probe("steps", [], null, true, (_, arg, tools) => {
+    try { done = use({ ...tools, get pick() { return makePick(tools); } }); } catch (e) { thrown = { e }; }
+    return {};
+  }, "", roles);
+  if (thrown) throw thrown.e;
+  return done;
+})"#
+
+/// The script of the recorder. `test_id` is the attribute for `by_test_id`, or empty.
+priv fn recorder_script(mode: str, test_id: str) -> str {
+    let named = if test_id.is_empty() { "" } else { "globalThis.__bloodwrightTestId = ${json_string(test_id)};\n" }
+    "$named$RECORDER_JS(${json_string(mode)}, $WITH_TOOLS_JS($PROBE_JS, $PICK_JS, $ROLES_JS))"
+}
+
+// ---- What was recorded -------------------------------------------------------------------------
+
+/// Something that a person did in a page, or that came of it.
+@derive(Eq, Show)
+pub struct RecordedAction {
+    /// Which page: 0 for the first, then in the order in which they came.
+    pub page: u64,
+    pub kind: RecordedKind,
+    /// The element, as the calls that make its locator. Empty for the page itself.
+    pub target: str = "",
+    priv node: u64 = 0,
+    priv session: str = "",
+    priv scope: u64 = 0,
+}
+
+@derive(Eq, Show)
+pub enum RecordedKind {
+    /// The context has a new page that no page has opened.
+    Open,
+    /// The person has gone to this address, and not by a click in the page.
+    Goto(str),
+    Reload,
+    Back,
+    Forward,
+    Click(RecordedClick),
+    /// All the text that is in the field after the typing.
+    Fill(str),
+    /// A date, a time, a color or a range.
+    SetValue(str),
+    /// A key as `press` takes it, such as "Control+K".
+    Press(str),
+    /// The options that are picked now. `true` for a `<select multiple>`.
+    Select(Vec<OptionChoice>, bool),
+    Check,
+    Uncheck,
+    /// The names of the files. A page is not told where they are.
+    Files(Vec<str>),
+    /// The page has opened this one.
+    Popup(u64),
+    Download,
+    Dialog { kind: str, message: str },
+    Close,
+    ExpectVisible,
+    ExpectText(str),
+    ExpectValue(str),
+    ExpectChecked(bool),
+}
+
+@derive(Eq, Show)
+pub struct RecordedClick {
+    pub button: MouseButton = .Left,
+    /// 2 for a double click.
+    pub count: u64 = 1,
+    pub modifiers: Vec<Modifier> = [],
+    /// Where on the element. Only for a `<canvas>`.
+    pub position: Option<Point> = .None,
+}
+
+/// What the mouse does in the pages that are recorded.
+@derive(Copy, Eq, Show)
+pub enum RecorderTool {
+    /// Whatever the person wants, and it is recorded.
+    Record,
+    /// The same, and nothing is recorded.
+    Off,
+    /// The next click picks an element, for `CodeRecorder.picked`. The page does not get it.
+    Pick,
+    /// The next click records that the element is visible.
+    ExpectVisible,
+    /// The next click records the text of the element.
+    ExpectText,
+    /// The next click records the value of a field, or whether a box is checked.
+    ExpectValue,
+}
+
+priv fn tool_word(tool: RecorderTool) -> str {
+    match tool { .Record => "record", .Off => "off", .Pick => "pick", .ExpectVisible => "visible", .ExpectText => "text", .ExpectValue => "value" }
+}
+
+/// How to record.
+@derive(Copy, Eq, Show)
+pub struct RecorderOptions {
+    /// What the mouse does to start with.
+    pub tool: RecorderTool = .Record,
+    /// Whether tabs that the person opens in the window belong to the recording. `Context.new_page` must not be
+    /// called then.
+    pub follow_tabs: bool = false,
+}
+
+/// The recording of a context, from `Context.record`.
+///
+/// A value of the test: it learns what has happened when `poll` is called.
+pub struct CodeRecorder {
+    priv context: Context,
+    priv tool: RecorderTool,
+    /// Where a tool goes back to once it has its element.
+    priv resting: RecorderTool,
+    priv documents: Vec<RecordedDocument> = [],
+    priv pages: Vec<RecordedPage> = [],
+    priv actions: Vec<RecordedAction> = [],
+    priv picked: str = "",
+    /// Counts the changes, so that a reader can tell whether there is something new.
+    priv changes: u64 = 0,
+}
+
+/// A document that the recorder runs in. `into`: the frames of other sites around it, as code.
+priv struct RecordedDocument { page: str, session: str, scope: u64, into: str = "" }
+
+priv struct RecordedPage {
+    page: Page,
+    /// Its first document came from the page that opened it.
+    fresh: bool,
+    /// The program itself is going somewhere with it.
+    quiet: bool = false,
+    /// The place in its history.
+    index: u64 = 0,
+    /// When it last began to leave by itself, and when something was done in it, on the clock of the page.
+    left_at: f64 = 0.0,
+    acted_at: f64 = 0.0,
+    framed_at: f64 = 0.0,
+    downloads: u64 = 0,
+    closed: bool = false,
+}
+
+/// What the recorder's script tells.
+@derive(std.Json)
+priv struct PersonTold {
+    kind: str,
+    main: bool = false,
+    at: f64 = 0.0,
+    url: str = "",
+    how: str = "",
+    code: str = "",
+    up: u64 = 0,
+    rest: bool = false,
+    node: u64 = 0,
+    button: str = "",
+    count: u64 = 1,
+    modifiers: Vec<str> = [],
+    x: Option<f64> = .None,
+    y: Option<f64> = .None,
+    value: str = "",
+    what: str = "",
+    key: str = "",
+    choices: Vec<ToldChoice> = [],
+    several: bool = false,
+    files: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct ToldChoice { value: str, index: Option<u64> }
+
+// ---- Recording ---------------------------------------------------------------------------------
+
+/// Records what a person does in the pages of the context, those that are open and those to come, in all
+/// their frames and pop ups. `CodeRecorder.poll` reads it, and `CodeRecorder.stop` ends it.
+///
+/// Only what comes from the mouse and the keys counts, also when a test moves them, and not what scripts do.
+/// The pages work as without it and cannot see it. A context has one recorder at a time.
+pub fn Context.record(c: Context, options: RecorderOptions = RecorderOptions {}) -> CodeRecorder needs { Browser } fails { Error } {
+    let r = CodeRecorder { context: c.clone(), tool: options.tool, resting: if options.tool is .Record { .Record } else { .Off } }
+    let commands = cdp_recorder_commands(CALL_BINDING, RECORDER_WORLD, recorder_script(tool_word(options.tool), c.options.test_id_attribute))
+    Browser.change_life(.Recording { context: c.id.clone(), commands: commands.clone(), tabs: false })
+    let open = Browser.pages(c.id)
+    for page in open {
+        for command in commands { let _ = cdp_call(page.session, command.method, command.params, COMMAND_TIMEOUT_MS)? }
+    }
+    if options.follow_tabs { Browser.change_life(.Recording { context: c.id.clone(), commands, tabs: true }) }
+    // These were there before, however they came.
+    for page in open { r.pages.push(RecordedPage { page: page.clone(), fresh: false, quiet: true, downloads: downloads_of(page), index: place_in_history(page) ?? 0 }) }
+    r.poll()?
+    for one in mut r.pages { one.quiet = false }
+    r
+}
+
+priv fn downloads_of(page: Page) -> u64 needs { Browser } { Browser.page_state(page.session).downloads_begun }
+
+/// `None` when the page has gone meanwhile.
+priv fn place_in_history(page: Page) -> Option<u64> needs { Browser } {
+    let history = cdp_history(page.session) ?? return .None
+    .Some(history.currentIndex)
+}
+
+/// The place in its history of a page that has just begun the document `told`, which was at `before`.
+///
+/// The document can tell of itself a moment before the browser counts it.
+priv fn place_of_document(page: Page, told: PersonTold, before: u64) -> u64 needs { Browser } fails { Error } {
+    let deadline = Browser.now_ms().saturating_add(SETTLED_WITHIN_MS)
+    loop {
+        let history = cdp_history(page.session) ?? return before
+        let i = history.currentIndex
+        let there = i < history.entries.len() && history.entries[i].url == told.url && (told.how != "back_forward" || i != before)
+        if there || Browser.now_ms() >= deadline { return i }
+        Browser.pause(2)?
+    }
+}
+
+/// Reads what has happened up to now. Waits for nothing.
+///
+/// Call it often. What was done to the history of a page is asked of the page as it is now.
+pub fn CodeRecorder.poll(mut r: CodeRecorder) needs { Browser } fails { Error } {
+    let query = EventQuery { source: .Context(r.context.id.clone()), kind: .Recorded }
+    loop {
+        meet_pages(mut r)
+        let .Some(event) = Browser.next_event(query) else { break }
+        match event {
+            .BindingCall(call) => hear_person(mut r, call)?,
+            .Popup(page) => if !r.pages.any({ one => one.page.session == page.session }) { add_page(mut r, page, true) },
+            .Dialog(asked) => {
+                if asked.kind != "beforeunload" { let page = page_number(mut r, asked.page); note(mut r, RecordedAction { page, kind: .Dialog { kind: asked.kind.clone(), message: asked.message.clone() } }) }
+            },
+            _ => {},
+        }
+    }
+    for i in 0..r.pages.len() {
+        if r.pages[i].closed { continue }
+        let count = downloads_of(r.pages[i].page)
+        for _ in r.pages[i].downloads..count { note(mut r, RecordedAction { page: i, kind: .Download }) }
+        r.pages[i].downloads = count
+    }
+    meet_closes(mut r)
+}
+
+/// Waits this long, and reads what happens meanwhile.
+pub fn CodeRecorder.watch(mut r: CodeRecorder, ms: u64) needs { Browser } fails { Error } {
+    Browser.pause(ms)?
+    r.poll()?
+}
+
+/// What was recorded so far.
+pub fn CodeRecorder.actions(r: CodeRecorder) -> Vec<RecordedAction> { r.actions.clone() }
+
+/// The locator that `RecorderTool.Pick` was used on last, as code. Empty when there is none.
+pub fn CodeRecorder.picked(r: CodeRecorder) -> str { r.picked.clone() }
+
+/// What the mouse does now. A tool that takes one element gives it back once it has that, or on Escape.
+pub fn CodeRecorder.tool(r: CodeRecorder) -> RecorderTool { r.tool }
+
+/// The pages of the recording that are still open, oldest first.
+pub fn CodeRecorder.pages(r: CodeRecorder) -> Vec<Page> { [one.page.clone() for one in r.pages if !one.closed] }
+
+/// Forgets the actions. The pages that are open stay known.
+pub fn CodeRecorder.clear(mut r: CodeRecorder) {
+    r.actions = []
+    r.changes += 1
+}
+
+/// Goes to `url` with a page of the recording, and records that as it is written here.
+pub fn CodeRecorder.goto(mut r: CodeRecorder, page: Page, url: str) needs { Browser } fails { Error } {
+    r.poll()?
+    let i = page_number(mut r, page)
+    if r.resting is .Record { note(mut r, RecordedAction { page: i, kind: .Goto(url.clone()) }) }
+    r.pages[i].quiet = true
+    let done = try page.goto(url)
+    r.poll()?
+    r.pages[i].quiet = false
+    done?
+}
+
+/// Lets the mouse do something else from now on, in all pages.
+pub fn CodeRecorder.use_tool(mut r: CodeRecorder, tool: RecorderTool) needs { Browser } fails { Error } {
+    r.poll()?
+    if tool is .Record | .Off { r.resting = tool }
+    change_tool(mut r, tool)?
+}
+
+priv fn change_tool(mut r: CodeRecorder, tool: RecorderTool) needs { Browser } fails { Error } {
+    r.tool = tool
+    r.changes += 1
+    let kept: Vec<RecordedDocument> = []
+    for one in move std.mem.take(mut r.documents) { if set_mode(one, tool)? { kept.push(one) } }
+    r.documents = kept
+}
+
+/// Tells one document. False when it is gone.
+priv fn set_mode(d: RecordedDocument, tool: RecorderTool) -> bool needs { Browser } fails { Error } {
+    match try cdp_run_in(d.session, d.scope, "globalThis.__bloodwrightRecorder?.mode(${json_string(tool_word(tool))})") {
+        .Ok(_) => true,
+        .Err(.Closed { during }) => fail .Closed { during },
+        .Err(_) => false,
+    }
+}
+
+/// Ends the recording. The pages stay as they are.
+pub fn CodeRecorder.stop(move r: CodeRecorder) needs { Browser } fails { Error } {
+    Browser.change_life(.Recording { context: r.context.id.clone(), commands: [], tabs: false })
+    r.use_tool(.Off)?
+}
+
+// ---- From what is told to actions --------------------------------------------------------------
+
+/// Adds an action, or a part of the one before.
+priv fn note(mut r: CodeRecorder, move action: RecordedAction) {
+    if !(r.resting is .Record) { return }
+    r.changes += 1
+    let count = r.actions.len()
+    if count > 0 && action.node > 0 {
+        let before = r.actions[count - 1]
+        let same = before.page == action.page && before.node == action.node && before.session == action.session && before.scope == action.scope
+        let joined: Option<RecordedKind> = if !same { .None } else {
+            match (before.kind, action.kind) {
+                (.Fill(_), .Fill(text)) => .Some(.Fill(text.clone())),
+                (.SetValue(_), .SetValue(text)) => .Some(.SetValue(text.clone())),
+                (.Click(first), .Click(next)) if next.count == first.count + 1 && next.button == first.button && next.modifiers == first.modifiers => .Some(.Click(next.clone())),
+                _ => .None,
+            }
+        }
+        if joined is .Some(kind) { r.actions[count - 1].kind = kind; return }
+    }
+    r.actions.push(action)
+}
+
+/// The number of a page. One that is new gets the next.
+priv fn page_number(mut r: CodeRecorder, page: Page) -> u64 needs { Browser } {
+    for i in 0..r.pages.len() { if r.pages[i].page.session == page.session { return i } }
+    add_page(mut r, page, false)
+    r.pages.len() - 1
+}
+
+/// `opened`: another page has opened it.
+priv fn add_page(mut r: CodeRecorder, page: Page, opened: bool) needs { Browser } {
+    let (_, opener) = Browser.origin(page.session)
+    let from: Option<u64> = if opener is .Some(by) { .Some(page_number(mut r, by)) }
+        // It is closed already, and nobody knows any more who did it.
+        else if opened { .Some(if r.actions.is_empty() { 0 } else { r.actions[r.actions.len() - 1].page }) }
+        else { .None }
+    let number = r.pages.len()
+    r.pages.push(RecordedPage { page: page.clone(), fresh: from.is_some() })
+    note(mut r, if from is .Some(by) { RecordedAction { page: by, kind: .Popup(number) } } else { RecordedAction { page: number, kind: .Open } })
+}
+
+priv fn meet_pages(mut r: CodeRecorder) needs { Browser } {
+    // A pop up is told by an event, after the click that opened it.
+    for page in Browser.pages(r.context.id) { if Browser.origin(page.session).1.is_none() { let _ = page_number(mut r, page) } }
+}
+
+priv fn meet_closes(mut r: CodeRecorder) needs { Browser } {
+    let open = [page.session.clone() for page in Browser.pages(r.context.id)]
+    for i in 0..r.pages.len() {
+        if r.pages[i].closed || open.contains(r.pages[i].page.session) { continue }
+        // A pop up can be known before it is ready.
+        if Browser.origin(r.pages[i].page.session).0 == r.context.id { continue }
+        r.pages[i].closed = true
+        let session = r.pages[i].page.session.clone()
+        r.documents.retain({ one => one.page != session })
+        // The end of the last page is that of the test.
+        if !open.is_empty() { note(mut r, RecordedAction { page: i, kind: .Close }) }
+        r.changes += 1
+    }
+}
+
+priv fn hear_person(mut r: CodeRecorder, call: BindingCall) needs { Browser } fails { Error } {
+    let json: str = if call.args.is_empty() { "null" } else { call.args[0].clone() }
+    let told = try { std.json.decode<PersonTold>(json)? } catch { bad => fail .Decode { detail: "what the recorder told: ${bad.format()}" } }
+    let page = page_number(mut r, call.page)
+    match told.kind {
+        "hello" => return greet(mut r, page, call, told)?,
+        "leave" => { r.pages[page].left_at = told.at; return },
+        "cancel" => return change_tool(mut r, r.resting)?,
+        _ => {},
+    }
+    let target = if told.rest { reach(mut r, call, told) } else { told.code.clone() }
+    if told.kind == "picked" {
+        r.picked = target
+        return change_tool(mut r, r.resting)?
+    }
+    r.pages[page].acted_at = told.at
+    if !told.main { r.pages[page].framed_at = told.at }
+    let kind: RecordedKind = match told.kind {
+        "click" => .Click(RecordedClick {
+            button: match told.button { "right" => .Right, "middle" => .Middle, _ => .Left },
+            count: told.count,
+            modifiers: [modifier_named(name) for name in told.modifiers],
+            position: if told.x is .Some(x) && told.y is .Some(y) { .Some(Point { x, y }) } else { .None },
+        }),
+        "fill" => .Fill(told.value.clone()),
+        "set" => .SetValue(told.value.clone()),
+        "press" => .Press(told.key.clone()),
+        "select" => .Select([if one.index is .Some(i) { OptionChoice.Index(i) } else { OptionChoice.Value(one.value.clone()) } for one in told.choices], told.several),
+        "check" => .Check,
+        "uncheck" => .Uncheck,
+        "files" => .Files(told.files.clone()),
+        "expect" => match told.what {
+            "text" => .ExpectText(told.value.clone()),
+            "value" => .ExpectValue(told.value.clone()),
+            "checked" => .ExpectChecked(true),
+            "unchecked" => .ExpectChecked(false),
+            _ => .ExpectVisible,
+        },
+        other => fail .Decode { detail: "what the recorder told: there is no action ${json_string(other)}" },
+    }
+    let action = RecordedAction { page, kind, target, node: told.node, session: call.session.clone(), scope: call.scope }
+    if told.kind == "expect" {
+        // A check is wanted, whether or not the rest is recorded.
+        let resting = r.resting
+        r.resting = .Record
+        note(mut r, action)
+        r.resting = resting
+        return change_tool(mut r, resting)?
+    }
+    note(mut r, action)
+}
+
+priv fn modifier_named(name: str) -> Modifier {
+    match name { "Alt" => .Alt, "Control" => .Control, "Meta" => .Meta, _ => .Shift }
+}
+
+/// The locator of an element in a frame of another site, with the way there.
+priv fn reach(mut r: CodeRecorder, call: BindingCall, told: PersonTold) -> str needs { Browser } {
+    let into = way_into(call, told.up)
+    for one in mut r.documents {
+        if one.session != call.session || one.scope != call.scope { continue }
+        // The document can be gone by now, when a click has led out of it.
+        if into.is_empty() { into = one.into.clone() } else { one.into = into.clone() }
+    }
+    if into.is_empty() { into = "frame_locator(\"iframe\")" }
+    if told.code.is_empty() { "$into.locator(\"body\")" } else { "$into.${told.code}" }
+}
+
+/// Empty when the document or a frame around it is gone.
+priv fn way_into(call: BindingCall, up: u64) -> str needs { Browser } {
+    let frame = cdp_frame_in(call.session, call.scope) ?? return ""
+    code_into(call.page, frame, up) ?? ""
+}
+
+/// How much later than its cause a document can begin, and how much earlier by a clock that is not the
+/// same one, in milliseconds.
+priv const CAUSED_WITHIN: f64 = 2000.0
+priv const CLOCKS_APART: f64 = 100.0
+priv const SETTLED_WITHIN_MS: u64 = 100
+
+priv fn is_caused(began: f64, cause: f64) -> bool { cause > 0.0 && began > cause - CLOCKS_APART && began < cause + CAUSED_WITHIN }
+
+/// A new document.
+priv fn greet(mut r: CodeRecorder, page: u64, call: BindingCall, told: PersonTold) needs { Browser } fails { Error } {
+    let session = r.pages[page].page.session.clone()
+    // The frames that have a process of their own can come before the page that they are in.
+    r.documents.retain({ one => one.session != call.session || (one.scope != call.scope && !told.main) })
+    let document = RecordedDocument { page: session, session: call.session.clone(), scope: call.scope, into: if told.rest { way_into(call, 0) } else { "" } }
+    if set_mode(document, r.tool)? { r.documents.push(document) }
+    let real = told.url.starts_with("http") || told.url.starts_with("file:") || told.url.starts_with("data:")
+    if !told.main || !real { return }
+
+    let before = r.pages[page].index
+    let index = place_of_document(r.pages[page].page, told, before)?
+    r.pages[page].index = index
+    if r.pages[page].quiet { return }
+    if r.pages[page].fresh { r.pages[page].fresh = false; return }
+    let one = r.pages[page].clone()
+    // What was done in the document before has had its effect.
+    r.pages[page].left_at = 0.0
+    r.pages[page].acted_at = 0.0
+    r.pages[page].framed_at = 0.0
+    // A button of the page can go back too, and that is told by nothing else.
+    let acted = told.how != "navigate" && is_caused(told.at, one.acted_at)
+    if acted || is_caused(told.at, one.left_at) || is_caused(told.at, one.framed_at) { return }
+    match told.how {
+        "reload" => note(mut r, RecordedAction { page, kind: .Reload }),
+        "back_forward" => {
+            for _ in index..before { note(mut r, RecordedAction { page, kind: .Back }) }
+            for _ in before..index { note(mut r, RecordedAction { page, kind: .Forward }) }
+        },
+        _ => note(mut r, RecordedAction { page, kind: .Goto(told.url.clone()) }),
+    }
+}

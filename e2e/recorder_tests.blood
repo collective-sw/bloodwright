@@ -1,0 +1,364 @@
+// The code recorder. The library moves the mouse and types as a person would, and the test reads what was
+// recorded. As `Site` and `Stage`, the site runs inside the test, and `localhost` is another site.
+
+namespace e2e
+
+const RECORD_FORM: str = r##"<!DOCTYPE html><title>Shop</title>
+<h1>Shop</h1>
+<form action="/done"><label>Name <input name=who></label> <label>Notes <textarea></textarea></label>
+<label><input type=checkbox id=terms> I agree</label>
+<label><input type=radio name=size value=s> Small</label><label><input type=radio name=size value=l> Large</label>
+<label>Color <select id=color><option value=r>Red</option><option value=g>Green</option><option value=g>Grey</option></select></label>
+<label>Extras <select multiple><option>Bag</option><option>Card</option></select></label>
+<label>Day <input type=date></label>
+<label>Photo <input type=file multiple></label>
+<button>Order</button></form>
+<button id=plus onclick="this.textContent = 'Added ' + (window.n = (window.n ?? 0) + 1)">Add to cart</button>
+<button onclick="alert('Hi\n&quot;$5&quot;')">Greet</button>
+<div id=edit contenteditable role=textbox aria-label=Diary>old</div>
+<canvas width=100 height=50 style="background: silver"></canvas>
+<a href="/done">Details</a> <a href="/popup" target=_blank>Help</a> <a href="/file" >Invoice</a> <a href="#top">Top</a>
+<button onclick="history.back()">Back</button>
+<script>document.addEventListener('keydown', e => { if (e.key === '?') document.title = 'Asked' })</script>"##
+
+const RECORD_FAR: str = "<!DOCTYPE html><title>Far</title><button onclick=\"this.textContent = 'Paid'\">Pay</button><input placeholder=Card><a href=/done target=_top>Out</a>"
+
+layer Counter: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/done", 1)?
+        b.add(.Get, "/popup", 2)?
+        b.add(.Get, "/file", 3)?
+        b.add(.Get, "/far", 4)?
+        b.add(.Get, "/around", 5)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id() {
+            0 => html(200, RECORD_FORM),
+            1 => html(200, "<!DOCTYPE html><title>Done</title><h1>Done</h1><a href='/'>Again</a>"),
+            2 => html(200, "<!DOCTYPE html><title>Help</title><button onclick=\"this.textContent = 'Asked'\">Ask</button>"),
+            3 => http.Response.text(200, "a,b").with_header("Content-Disposition", "attachment; filename=\"invoice.csv\""),
+            4 => html(200, RECORD_FAR),
+            _ => html(200, "<!DOCTYPE html><title>Around</title><h1>Around</h1><script>document.write(`<iframe name=pay src='http://localhost:$${location.port}/far'></iframe>`)</script>"),
+        }
+    }
+}
+
+/// Reads until the last step has `part` in it. What a page tells can come after the answer to the click
+/// that made it tell.
+fn until(mut r: bloodwright.CodeRecorder, part: str) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    for _ in 0..500 {
+        r.poll()?
+        let steps = bloodwright.recorded_steps(r.actions())
+        if !steps.is_empty() && steps[steps.len() - 1].contains(part) { return }
+        r.watch(10)?
+    }
+    fail .Protocol { method: "until", detail: "the last step does not have $part in it:\n${steps_of(r)}" }
+}
+
+/// Reads until the tool has done its work.
+fn until_done(mut r: bloodwright.CodeRecorder) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let tool = r.tool()
+    for _ in 0..500 {
+        r.watch(5)?
+        if r.tool() != tool { return }
+    }
+    fail .Protocol { method: "until_done", detail: "$tool has found nothing" }
+}
+
+fn steps_of(r: bloodwright.CodeRecorder) -> str { std.text.join(bloodwright.recorded_steps(r.actions()), "\n") }
+
+fn record_form(port: u16) -> str needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context_with(bloodwright.ContextOptions { accept_downloads: true })?
+    let recorder = context.record()?
+    let page = context.new_page()?
+    recorder.goto(page, "http://127.0.0.1:$port/")?
+    page.by_label("Name").click()?
+    page.by_label("Name").press_sequentially("Ann")?
+    page.press("Backspace")?
+    page.press("Tab")?
+    page.by_label("Notes").fill("two\nlines")?
+    page.by_label("I agree").click()?
+    page.by_text("I agree").click()?
+    page.by_text("Large").click()?
+    page.by_label("Color").focus()?
+    page.press("G")?
+    page.by_label("Extras").locator("option").nth(1).click()?
+    page.by_role("button").named("Add to cart").click()?
+    page.locator("#plus").dblclick()?
+    page.locator("#plus").click(bloodwright.ClickOptions { button: .Right, modifiers: [.Shift] })?
+    page.locator("#plus").click(bloodwright.ClickOptions { button: .Middle })?
+    page.locator("#edit").fill("new")?
+    page.locator("canvas").click(bloodwright.ClickOptions { position: .Some(bloodwright.Point { x: 10.0, y: 20.0 }) })?
+    page.press("?")?
+    page.press("Control+Shift+K")?
+    page.by_role("button").named("Greet").click()?
+    until(mut recorder, "wait_for_dialog")?
+    page.by_role("link").named("Top").click()?
+    page.by_role("link").named("Invoice").click()?
+    let _ = page.wait_for_download()?
+    until(mut recorder, "wait_for_download")?
+    page.by_role("link").named("Help").click()?
+    let popup = page.wait_for_popup()?
+    until(mut recorder, "wait_for_popup")?
+    popup.by_role("button").click()?
+    popup.clone().close()?
+    until(mut recorder, "page1.close")?
+    page.by_label("Name").click()?
+    page.press("Enter")?
+    page.wait_for_url("/done")?
+    // The recorder asks where the page is in its history, so it must hear of a document while it is there.
+    recorder.watch(100)?
+    until(mut recorder, "Enter")?
+    page.go_back()?
+    until(mut recorder, "go_back")?
+    page.go_forward()?
+    until(mut recorder, "go_forward")?
+    page.reload()?
+    until(mut recorder, "reload")?
+    page.goto("http://127.0.0.1:$port/popup")?
+    until(mut recorder, "/popup")?
+    page.goto("http://127.0.0.1:$port/")?
+    until(mut recorder, ":$port/\")")?
+    page.by_role("button").named("Back").click()?
+    page.wait_for_url("/popup")?
+    recorder.watch(50)?
+    until(mut recorder, "Back")?
+    let steps = steps_of(recorder)
+    recorder.stop()?
+    context.close()?
+    steps
+}
+
+const RECORDED_FORM: str = r#"page.goto("SITE/")?
+page.by_role("textbox").named("Name").click()?
+page.by_role("textbox").named("Name").fill("An")?
+page.by_role("textbox").named("Name").press("Tab")?
+page.by_role("textbox").named("Notes").fill("two\nlines")?
+page.by_role("checkbox").named("I agree").check()?
+page.by_role("checkbox").named("I agree").uncheck()?
+page.by_role("radio").named("Large").check()?
+page.by_role("combobox").named("Color").select_option("g")?
+page.by_role("listbox").named("Extras").select_options([.Value("Card")])?
+page.by_role("button").named("Add to cart").click()?
+page.by_role("button").named("Added 1").dblclick()?
+page.by_role("button").named("Added 3").click(bloodwright.ClickOptions { button: .Right, modifiers: [.Shift] })?
+page.by_role("button").named("Added 3").click(bloodwright.ClickOptions { button: .Middle })?
+page.by_role("textbox").named("Diary").fill("new")?
+page.locator("canvas").click(bloodwright.ClickOptions { position: .Some(bloodwright.Point { x: 10.0, y: 20.0 }) })?
+page.press("?")?
+page.press("Control+Shift+K")?
+page.by_role("button").named("Greet").click()?
+// It was dismissed: alert "Hi\n\"$$5\"". Page.on_dialog gives another answer.
+let _ = page.wait_for_dialog()?
+page.by_role("link").named("Top").click()?
+page.by_role("link").named("Invoice").click()?
+let _ = page.wait_for_download()?
+page.by_role("link").named("Help").click()?
+let page1 = page.wait_for_popup()?
+page1.by_role("button").named("Ask").click()?
+page1.close()?
+page.by_role("textbox").named("Name").click()?
+page.by_role("textbox").named("Name").press("Enter")?
+page.go_back()?
+page.go_forward()?
+page.reload()?
+page.goto("SITE/popup")?
+page.goto("SITE/")?
+page.by_role("button").named("Back").click()?"#
+
+/// The first line that is not as wanted, or nothing.
+fn difference(steps: str, wanted: str) -> str {
+    let is = steps.split("\n")
+    let want = wanted.split("\n")
+    for i in 0..std.num.max(is.len(), want.len()) {
+        let (one, other) = (is.get(i) ?? "no line", want.get(i) ?? "no line")
+        if one != other { return "$one\nand not\n$other" }
+    }
+    ""
+}
+
+@tag("chrome")
+test "a session in one page is recorded as a person would write it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Counter, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port =>
+            let steps = bloodwright.expect_ok(try record_form(port))?
+            let wrong = difference(steps, RECORDED_FORM.replace("SITE", "http://127.0.0.1:$port"))
+            assert wrong == ""
+        }?
+    }
+}
+
+fn record_frames(port: u16) -> str needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    // It is open before the recording begins, and so is the frame in it.
+    let page = context.new_page()?
+    page.goto("http://127.0.0.1:$port/around")?
+    let pay = page.frame_locator("[name=pay]")
+    pay.by_role("button").wait_for()?
+    let recorder = context.record()?
+    recorder.watch(20)?
+    pay.by_role("button").click()?
+    pay.by_role("textbox").fill("4111")?
+    pay.by_role("link").click()?
+    page.wait_for_url("/done")?
+    until(mut recorder, "Out")?
+    recorder.watch(100)?
+    // Another document, with another frame.
+    recorder.goto(page, "http://127.0.0.1:$port/around")?
+    pay.by_role("textbox").click()?
+    page.press("Escape")?
+    until(mut recorder, "Escape")?
+    let steps = steps_of(recorder)
+    recorder.stop()?
+    context.close()?
+    steps
+}
+
+const RECORDED_FRAMES: str = r#"page.frame_locator("iframe[name=\"pay\"]").by_role("button").named("Pay").click()?
+page.frame_locator("iframe[name=\"pay\"]").by_role("textbox").named("Card").fill("4111")?
+page.frame_locator("iframe[name=\"pay\"]").by_role("link").named("Out").click()?
+page.goto("SITE/around")?
+page.frame_locator("iframe[name=\"pay\"]").by_role("textbox").named("Card").click()?
+page.frame_locator("iframe[name=\"pay\"]").by_role("textbox").named("Card").press("Escape")?"#
+
+@tag("chrome")
+test "what is done in a frame of another site is recorded with the way there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Counter, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port =>
+            let steps = bloodwright.expect_ok(try record_frames(port))?
+            let wrong = difference(steps, RECORDED_FRAMES.replace("SITE", "http://127.0.0.1:$port"))
+            assert wrong == ""
+        }?
+    }
+}
+
+@tag("chrome")
+test "the same when the frame is in the process of the page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Counter, bloodwright.Wire.Launch(bloodwright.LaunchOptions { args: ["--disable-site-isolation-trials", "--disable-features=IsolateOrigins,site-per-process"] }), bloodwright.Browser.Live } {
+        with_site() { port =>
+            let steps = bloodwright.expect_ok(try record_frames(port))?
+            let wrong = difference(steps, RECORDED_FRAMES.replace("SITE", "http://127.0.0.1:$port"))
+            assert wrong == ""
+        }?
+    }
+}
+
+const TOOLS_PAGE: str = r#"<h1>Total: <b>$5</b></h1><label>Name <input value="Ann"></label><label><input type=checkbox checked> Agree</label>
+<button onclick="window.clicks = (window.clicks ?? 0) + 1"><i>Go</i></button><p></p><input type=checkbox style="display:none" id=own><label for=own>Drawn</label>
+<button id=held>Held</button><label id=stopped>Stopped <input type=checkbox id=never></label>
+<script>stopped.onclick = e => e.preventDefault(); addEventListener('keydown', () => window.keys = (window.keys ?? 0) + 1)</script>"#
+
+/// A click with nothing but the mouse. `Locator.click` leaves a guard in the page until its click arrives,
+/// and while a tool is used, no click does.
+fn tap(page: bloodwright.Page, l: bloodwright.Locator) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    l.hover()?
+    page.mouse_down()?
+    page.mouse_up()?
+}
+
+fn use_tools() needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    let page = context.new_page()?.with_timeout(1_000)
+    let recorder = context.record(bloodwright.RecorderOptions { tool: .Off })?
+    page.set_content(TOOLS_PAGE)?
+    page.by_role("button").first().click()?
+    recorder.poll()?
+    assert recorder.actions().is_empty()
+    assert page.eval<i64>("window.clicks")? == 1
+
+    // Each tool takes one element, keeps the click from the page and is over.
+    recorder.use_tool(.Pick)?
+    page.locator("i").hover()?
+    page.locator("bloodwright-box").wait_for()?
+    tap(page, page.locator("i"))?
+    until_done(mut recorder)?
+    assert recorder.picked() == r#"by_role("button").named("Go")"#
+    assert recorder.tool() == .Off
+    assert recorder.actions().is_empty()
+    assert page.eval<i64>("window.clicks")? == 1
+    assert page.locator("bloodwright-box").count()? == 0
+    page.locator("i").click()?
+    assert page.eval<i64>("window.clicks")? == 2
+
+    recorder.use_tool(.Record)?
+    for (tool, target) in [(bloodwright.RecorderTool.ExpectVisible, "i"), (bloodwright.RecorderTool.ExpectText, "h1"), (bloodwright.RecorderTool.ExpectText, "p"), (bloodwright.RecorderTool.ExpectValue, "input"), (bloodwright.RecorderTool.ExpectValue, "[checked]")] {
+        recorder.use_tool(tool)?
+        if target == "p" { page.locator(target).run("el.style.height = '20px'")? }
+        tap(page, page.locator(target).first())?
+        until_done(mut recorder)?
+        assert recorder.tool() == .Record
+    }
+    // Escape gives the mouse back, and the page does not hear it.
+    recorder.use_tool(.ExpectText)?
+    page.press("Escape")?
+    until_done(mut recorder)?
+    assert recorder.tool() == .Record
+    assert page.eval<bool>("window.keys === undefined")?
+    // A box that is not shown is checked by its label, and one that the page holds back was only clicked.
+    page.by_text("Drawn").click()?
+    page.locator("#stopped").click(bloodwright.ClickOptions { position: .Some(bloodwright.Point { x: 5.0, y: 5.0 }) })?
+    // What a script does is not done by a person.
+    page.run("held.click(); document.querySelector('input').value = 'x'; document.querySelector('input').dispatchEvent(new Event('input', { bubbles: true }))")?
+    until(mut recorder, "Stopped")?
+    let wrong = difference(steps_of(recorder), r#"page.by_role("button").named("Go").expect(.Visible)?
+page.by_role("heading").expect(.Text("Total: $$5"))?
+page.by_role("paragraph").expect(.Visible)?
+page.by_role("textbox").named("Name").expect(.Value("Ann"))?
+page.by_role("checkbox").named("Agree").expect(.Checked)?
+page.by_text("Drawn").check()?
+page.by_text("Stopped").click()?"#)
+    if !wrong.is_empty() { fail .Protocol { method: "record", detail: wrong } }
+
+    recorder.clear()
+    assert recorder.actions().is_empty()
+    recorder.stop()?
+    page.by_role("button").first().click()?
+    // Documents after the end do not have the recorder.
+    page.goto("data:text/html,<button>Late</button>")?
+    page.by_role("button").click()?
+    assert page.events(.BindingCall)?.is_empty()
+    context.close()?
+}
+
+@tag("chrome")
+test "the tools take one element, and the page does not notice" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } { bloodwright.expect_ok(try use_tools())? }
+}
+
+fn look_for_recorder() needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context_with(bloodwright.ContextOptions { test_id_attribute: "data-pw" })?
+    context.expose_function("report")?
+    let recorder = context.record()?
+    let page = context.new_page()?.with_timeout(1_000)
+    recorder.goto(page, "data:text/html,<button data-pw=go>Go</button><script>window.before = Object.getOwnPropertyNames(window).filter(n => /bloodwrightR|TestId/.test(n)).length</script>")?
+    page.by_test_id("go").click()?
+    until(mut recorder, "click")?
+    assert recorder.actions()[2].target == r#"by_test_id("go")"#
+    // Its names are in a world of its own, and it has put nothing into the document. The test id is the page's.
+    assert page.eval<i64>("window.before")? == 1
+    assert page.eval<str>("document.documentElement.outerHTML.replace(/<script>.*<\\/script>/, '')")? == "<html><head></head><body><button data-pw=\"go\">Go</button></body></html>"
+    // A page that knows the name of its calls cannot make one.
+    page.run("__bloodwright_call(JSON.stringify({ name: 'recorder of bloodwright', id: 1, args: [{ kind: 'click', code: 'forged' }] }))")?
+    page.run("report(1); 0")?
+    let _ = page.next_binding_call("report")?
+    recorder.poll()?
+    assert recorder.actions().len() == 3
+    // What the recorder reads of dialogs and pop ups, the test can still wait for.
+    page.run("alert('one'); open('about:blank'); 0")?
+    until(mut recorder, "wait_for_popup")?
+    assert page.wait_for_dialog()?.message == "one"
+    let _ = page.wait_for_popup()?
+    recorder.poll()?
+    assert recorder.actions().len() == 5
+    assert recorder.pages().len() == 2
+    recorder.stop()?
+    context.close()?
+}
+
+@tag("chrome")
+test "a page cannot see the recorder or speak for it" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } { bloodwright.expect_ok(try look_for_recorder())? }
+}

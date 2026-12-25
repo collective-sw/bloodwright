@@ -59,6 +59,8 @@ pub struct PageState {
     priv device: Option<Device> = .None,
     /// Those that `wait_for_download_start` has returned.
     priv taken_downloads: Vec<Loading> = [],
+    /// How many downloads have begun, whoever was told of them.
+    priv downloads_begun: u64 = 0,
     priv coverage: Vec<CoverageRun> = [],
     /// When this is the state of a context and not of a page.
     priv context: ContextState = ContextState {},
@@ -272,7 +274,10 @@ priv fn hear(mut s: PageState, move news: News, now_ms: u64) -> Option<Answer> {
         .RequestEnded { id, failure, raw } => request_over(mut s.traffic, id, move failure, move raw, now_ms),
         .HeadersTold { id, sent, raw } => headers_told(mut s.traffic, id, sent, move raw),
         .DocumentShown { frame, loader, top } => document_shown(mut s.traffic, frame, loader, top, now_ms),
-        .DownloadBegun { id, name, url } => s.downloads.push(Loading { id, name, url }),
+        .DownloadBegun { id, name, url } => {
+            s.downloads.push(Loading { id, name, url })
+            s.downloads_begun += 1
+        },
         .DownloadEnded { id, path } => {
             for i in 0..s.downloads.len() { if s.downloads[i].id == id { s.downloads[i].end = .Some(path.clone()) } }
             for i in 0..s.taken_downloads.len() { if s.taken_downloads[i].id == id { s.taken_downloads[i].end = .Some(path.clone()) } }

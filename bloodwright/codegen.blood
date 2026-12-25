@@ -1,0 +1,221 @@
+// From what the recorder heard to a test in Blood. Text goes in only through `blood_string`, so that
+// nothing on a page can end a literal, and what cannot be written as a call becomes a comment.
+
+namespace bloodwright
+
+/// How the recorded test is written.
+@derive(Eq, Show)
+pub struct CodeOptions {
+    /// The name of the test.
+    pub name: str = "recorded",
+    /// The package that the file is for.
+    pub package: str = "recorded",
+    /// A device by its name in `device_names`. What `context` has in common with it is not written again.
+    pub device: str = "",
+    /// The options of the context that was recorded.
+    pub context: ContextOptions = ContextOptions {},
+    /// The file that the storage of the context comes from.
+    pub storage_path: str = "",
+    /// The browser to run the test in, as in `LaunchOptions.channel`.
+    pub channel: str = "",
+}
+
+/// A file with one test that does what was recorded. It compiles as it is, in a package that has `bloodwright`
+/// among its dependencies.
+pub fn recorded_test(actions: Vec<RecordedAction>, options: CodeOptions = CodeOptions {}) -> str {
+    let lines: Vec<str> = [
+        "// Recorded with bloodwright-codegen.",
+        "",
+        "namespace ${options.package}",
+        "",
+        "@tag(\"chrome\")",
+        "test ${blood_string(options.name)} {",
+        "    provide { std.sys.Host, bloodwright.Wire.Auto(${launch_code(options)}), bloodwright.Browser.Live } {",
+        "        let context = ${context_code(actions, options)}?",
+        "        let page = context.new_page()?",
+    ]
+    for step in recorded_steps(actions) { lines.push("        $step") }
+    lines.push("        context.close()?")
+    lines.push("    }")
+    lines.push("}")
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// The recorded calls alone, one line for each, for a test that has a `context` and a `page` already.
+pub fn recorded_steps(actions: Vec<RecordedAction>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for i in 0..actions.len() {
+        let action = actions[i]
+        let page = page_variable(action.page)
+        let target = if action.target.is_empty() { page.clone() } else { "$page.${action.target}" }
+        match action.kind {
+            // The first page is there from the start.
+            .Open => if action.page > 0 { lines.push("${new_page_name(actions, i, action.page)} = context.new_page()?") },
+            .Goto(url) => lines.push("$page.goto(${blood_string(url)})?"),
+            .Reload => lines.push("$page.reload()?"),
+            .Back => lines.push("$page.go_back()?"),
+            .Forward => lines.push("$page.go_forward()?"),
+            .Click(click) => lines.push("$target.${click_code(click)}?"),
+            .Fill(text) => lines.push("$target.fill(${blood_string(text)})?"),
+            .SetValue(value) => lines.push("$target.set_value(${blood_string(value)})?"),
+            .Press(key) => {
+                if (try read_chord(key)) is .Ok(_) { lines.push("$target.press(${blood_string(key)})?") }
+                else { lines.push("// Not repeated: press knows no key ${blood_string(key)}.") }
+            },
+            .Select(choices, several) => lines.push("$target.${select_code(choices, several)}?"),
+            .Check => lines.push("$target.check()?"),
+            .Uncheck => lines.push("$target.uncheck()?"),
+            .Files(names) => {
+                lines.push("// A page is not told where files are: put them in the folder that the test runs in.")
+                lines.push("$target.set_input_files([${std.text.join([blood_string(name) for name in names], ", ")}])?")
+            },
+            .Popup(number) => lines.push("${new_page_name(actions, i, number)} = $page.wait_for_popup()?"),
+            .Download => lines.push("let _ = $page.wait_for_download()?"),
+            .Dialog { kind, message } => {
+                lines.push("// It was dismissed: $kind ${blood_string(quoted(message))}. Page.on_dialog gives another answer.")
+                lines.push("let _ = $page.wait_for_dialog()?")
+            },
+            .Close => lines.push("$page.close()?"),
+            .ExpectVisible => lines.push("$target.expect(.Visible)?"),
+            .ExpectText(text) => lines.push("$target.expect(.Text(${blood_string(text)}))?"),
+            .ExpectValue(value) => lines.push("$target.expect(.Value(${blood_string(value)}))?"),
+            .ExpectChecked(want) => lines.push("$target.expect(${if want { ".Checked" } else { ".Unchecked" }})?"),
+        }
+    }
+    lines
+}
+
+priv fn page_variable(number: u64) -> str { if number == 0 { "page" } else { "page$number" } }
+
+/// `let page1`, or `let _` when nothing after action `at` uses the page.
+priv fn new_page_name(actions: Vec<RecordedAction>, at: u64, number: u64) -> str {
+    for i in at + 1..actions.len() { if actions[i].page == number { return "let ${page_variable(number)}" } }
+    "let _"
+}
+
+priv fn click_code(click: RecordedClick) -> str {
+    let options: Vec<str> = []
+    if click.button != .Left { options.push("button: ${variant(click.button)}") }
+    if click.count > 2 { options.push("click_count: ${click.count}") }
+    if !click.modifiers.is_empty() { options.push("modifiers: [${std.text.join([variant(one) for one in click.modifiers], ", ")}]") }
+    if click.position is .Some(at) { options.push("position: .Some(bloodwright.Point { x: ${at.x}, y: ${at.y} })") }
+    let name = if click.count == 2 { "dblclick" } else { "click" }
+    if options.is_empty() { "$name()" } else { "$name(bloodwright.ClickOptions { ${std.text.join(options, ", ")} })" }
+}
+
+/// A variant without fields as it is written where its type is known: `.Left`.
+priv fn variant<T: std.Show>(value: T) -> str {
+    let shown = "$value"
+    let parts = shown.split(".")
+    ".${parts[parts.len() - 1]}"
+}
+
+priv fn select_code(choices: Vec<OptionChoice>, several: bool) -> str {
+    if !several && choices.len() == 1 && choices[0] is .Value(value) { return "select_option(${blood_string(value)})" }
+    let all: Vec<str> = []
+    for choice in choices {
+        all.push(match choice {
+            .Value(value) => ".Value(${blood_string(value)})",
+            .Label(label) => ".Label(${blood_string(label)})",
+            .Index(i) => ".Index($i)",
+            .Either(text) => ".Either(${blood_string(text)})",
+        })
+    }
+    "select_options([${std.text.join(all, ", ")}])"
+}
+
+/// A text as a literal in Blood.
+priv fn blood_string(text: str) -> str {
+    let parts: Vec<str> = ["\""]
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 32 && c != '"' && c != '\\' && c != '$' && c != 127 { continue }
+        parts.push(text[start..i].clone())
+        parts.push(match c {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '$' => "$$$$",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            _ => "\\u{${hex_of(c)}}",
+        })
+        start = i + 1
+    }
+    parts.push(text[start..text.len()].clone())
+    parts.push("\"")
+    std.text.join(parts, "")
+}
+
+priv fn hex_of(c: u8) -> str {
+    let digits: str = "0123456789abcdef"
+    let high = (c / 16).to_u64()
+    let low = (c % 16).to_u64()
+    "${digits[high..high + 1]}${digits[low..low + 1]}"
+}
+
+priv fn launch_code(options: CodeOptions) -> str {
+    if options.channel.is_empty() { "bloodwright.LaunchOptions {}" } else { "bloodwright.LaunchOptions { channel: ${blood_string(options.channel)} }" }
+}
+
+/// The call that opens the context: only with what is not so by itself.
+priv fn context_code(actions: Vec<RecordedAction>, options: CodeOptions) -> str {
+    let known = device_named(options.device) ?? ContextOptions {}
+    let c = options.context
+    let set: Vec<str> = []
+    if c.viewport != known.viewport && c.viewport is .Some(size) { set.push("viewport: .Some(bloodwright.Viewport { width: ${size.width}, height: ${size.height} })") }
+    if actions.any({ one => one.kind is .Download }) { set.push("accept_downloads: true") }
+    if c.user_agent != known.user_agent { set.push("user_agent: ${blood_string(c.user_agent)}") }
+    if !c.locale.is_empty() { set.push("locale: ${blood_string(c.locale)}") }
+    if !c.timezone.is_empty() { set.push("timezone: ${blood_string(c.timezone)}") }
+    if c.geolocation is .Some(at) {
+        let accuracy = if at.accuracy > 0.0 { ", accuracy: ${at.accuracy}" } else { "" }
+        set.push("geolocation: .Some(bloodwright.Geolocation { latitude: ${at.latitude}, longitude: ${at.longitude}$accuracy })")
+    }
+    if !c.permissions.is_empty() { set.push("permissions: [${std.text.join([variant(one) for one in c.permissions], ", ")}]") }
+    if c.media.color_scheme is .Some(scheme) { set.push("media: bloodwright.Media { color_scheme: .Some(${variant(scheme)}) }") }
+    if !c.base_url.is_empty() { set.push("base_url: ${blood_string(c.base_url)}") }
+    if !options.storage_path.is_empty() { set.push("storage_state: .Some(bloodwright.load_storage_state(${blood_string(options.storage_path)})?)") }
+    if !c.test_id_attribute.is_empty() { set.push("test_id_attribute: ${blood_string(c.test_id_attribute)}") }
+    let device = device_code(options.device)
+    if set.is_empty() { return if device.is_empty() { "bloodwright.new_context()" } else { "bloodwright.new_context_with($device)" } }
+    if !device.is_empty() { set.push("..$device") }
+    "bloodwright.new_context_with(bloodwright.ContextOptions { ${std.text.join(set, ", ")} })"
+}
+
+// ---- Devices by name ---------------------------------------------------------------------------
+
+/// The names that `device_named` knows. Each of them can have " landscape" after it.
+pub fn device_names() -> Vec<str> { ["iPhone 13", "Pixel 7", "iPad (gen 10)", "Desktop Chrome"] }
+
+/// The options of a device by its name, such as "iPhone 13" or "iPhone 13 landscape". Case does not matter.
+pub fn device_named(name: str) -> Option<ContextOptions> {
+    let (plain, sideways) = split_device(name)
+    let options = match plain {
+        "iphone 13" => bloodwright.devices.iphone_13(),
+        "pixel 7" => bloodwright.devices.pixel_7(),
+        "ipad (gen 10)" => bloodwright.devices.ipad_10(),
+        "desktop chrome" => bloodwright.devices.desktop_chrome(),
+        _ => return .None,
+    }
+    .Some(if sideways { bloodwright.devices.landscape(options) } else { options })
+}
+
+priv fn split_device(name: str) -> (str, bool) {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(" landscape") { (lower[0..lower.len() - 10].clone(), true) } else { (lower, false) }
+}
+
+/// The call in Blood that gives the device. Empty for a name that nobody knows.
+priv fn device_code(name: str) -> str {
+    let (plain, sideways) = split_device(name)
+    let call = match plain {
+        "iphone 13" => "iphone_13",
+        "pixel 7" => "pixel_7",
+        "ipad (gen 10)" => "ipad_10",
+        "desktop chrome" => "desktop_chrome",
+        _ => return "",
+    }
+    if sideways { "bloodwright.devices.landscape(bloodwright.devices.$call())" } else { "bloodwright.devices.$call()" }
+}

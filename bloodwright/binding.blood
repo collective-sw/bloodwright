@@ -119,6 +119,7 @@ priv fn add_context_scripts(p: Page, context: str) needs { Browser } fails { Err
         if one.context.id != context { continue }
         for script in one.scripts { install_script(p, script)? }
         for script in one.inits { p.add_init_script(script)? }
+        for command in one.recorder { let _ = cdp_call(p.session, command.method, command.params, COMMAND_TIMEOUT_MS)? }
     }
 }
 

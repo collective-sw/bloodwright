@@ -1,0 +1,133 @@
+// `Locator.suggest` and `Page.locator_from_code`: from an element to its locator and back.
+
+namespace e2e
+
+/// The document that `window.__doc` is, and every element in it, also those in shadow roots.
+const COLLECT_JS: str = r#"
+    const all = root => [...root.querySelectorAll('*')].flatMap(el => [el, ...el.shadowRoot ? all(el.shadowRoot) : []])
+    const frames = doc => [doc, ...[...doc.querySelectorAll('iframe')].filter(f => f.contentDocument).flatMap(f => frames(f.contentDocument))]
+    window.__all = frames(document).flatMap(all)
+    window.__all.forEach((el, i) => el.__place = i)"#
+
+/// Suggests a locator for every element that `scope` matches and finds the element again with it.
+fn suggest_all(page: bloodwright.Page, scope: bloodwright.Locator) -> Vec<str> needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let found: Vec<str> = []
+    for one in scope.all()? {
+        let place = one.eval<i64>("el.__place ?? -1")?
+        let code = one.suggest()?
+        let again = page.locator_from_code(code)?
+        // Messages do not double a dollar sign.
+        if again.to_string() != code.replace("$$$$", "$$") { fail .Protocol { method: "to_string", detail: "$code became ${again.to_string()}" } }
+        let there = again.eval<i64>("el.__place ?? -1")?
+        if place < 0 || there != place { fail .Protocol { method: "suggest", detail: "$code is element $there and not $place" } }
+        found.push(code)
+    }
+    found
+}
+
+fn suggest_file(url: str) -> Vec<str> needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    let page = context.new_page()?.with_timeout(1_000)
+    page.goto(url)?
+    page.run(COLLECT_JS)?
+    let found = suggest_all(page, page.locator("*"))?
+    context.close()?
+    found
+}
+
+@tag("chrome")
+test "every element of the pages gets a locator that finds it and nothing else" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        for (name, least) in [("roles.html", 120u64), ("invitation.html", 18u64), ("news.html", 40u64), ("shapes.html", 11u64), ("login.html", 8u64)] {
+            let url = page_file(name)?
+            assert (bloodwright.expect_ok(try suggest_file(url))?).len() >= least
+        }
+    }
+}
+
+/// What a person would write, in the order of the elements of `hard.html`.
+const HARD: str = r##"by_role("navigation").named("Main").by_role("link").named("Home")
+by_role("button").named_exact("Save")
+by_role("button").named("Save all")
+by_role("button").named_exact("save")
+by_test_id("go")
+by_test_id("twin").nth(1)
+by_role("button").named("Cost: $$5 {x} $${y} \"now\" \\ 'then'")
+by_role("button").named("Tab and line")
+by_role("button").named("Émile 東京 🦀")
+locator("button:nth-of-type(10) > svg > circle")
+by_role("row").named("Bob Delete Open").by_role("button").named("Delete")
+by_role("listitem").filter_text("Bread").by_role("button").named("Add")
+by_role("button").named("Add").nth(2)
+by_role("textbox").named("First name")
+by_role("textbox").named_exact("Search")
+locator("input[name=\"bare\"]")
+by_role("textbox").nth(6)
+by_role("img").named_exact("Logo")
+by_text("This paragraph is long. It goes on and on, so that nobody would write all of it").nth(1)
+by_text_exact("Unseen")
+by_role("button").named("Buy one")
+locator("#one").by_role("button").named("Hide")
+locator("#two").by_text("9")"##
+
+fn suggest_hard(url: str) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    let page = context.new_page()?.with_timeout(1_000)
+    page.goto(url)?
+    page.run(COLLECT_JS)?
+    let found = suggest_all(page, page.locator("*"))?
+    for code in HARD.split("\n") { if !found.contains(code) { fail .Protocol { method: "suggest_hard", detail: "no element got $code" } } }
+
+    // Frames of the same site, one with a name, two with nothing but their places, and one in another.
+    assert suggest_all(page, page.frame_locator("[name=inner]").locator("body *"))? == [r#"frame_locator("iframe[name=\"inner\"]").by_role("button").named("Save")"#, r#"frame_locator("iframe[name=\"inner\"]").locator("iframe")"#]
+    assert suggest_all(page, page.frame_locator("[name=inner]").frame_locator("iframe").locator("p"))? == [
+        r#"frame_locator("iframe[name=\"inner\"]").frame_locator("iframe").by_text("Deep")"#,
+        r#"frame_locator("iframe[name=\"inner\"]").frame_locator("iframe").by_text("Down")"#,
+    ]
+    assert page.locator("iframe").nth(2).content_frame().by_role("button").suggest()? == r#"frame_locator("iframe:nth-of-type(3)").by_role("button").named("Right")"#
+    context.close()?
+}
+
+@tag("chrome")
+test "hard elements get the locator that a person would write" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let url = page_file("hard.html")?
+        bloodwright.expect_ok(try suggest_hard(url))?
+    }
+}
+
+fn suggest_far(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = nest_page(port, "<p>Top</p><iframe name=other src='FAR/form'></iframe><iframe name=far src='FAR/mid'></iframe>")?
+    page.frame_locator("[name=far]").locator("body").wait_for()?
+    let outer = page.frame_locator("[name=far]").locator("*").first()
+    assert outer.suggest()?.starts_with("frame_locator(\"iframe[name=\\\"far\\\"]\").")
+    let inner = page.frame_locator("[name=far]").frame_locator("iframe").locator("body")
+    inner.wait_for()?
+    let code = inner.suggest()?
+    assert code.starts_with("frame_locator(\"iframe[name=\\\"far\\\"]\").frame_locator(\"iframe")
+    inner.run("el.__place = 7")?
+    assert page.locator_from_code(code)?.eval<i64>("el.__place ?? -1")? == 7
+    page.context().close()?
+}
+
+@tag("chrome")
+test "an element in a frame of another site gets the way through the frames too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try suggest_far(port))? }?
+    }
+}
+
+fn suggest_by_attribute() needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context_with(bloodwright.ContextOptions { test_id_attribute: "data-pw" })?
+    let page = context.new_page()?.with_timeout(300)
+    page.set_content("<button data-pw=one data-testid=two>Go</button><button>Stop</button>")?
+    assert page.by_role("button").first().suggest()? == r#"by_test_id("one")"#
+    assert refusal(try page.by_role("button").suggest()) == r#"by_role("button"): matched 2 elements; add .nth(i) or a narrower selector"#
+    assert refusal(try page.by_role("link").suggest()).starts_with(r#"suggest by_role("link"): timed out after 300ms; element was missing"#)
+    context.close()?
+}
+
+@tag("chrome")
+test "a suggestion uses the test id of the context, and needs one element" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } { bloodwright.expect_ok(try suggest_by_attribute())? }
+}
