@@ -106,6 +106,8 @@ priv struct Life {
     log: Vec<Logged> = [],
     /// The connection is gone.
     lost: bool = false,
+    /// The inspector that is asked before each action, after `Page.pause`.
+    stepping: Option<Inspector> = .None,
 }
 
 /// What an event says about pages, frames, workers and what they do.
@@ -166,6 +168,8 @@ pub enum LifeChange {
     ForgetEvents { page: str, kind: EventKind },
     /// These commands put the recorder into each page of the context.
     Recording { context: str, commands: Vec<Command>, tabs: bool },
+    /// Whether this inspector is asked before each action.
+    Stepping(Option<Inspector>),
 }
 
 /// Whose events are asked for.
@@ -346,6 +350,7 @@ priv fn life_change(mut l: Life, move change: LifeChange) {
         .Recording { context, commands, tabs } => {
             for one in mut l.contexts { if one.context.id == context { one.recorder = commands.clone(); one.tabs = tabs } }
         },
+        .Stepping(inspector) => l.stepping = inspector,
         .ForgetEvents { page, kind } => l.log.retain({ entry => entry.page != page || entry.kind != kind }),
     }
 }

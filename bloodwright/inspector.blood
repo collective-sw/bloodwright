@@ -1,0 +1,259 @@
+// The inspector: a page beside the recorded ones that shows the code as it grows and has the buttons of the
+// recorder. It is a page of the same browser, in a context of its own, and the library drives it like any
+// other. Its buttons call `inspector_do`, and `Inspector.update` does what they say and shows what is new.
+
+namespace bloodwright
+
+priv const INSPECTOR_CALL: str = "inspector_do"
+
+/// `show(view)` draws an `InspectorView`. Nothing here comes from the network.
+priv const INSPECTOR_HTML: str = r#"<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Bloodwright inspector</title>
+<style>
+  :root { color-scheme: light dark; --ink: light-dark(rgb(42, 15, 18), rgb(245, 232, 230)); --ground: light-dark(rgb(253, 250, 248), rgb(27, 17, 18)); --line: light-dark(rgb(226, 212, 209), rgb(74, 48, 50)); --blood: light-dark(rgb(184, 24, 40), rgb(255, 118, 122)); --quiet: light-dark(rgb(110, 82, 82), rgb(190, 164, 162)); }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: var(--ground); color: var(--ink); font: 14px/1.45 system-ui, sans-serif; }
+  header, footer, #paused { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  footer { border: 0; border-top: 1px solid var(--line); }
+  button { font: inherit; color: inherit; background: none; border: 1px solid var(--line); border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+  button:hover { border-color: var(--blood); }
+  button:focus-visible, input:focus-visible, pre:focus-visible { outline: 2px solid var(--blood); outline-offset: 1px; }
+  button[aria-pressed=true] { background: var(--blood); border-color: var(--blood); color: var(--ground); }
+  .gap { flex: 1; }
+  #paused { background: color-mix(in srgb, var(--blood) 12%, transparent); }
+  #paused[hidden] { display: none; }
+  #waiting { flex: 1; min-width: 12em; font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+  pre { flex: 1; margin: 0; padding: 12px 14px; overflow: auto; font: 13px/1.6 ui-monospace, Menlo, Consolas, monospace; tab-size: 4; }
+  label { font-weight: 600; }
+  input { flex: 1; min-width: 12em; font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; color: inherit; background: none; border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px; }
+  #note { flex-basis: 100%; min-height: 1.45em; color: var(--quiet); overflow-wrap: anywhere; }
+</style>
+<header>
+  <button id="record" aria-pressed="false">Record</button>
+  <button id="pick" aria-pressed="false">Pick locator</button>
+  <button id="visible" aria-pressed="false">Expect visible</button>
+  <button id="text" aria-pressed="false">Expect text</button>
+  <button id="value" aria-pressed="false">Expect value</button>
+  <span class="gap"></span>
+  <button id="copy">Copy</button>
+  <button id="clear">Clear</button>
+</header>
+<div id="paused" role="status" hidden>
+  <span id="waiting"></span>
+  <button id="step">Step</button>
+  <button id="resume">Resume</button>
+</div>
+<pre id="code" tabindex="0" aria-label="Recorded code"></pre>
+<footer>
+  <label for="locator">Locator</label>
+  <input id="locator" spellcheck="false" autocomplete="off" placeholder="by_role(&quot;button&quot;).named(&quot;Save&quot;)">
+  <button id="copy_locator">Copy locator</button>
+  <div id="note" role="status"></div>
+</footer>
+<script>
+  const by = id => document.getElementById(id);
+  const ask = (what, value = "") => inspector_do(what, value).catch(() => {});
+  let picks = 0;
+  function show(view) {
+    for (const tool of ["pick", "visible", "text", "value"]) by(tool).setAttribute("aria-pressed", String(view.tool === tool));
+    by("record").setAttribute("aria-pressed", String(view.recording));
+    by("record").textContent = view.recording ? "Stop recording" : "Record";
+    if (by("code").textContent !== view.code) {
+      by("code").textContent = view.code;
+      by("code").scrollTop = by("code").scrollHeight;
+    }
+    // What is being typed stays, until something else is picked.
+    if (view.picks !== picks) { picks = view.picks; by("locator").value = view.locator; }
+    by("note").textContent = view.note;
+    by("paused").hidden = !view.paused;
+    by("waiting").textContent = view.waiting;
+  }
+  const copy = text => {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    document.body.append(area);
+    area.select();
+    by("note").textContent = document.execCommand("copy") ? "Copied." : "The browser does not allow copying.";
+    area.remove();
+  };
+  for (const id of ["record", "pick", "visible", "text", "value", "clear", "step", "resume"]) by(id).onclick = () => ask(id);
+  by("copy").onclick = () => copy(by("code").textContent);
+  by("copy_locator").onclick = () => copy(by("locator").value);
+  by("locator").oninput = event => ask("locator", event.target.value);
+</script>
+</html>"#
+
+/// What the page shows.
+@derive(std.Json, Eq)
+priv struct InspectorView { code: str, tool: str, recording: bool, locator: str, picks: u64, note: str, paused: bool, waiting: str }
+
+@derive(Copy, Eq, Show)
+priv enum StepChoice { Step, Resume }
+
+/// The window of a recording, from `CodeRecorder.inspect`. It does something only while `update` is called.
+pub struct Inspector {
+    /// The recording that it shows.
+    pub recorder: CodeRecorder,
+    priv context: Context,
+    priv page: Page,
+    priv options: CodeOptions,
+    /// Shows the whole file, or only the calls.
+    priv whole: bool = true,
+    priv locator: str = "",
+    priv picks: u64 = 0,
+    priv picked: str = "",
+    priv note: str = "",
+    priv waiting: Option<str> = .None,
+    priv choice: Option<StepChoice> = .None,
+    /// What the recorder does between two pauses of a test is nothing. After that it goes on with this.
+    priv resting: RecorderTool = .Off,
+    priv shown: Option<InspectorView> = .None,
+    priv closed: bool = false,
+}
+
+/// Opens the inspector on this recording. `options` say how the code is written.
+///
+/// Call `Inspector.update` again and again, until the recording is over.
+pub fn CodeRecorder.inspect(move r: CodeRecorder, options: CodeOptions = CodeOptions {}) -> Inspector needs { Browser } fails { Error } {
+    open_inspector(move r, options, true)?
+}
+
+priv fn open_inspector(move r: CodeRecorder, options: CodeOptions, whole: bool) -> Inspector needs { Browser } fails { Error } {
+    let context = new_context()?
+    let page = context.new_page()?
+    page.expose_function(INSPECTOR_CALL)?
+    page.set_content(INSPECTOR_HTML)?
+    let i = Inspector { recorder: move r, context, page, options: options.clone(), whole }
+    show_view(mut i)?
+    i
+}
+
+/// The page of the inspector.
+pub fn Inspector.page(i: Inspector) -> Page { i.page.clone() }
+
+/// The code that it shows.
+pub fn Inspector.code(i: Inspector) -> str {
+    if i.whole { recorded_test(i.recorder.actions, i.options) } else { std.text.join(recorded_steps(i.recorder.actions), "\n") }
+}
+
+/// Reads what has happened in the pages, does what the buttons say, and shows it. Waits for nothing. False
+/// when the window of the inspector is closed: the recording goes on without it.
+pub fn Inspector.update(mut i: Inspector) -> bool needs { Browser } fails { Error } {
+    i.recorder.poll()?
+    if i.closed { return false }
+    let query = EventQuery { about: INSPECTOR_CALL.clone(), ..query_page(whole_page(i.page), .BindingCall) }
+    while Browser.next_event(query) is .Some(event) {
+        if event is .BindingCall(call) { obey(mut i, call)? }
+    }
+    if i.recorder.picks != i.picks {
+        i.picks = i.recorder.picks
+        i.locator = i.recorder.picked.clone()
+        show_marks(mut i)?
+    }
+    if !Browser.pages(i.context.id).any({ page => page.session == i.page.session }) { i.closed = true; return false }
+    match try show_view(mut i) {
+        .Ok(_) => true,
+        .Err(.Closed { during }) => fail .Closed { during: during.clone() },
+        // It can be closed at any moment.
+        .Err(e) => if i.page.is_closed()? { i.closed = true; false } else { fail e.clone() },
+    }
+}
+
+/// Closes the inspector and ends the recording. The pages stay as they are.
+pub fn Inspector.close(move i: Inspector) needs { Browser } fails { Error } {
+    let Inspector { recorder, context, .. } = move i
+    for page in recorder.pages() { clear_marks(page) }
+    context.close()?
+    recorder.stop()?
+}
+
+priv fn show_view(mut i: Inspector) needs { Browser } fails { Error } {
+    let view = InspectorView {
+        code: i.code(), tool: tool_word(i.recorder.tool), recording: i.recorder.resting == .Record, locator: i.locator.clone(), picks: i.picks,
+        note: i.note.clone(), paused: i.waiting.is_some(), waiting: (i.waiting ?? "").clone(),
+    }
+    if i.shown is .Some(before) && before == view { return }
+    i.page.run("show(${std.json.encode(view)})")?
+    i.shown = .Some(view)
+}
+
+/// Does what a button says.
+priv fn obey(mut i: Inspector, call: BindingCall) needs { Browser } fails { Error } {
+    let what = call.arg<str>(0)?
+    let resting = i.recorder.resting
+    let tool: Option<RecorderTool> = match what {
+        "record" => .Some(if resting == .Record { .Off } else { .Record }),
+        "pick" => .Some(.Pick),
+        "visible" => .Some(.ExpectVisible),
+        "text" => .Some(.ExpectText),
+        "value" => .Some(.ExpectValue),
+        "clear" => { i.recorder.clear(); .None },
+        "locator" => { i.locator = call.arg<str>(1)?; show_marks(mut i)?; .None },
+        "step" => { i.choice = .Some(.Step); .None },
+        "resume" => { i.choice = .Some(.Resume); .None },
+        _ => .None,
+    }
+    // The button of a tool that is in use puts it away.
+    if tool is .Some(next) { i.recorder.use_tool(if next == i.recorder.tool { resting } else { next })? }
+    match try call.resolve("null") {
+        .Err(.Closed { during }) => fail .Closed { during: during.clone() },
+        // The page has gone meanwhile, and `update` sees that.
+        _ => {},
+    }
+}
+
+// ---- The boxes around what a locator finds -----------------------------------------------------
+
+/// Draws a box around each of `els`, and gives how many there are. The page can find the boxes in its document,
+/// and no event of the mouse can reach them.
+priv const MARK_JS: str = r#"(els => {
+  for (const el of els) {
+    const { x, y, width, height } = el.getBoundingClientRect(), doc = el.ownerDocument;
+    const host = doc.createElement("bloodwright-box"), frame = doc.createElement("div");
+    host.setAttribute("marks", "");
+    Object.assign(host.style, { all: "initial", position: "fixed", inset: "0", zIndex: "2147483647", pointerEvents: "none" });
+    Object.assign(frame.style, { position: "fixed", boxSizing: "border-box", left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px`, background: "rgba(200, 30, 45, 0.18)", outline: "2px solid rgb(200, 30, 45)", pointerEvents: "none" });
+    host.attachShadow({ mode: "closed" }).append(frame);
+    doc.documentElement.append(host);
+  }
+  return els.length;
+})(els)"#
+
+priv const UNMARK_JS: str = "for (const box of document.querySelectorAll('bloodwright-box[marks]')) box.remove()"
+
+priv fn clear_marks(page: Page) needs { Browser } {
+    for state in Browser.frames(page.session) {
+        let session = Frame { page: page.clone(), id: state.id.clone(), name: "", url: "" }.document().session
+        // A document that is gone has no boxes any more.
+        cdp_run(session, UNMARK_JS, COMMAND_TIMEOUT_MS) ?? continue
+    }
+}
+
+/// Shows on the recorded pages what the locator in the field finds, and says how much that is.
+priv fn show_marks(mut i: Inspector) needs { Browser } fails { Error } {
+    let pages = i.recorder.pages()
+    for page in pages { clear_marks(page) }
+    i.note = ""
+    if i.locator.trim().is_empty() { return }
+    let found: u64 = 0
+    for page in pages {
+        match try mark(page, i.locator) {
+            .Ok(count) => { found += count },
+            .Err(.Closed { during }) => fail .Closed { during: during.clone() },
+            .Err(.Selector { detail, .. }) => { i.note = detail.clone(); return },
+            // One page that cannot answer now does not hide what the others have.
+            .Err(e) => { i.note = e.message() },
+        }
+    }
+    if !i.note.is_empty() && found == 0 { return }
+    i.note = match found {
+        0 => "It finds nothing on the page.",
+        1 => "It finds 1 element.",
+        _ => "It finds $found elements, and an action needs one.",
+    }
+}
+
+priv fn mark(page: Page, code: str) -> u64 needs { Browser } fails { Error } { page.locator_from_code(code)?.eval_all<u64>(MARK_JS)? }

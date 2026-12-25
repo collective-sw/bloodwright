@@ -754,4 +754,10 @@ pub layer Browser.Answering: Browser needs { Wire, std.sys.Clock, RouteHandler }
     fn is_lost() -> bool {
         std.sync.Shared.with_mutex(mux) { mut m => m.life.lost }
     }
+    fn is_stepping() -> bool {
+        std.sync.Shared.with_mutex(mux) { mut m => m.life.stepping.is_some() }
+    }
+    fn stepping() -> Option<Inspector> {
+        std.sync.Shared.with_mutex(mux) { mut m => m.life.stepping.clone() }
+    }
 }

@@ -1,0 +1,187 @@
+// The inspector and `Page.pause`. The library drives both sides: it does in the page what a person would, and
+// presses the buttons of the inspector.
+
+namespace e2e
+
+const WORKSHOP: str = r#"<title>Workshop</title><h1>Tools</h1><button onclick="this.textContent = 'Sold'">Hammer</button><button>Saw</button>
+<label>Name <input></label><ul><li>Oak<li>Ash<li>Elm</ul>"#
+
+/// Lets the inspector work until its page shows what is waited for.
+fn see(mut i: bloodwright.Inspector, css: str, part: str) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let last: str = ""
+    for _ in 0..500 {
+        let _ = i.update()?
+        last = i.page().eval<str>("(el => el.localName === 'input' ? el.value : el.textContent + (el.ariaPressed ?? ''))(document.querySelector('$css'))")?
+        if last.contains(part) { return }
+        i.page().wait_ms(10)?
+    }
+    fail .Protocol { method: "see", detail: "$css has no $part in it:\n$last" }
+}
+
+fn use_inspector() needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    let page = context.new_page()?.with_timeout(2_000)
+    page.set_content(WORKSHOP)?
+    let i = context.record()?.inspect(bloodwright.CodeOptions { name: "buys a hammer" })?
+    let window = i.page().with_timeout(2_000)
+    window.by_role("button").named("Stop recording").expect(.AttrIs("aria-pressed", "true"))?
+
+    // The code grows with what is done.
+    page.by_text("Hammer").click()?
+    see(mut i, "pre", "        page.by_role(\"button\").named(\"Hammer\").click()?\n")?
+    assert window.locator("pre").text_content()? == i.code()
+    assert i.code().contains("test \"buys a hammer\" {")
+
+    // Not while it is stopped.
+    window.by_role("button").named("Stop recording").click()?
+    see(mut i, "button", "Recordfalse")?
+    page.by_text("Saw").click()?
+    window.by_role("button").named_exact("Record").click()?
+    see(mut i, "button", "Stop recordingtrue")?
+    page.by_label("Name").fill("Ann")?
+    see(mut i, "pre", "fill(\"Ann\")")?
+    assert !i.code().contains("Saw")
+
+    // The three checks.
+    for (button, target, line) in [("Expect visible", "h1", "expect(.Visible)"), ("Expect text", "li:nth-child(2)", "expect(.Text(\"Ash\"))"), ("Expect value", "input", "expect(.Value(\"Ann\"))")] {
+        window.by_role("button").named(button).click()?
+        see(mut i, "button[aria-pressed=true]:not([id=record])", "${button}true")?
+        tap(page, page.locator(target))?
+        see(mut i, "pre", line)?
+        assert window.by_role("button").named(button).attr("aria-pressed")? == .Some("false")
+    }
+
+    // A picked locator goes into the field, and what is written there is shown on the page.
+    window.by_role("button").named("Pick locator").click()?
+    see(mut i, "[id=pick]", "true")?
+    tap(page, page.by_text("Saw"))?
+    see(mut i, "input", "by_role(\"button\").named(\"Saw\")")?
+    window.locator("#note").expect(.Text("It finds 1 element."))?
+    assert page.locator("bloodwright-box").count()? == 1
+    window.by_label("Locator").fill("by_role(\"listitem\")")?
+    see(mut i, "[id=note]", "It finds 3 elements, and an action needs one.")?
+    assert page.locator("bloodwright-box").count()? == 3
+    assert window.by_label("Locator").value()? == "by_role(\"listitem\")"
+    window.by_label("Locator").fill("by_text(\"Yew\")")?
+    see(mut i, "[id=note]", "It finds nothing on the page.")?
+    assert page.locator("bloodwright-box").count()? == 0
+    window.by_label("Locator").fill("by_text(\"Oak\"")?
+    see(mut i, "[id=note]", "expected ) at character 14")?
+    window.by_label("Locator").fill("locator(\"li\")")?
+    see(mut i, "[id=note]", "3 elements")?
+
+    // Copy takes the code as it is, and Clear forgets the actions.
+    window.run("document.addEventListener('copy', () => window.copied = getSelection().toString() || document.activeElement.value)")?
+    window.by_role("button").named_exact("Copy").click()?
+    assert window.eval<str>("copied")? == i.code()
+    window.by_role("button").named("Copy locator").click()?
+    assert window.eval<str>("copied")? == "locator(\"li\")"
+    window.by_role("button").named("Clear").click()?
+    see(mut i, "pre", "new_page()?\n        context.close()?")?
+
+    // The recording goes on without its window.
+    window.close()?
+    let open = true
+    for _ in 0..200 { if open { open = i.update()?; page.wait_ms(5)? } }
+    assert !open
+    page.by_text("Sold").click()?
+    until(mut i.recorder, "Sold")?
+    i.close()?
+    assert page.locator("bloodwright-box").count()? == 0
+    context.close()?
+}
+
+@tag("chrome")
+test "the inspector shows the code and has the tools" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } { bloodwright.expect_ok(try use_inspector())? }
+}
+
+fn new_diary() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> { std.sync.Shared.new_mutex([]) }
+
+fn free_diary(move said: std.sync.Shared<std.sync.Mutex<Vec<str>>>) { std.sync.Shared.release_mutex(move said) }
+
+/// Keeps what the page at the other end has told it.
+layer Diary: http.App {
+    let said: std.sync.Shared<std.sync.Mutex<Vec<str>>> = new_diary()
+    defer free_diary(move said)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Post, "/say", 1)?
+        b.add(.Get, "/said", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id() {
+            0 => html(200, WORKSHOP),
+            1 => {
+                let line = std.text.from_utf8_slice(req.body_bytes()) ?? "not UTF-8"
+                std.sync.Shared.with_mutex(said) { mut all => all.push(line.clone()) }
+                http.Response.empty(204)
+            },
+            _ => http.Response.text(200, std.sync.Shared.with_mutex(said) { mut all => std.text.join(all, "\n") }),
+        }
+    }
+}
+
+/// Presses Step for each action that waits, and Resume at the one that has `last` in it.
+fn pressing(port: u16, last: str) -> str {
+    let script: str = r#"let seen = "";
+const look = async () => {
+  const waiting = document.getElementById("waiting").textContent;
+  if (waiting === seen) return;
+  seen = waiting;
+  if (!waiting) return;
+  await fetch("http://127.0.0.1:PORT/say", { method: "POST", mode: "no-cors", body: waiting });
+  document.getElementById(waiting.includes(LAST) ? "resume" : "step").click();
+};
+new MutationObserver(look).observe(document.getElementById("waiting"), { childList: true });"#
+    script.replace("PORT", "$port").replace("LAST", "'$last'")
+}
+
+fn walk(port: u16) -> str needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    let page = context.new_page()?.with_timeout(2_000)
+    page.goto("http://127.0.0.1:$port/")?
+    // Nobody could press a button here.
+    page.pause()?
+    page.pause(bloodwright.PauseOptions { headless: true, script: pressing(port, "value ") })?
+    page.by_role("button").named("Hammer").click()?
+    page.locator("h1").expect(.Text("Tools"))?
+    page.by_label("Name").fill("Ann")?
+    page.press("Tab")?
+    page.mouse_move(5.0, 5.0)?
+    page.mouse_wheel(0.0, 10.0)?
+    page.reload()?
+    page.goto("http://127.0.0.1:$port/#next")?
+    page.go_back()?
+    let _ = page.by_label("Name").value()?
+    // After Resume nothing stops any more.
+    page.by_text("Saw").click()?
+    page.goto("http://127.0.0.1:$port/said")?
+    let said = page.locator("body").text()?
+    context.close()?
+    said
+}
+
+@tag("chrome")
+test "a paused test goes on step by step" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Diary, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port =>
+            let said = bloodwright.expect_ok(try walk(port))?
+            let wrong = difference(said, r#"page.pause()
+click by_role("button").named("Hammer")
+expect(Text("Tools")) locator("h1")
+fill by_label("Name")
+press "Tab"
+mouse_move 5.0, 5.0
+mouse_wheel 0.0, 10.0
+reload
+goto http://127.0.0.1:PORT/#next
+go_back
+value by_label("Name")"#.replace("PORT", "$port"))
+            assert wrong == ""
+        }?
+    }
+}

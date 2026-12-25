@@ -17,6 +17,7 @@ priv struct Wait { action: str, target: str, timeout_ms: u64, deadline: u64, pau
 
 /// Starts the clock. `target` is empty or reads like the call that made the locator.
 priv fn wait_start(action: str, target: str, timeout_ms: u64) -> Wait needs { Browser } {
+    step_before(action, target)
     Wait { action: action.clone(), target: target.clone(), timeout_ms, deadline: Browser.now_ms().saturating_add(timeout_ms), checks: 0, seen: "" }
 }
 

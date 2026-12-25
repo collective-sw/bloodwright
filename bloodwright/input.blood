@@ -19,6 +19,7 @@ pub fn Page.mouse_move(p: Page, x: f64, y: f64) needs { Browser } fails { Error 
 /// The page sees one move for each step. Libraries for dragging often need two or more. 0 steps
 /// count as 1.
 pub fn Page.mouse_move_steps(p: Page, x: f64, y: f64, steps: u64) needs { Browser } fails { Error } {
+    if Browser.is_stepping() { step_now("mouse_move", "$x, $y") }
     let start = Browser.page_state(p.session)
     let count = std.num.max(steps, 1)
     for i in 1..=count {
@@ -70,6 +71,7 @@ pub fn Page.mouse_dblclick(p: Page, x: f64, y: f64, options: MouseOptions = Mous
 }
 
 priv fn turn_button(p: Page, action: str, options: MouseOptions, down: bool) needs { Browser } fails { Error } {
+    step_before(action, "")
     let (name, bit): (str, u64) = match options.button {
         .Left => ("left", 1),
         .Right => ("right", 2),
@@ -86,6 +88,7 @@ priv fn buttons_down(state: PageState) -> u64 { state.other_buttons + (if state.
 ///
 /// The page scrolls a moment after this returns. Wait for what you expect to see.
 pub fn Page.mouse_wheel(p: Page, dx: f64, dy: f64) needs { Browser } fails { Error } {
+    if Browser.is_stepping() { step_now("mouse_wheel", "$dx, $dy") }
     let state = Browser.page_state(p.session)
     try { cdp_mouse_wheel(p.session, state.mouse_x, state.mouse_y, dx, dy, modifier_bits(state.held), p.timeout_ms)? } catch {
         e => fail timed_out(e, "mouse_wheel", "", p.timeout_ms, NO_REPLY),

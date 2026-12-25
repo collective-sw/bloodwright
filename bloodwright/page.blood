@@ -75,6 +75,7 @@ pub fn Page.goto_status(p: Page, url: str) -> u64 needs { Browser } fails { Erro
 /// Goes to `url` and waits for `load`. Returns Chrome's id of the document, if there is a new one.
 priv fn navigate(p: Page, address: str) -> Option<str> needs { Browser } fails { Error } {
     let url = resolve_address(p.base_url, address)
+    step_before("goto", url)
     let deadline = Browser.now_ms().saturating_add(p.navigation_ms)
     let _ = Browser.take_events(p.session)
     let started = try { cdp_navigate(p.session, url, p.navigation_ms)? } catch {
@@ -203,6 +204,7 @@ pub fn Page.go_forward(p: Page) needs { Browser } fails { Error } {
 
 priv fn step_to(p: Page, action: str, history: History, index: u64) needs { Browser } fails { Error } {
     let url = history.entries[index].url.clone()
+    step_before(action, "")
     let _ = Browser.take_events(p.session)
     let deadline = Browser.now_ms().saturating_add(p.navigation_ms)
     cdp_go_to_entry(p.session, history.entries[index].id)?
@@ -217,6 +219,7 @@ priv fn step_to(p: Page, action: str, history: History, index: u64) needs { Brow
 
 /// Loads the page again and waits for its `load` event. Has 30 seconds, as `goto` has.
 pub fn Page.reload(p: Page) needs { Browser } fails { Error } {
+    step_before("reload", "")
     let _ = Browser.take_events(p.session)
     let deadline = Browser.now_ms().saturating_add(p.navigation_ms)
     cdp_reload(p.session)?

@@ -43,6 +43,9 @@ pub service Browser {
     fn contexts() -> Vec<ContextLife>
     /// Whether the connection is gone.
     fn is_lost() -> bool
+    /// Whether an inspector is asked before each action, and which.
+    fn is_stepping() -> bool { false }
+    fn stepping() -> Option<Inspector> { .None }
 }
 
 priv fn shared_mux() -> std.sync.Shared<std.sync.Mutex<Mux>> { std.sync.Shared.new_mutex(mux_new()) }
@@ -105,6 +108,12 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     }
     fn is_lost() -> bool {
         std.sync.Shared.with_mutex(mux) { mut m => m.life.lost }
+    }
+    fn is_stepping() -> bool {
+        std.sync.Shared.with_mutex(mux) { mut m => m.life.stepping.is_some() }
+    }
+    fn stepping() -> Option<Inspector> {
+        std.sync.Shared.with_mutex(mux) { mut m => m.life.stepping.clone() }
     }
 }
 

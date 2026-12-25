@@ -59,7 +59,7 @@ pub fn recorded_steps(actions: Vec<RecordedAction>) -> Vec<str> {
             .Fill(text) => lines.push("$target.fill(${blood_string(text)})?"),
             .SetValue(value) => lines.push("$target.set_value(${blood_string(value)})?"),
             .Press(key) => {
-                if (try read_chord(key)) is .Ok(_) { lines.push("$target.press(${blood_string(key)})?") }
+                if is_known_key(key) { lines.push("$target.press(${blood_string(key)})?") }
                 else { lines.push("// Not repeated: press knows no key ${blood_string(key)}.") }
             },
             .Select(choices, several) => lines.push("$target.${select_code(choices, several)}?"),
@@ -83,6 +83,12 @@ pub fn recorded_steps(actions: Vec<RecordedAction>) -> Vec<str> {
         }
     }
     lines
+}
+
+/// Whether `press` takes it.
+priv fn is_known_key(name: str) -> bool {
+    let chord = read_chord(name) ?? return false
+    (try find_any_key(chord.key)).is_ok()
 }
 
 priv fn page_variable(number: u64) -> str { if number == 0 { "page" } else { "page$number" } }

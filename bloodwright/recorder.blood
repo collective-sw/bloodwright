@@ -21,7 +21,8 @@ priv const RECORDER_CALL: str = "recorder of bloodwright"
 /// keep the mouse and the keys from the page, and show what is under the mouse until something is clicked.
 priv const RECORDER_JS: str = r#"((start, withTools) => {
   const send = globalThis.__bloodwright_call;
-  if (globalThis.__bloodwrightRecorder || !send) return;
+  if (globalThis.__bloodwrightRecorder) return globalThis.__bloodwrightRecorder.again(start);
+  if (!send) return;
   const now = () => performance.timeOrigin + performance.now();
   const tell = said => send(JSON.stringify({ name: "recorder of bloodwright", id: 0, args: [{ main: window === top, at: now(), ...said }] }));
   // Numbers for the elements, so that two events about one can be told from events about two.
@@ -207,7 +208,9 @@ priv const RECORDER_JS: str = r#"((start, withTools) => {
     });
     addEventListener("pageshow", event => { if (event.persisted) hello("back_forward"); });
   }
-  globalThis.__bloodwrightRecorder = { mode(next) { mode = next; if (!isPicking()) hide(); pressed = typing = waiting = null; } };
+  const turn = next => { mode = next; if (!isPicking()) hide(); pressed = typing = waiting = null; };
+  // `again`: another recording has begun, and does not know this document.
+  globalThis.__bloodwrightRecorder = { mode: turn, again(next) { turn(next); hello("again"); } };
   hello(performance.getEntriesByType("navigation")[0]?.type ?? "navigate");
 })"#
 
@@ -329,6 +332,7 @@ pub struct CodeRecorder {
     priv pages: Vec<RecordedPage> = [],
     priv actions: Vec<RecordedAction> = [],
     priv picked: str = "",
+    priv picks: u64 = 0,
     /// Counts the changes, so that a reader can tell whether there is something new.
     priv changes: u64 = 0,
 }
@@ -592,6 +596,7 @@ priv fn hear_person(mut r: CodeRecorder, call: BindingCall) needs { Browser } fa
     let target = if told.rest { reach(mut r, call, told) } else { told.code.clone() }
     if told.kind == "picked" {
         r.picked = target
+        r.picks += 1
         return change_tool(mut r, r.resting)?
     }
     r.pages[page].acted_at = told.at
@@ -668,6 +673,8 @@ priv fn greet(mut r: CodeRecorder, page: u64, call: BindingCall, told: PersonTol
     r.documents.retain({ one => one.session != call.session || (one.scope != call.scope && !told.main) })
     let document = RecordedDocument { page: session, session: call.session.clone(), scope: call.scope, into: if told.rest { way_into(call, 0) } else { "" } }
     if set_mode(document, r.tool)? { r.documents.push(document) }
+    // The scripts of a recording that is over still come with each document, after the first.
+    if told.how == "again" { return }
     let real = told.url.starts_with("http") || told.url.starts_with("file:") || told.url.starts_with("data:")
     if !told.main || !real { return }
 
