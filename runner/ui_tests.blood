@@ -181,6 +181,10 @@ test "events for a page that comes late or comes back" {
     assert events_reply(shop, get, false).is_none()
     let .Some(none) = events_reply(shop, get, true) else { assert false; return }
     assert std.text.from_utf8_lossy(none.body) == "{\"next\":${UI_KEPT + 1},\"events\":[]}"
+    // A number of an earlier session: the page starts anew.
+    get.query = [("from", "${UI_KEPT * 2}")]
+    let .Some(anew) = events_reply(shop, get, false) else { assert false; return }
+    assert std.text.from_utf8_lossy(anew.body).starts_with("{\"next\":${UI_KEPT / 2 + UI_AT_ONCE},")
     get.query = [("from", "0")]
     let .Some(first) = events_reply(shop, get, false) else { assert false; return }
     assert std.text.from_utf8_lossy(first.body).starts_with("{\"next\":${UI_KEPT / 2 + UI_AT_ONCE},\"events\":[${UI_KEPT / 2},")
@@ -212,6 +216,8 @@ fn play_ui(ports: std.sync.Channel<u16>, listed: str, played: Vec<str>) needs { 
                     if request.path == "/run" { for line in played { take_result(mut shop, json_of(line)) } }
                     if request.path == "/watch" { for id in ids { shop.watched.insert(id.clone()) }; tell_watched(mut shop) }
                 }
+                // As if the first test had been deleted from its file.
+                if request.path == "/reload" { shop.events.push("{\"event\":\"tests\",\"tests\":[${items(json_of(listed), "tests")[1].encode()}]}") }
                 .Some(Reply { status: 204 })
             }
             if reply is .Some(r) { give(mut site.peers[i], r, false); moved = true }
@@ -288,6 +294,9 @@ test "the page of UI mode runs tests and shows what they left" {
             page.locator("#state").expect(.Text("1 failed, 1 passed"))?
             page.locator("#watch").expect(.AttrIs("aria-pressed", "true"))?
             assert page.eval<bool>("window.bad === undefined && !document.querySelector('#tree b, #detail i')?.closest('.row, pre')")?
+            let _ = page.eval<u64>("fetch('/reload', { method: 'POST', headers: { 'x-bloodwright-token': 'secret' }, body: '{}' }).then(r => r.status)")?
+            page.locator(".row").expect(.Count(1))?
+            page.locator(".row").expect(.ContainsText("<b>good</b>"))?
             // Without the token there is no page.
             let bare = address[0..address.find("?") ?? 0].clone()
             page.goto(bare)?

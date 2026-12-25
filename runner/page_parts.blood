@@ -187,7 +187,7 @@ const bloodwright = (() => {
                 let text = String(value)
                 if (small === "style") text = css(text, base)
                 else if ((small === "src" || small === "poster" || small === "background") || (own === SVG && small.endsWith("href") && !text.startsWith("#"))) text = inline(text, base)
-                if (upper === "IFRAME" && (small === "src" || small === "sandbox" || small === "allow")) continue
+                if (upper === "IFRAME" && (small === "src" || small === "srcdoc" || small === "sandbox" || small === "allow")) continue
                 try { small.startsWith("xlink:") ? e.setAttributeNS(XLINK, key, text) : e.setAttribute(key, text) } catch {}
             }
             if (attrs["__playwright_current_src__"]) e.setAttribute("src", inline(attrs["__playwright_current_src__"], base))

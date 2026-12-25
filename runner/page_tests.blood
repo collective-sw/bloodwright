@@ -125,3 +125,38 @@ test "the html report shows a trace, compares snapshots and names the commit, wi
         context.close()?
     }
 }
+
+/// A trace as somebody else could have made it, with all that a page could use to do something.
+const EVIL_TRACE: str = r#"{"type":"context-options","title":"<img src=x onerror='window.bad=1'>"}
+{"type":"before","callId":"1","startTime":1,"class":"Page","method":"<b>go</b>","params":{"url":"<i>x</i>"},"beforeSnapshot":"s"}
+{"type":"after","callId":"1","endTime":2}
+{"type":"frame-snapshot","snapshot":{"snapshotName":"s","frameId":"f","frameUrl":"https://evil.test/","isMainFrame":true,"viewport":{"width":300,"height":200},"html":["HTML",{},["HEAD",{},["META",{"http-equiv":"refresh","content":"0;url=https://evil.test/next"}],["SCRIPT",{},"top.bad = 1"]],["BODY",{"onload":"top.bad = 1"},["H1",{"onclick":"top.bad = 1"},"Hello"],["IMG",{"src":"https://evil.test/a.png","onerror":"top.bad = 1"}],["A",{"href":"javascript:top.bad = 1"},"link"],["IFRAME",{"src":"javascript:top.bad = 1","srcdoc":"<script>top.bad = 1</script>"}],["OBJECT",{"data":"https://evil.test/o"}]]]}}"#
+
+@tag("chrome")
+test "a trace cannot do anything in the page that shows it" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        std.sys.Fs.write("$root/trace.zip", std.bytes.Bytes.into_vec(zipped([("trace.trace", EVIL_TRACE)])?))?
+        let report = a_report()
+        let bad = attempt(.Failed, 0)
+        bad.attachments = [Attachment { name: "trace", content_type: "application/zip", path: "$root/trace.zip" }]
+        report.cases = [a_case("x", [bad])]
+        write_html(report, "$root/report", "")?
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.goto("file://$root/report/index.html")?
+        page.locator(".traced button").click()?
+        let look = page.frame_locator(".look iframe")
+        look.locator("h1").click()?
+        look.locator("a").click()?
+        look.locator("h1").expect(.Text("Hello"))?
+        let inside = "document.querySelector('.look iframe').contentDocument"
+        assert page.eval<u64>("$inside.querySelectorAll('script, object, meta[http-equiv], [onclick], [onload], [onerror], [srcdoc], iframe[src]').length")? == 0
+        assert page.eval<str>("$inside.querySelector('img').getAttribute('src')")? == ""
+        page.locator(".trace-steps").expect(.ContainsText("<b>go</b> <i>x</i>"))?
+        assert page.eval<bool>("window.bad === undefined")?
+        context.close()?
+    }
+}
