@@ -1,0 +1,326 @@
+// What version 0.6 adds to contexts, launches, downloads and traces of Chrome.
+
+namespace e2e
+
+@tag("chrome")
+test "a proxy with a password: of the browser, and of one context" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_door(.Toll, papers()) { port =>
+            let toll = bloodwright.Proxy { server: "http://127.0.0.1:$port", username: "ada", password: "pw" }
+            provide { bloodwright.Wire.Launch(bloodwright.LaunchOptions { proxy: .Some(toll.clone()) }), bloodwright.Browser.Live, bloodwright.Http.Live } {
+                let context = bloodwright.new_context()?
+                let page = context.new_page()?
+                page.goto("http://shop.test/a")?
+                assert page.title()? == "Door" && page.text("#asked")?.starts_with("GET http://shop.test/a HTTP/1.1")
+                // Its API requests go the same way.
+                assert context.request().get("http://shop.test/b")?.text()?.contains("GET http://shop.test/b HTTP/1.1")
+                // Also a page of the bare new_page, and one that opens by itself.
+                let bare = bloodwright.new_page()?
+                bare.goto("http://shop.test/c")?
+                assert bare.title()? == "Door"
+                bare.close()?
+                page.run("window.open('/popup')")?
+                page.wait_for_popup()?.expect(.Title("Door"))?
+                context.close()?
+            }
+            provide { bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+                let context = bloodwright.new_context_with(bloodwright.ContextOptions { proxy: .Some(toll.clone()) })?
+                let page = context.new_page()?
+                page.goto("http://shop.test/")?
+                assert page.title()? == "Door"
+                context.close()?
+                // Chrome asks once, and then the page gets what the proxy says.
+                let wrong = bloodwright.new_context_with(bloodwright.ContextOptions { proxy: .Some(bloodwright.Proxy { password: "no", ..toll.clone() }) })?
+                let r = try wrong.new_page()?.goto_status("http://shop.test/")
+                assert r == .Ok(407) || refusal(move r).contains("net::ERR_")
+                wrong.close()?
+            }
+        }?
+    }
+}
+
+@tag("chrome")
+test "the settings of a context as options" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            let context = bloodwright.new_context_with(bloodwright.ContextOptions {
+                base_url: base.clone(), extra_http_headers: [("X-Mine", "option")], http_credentials: .Some(bloodwright.HttpCredentials { username: "ada", password: "pw" }),
+                bypass_csp: true, block_service_workers: true,
+            })?
+            let page = context.new_page()?
+            assert page.goto_status("/private")? == 200
+            page.goto("/")?
+            assert page.eval<Seen>("fetch('/echo').then(r => r.json())")?.mine == "option"
+            assert page.eval<str>("Promise.race([navigator.serviceWorker.register('/sw.js').then(() => 'registered'), new Promise(done => setTimeout(() => done('blocked'), 300))])")? == "blocked"
+            page.goto("/strict")?
+            assert page.eval<u64>("window.ran ?? 0")? == 1
+            context.close()?
+            let away = bloodwright.new_context_with(bloodwright.ContextOptions { offline: true })?
+            assert refusal(try away.new_page()?.goto("$base/")).contains("net::ERR_INTERNET_DISCONNECTED")
+            away.close()?
+        }?
+        with_door(.Safe, papers()) { port =>
+            let trusting = bloodwright.new_context_with(bloodwright.ContextOptions { ignore_https_errors: true })?
+            trusting.new_page()?.goto("https://localhost:$port/")?
+            trusting.close()?
+            let careful = bloodwright.new_context()?
+            assert refusal(try careful.new_page()?.goto("https://localhost:$port/")).contains("net::ERR_CERT_AUTHORITY_INVALID")
+            careful.close()?
+        }?
+    }
+}
+
+@tag("chrome")
+test "a context with strict selectors" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let html = "<b>one</b><b>two</b><i>single</i>"
+        let loose = bloodwright.new_context()?
+        let first = loose.new_page()?
+        first.set_content(html)?
+        assert first.text("b")? == "one"
+        loose.close()?
+
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { strict_selectors: true })?
+        let page = context.new_page()?
+        page.set_content("$html<iframe srcdoc='$html'></iframe>")?
+        let many = "2 elements"
+        assert refusal(try page.text("b")).contains(many) && refusal(try page.click("b")).contains(many)
+        assert refusal(try page.query("b")).contains(many)
+        assert page.text("i")? == "single" && page.query_all("b")?.len() == 2
+        let frame = page.frames()?[1]
+        frame.wait_for_load_state(.Load)?
+        assert refusal(try frame.text("b")).contains(many)
+        page.run("window.open('about:blank')")?
+        let popup = page.wait_for_popup()?
+        popup.set_content(html)?
+        assert refusal(try popup.text("b")).contains(many)
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the attribute of test ids for the whole browser" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let html = "<p data-testid=a>usual</p><p data-pw=a>new</p><p data-own=a>own</p>"
+        let early = bloodwright.new_context()?
+        let page = early.new_page()?
+        page.set_content("$html<iframe srcdoc='$html'></iframe>")?
+        let own = bloodwright.new_context_with(bloodwright.ContextOptions { test_id_attribute: "data-own" })?.new_page()?
+        own.set_content(html)?
+        let bare = bloodwright.new_page()?
+        bare.set_content(html)?
+        assert page.by_test_id("a").text()? == "usual"
+
+        bloodwright.set_test_id_attribute("data-pw")?
+        assert page.by_test_id("a").text()? == "new" && bare.by_test_id("a").text()? == "new"
+        assert page.frames()?[1].by_test_id("a").text()? == "new"
+        assert own.by_test_id("a").text()? == "own"
+        page.run("window.open('about:blank')")?
+        let popup = page.wait_for_popup()?
+        popup.set_content(html)?
+        let late = bloodwright.new_context()?.new_page()?
+        late.goto("data:text/html,$html")?
+        assert popup.by_test_id("a").text()? == "new" && late.by_test_id("a").text()? == "new"
+        // It can change again, and a navigation does not lose it.
+        bloodwright.set_test_id_attribute("data-own")?
+        late.goto("data:text/html,$html")?
+        assert late.by_test_id("a").text()? == "own" && page.by_test_id("a").text()? == "own"
+        assert refusal(try bloodwright.set_test_id_attribute("a b")).ends_with("is not the name of an attribute")
+        assert refusal(try bloodwright.set_test_id_attribute("")).ends_with("the name of the attribute is empty")
+    }
+}
+
+@tag("chrome")
+test "cookies are cleared by patterns" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let jar = [bloodwright.Cookie { name: name.clone(), value: "1", domain: domain.clone(), path: path.clone() } for (name, domain, path) in [
+            ("session_a", "a.shop.test", "/"), ("session_b", "b.shop.test", "/x"), ("theme", "a.shop.test", "/x/y"), ("theme", "other.test", "/"),
+        ]]
+        context.add_cookies(jar)?
+        context.clear_cookies_where(bloodwright.CookieFilter { name_pattern: "^session_[a-z]$", domain_pattern: "^a\\." })?
+        assert [c.name.clone() for c in context.cookies()? if c.name.starts_with("session")] == ["session_b"]
+        context.clear_cookies_where(bloodwright.CookieFilter { name: .Some("theme"), path_pattern: "/y$" })?
+        assert [c.domain.clone() for c in context.cookies()? if c.name == "theme"] == ["other.test"]
+        context.clear_cookies_where(bloodwright.CookieFilter { domain_pattern: "\\.test$" })?
+        assert context.cookies()?.is_empty()
+        assert refusal(try context.clear_cookies_where(bloodwright.CookieFilter { name_pattern: "(" })).starts_with("clear_cookies_where failed: \"(\" is not a pattern: ")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a download in parts, its page, and a server that hangs up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { accept_downloads: true })?
+        let page = context.new_page()?
+        page.set_content("<a download=numbers.txt href='data:text/plain,0123456789'>Get</a>")?
+        page.click("a")?
+        let file = page.wait_for_download()?
+        assert file.read_part(0, 4)? == [48, 49, 50, 51] && file.read_part(8, 4)? == [56, 57] && file.read_part(10, 4)?.is_empty()
+        assert file.page()?.eval<str>("document.links[0].download")? == "numbers.txt"
+        assert refusal(try bloodwright.Download { suggested_name: "x", path: "/none" }.page()).contains("has no page")
+        assert refusal(try bloodwright.Download { suggested_name: "x", path: "/none/x" }.read_part(0, 1)).starts_with("read_part failed: could not read the download \"x\": ")
+        with_door(.Broken, papers()) { port =>
+            page.run("location.href = 'http://127.0.0.1:$port/plan'")?
+            let plan = page.wait_for_download_start()?
+            assert plan.failure()? == .Some("canceled")
+            assert refusal(try plan.finish()).contains("was broken off")
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a trace of Chrome can be about one page" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.goto("data:text/html,<title>Mine</title>")?
+        let trace = bloodwright.start_tracing(bloodwright.TracingOptions { page: .Some(page.clone()) })?
+        page.run("performance.mark('here')")?
+        let json = trace.stop()?
+        // This is how the Performance panel knows which page to show.
+        assert json.contains("\"TracingStartedInBrowser\"") && json.contains("\"url\":\"data:text/html,") && json.contains("\"here\"")
+        // The page still works, and the whole browser has no page of its own.
+        assert page.title()? == "Mine"
+        let whole = bloodwright.start_tracing()?
+        page.run("performance.mark('here')")?
+        assert !whole.stop()?.contains("\"isOutermostMainFrame\":true")
+    }
+}
+
+@tag("chrome")
+test "a context that ends its browser" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite } {
+        let profile = new_profile_path()?
+        defer remove_folder(profile)
+        let options = bloodwright.LaunchOptions { profile_dir: profile.clone() }
+        with_site() { port =>
+            for visit in ["1", "2"] {
+                provide { bloodwright.Wire.Launch(options.clone()), bloodwright.Browser.Live } {
+                    let context = bloodwright.persistent_context(bloodwright.ContextOptions { base_url: "http://127.0.0.1:$port" })?
+                    let page = context.new_page()?
+                    page.goto("/visits")?
+                    assert page.eval<str>("localStorage.visits")? == visit
+                    context.close()?
+                    bloodwright.wait_for_disconnect(5_000)?
+                    assert !bloodwright.is_connected()?
+                }
+            }
+        }?
+        let server = bloodwright.launch_server()?
+        defer server.close()
+        provide { bloodwright.Wire.Connect(server.ws_endpoint()), bloodwright.Browser.Live } {
+            assert refusal(try bloodwright.persistent_context()) == "persistent_context failed: the browser was not started by this connection; use default_context"
+            // The browser as a value.
+            let context = bloodwright.new_context()?
+            let browser = context.browser()
+            assert browser.version()? == bloodwright.version()? && browser.contexts().len() == 1 && browser.is_connected()?
+            assert browser.new_context()?.browser() == browser && browser.contexts().len() == 2
+            assert browser.browser_type() == bloodwright.browser_type() && bloodwright.browser_type().name() == "chromium"
+            assert bloodwright.browser_type().executable_path()? == bloodwright.chrome_path()?
+        }
+    }
+}
+
+@tag("chrome")
+test "a launched server on a port of the test's own" {
+    provide { std.sys.Host } {
+        // A port that was free a moment ago.
+        let port = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.local_port(listener)?
+        }
+        let server = bloodwright.launch_server(bloodwright.LaunchOptions {}, port)?
+        defer server.close()
+        assert server.ws_endpoint().starts_with("ws://127.0.0.1:$port/devtools/browser/")
+        let begun = std.sys.Clock.now()
+        let second = try { bloodwright.launch_server(bloodwright.LaunchOptions {}, port)?.close() }
+        assert refusal(move second) == "could not start Chrome: the port $port is in use by another program"
+        // It is told at once, and not after the time for a start.
+        assert std.sys.Clock.now() - begun < 10_000_000_000
+    }
+}
+
+@tag("chrome")
+test "folders for an input in a frame, and both values of contrast" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let papers = make_papers(dir.path())?
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<iframe srcdoc='<input type=file webkitdirectory>'></iframe>")?
+        let frame = page.frames()?[1]
+        frame.wait_for_load_state(.Load)?
+        frame.set_input_files("input", [papers])?
+        assert frame.eval<Vec<str>>("[...document.querySelector('input').files].map(f => f.webkitRelativePath).sort()")? == ["papers/a.txt", "papers/b.txt", "papers/old/c.txt"]
+        let contrast = "['more', 'no-preference'].filter(v => matchMedia(`(prefers-contrast: $${v})`).matches).join()"
+        page.emulate_media(bloodwright.Media { more_contrast: .Some(true) })?
+        assert page.eval<str>(contrast)? == "more"
+        page.emulate_media(bloodwright.Media { more_contrast: .Some(false) })?
+        assert page.eval<str>(contrast)? == "no-preference"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a request of a page can be sent once more, and the whole state goes into a file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live, bloodwright.Http.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let context = bloodwright.new_context()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            let page = context.new_page()?
+            page.goto("$base/")?
+            page.run("localStorage.theme = 'dark'; document.cookie = 'page=1; path=/'; fetch('/echo', { method: 'PUT', body: 'first', headers: { 'X-Mine': 'page', 'Content-Type': 'text/x' } })")?
+            let request = page.wait_for_request("**/echo")?
+            let again = context.request().fetch_request(request)?.json<Seen>()?
+            assert again.method == "PUT" && again.body == "first" && again.mine == "page" && again.content_type == "text/x" && again.cookie == "page=1"
+            let changed = context.request().fetch_request(request, bloodwright.ApiCall { body: .Text("second"), headers: [("x-mine", "test")] })?.json<Seen>()?
+            assert changed.method == "PUT" && changed.body == "second" && changed.mine == "test"
+
+            // A client of its own, with the state of the context. Its cookies are its own from then on.
+            let state = context.storage_state()?.to_json()
+            let api = bloodwright.new_api_context(bloodwright.ApiOptions { base_url: base.clone(), storage_state: state })?
+            assert api.fetch_request(request)?.json<Seen>()?.cookie == "page=1"
+            let _ = api.get("/cookies")?
+            let path = "${folder.path()}/state.json"
+            api.save_storage_state(path)?
+            let next = bloodwright.new_context_with(bloodwright.ContextOptions { storage_state: .Some(bloodwright.load_storage_state(path)?) })?
+            let there = next.new_page()?
+            there.goto("$base/")?
+            assert there.eval<str>("localStorage.theme")? == "dark" && there.eval<str>("document.cookie")?.contains("first=1")
+            assert there.eval<Seen>("fetch('/echo').then(r => r.json())")?.cookie == "page=1; first=1; second=2"
+            next.close()?
+            assert refusal(try api.save_storage_state("$path/state.json")).starts_with("api.save_storage_state failed: could not write ")
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a chunk of a trace has a name of its own" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let tracing = context.tracing()
+        tracing.start(bloodwright.TraceRecording { name: "whole" })?
+        tracing.stop_chunk()?
+        assert refusal(try tracing.start_chunk("", "a/b")) == "tracing.start_chunk failed: the name \"a/b\" has a slash in it"
+        for (name, file) in [("second", "second"), ("", "whole")] {
+            let path = "${folder.path()}/$file.zip"
+            tracing.start_chunk("", name)?
+            page.set_content("<p>x</p>")?
+            tracing.stop_chunk(path)?
+            assert !trace_lines(unzipped(path)?, "$file.trace")?.is_empty()
+        }
+        tracing.stop()?
+        context.close()?
+    }
+}

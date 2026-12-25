@@ -96,7 +96,7 @@ pub enum TapeNote {
     /// The context is recorded from now on.
     Started(Tape),
     /// What was noted so far is of no use any more.
-    Cleared { context: str, title: str },
+    Cleared { context: str, title: str, name: str },
     Over(str),
     Begin(TapeStep),
     /// `tape_call` is over.
@@ -330,9 +330,9 @@ priv fn studio_note(mut m: Mux, move note: TapeNote, now: f64, wall: f64) {
             m.studio.tapes.push(Tape { clock: now, wall, ..tape })
             m.studio.on = true
         },
-        .Cleared { context, title } => {
+        .Cleared { context, title, name } => {
             let .Some(i) = tape_of(m.studio, context) else { return }
-            m.studio.tapes[i] = Tape { context, options: m.studio.tapes[i].options.clone(), clock: now, wall, title, pages: [] }
+            m.studio.tapes[i] = Tape { context, options: TraceRecording { name, ..m.studio.tapes[i].options.clone() }, clock: now, wall, title, pages: [] }
         },
         .Over(context) => {
             m.studio.tapes.retain({ tape => tape.context != context })

@@ -15,6 +15,8 @@ pub struct Context {
     /// `with_timeout` and `with_navigation_timeout` have set its times.
     priv chosen: bool = false,
     priv chosen_load: bool = false,
+    /// Whether the browser ends with it.
+    priv ends: bool = false,
 }
 
 /// The size of the part of a page that is visible, in CSS pixels.
@@ -83,7 +85,7 @@ pub struct ContextOptions {
     /// As `Context.block_service_workers`.
     pub block_service_workers: bool = false,
     /// Whether the calls of a page and of a frame with a selector, such as `page.click("button")`, fail when
-    /// more than one element fits, as those of a `Locator` always do. `strict: false` of a call goes before it.
+    /// more than one element fits, as those of a `Locator` always do. No single call can take it back.
     pub strict_selectors: bool = false,
     /// Records what the pages load into a HAR file, which `Context.close_and_save` writes.
     pub record_har: Option<HarRecording> = .None,
@@ -117,6 +119,15 @@ pub fn default_context(options: ContextOptions = ContextOptions {}) -> Context n
     let context = Context { id: cdp_default_context()?, timeout_ms: DEFAULT_TIMEOUT_MS, options: options.clone(), lasting: true }
     set_up_context(context, options)?
     context
+}
+
+/// As `default_context`, for a browser that is there for this context alone: `close` and `close_and_save`
+/// close the browser too. With `LaunchOptions.profile_dir`, its data is then on the disk.
+///
+/// It needs `Wire.Launch`. A browser that others use too is not closed, so there this fails.
+pub fn persistent_context(options: ContextOptions = ContextOptions {}) -> Context needs { Browser } fails { Error } {
+    if !Browser.owns_browser() { fail .Protocol { method: "persistent_context", detail: "the browser was not started by this connection; use default_context" } }
+    Context { ends: true, ..default_context(options)? }
 }
 
 /// The settings that belong to a whole context.
@@ -176,5 +187,6 @@ pub fn Context.close(move c: Context) needs { Browser } fails { Error } {
     Browser.change_page(settings_key(c), .Gone)
     Browser.tape(.Over(c.id.clone()))
     Browser.tape(.ReelsOver(settings_key(c)))
+    if c.ends { cdp_close_browser()? }
     if !unsaved.is_empty() { fail not_saved(unsaved) }
 }

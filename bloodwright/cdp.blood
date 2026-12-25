@@ -1962,3 +1962,14 @@ priv fn cdp_seen_picture_command(session: str, number: u64) -> Command { Command
 priv fn cdp_create_hidden_target(context: str) -> str needs { Browser } fails { Error } {
     cdp_command<TargetReply>("", "Target.createTarget", "{\"url\":\"about:blank\",\"hidden\":true,\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?.targetId
 }
+
+// ---- The end of a browser (0.6) ------------------------------------------------------------------
+
+/// Closes the browser. It hangs up, perhaps before it answers.
+priv fn cdp_close_browser() needs { Browser } fails { Error } {
+    let r = try cdp_call("", "Browser.close", "{}", COMMAND_TIMEOUT_MS)
+    match move r {
+        .Ok(_) | .Err(.Closed { .. }) => {},
+        .Err(e) => fail e,
+    }
+}

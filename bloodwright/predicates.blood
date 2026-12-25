@@ -119,7 +119,7 @@ priv fn look_around(mut h: Hunt) -> Option<(u64, Event)> needs { Browser } fails
                 // One that is broken off has no path. The closure can still know it by its name.
                 let .Some(end) = file.end else { continue }
                 h.files.push(file.id.clone())
-                return .Some((h.files.len() - 1, .Download(Download { suggested_name: file.name.clone(), path: end.clone() ?? "", url: file.url.clone() })))
+                return .Some((h.files.len() - 1, .Download(Download { suggested_name: file.name.clone(), path: end.clone() ?? "", url: file.url.clone(), from: .Some(h.page.clone()) })))
             }
             .None
         },

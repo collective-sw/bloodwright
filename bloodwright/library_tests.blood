@@ -1,0 +1,48 @@
+namespace bloodwright
+
+@tag("unit")
+test "the developer tools need a window, and a server can have a port" {
+    let open = LaunchOptions { devtools: true, headless: false }
+    assert (try check_launch(open)).is_ok() && chrome_flags(open, "/p").contains("--auto-open-devtools-for-tabs")
+    assert failed_with(try check_launch(LaunchOptions { devtools: true })) == "could not start Chrome: devtools needs a window; set headless: false"
+    assert !chrome_flags(LaunchOptions {}, "/p").contains("--auto-open-devtools-for-tabs")
+    assert chrome_flags(LaunchOptions {}, "/p", 9_333).contains("--remote-debugging-port=9333") && chrome_flags(LaunchOptions {}, "/p", 9_333).contains("--remote-debugging-address=127.0.0.1")
+}
+
+@tag("unit")
+test "a client keeps the local storage of its state" {
+    let origins = r#"[{"origin":"http://h","localStorage":[{"name":"a","value":"1"}]}]"#
+    let api = new_api_context(ApiOptions { storage_state: "{\"origins\":$origins,\"cookies\":[]}" })?
+    assert api.storage_state() == "{\"cookies\":[],\"origins\":$origins}"
+    assert failed_with(try new_api_context(ApiOptions { storage_state: r#"{"cookies":[],"origins":[{"no":1}]}"# })) == "new_api_context failed: the origins of the storage state are not a list"
+    assert failed_with(try new_api_context(ApiOptions { user_agent: "a\nb" })) == "new_api_context failed: the user agent has a line break or a control character"
+}
+
+@tag("unit")
+test "who gets which password" {
+    let m = mux_new()
+    let page = page_index(mut m, "s")
+    m.pages[page].joined = "context c"
+    let context = page_index(mut m, "context c")
+    m.pages[context].settings = Settings { proxy: .Some(Proxy { server: "p:1", username: "toll", password: "1" }), credentials: .Some(HttpCredentials { username: "site", password: "2" }) }
+    let login = [(true, "r"), (false, "r"), (true, "r"), (false, "r")]
+    let answers: Vec<str> = []
+    for (proxy, id) in login {
+        match mux_login(mut m, "s", AuthAsked { id: id.clone(), origin: "http://x", proxy }) {
+            .Login { login: .Give { username, .. }, .. } => answers.push(username.clone()),
+            .Login { login: .Refuse, .. } => answers.push("refused"),
+            _ => answers.push("other"),
+        }
+    }
+    // The proxy and the server ask about the same request, and each gets its own, once.
+    assert answers == ["toll", "site", "refused", "refused"]
+    assert !"${Settings { proxy: .Some(Proxy { server: "p:1", username: "toll", password: "secret" }) }}".contains("secret")
+}
+
+@tag("unit")
+test "a proxy is left out for the hosts of its bypass" {
+    let proxy = Proxy { server: "p:1", bypass: ["near.test", ".inner.test", "*.wild.test"] }
+    for host in ["near.test", "NEAR.test", "a.inner.test", "a.wild.test"] { assert proxy_for(.Some(proxy.clone()), host).is_none() }
+    for host in ["far.test", "xnear.test", "a.near.test", "127.0.0.1"] { assert proxy_for(.Some(proxy.clone()), host) == .Some(proxy.clone()) }
+    assert proxy_for(.Some(Proxy { server: "p:1", bypass: ["*"] }), "any").is_none()
+}

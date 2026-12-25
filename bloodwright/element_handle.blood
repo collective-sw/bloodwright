@@ -74,7 +74,7 @@ priv fn query_every(l: Locator, call: str) -> Vec<ElementHandle> needs { Browser
     all
 }
 
-priv fn select_in(l: Locator, strict: bool) -> Locator { if strict { l.clone() } else { l.first() } }
+priv fn select_in(l: Locator, strict: bool) -> Locator { if strict || l.owner.strict { l.clone() } else { l.first() } }
 
 /// A handle on the first element that `selector` finds now, or `None`. Does not wait.
 ///

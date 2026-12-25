@@ -41,7 +41,7 @@ fn whole_request(text: str) -> bool {
 
 /// How a server of these tests begins, before it reads the request.
 @derive(Copy)
-enum Door { Plain, Safe, Tunnel, Socks, SafeSocks, Guarded }
+enum Door { Plain, Page, Toll, Broken, Safe, Tunnel, Socks, SafeSocks, Guarded }
 
 /// The answer: words that no list has, and the request itself, after what was said at the door.
 fn echoed(door: str, request: str) -> Vec<u8> {
@@ -53,8 +53,9 @@ fn answer_calls(listener: std.os.Fd, papers: Papers, door: Door) needs { std.sys
     loop {
         let caller = std.sys.Net.accept(listener) ?? return
         defer std.sys.Net.close_quiet(move caller)
-        if std.tasks.scope_cancelled() { return }
         let rx = std.bytes.Bytes.new()
+        // Who hangs up without a word sends the server home.
+        if std.tasks.scope_cancelled() || !read_more(caller, mut rx) { return }
         let said = match door {
             .Tunnel => {
                 let ask = read_request(caller, mut rx)
@@ -69,6 +70,16 @@ fn answer_calls(listener: std.os.Fd, papers: Papers, door: Door) needs { std.sys
         match door {
             .Plain | .Socks => { let _ = std.sys.Net.send(caller, echoed(said, read_request(caller, mut rx))) ?? () },
             // After a failure, the client says that the server hung up.
+            // Every visitor gets a page with the request on it.
+            .Page => send_page(caller, read_request(caller, mut rx)),
+            // A proxy that wants to know who is there.
+            .Toll => {
+                let ask = read_request(caller, mut rx)
+                if ask.contains("Proxy-Authorization: Basic YWRhOnB3\r\n") { send_page(caller, ask) }
+                else { send_text(caller, "HTTP/1.1 407 Who Are You\r\nProxy-Authenticate: Basic realm=\"toll\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") }
+            },
+            // Half of a file, each time.
+            .Broken => { let _ = read_request(caller, mut rx); send_text(caller, "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 8\r\nContent-Disposition: attachment; filename=\"plan.zip\"\r\n\r\nhalf") },
             .Guarded => guarded_talk(caller, papers, mut rx) ?? (),
             _ => safe_talk(caller, papers, said, mut rx),
         }
@@ -76,6 +87,11 @@ fn answer_calls(listener: std.os.Fd, papers: Papers, door: Door) needs { std.sys
 }
 
 fn send_text(socket: std.os.Fd, text: str) needs { std.sys.Net } { std.sys.Net.send(socket, std.bytes.of_str(text)) ?? () }
+
+fn send_page(socket: std.os.Fd, request: str) needs { std.sys.Net } {
+    let body = "<title>Door</title><pre id=asked>$request</pre>"
+    send_text(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+}
 
 fn read_more(socket: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } { (std.sys.Net.recv_upto(socket, mut into, 65_536) ?? 0) > 0 }
 

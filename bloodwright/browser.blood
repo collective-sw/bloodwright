@@ -53,6 +53,8 @@ pub service Browser {
     /// Whether an inspector is asked before each action, and which.
     fn is_stepping() -> bool { false }
     fn stepping() -> Option<Inspector> { .None }
+    /// Whether this connection has started the browser and is its only user.
+    fn owns_browser() -> bool { false }
     /// The proxy that the browser was launched with, by this connection.
     fn launch_proxy() -> Option<Proxy> { .None }
     /// Whether a context is recorded for the trace viewer of Playwright.
@@ -146,6 +148,7 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     fn stepping() -> Option<Inspector> {
         std.sync.Shared.with_mutex(mux) { mut m => m.life.stepping.clone() }
     }
+    fn owns_browser() -> bool { Wire.owns_browser() }
     fn launch_proxy() -> Option<Proxy> { Wire.launch_proxy() }
     fn is_taping() -> bool { live_taping(mux) }
     fn tape(move note: TapeNote) { live_tape(mux, move note) }
