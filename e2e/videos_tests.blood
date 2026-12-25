@@ -1,4 +1,4 @@
-// Videos of pages. An own reader takes the files apart, so that no test needs ffmpeg.
+// Videos of pages as Motion JPEG; `webm_tests.blood` has those as WebM. An own reader takes the files apart, so that no test needs ffmpeg.
 
 namespace e2e
 
@@ -58,7 +58,7 @@ fn read_movie(path: str) -> Movie needs { std.sys.Fs } fails { std.sys.IoError }
     movie
 }
 
-fn filmed(dir: str) -> bloodwright.ContextOptions { bloodwright.ContextOptions { viewport: .Some(bloodwright.Viewport { width: 800, height: 400 }), record_video: .Some(bloodwright.VideoRecording { dir: dir.clone(), size: .Some(bloodwright.Viewport { width: 400, height: 400 }) }) } }
+fn filmed(dir: str) -> bloodwright.ContextOptions { bloodwright.ContextOptions { viewport: .Some(bloodwright.Viewport { width: 800, height: 400 }), record_video: .Some(bloodwright.VideoRecording { dir: dir.clone(), format: .MotionJpeg, size: .Some(bloodwright.Viewport { width: 400, height: 400 }) }) } }
 
 @tag("chrome")
 test "every page of a context is a video, with the times at which it changed" {

@@ -27,7 +27,7 @@ test "each mode keeps what it says" {
         let folder = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move folder)
         let out = "${folder.path()}/out"
-        let both = "trace=$out/trace.zip:application/zip video=$out/video.mov:video/quicktime"
+        let both = "trace=$out/trace.zip:application/zip video=$out/video.webm:video/webm"
         let trace = "trace=$out/trace.zip:application/zip"
         assert around(bloodwright.RecordingPlan { trace: .RetainOnFailure, video: .RetainOnFailure }, .Passed { folder: out.clone() })? == ""
         assert around(bloodwright.RecordingPlan { trace: .On, video: .On }, .Drop)? == ""
@@ -49,7 +49,7 @@ test "what was kept is a trace with the title of the test and a video of each pa
         // This page is open already.
         let first = context.new_page()?
         first.set_content(DANCE)?
-        let plan = bloodwright.RecordingPlan { trace: .On, video: .On, title: "the box moves", video_size: .Some(bloodwright.Viewport { width: 320, height: 180 }) }
+        let plan = bloodwright.RecordingPlan { trace: .On, video: .On, title: "the box moves", video_size: .Some(bloodwright.Viewport { width: 320, height: 180 }), video_format: .MotionJpeg }
         let recordings = context.start_recordings(plan)?
         assert refusal(try context.start_recordings(plan)) == "start_recordings failed: the context is recorded already; stop its tracing first"
         assert refusal(try context.start_recordings(bloodwright.RecordingPlan { video: .On })) == "start_recordings failed: the context has videos already, from record_video"
@@ -85,7 +85,7 @@ test "an end that cannot be written is an error, and the recordings are over" {
         let plan = bloodwright.RecordingPlan { trace: .On, video: .On }
         assert refusal(try around(plan, .Passed { folder: "" })) == "recordings.finish failed: the folder is empty; name one for the files"
         assert refusal(try around(plan, .Passed { folder: file.clone() })).starts_with("tracing.stop failed: could not write $file/trace.zip: ")
-        assert refusal(try around(bloodwright.RecordingPlan { video: .On }, .Passed { folder: file.clone() })).starts_with("recordings.finish failed: could not write $file/video.mov: ")
+        assert refusal(try around(bloodwright.RecordingPlan { video: .On }, .Passed { folder: file.clone() })).starts_with("recordings.finish failed: could not write $file/video.webm: ")
 
         let context = bloodwright.new_context()?
         let recordings = context.start_recordings(plan)?

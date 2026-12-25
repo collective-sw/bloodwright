@@ -1955,3 +1955,10 @@ priv fn cdp_read_picture(event: str) -> Option<(FilmFrame, u64)> {
 }
 
 priv fn cdp_seen_picture_command(session: str, number: u64) -> Command { Command { session: session.clone(), method: "Page.screencastFrameAck", params: "{\"sessionId\":$number}" } }
+
+// ---- The page that encodes videos (0.6) ----------------------------------------------------------
+
+/// Opens an empty page that no window shows, also in a browser that has windows.
+priv fn cdp_create_hidden_target(context: str) -> str needs { Browser } fails { Error } {
+    cdp_command<TargetReply>("", "Target.createTarget", "{\"url\":\"about:blank\",\"hidden\":true,\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?.targetId
+}

@@ -1,0 +1,120 @@
+// The steps of a film for the encoder, the file around them, and an encoder that is not there.
+
+namespace bloodwright
+
+/// One part of a file: its name in hex, where its content begins, and where it ends.
+struct WebmPart { name: str, from: u64, to: u64 }
+
+/// The parts between two places of a file, each with its size.
+fn webm_parts(bytes: Vec<u8>, from: u64, to: u64) -> Vec<WebmPart> {
+    let parts: Vec<WebmPart> = []
+    let at = from
+    while at < to {
+        let first = bytes[at]
+        let long: u64 = if first >= 0x80 { 1 } else if first >= 0x40 { 2 } else if first >= 0x20 { 3 } else { 4 }
+        assert bytes[at + long] == 1
+        let size: u64 = 0
+        for i in 1u64..8 { size = size * 256 + bytes[at + long + i].to_u64() }
+        parts.push(WebmPart { name: std.enc.hex_str(bytes[at..at + long]), from: at + long + 8, to: at + long + 8 + size })
+        at += long + 8 + size
+    }
+    assert at == to
+    parts
+}
+
+fn webm_text(bytes: Vec<u8>, part: WebmPart) -> str { std.enc.hex_str(bytes[part.from..part.to]) }
+
+fn webm_step_text(times: Vec<u64>) -> str {
+    std.text.join(["${step.at}${if step.key { "k" } else { "" }}${if step.from is .Some(i) { "=$i" } else { "" }}" for step in webm_steps(times)], " ")
+}
+
+@tag("unit")
+test "the encoder gets each picture at its time, the last one again in a rest, and whole ones now and then" {
+    assert webm_step_text([]) == ""
+    assert webm_step_text([1]) == "0k=0"
+    assert webm_step_text([40, 1, 40]) == "0k=0 40=1 41=2"
+    // The end is a picture of its own.
+    assert webm_step_text([40, 60]) == "0k=0 40=1 60"
+    assert webm_step_text([2_500, 100]) == "0k=0 1000 2000 2500=1 2560"
+    assert webm_step_text([4_999, 2, 6_000]) == "0k=0 1000 2000 3000 4000 4999=1 5001k=2 6001 7001 8001 9001 10001k 10961"
+}
+
+@tag("unit")
+test "a film has room for all of its pictures, with even sides" {
+    assert webm_size([(400, 200), (201, 401)]) == (400, 400)
+    assert webm_size([(1, 1)]) == (2, 2)
+}
+
+fn webm_picture(at: u64, key: bool, byte: u8) -> WebmPicture { WebmPicture { at, key, data: std.enc.base64_str([byte], .Standard) } }
+
+@tag("unit")
+test "a WebM file has its length, its size, its pictures and where they are" {
+    let file = webm_file(800, 402, [webm_picture(0, true, 1), webm_picture(300, false, 2), webm_picture(5_000, true, 3), webm_picture(5_960, false, 4)], 6_000)
+    let top = webm_parts(file, 0, file.len())
+    assert [part.name.clone() for part in top] == ["1a45dfa3", "18538067"]
+    let parts = webm_parts(file, top[1].from, top[1].to)
+    assert [part.name.clone() for part in parts] == ["1549a966", "1654ae6b", "1c53bb6b", "1f43b675", "1f43b675"]
+    let info = webm_parts(file, parts[0].from, parts[0].to)
+    // A thousandth of a second, and 6000.0 of them.
+    assert webm_text(file, info[0]) == "00000000000f4240" && webm_text(file, info[1]) == "40b7700000000000"
+    let track = webm_parts(file, parts[1].from, parts[1].to)
+    let members = webm_parts(file, track[0].from, track[0].to)
+    assert webm_text(file, members[4]) == std.enc.hex_str(std.bytes.of_str("V_VP9"))
+    let shape = webm_parts(file, members[5].from, members[5].to)
+    assert webm_text(file, shape[0]) == "0000000000000320" && webm_text(file, shape[1]) == "0000000000000192"
+
+    // The index leads to the parts, each counted from the start of the content.
+    let points = webm_parts(file, parts[2].from, parts[2].to)
+    assert points.len() == 2
+    for i in 0..2u64 {
+        let point = webm_parts(file, points[i].from, points[i].to)
+        let place = webm_parts(file, point[1].from, point[1].to)
+        assert webm_text(file, point[0]) == ["0000000000000000", "0000000000001388"][i]
+        assert std.enc.hex_str(number_bytes(parts[3 + i].from - 12 - top[1].from, 8)) == webm_text(file, place[1])
+    }
+    let first = webm_parts(file, parts[3].from, parts[3].to)
+    assert [webm_text(file, part) for part in first] == ["0000000000000000", "8100008001", "81012c0002"]
+    let second = webm_parts(file, parts[4].from, parts[4].to)
+    assert [part.name.clone() for part in second] == ["e7", "a3", "a0"]
+    assert webm_text(file, second[0]) == "0000000000001388" && webm_text(file, second[1]) == "8100008003"
+    // The last one says how long it is shown, and that it needs the one before.
+    let last = webm_parts(file, second[2].from, second[2].to)
+    assert [webm_text(file, part) for part in last] == ["8103c00004", "0000000000000028", "fffffffffffffc40"]
+}
+
+fn encoder_script(last: str) -> Vec<Canned> {
+    [
+        Canned { method: "Target.createBrowserContext", events: [], result: r#"{"browserContextId":"C9"}"# },
+        Canned { method: "Target.createTarget", events: [], result: r#"{"targetId":"T9"}"# },
+        Canned { method: "Target.attachToTarget", events: [], result: r#"{"sessionId":"S9"}"# },
+        Canned { method: "Fetch.enable", events: [], result: "{}" },
+        Canned { method: "Page.navigate", events: [], result: r#"{"frameId":"F9","loaderId":"L9"}"# },
+        Canned { method: "Runtime.evaluate", events: [], result: r#"{"result":{"type":"boolean","value":true}}"# },
+        Canned { method: "Runtime.evaluate", events: [], result: last.clone() },
+        Canned { method: "Runtime.evaluate", events: [], result: r#"{"result":{"type":"object","value":[{"at":0,"key":true,"data":"AQ=="}]}}"# },
+        Canned { method: "Runtime.evaluate", events: [], result: r#"{"result":{"type":"object","value":[]}}"# },
+        Canned { method: "Target.disposeBrowserContext", events: [], result: "{}" },
+    ]
+}
+
+@tag("unit")
+test "an encoder that is not there or loses pictures is an error, and its page is closed" {
+    let reel = Reel { owner: "c", session: "S1", target: "T1", frames: [reel_picture(4, 4, 1.0)], heard: 0.0, over: 500.0 }
+    let missing = r#"{"result":{"type":"object"},"exceptionDetails":{"text":"Uncaught","exception":{"description":"Error: it has no encoder\n    at x"}}}"#
+    let fine = r#"{"result":{"type":"object","value":[]}}"#
+    for (reply, wanted) in [(missing, "Error: it has no encoder"), (fine, "it gave 1 pictures for 2")] {
+        provide { std.sys.Clock.Test, Wire.Fake(encoder_script(reply)), Browser.Live } {
+            let r = try film_file(.WebM, reel)
+            let said = if move r is .Err(e) { e.message() } else { "" }
+            assert said == "video failed: the browser could not make a WebM file: $wanted; VideoFormat.MotionJpeg does without"
+            let sent = Wire.FakeControl.sent()
+            assert sent.any({ frame => frame.contains(r#""method":"Target.createTarget","params":{"url":"about:blank","hidden":true,"browserContextId":"C9"}"#) })
+            assert sent[sent.len() - 1].contains(r#""method":"Target.disposeBrowserContext","params":{"browserContextId":"C9"}"#)
+        }
+    }
+    // The other kind asks the browser for nothing.
+    provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        assert film_file(.MotionJpeg, reel)?.is_some() && film_file(.WebM, Reel { owner: "c", session: "S1", target: "T1" })?.is_none()
+        assert Wire.FakeControl.sent().is_empty()
+    }
+}
