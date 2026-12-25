@@ -1,0 +1,44 @@
+// The example of docs/0.3-context.md.
+
+namespace e2e
+
+const COUNTDOWN: str = r#"<!DOCTYPE html><meta name="viewport" content="width=device-width"><title>Wedding</title>
+<p id="who"></p><p id="left"></p><button id="enter">Sign in</button>
+<script>
+    const show = () => { who.textContent = localStorage.user ?? "Nobody" }
+    enter.onclick = () => { localStorage.user = "Ada"; document.cookie = "session=abc"; show() }
+    const tick = () => { left.textContent = `${Math.ceil((Date.parse("2027-06-01T12:00:00Z") - Date.now()) / 1000)} seconds left` }
+    setInterval(tick, 1000); tick(); show()
+</script>"#
+
+@tag("chrome")
+test "the countdown runs on a phone, for somebody who has signed in before" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        // Sign in once, and keep what the browser knows afterwards.
+        let options = bloodwright.ContextOptions { base_url: "https://shop.test", locale: "en-GB", timezone: "Europe/London", ..bloodwright.devices.iphone_13() }
+        let first = bloodwright.new_context_with(options)?
+        let page = first.new_page()?
+        page.route("https://shop.test/**", .Fulfill { status: 200, content_type: "text/html", body: COUNTDOWN })?
+        page.goto("/wedding")?
+        page.locator("#enter").click()?
+        let signed_in = first.storage_state()?
+        first.close()?
+
+        // A new context starts with it. `signed_in.save(path)` and `load_storage_state(path)` go
+        // through a file that Playwright can read too.
+        let second = bloodwright.new_context_with(bloodwright.ContextOptions { storage_state: .Some(signed_in), ..options })?
+        // One minute before the wedding, and the time stands still.
+        let start = bloodwright.epoch_ms("2027-06-01T11:59:00Z")?
+        second.clock().install(.Some(start - 1_000))?
+        second.clock().pause_at(start)?
+        let phone = second.new_page()?
+        phone.route("https://shop.test/**", .Fulfill { status: 200, content_type: "text/html", body: COUNTDOWN })?
+        phone.goto("/wedding")?
+        assert phone.locator("#who").text()? == "Ada"
+        assert phone.locator("#left").text()? == "60 seconds left"
+        second.clock().run_for(bloodwright.duration_ms("00:05")?)?
+        assert phone.locator("#left").text()? == "55 seconds left"
+        assert phone.viewport()? == bloodwright.Viewport { width: 390, height: 844 }
+        second.close()?
+    }
+}
