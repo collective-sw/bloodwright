@@ -1,0 +1,247 @@
+// The options of pictures.
+
+namespace e2e
+
+/// A red square with a blue one in it, and much page below. No background of its own.
+const SHOTS: str = "<style>body { margin: 0 } ::-webkit-scrollbar { display: none } #red { width: 100px; height: 100px; background: rgb(255,0,0) } #blue { width: 10px; height: 10px; background: rgb(0,0,255) } #low { margin-top: 900px; width: 20px; height: 100px; background: rgb(0,255,0) }</style>
+    <div id=red><div id=blue></div></div><div id=low></div>"
+
+/// Width and height of a JPEG, from its frame header.
+fn jpeg_size(bytes: Vec<u8>) -> (u64, u64) {
+    let i: u64 = 2
+    while i + 9 < bytes.len() {
+        let kind = bytes[i + 1]
+        if kind >= 0xC0 && kind <= 0xC2 { return (bytes[i + 7].to_u64() * 256 + bytes[i + 8].to_u64(), bytes[i + 5].to_u64() * 256 + bytes[i + 6].to_u64()) }
+        i += 2 + bytes[i + 2].to_u64() * 256 + bytes[i + 3].to_u64()
+    }
+    (0, 0)
+}
+
+fn small_window() -> bloodwright.ContextOptions { bloodwright.ContextOptions { viewport: .Some(bloodwright.Viewport { width: 200, height: 150 }), device_scale_factor: .Some(2.0) } }
+
+@tag("chrome")
+test "a picture of a page can be a part of it, all of it, and of either scale" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context_with(small_window())?
+        let page = context.new_page()?
+        page.set_content(SHOTS)?
+        let plain = page.screenshot()?.decode()?
+        assert (plain.width(), plain.height()) == (400, 300)
+        let css = page.screenshot(bloodwright.ShotOptions { scale: .Css })?.decode()?
+        assert (css.width(), css.height()) == (200, 150)
+        assert image_pixel(css, 5, 5) == [0, 0, 255, 255] && image_pixel(css, 50, 50) == RED_PIXEL && image_pixel(css, 150, 50) == WHITE_PIXEL
+
+        // A scroll bar is a part of the window, and so of the picture.
+        let bars = context.new_page()?
+        bars.set_content("<body style='height: 3000px'>")?
+        let with_bar = bars.screenshot(bloodwright.ShotOptions { scale: .Css })?.decode()?
+        assert (with_bar.width(), with_bar.height()) == (200, 150)
+
+        let part = bloodwright.Rect { x: 5.0, y: 5.0, width: 20.0, height: 10.0 }
+        let clip = page.screenshot(bloodwright.ShotOptions { clip: .Some(part), scale: .Css })?.decode()?
+        assert (clip.width(), clip.height()) == (20, 10)
+        assert image_pixel(clip, 0, 0) == [0, 0, 255, 255] && image_pixel(clip, 6, 0) == RED_PIXEL
+        // It counts from what can be seen, and what is outside is cut off.
+        page.run("scrollTo(0, 950)")?
+        let low = page.screenshot(bloodwright.ShotOptions { clip: .Some(bloodwright.Rect { x: 0.0, y: 60.0, width: 1000.0, height: 1000.0 }), scale: .Css })?.decode()?
+        assert (low.width(), low.height()) == (200, 90)
+        assert image_pixel(low, 5, 5) == [0, 255, 0, 255]
+
+        let all = page.screenshot(bloodwright.ShotOptions { full_page: true, scale: .Css })?.decode()?
+        assert (all.width(), all.height()) == (200, 1100)
+        assert image_pixel(all, 5, 5) == [0, 0, 255, 255] && image_pixel(all, 5, 1050) == [0, 255, 0, 255]
+        let low_part = bloodwright.Rect { x: 0.0, y: 990.0, width: 40.0, height: 20.0 }
+        let deep = page.screenshot(bloodwright.ShotOptions { full_page: true, clip: .Some(low_part) })?.decode()?
+        assert (deep.width(), deep.height()) == (80, 40)
+        assert image_pixel(deep, 5, 5) == WHITE_PIXEL && image_pixel(deep, 5, 30) == [0, 255, 0, 255]
+        assert page.eval<f64>("scrollY")? == 950.0
+
+        let element = page.locator("#red").screenshot(bloodwright.ShotOptions { scale: .Css })?.decode()?
+        assert (element.width(), element.height()) == (100, 100)
+
+        let nowhere = bloodwright.ShotOptions { clip: .Some(bloodwright.Rect { x: 500.0, y: 0.0, width: 10.0, height: 10.0 }) }
+        assert message(try page.screenshot(nowhere)) == "screenshot: the clip is empty or outside of the picture"
+        assert message(try page.locator("#red").screenshot(nowhere)) == "locator(\"#red\"): clip and full_page are for a picture of a page, not of an element"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a page without a background can stay clear" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(SHOTS)?
+        let clear = page.screenshot(bloodwright.ShotOptions { omit_background: true })?.decode()?
+        assert image_pixel(clear, 150, 50)[3] == 0 && image_pixel(clear, 50, 50) == RED_PIXEL
+        // Only for that picture.
+        assert image_pixel(page.screenshot()?.decode()?, 150, 50) == WHITE_PIXEL
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a JPEG has a quality and the other options" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let context = bloodwright.new_context_with(small_window())?
+        let page = context.new_page()?
+        page.set_content("$SHOTS<p>Some text to draw, with edges that cost bytes</p>")?
+        let rough = page.screenshot_jpeg(5)?
+        let fine = page.screenshot_jpeg(100)?
+        assert jpeg_size(rough.bytes) == (400, 300)
+        assert rough.bytes.len() < fine.bytes.len()
+        assert page.screenshot_jpeg()?.bytes == page.screenshot_jpeg(80)?.bytes
+        assert jpeg_size(page.screenshot_jpeg(50, bloodwright.ShotOptions { full_page: true, scale: .Css })?.bytes).0 == 200
+        assert jpeg_size(page.locator("#red").screenshot_jpeg(50)?.bytes) == (200, 200)
+        assert message(try page.screenshot_jpeg(101)) == "screenshot_jpeg failed: a quality of 101 is not from 0 to 100"
+        let path = "${folder.path()}/new/a.jpg"
+        fine.save(path)?
+        assert std.sys.Fs.read(path)? == fine.bytes
+        page.screenshot()?.save("${folder.path()}/a.png")?
+        assert stored_image("${folder.path()}/a.png")?.width() == 400
+        assert message(try fine.save("${folder.path()}/a.png/b.jpg")).starts_with("save failed: could not write ")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a mask has a color, and a style holds only for the picture" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("$SHOTS<div id=host></div><iframe srcdoc='<body style=\"margin:0\"><div style=\"height:50px;background:red\">' style='position:absolute;left:200px;top:0;border:0;width:50px;height:50px'></iframe>
+            <script>host.style = 'position:absolute; left:300px; top:0'; host.attachShadow({ mode: 'open' }).innerHTML = '<div id=in style=\"width:50px;height:50px;background:red\">'</script>")?
+        page.frame_locator("iframe").locator("div").expect(.Attached)?
+        let options = bloodwright.ShotOptions { mask: [page.locator("#blue"), page.frame_locator("iframe").locator("div")], mask_color: "rgb(1, 2, 3)" }
+        let masked = page.screenshot(options)?.decode()?
+        assert image_pixel(masked, 5, 5) == [1, 2, 3, 255] && image_pixel(masked, 220, 30) == [1, 2, 3, 255] && image_pixel(masked, 50, 50) == RED_PIXEL
+        assert image_pixel(page.screenshot()?.decode()?, 5, 5) == [0, 0, 255, 255]
+        assert message(try page.screenshot(bloodwright.ShotOptions { mask: [page.locator("#blue")], mask_color: "pinkish" })) == "screenshot: not a color for the mask: pinkish"
+
+        let green = "div, body { background: rgb(0,255,0) !important }"
+        let styled = page.screenshot(bloodwright.ShotOptions { style: green })?.decode()?
+        assert image_pixel(styled, 50, 50) == [0, 255, 0, 255]
+        // In the frame and in the shadow tree too.
+        assert image_pixel(styled, 220, 5) == [0, 255, 0, 255] && image_pixel(styled, 320, 30) == [0, 255, 0, 255]
+        let after = page.screenshot()?.decode()?
+        assert image_pixel(after, 50, 50) == RED_PIXEL && image_pixel(after, 220, 5) == RED_PIXEL && image_pixel(after, 320, 30) == RED_PIXEL
+        assert page.eval<u64>("document.adoptedStyleSheets.length + host.shadowRoot.adoptedStyleSheets.length")? == 0
+
+        let other = context.new_page()?
+        assert message(try page.screenshot(bloodwright.ShotOptions { mask: [other.locator("p")] })) == "screenshot: a locator to mask belongs to another page"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "animations and the caret can be stopped one by one" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<style>body { margin: 0 } @keyframes go { from { background: red } to { background: blue } } #a { width: 50px; height: 50px; animation: go 1000s forwards }</style><div id=a></div>")?
+        let moving = page.screenshot(bloodwright.ShotOptions { hide_caret: true })?.decode()?
+        assert image_pixel(moving, 10, 10) == RED_PIXEL
+        let done = page.locator("#a").screenshot(bloodwright.ShotOptions { stop_motion: true })?.decode()?
+        assert image_pixel(done, 10, 10) == [0, 0, 255, 255]
+        page.set_content("<style>body { margin: 0 } input { caret-color: rgb(255,0,0); font: 40px monospace; border: 0; outline: 0; padding: 0 }</style><input autofocus>")?
+        page.locator("input").focus()?
+        // How the page looks while the picture is taken.
+        page.run("window.seen = []; const real = document.getAnimations.bind(document); document.getAnimations = () => { seen.push(1); return real() }")?
+        let _ = page.screenshot(bloodwright.ShotOptions { hide_caret: true })?
+        assert page.eval<u64>("seen.length")? == 0
+        assert page.eval<str>("getComputedStyle(document.querySelector('input')).caretColor")? == "rgb(255, 0, 0)"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a page is compared with a baseline by all options of a picture" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let context = bloodwright.new_context_with(small_window())?
+        let page = context.new_page()?
+        page.set_content(SHOTS)?
+        let options = bloodwright.SnapshotOptions { dir: folder.path(), full_page: true, scale: .Css, mask: [page.locator("#blue")], mask_color: "black", style: "#low { background: yellow }", omit_background: true }
+        assert message(try page.expect_screenshot("all", options)).contains("there was no baseline")
+        let stored = stored_image("${folder.path()}/all.png")?
+        assert (stored.width(), stored.height()) == (200, 1100)
+        assert image_pixel(stored, 5, 5) == [0, 0, 0, 255] && image_pixel(stored, 5, 1050) == [255, 255, 0, 255] && image_pixel(stored, 150, 5)[3] == 0
+        // What is masked does not count.
+        page.run("blue.style.background = 'white'")?
+        page.expect_screenshot("all", options)?
+        page.run("red.style.background = 'blue'")?
+        assert message(try page.expect_screenshot("all", options)).starts_with("snapshot all: ")
+        page.expect_not_screenshot("all", options)?
+
+        // The part of a page, and an element with the mask in its options.
+        let part = bloodwright.SnapshotOptions { dir: folder.path(), scale: .Css, clip: .Some(bloodwright.Rect { x: 0.0, y: 0.0, width: 12.0, height: 8.0 }) }
+        assert message(try page.expect_screenshot("part", part)).contains("there was no baseline")
+        assert stored_image("${folder.path()}/part.png")?.width() == 12
+        let own = bloodwright.SnapshotOptions { dir: folder.path(), mask: [page.locator("#blue")] }
+        assert message(try page.locator("#red").expect_screenshot("red", own)).contains("there was no baseline")
+        assert image_pixel(stored_image("${folder.path()}/red.png")?, 5, 5) == [255, 0, 255, 255]
+        assert message(try page.locator("#red").expect_screenshot("part", part)) == "locator(\"#red\"): clip and full_page are for a picture of a page, not of an element"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a picture that must differ is waited for" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let options = bloodwright.SnapshotOptions { dir: folder.path() }
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(SHOTS)?
+        let red = page.locator("#red")
+        let missing = "there is no baseline ${folder.path()}/red.png, and expect_not_screenshot does not write one"
+        assert message(try red.expect_not_screenshot("red", options)) == "snapshot red: $missing"
+        assert message(try page.expect_not_screenshot("red", options)) == "snapshot red: $missing"
+        assert !std.sys.Fs.exists("${folder.path()}/red.png")?
+        red.screenshot()?.save("${folder.path()}/red.png")?
+        page.screenshot()?.save("${folder.path()}/page.png")?
+        let same = "the image looked like the baseline ${folder.path()}"
+        assert message(try red.clone().with_timeout(100).expect_not_screenshot("red", options)) == "snapshot red: $same/red.png for 100ms, and it should not"
+        assert message(try page.clone().with_timeout(100).expect_not_screenshot("page", options)) == "snapshot page: $same/page.png for 100ms, and it should not"
+        // It changes after two looks.
+        page.run("let looks = 0; const real = document.getAnimations.bind(document); document.getAnimations = () => { if (++looks === 3) red.style.background = 'black'; return real() }")?
+        red.expect_not_screenshot("red", options)?
+        page.expect_not_screenshot("page", options)?
+        assert page.eval<u64>("looks")? >= 3
+        context.close()?
+    }
+}
+
+/// A picture whose style must reach the frame of another site.
+fn dress_frame(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    let page = context.new_page()?
+    page.goto("http://127.0.0.1:$port/top")?
+    let kid = frame_of(page, "kid")?
+    kid.run("document.body.innerHTML = '<div id=x style=\"width:50px;height:50px;background:red\">'")?
+    page.run("scrollTo(0, 2000); document.querySelector('iframe').style = 'position:fixed; left:0; top:0; border:0; width:300px; height:200px'")?
+    // Until Chrome has drawn the frame there.
+    page.locator("iframe").scroll_into_view()?
+    kid.locator("#x").hover()?
+    let styled = page.screenshot(bloodwright.ShotOptions { style: "#x { background: rgb(0,255,0) !important }" })?.decode()?
+    assert image_pixel(styled, 20, 20) == [0, 255, 0, 255]
+    let masked = page.screenshot(bloodwright.ShotOptions { mask: [kid.locator("#x")] })?.decode()?
+    assert image_pixel(masked, 20, 20) == [255, 0, 255, 255]
+    assert image_pixel(page.screenshot()?.decode()?, 20, 20) == RED_PIXEL
+    assert kid.eval<u64>("document.adoptedStyleSheets.length + document.documentElement.children.length")? == 2
+    context.close()?
+}
+
+@tag("chrome")
+test "style and masks reach a frame of another site, whatever process it is in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port => dress_frame(port)? }?
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => dress_frame(port)? }?
+    }
+}

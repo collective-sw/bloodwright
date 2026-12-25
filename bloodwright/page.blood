@@ -406,8 +406,8 @@ priv fn settle(p: Page) needs { Browser } fails { Error } {
 
 // ---- Screenshots -------------------------------------------------------------------------------
 
-/// A PNG of the visible part of the page.
-pub fn Page.screenshot(p: Page) -> Png needs { Browser } fails { Error } { Png { bytes: cdp_screenshot(p.session)? } }
+/// A PNG of the visible part of the page, or of what `options` say.
+pub fn Page.screenshot(p: Page, options: ShotOptions = ShotOptions {}) -> Png needs { Browser } fails { Error } { Png { bytes: picture(.Page(p.clone()), shot_of(options))? } }
 
 /// A PNG of the whole page, also of what is below the visible part.
 pub fn Page.screenshot_full(p: Page) -> Png needs { Browser } fails { Error } { Png { bytes: cdp_full_screenshot(p.session)? } }

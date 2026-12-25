@@ -768,18 +768,6 @@ priv fn cdp_set_touch(session: str, on: bool) needs { Browser } fails { Error } 
     let _ = cdp_call(session, "Emulation.setTouchEmulationEnabled", "{\"enabled\":$on}", COMMAND_TIMEOUT_MS)?
 }
 
-/// The bytes of a PNG of one part of the document, whose place is counted from the top left corner
-/// of the document. `beyond` also takes what is outside the window.
-priv fn cdp_clipped_screenshot(session: str, part: Rect, beyond: bool, timeout_ms: u64) -> Vec<u8> needs { Browser } fails { Error } {
-    let method = "Page.captureScreenshot"
-    let clip = "{\"x\":${part.x},\"y\":${part.y},\"width\":${part.width},\"height\":${part.height},\"scale\":1}"
-    let reply = cdp_call(session, method, "{\"format\":\"png\",\"clip\":$clip,\"captureBeyondViewport\":$beyond}", timeout_ms)?
-    try { std.enc.base64_decode_vec(std.json.Cursor.new(reply).field("data")?.as_str_raw()?, .Standard)? } catch {
-        std.json.Bad { at, field, expected, found } => fail unexpected_reply(method, std.json.Bad { at, field, expected, found }),
-        std.Malformed { .. } => fail .Protocol { method, detail: "the image is not base64" },
-    }
-}
-
 // ---- Contexts, emulation, clock and the browser (0.3) ------------------------------------------
 
 /// Gives the page a window and a screen of its own.
@@ -1713,4 +1701,28 @@ priv fn cdp_resolve_node(session: str, node: u64) -> RemoteValue needs { Browser
 priv fn cdp_choose_files(session: str, object: str, paths: Vec<str>, timeout_ms: u64) needs { Browser } fails { Error } {
     let all = std.text.join([json_string(path) for path in paths], ",")
     let _ = cdp_call(session, "DOM.setFileInputFiles", "{\"files\":[$all],\"objectId\":${json_string(object)}}", timeout_ms)?
+}
+
+// ---- Pictures (0.4) ----------------------------------------------------------------------------
+
+/// A picture of the visible part of the page, or of one part of the document, with its zoom. It is a JPEG
+/// when `quality` is there, and else a PNG. `beyond` also takes what is outside the window.
+priv fn cdp_picture(session: str, part: Option<(Rect, f64)>, beyond: bool, quality: Option<u64>, timeout_ms: u64) -> Vec<u8> needs { Browser } fails { Error } {
+    let params = if quality is .Some(n) { "\"format\":\"jpeg\",\"quality\":$n" } else { "\"format\":\"png\"" }
+    if part is .Some((area, zoom)) {
+        params.push(",\"clip\":{\"x\":${area.x},\"y\":${area.y},\"width\":${area.width},\"height\":${area.height},\"scale\":$zoom},\"captureBeyondViewport\":$beyond")
+    }
+    let method = "Page.captureScreenshot"
+    let reply = cdp_call(session, method, "{$params}", timeout_ms)?
+    // Read in place: the image can be many megabytes long.
+    try { std.enc.base64_decode_vec(std.json.Cursor.new(reply).field("data")?.as_str_raw()?, .Standard)? } catch {
+        std.json.Bad { at, field, expected, found } => fail unexpected_reply(method, std.json.Bad { at, field, expected, found }),
+        std.Malformed { .. } => fail .Protocol { method, detail: "the image is not base64" },
+    }
+}
+
+/// Whether a page without a background of its own is transparent, and not white.
+priv fn cdp_clear_background(session: str, on: bool, timeout_ms: u64) needs { Browser } fails { Error } {
+    let params = if on { r#"{"color":{"r":0,"g":0,"b":0,"a":0}}"# } else { "{}" }
+    let _ = cdp_call(session, "Emulation.setDefaultBackgroundColorOverride", params, timeout_ms)?
 }
