@@ -95,6 +95,10 @@ test "by_label takes labels around and beside a control, and the ARIA ones" {
         assert page.by_label_exact("event name").count()? == 0
         assert page.by_label_matching("^To confirm, type").attr("id")? == .Some("e")
         assert page.by_label("No control").count()? == 0
+        // One that is not displayed is found, so that a wait can say so.
+        page.run("document.querySelector('#g').hidden = true")?
+        assert page.by_label("First").is_hidden()? && page.by_label("First").count()? == 1
+        page.run("document.querySelector('#g').hidden = false")?
         page.by_label("Edit passcode").fill("changed")?
         assert page.by_label("Edit passcode").value()? == "changed"
         assert message(try page.by_label("e").wait_for()) == r#"by_label("e"): matched 5 elements; add .nth(i) or a narrower selector"#
