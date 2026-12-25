@@ -94,11 +94,7 @@ priv fn carry_and_drop(session: str, w: Wait, move data: Option<str>, from: Mous
 /// When the page makes an HTML drag of it, Chrome hands that to us instead of the system, and it
 /// becomes `data`. From then on we send drag events, because mouse events would not arrive.
 priv fn carry(session: str, w: Wait, mut data: Option<str>, x: f64, y: f64) needs { Browser } fails { Error } {
-    if data is .Some(dragged) {
-        // The drag takes the mouse along.
-        Browser.change_page(session, .MouseAt { x, y })
-        return cdp_drag_event(session, "dragOver", x, y, dragged, answer_time(w))?
-    }
+    if data is .Some(dragged) { return cdp_drag_event(session, "dragOver", x, y, dragged, answer_time(w))? }
     mouse_to(w, session, x, y, 0)?
     if cdp_evaluate(session, DRAG_STARTED_JS, answer_time(w))? != .Some("true") { return }
     let dragged = drag_data(session, w)?

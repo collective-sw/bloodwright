@@ -185,7 +185,7 @@ priv fn mouse_to(w: Wait, session: str, x: f64, y: f64, held: u64) needs { Brows
     cdp_mouse_glide(session, x, y, Browser.page_state(session).mouse_down, held, answer_time(w))?
 }
 
-/// Presses or releases a button where the mouse is, as the click number `count` of a row.
+/// Presses or releases a button at the place in `mouse`, as the click number `count` of a row.
 priv fn mouse_button(w: Wait, session: str, mouse: MouseAt, down: bool, count: u64) needs { Browser } fails { Error } {
     Browser.change_page(session, .MouseAt { x: mouse.x, y: mouse.y })
     // The left one is the one that `Page.mouse_down` holds.

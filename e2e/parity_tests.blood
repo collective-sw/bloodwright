@@ -319,6 +319,8 @@ test "text is read as Playwright reads it" {
         assert ids(page.locator("text=/^mixed/i"))? == "mix"
         // A label is all its text too.
         assert ids(page.by_label("secret"))? == "sel" && ids(page.by_label("Country"))? == "sel" && ids(page.by_label_exact("Country"))? == ""
+        page.run("l.insertAdjacentHTML('afterend', '<span id=ref>Town <i hidden>old</i></span><input id=town aria-labelledby=ref>')")?
+        assert ids(page.by_label("Town old"))? == "town"
         assert ids(page.by_text("shade"))? == "in" && ids(page.locator("my-card").filter_text_exact("lightShade"))? == "card"
     }
 }
