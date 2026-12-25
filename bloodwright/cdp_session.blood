@@ -1,0 +1,85 @@
+// The way out: commands and events of the Chrome DevTools Protocol that Bloodwright has no call for.
+
+namespace bloodwright
+
+/// A connection of its own to a page or to the browser, beside the one that Bloodwright uses.
+///
+/// What it turns on, such as events, is only for itself. Nothing that arrives here is answered: a
+/// request that it stops with `Fetch.enable` stands still until it is let go here.
+pub struct CdpSession { priv id: str, priv timeout_ms: u64 }
+
+/// Opens a session with the page. The browser closes it with the page.
+pub fn Page.new_cdp_session(p: Page) -> CdpSession needs { Browser } fails { Error } { raw_session(cdp_attach(p.target)?, p.timeout_ms) }
+
+/// Opens a session with the browser itself.
+pub fn new_browser_cdp_session() -> CdpSession needs { Browser } fails { Error } { raw_session(cdp_attach_browser()?, DEFAULT_TIMEOUT_MS) }
+
+priv fn raw_session(id: str, timeout_ms: u64) -> CdpSession needs { Browser } {
+    Browser.change_page(id, .RawSession(true))
+    CdpSession { id: id.clone(), timeout_ms }
+}
+
+/// Sends a command, such as "Runtime.evaluate" with `{"expression":"1"}`, and returns its result. Both
+/// are the text of a JSON object.
+pub fn CdpSession.send(s: CdpSession, method: str, params: str = "{}") -> str needs { Browser } fails { Error } {
+    let object = try { std.json.Cursor.new(params).kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !object || (try std.json.decode<std.json.Value>(params)).is_err() {
+        fail .Protocol { method: method.clone(), detail: "the params ${json_string(quoted(params))} are not a JSON object" }
+    }
+    try { Browser.call(s.id, method, params, s.timeout_ms)? } catch {
+        Error.Protocol { method: of, detail } if detail == "Session with given id not found." || detail == PAGE_CLOSED => fail .Protocol { method: of, detail: "the session is closed" },
+        e => fail e,
+    }
+}
+
+/// One event of a session. `params` is the text of a JSON object.
+@derive(Eq, Show)
+pub struct CdpEvent { pub method: str, pub params: str }
+
+/// The events that have come since the last call, oldest first. At most the last 10000 are kept.
+/// `Target.detachedFromTarget` with the id of the session itself is the last one: its page is closed.
+pub fn CdpSession.events(s: CdpSession) -> Vec<CdpEvent> needs { Browser } {
+    let events: Vec<CdpEvent> = []
+    for frame in Browser.take_events(s.id) { if read_event(frame) is .Some(event) { events.push(event) } }
+    events
+}
+
+/// The next event of the name `method`, such as "Page.loadEventFired". Waits for it if it has not come
+/// yet. Those before it are thrown away, and those after it stay for the next call.
+pub fn CdpSession.wait_for_event(s: CdpSession, method: str) -> CdpEvent needs { Browser } fails { Error } {
+    let deadline = Browser.now_ms().saturating_add(s.timeout_ms)
+    loop {
+        let frames = Browser.take_events(s.id)
+        for i in 0..frames.len() {
+            let .Some(event) = read_event(frames[i]) else { continue }
+            if session_end("", event.method, frames[i]) is .Some(end) && end.session == s.id && event.method != method {
+                fail .Protocol { method: "wait_for_event", detail: "the session is closed" }
+            }
+            if event.method != method { continue }
+            Browser.change_page(s.id, .RawBack(frames.slice(i + 1, frames.len()).clone()))
+            return event
+        }
+        if Browser.now_ms() >= deadline { fail .Timeout { action: "wait_for_event", target: json_string(quoted(method)), waited_ms: s.timeout_ms, last: "no such event came" } }
+        Browser.pause(EVENT_WAIT_MS)?
+    }
+}
+
+/// The same session with another timeout for `send` and `wait_for_event`.
+pub fn CdpSession.with_timeout(move s: CdpSession, ms: u64) -> CdpSession { CdpSession { timeout_ms: ms, ..s } }
+
+/// Closes the session, and ends what it has turned on. The page stays as it is.
+pub fn CdpSession.detach(move s: CdpSession) needs { Browser } fails { Error } {
+    let r = try cdp_detach(s.id)
+    Browser.change_page(s.id, .RawSession(false))
+    r?
+}
+
+priv fn detach_quietly(id: str) needs { Browser } { CdpSession { id: id.clone(), timeout_ms: 0 }.detach() ?? return }
+
+priv fn read_event(frame: str) -> Option<CdpEvent> {
+    try {
+        let event = std.json.Cursor.new(frame)
+        let params = if event.opt_field("params")? is .Some(value) { raw_json(value)? } else { "{}" }
+        .Some(CdpEvent { method: event.field("method")?.as_str()?, params })
+    } catch { std.json.Bad { .. } => .None }
+}

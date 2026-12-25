@@ -265,7 +265,7 @@ priv const FREEZE_JS: str = r#"(async (stopMotion, hideCaret, patience) => {
     held.sheets.set(doc, sheet);
   }
   const fonts = Promise.all(documents.map(doc => doc.fonts.ready)).then(() => true);
-  return Promise.race([fonts, new Promise(done => setTimeout(done, patience, false))]);
+  return Promise.race([fonts, new Promise(done => (globalThis.__bloodwrightClock?.after ?? setTimeout)(done, patience, false))]);
 })"#
 
 /// Undoes `FREEZE_JS`.

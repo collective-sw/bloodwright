@@ -294,7 +294,7 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
   };
   const FIND = {
     "css": bySelector,
-    "test id": (scopes, id) => byCss(scopes, `[data-testid="${CSS.escape(id)}"]`),
+    "test id": (scopes, id) => byCss(scopes, `[${globalThis.__bloodwrightTestId ?? "data-testid"}="${CSS.escape(id)}"]`),
     "text": (scopes, text) => { const wanted = text.trim().toLowerCase(); return byText(scopes, text => text.toLowerCase().includes(wanted)); },
     "words": byWords,
     "label": (scopes, words) => {
@@ -426,7 +426,7 @@ priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisa
     }
     return "";
   };
-  const frame = () => new Promise(done => requestAnimationFrame(done));
+  const frame = () => new Promise(done => (globalThis.__bloodwrightClock?.frame ?? requestAnimationFrame)(done));
   const box = () => Object.values(boxOf(el)).join(" ");
   // An animation that began after the first look has not shown yet that it moves the element. On a
   // busy machine, one that is new can stand at its start for some frames.

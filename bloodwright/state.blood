@@ -33,6 +33,8 @@ pub struct PageState {
     priv mouse_x: f64 = 0.0,
     priv mouse_y: f64 = 0.0,
     priv mouse_down: bool = false,
+    /// The bits of the other buttons that are down, as in `buttons` of a mouse event.
+    priv other_buttons: u64 = 0,
     /// The names of the keys that `key_down` holds.
     priv held: Vec<str> = [],
     /// The last one that fits counts.
@@ -42,6 +44,13 @@ pub struct PageState {
     priv traffic: Traffic = Traffic {},
     /// Those that `wait_for_download` has not returned.
     priv downloads: Vec<Loading> = [],
+    /// The device that the page believes to be on, when its context names one.
+    priv device: Option<Device> = .None,
+    /// Those that `wait_for_download_start` has returned.
+    priv taken_downloads: Vec<Loading> = [],
+    priv coverage: Vec<CoverageRun> = [],
+    /// When this is the state of a context and not of a page.
+    priv context: ContextState = ContextState {},
 }
 
 /// One change of a `PageState`, made by a call of the library.
@@ -59,6 +68,21 @@ pub enum PageChange {
     ForgetRequests,
     /// `wait_for_download` has returned the first download.
     DownloadTold,
+    Device(Device),
+    Context(ContextChange),
+    /// Nothing needs to be remembered any more.
+    ContextClosed,
+    /// `wait_for_download_start` has returned the first download.
+    DownloadTaken,
+    /// A button that is not the left one, by its bit.
+    OtherButton { bit: u64, down: bool },
+    CoverageRuns(CoverageRun),
+    CoverageOver { css: bool },
+    /// From now on the session is one of a user, whose events are all kept and never answered. `false`:
+    /// it is over.
+    RawSession(bool),
+    /// Puts events back that were taken from such a session, before those that came since.
+    RawBack(Vec<str>),
 }
 
 /// What an event says that changes the state of its page.
@@ -72,7 +96,7 @@ priv enum News {
     RequestPaused(Paused),
     /// `frame` shows a new document. `top`: it is the page itself.
     DocumentShown { frame: str, loader: str, top: bool },
-    DownloadBegun { id: str, name: str },
+    DownloadBegun { id: str, name: str, url: str },
     /// `path` is `None` when it failed. The browser says this, not the page.
     DownloadEnded { id: str, path: Option<str> },
     Nothing,
@@ -113,6 +137,18 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .Unroute(text) => s.routes.retain({ known => known.pattern.text != text }),
         .ForgetRequests => { s.traffic.exchanges = [] },
         .DownloadTold => { let _ = s.downloads.remove(0) ?? return },
+        .Device(device) => { s.device = .Some(device) },
+        .Context(news) => change_context(mut s.context, news),
+        .OtherButton { bit, down } => {
+            let is_down = s.other_buttons / bit % 2 == 1
+            if down && !is_down { s.other_buttons += bit }
+            if !down && is_down { s.other_buttons -= bit }
+        },
+        .DownloadTaken => s.taken_downloads.push(s.downloads.remove(0) ?? return),
+        .CoverageRuns(run) => s.coverage.push(run),
+        .CoverageOver { css } => s.coverage.retain({ run => run.css != css }),
+        // `mux_change_page` takes care of these.
+        .ContextClosed | .RawSession(_) | .RawBack(_) => {},
     }
 }
 
@@ -124,9 +160,10 @@ priv fn hear(mut s: PageState, move news: News, now_ms: u64) -> Option<Answer> {
         .RequestAnswered { id, status } => request_answered(mut s.traffic, id, status),
         .RequestEnded { id } => request_ended(mut s.traffic, id, now_ms),
         .DocumentShown { frame, loader, top } => document_shown(mut s.traffic, frame, loader, top, now_ms),
-        .DownloadBegun { id, name } => s.downloads.push(Loading { id, name }),
+        .DownloadBegun { id, name, url } => s.downloads.push(Loading { id, name, url }),
         .DownloadEnded { id, path } => {
             for i in 0..s.downloads.len() { if s.downloads[i].id == id { s.downloads[i].end = .Some(path.clone()) } }
+            for i in 0..s.taken_downloads.len() { if s.taken_downloads[i].id == id { s.taken_downloads[i].end = .Some(path.clone()) } }
         },
         .RequestPaused(request) => return .Some(.Request { id: request.id.clone(), verdict: judge(s.routes, request) }),
         .DialogOpened { kind, message } => {

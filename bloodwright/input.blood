@@ -27,30 +27,60 @@ pub fn Page.mouse_move_steps(p: Page, x: f64, y: f64, steps: u64) needs { Browse
         let at_x = if i == count { x } else { start.mouse_x + (x - start.mouse_x) * part }
         let at_y = if i == count { y } else { start.mouse_y + (y - start.mouse_y) * part }
         Browser.change_page(p.session, .MouseAt { x: at_x, y: at_y })
-        send_mouse(p, "mouse_move", "mouseMoved")?
+        send_mouse(p, "mouse_move", "mouseMoved", held_button(buttons_down(start)), 0)?
     }
 }
 
-/// Presses the left button where the mouse is. It stays down until `mouse_up`.
-pub fn Page.mouse_down(p: Page) needs { Browser } fails { Error } {
-    Browser.change_page(p.session, .MouseButton { down: true })
-    send_mouse(p, "mouse_down", "mousePressed")?
+/// How `mouse_click`, `mouse_down` and `mouse_up` go about it.
+@derive(Copy)
+pub struct MouseOptions {
+    pub button: MouseButton = .Left,
+    /// How many clicks `mouse_click` makes. For `mouse_down` and `mouse_up`: which click of a row it
+    /// is, as in `detail` of the event. The second one makes a `dblclick`.
+    pub click_count: u64 = 1,
+    /// How long `mouse_click` keeps the button down.
+    pub delay_ms: u64 = 0,
 }
 
-/// Lets go of the left button where the mouse is.
-pub fn Page.mouse_up(p: Page) needs { Browser } fails { Error } {
-    Browser.change_page(p.session, .MouseButton { down: false })
-    send_mouse(p, "mouse_up", "mouseReleased")?
-}
+/// Presses a button, the left one unless `options` say more, where the mouse is. It stays down until
+/// `mouse_up`.
+pub fn Page.mouse_down(p: Page, options: MouseOptions = MouseOptions {}) needs { Browser } fails { Error } { turn_button(p, "mouse_down", options, true)? }
 
-/// Moves the mouse to a place and clicks there with the left button, whatever is there.
+/// Lets go of a button where the mouse is.
+pub fn Page.mouse_up(p: Page, options: MouseOptions = MouseOptions {}) needs { Browser } fails { Error } { turn_button(p, "mouse_up", options, false)? }
+
+/// Moves the mouse to a place and clicks there, once with the left button unless `options` say more,
+/// whatever is there.
 ///
 /// Prefer `Locator.click`, which waits for its element and makes sure to hit it.
-pub fn Page.mouse_click(p: Page, x: f64, y: f64) needs { Browser } fails { Error } {
+pub fn Page.mouse_click(p: Page, x: f64, y: f64, options: MouseOptions = MouseOptions {}) needs { Browser } fails { Error } {
+    if options.click_count == 0 { fail .Protocol { method: "mouse_click", detail: "a click_count of 0 clicks nothing" } }
     p.mouse_move(x, y)?
-    p.mouse_down()?
-    p.mouse_up()?
+    for n in 1..=options.click_count {
+        p.mouse_down(MouseOptions { click_count: n, ..options })?
+        if options.delay_ms > 0 { Browser.pause(options.delay_ms)? }
+        p.mouse_up(MouseOptions { click_count: n, ..options })?
+    }
 }
+
+/// Clicks twice in a place, so that the page gets two clicks and a `dblclick`. `options.click_count`
+/// does not count.
+pub fn Page.mouse_dblclick(p: Page, x: f64, y: f64, options: MouseOptions = MouseOptions {}) needs { Browser } fails { Error } {
+    p.mouse_click(x, y, MouseOptions { click_count: 2, ..options })?
+}
+
+priv fn turn_button(p: Page, action: str, options: MouseOptions, down: bool) needs { Browser } fails { Error } {
+    let (name, bit): (str, u64) = match options.button {
+        .Left => ("left", 1),
+        .Right => ("right", 2),
+        .Middle => ("middle", 4),
+    }
+    Browser.change_page(p.session, if bit == 1 { .MouseButton { down } } else { .OtherButton { bit, down } })
+    send_mouse(p, action, if down { "mousePressed" } else { "mouseReleased" }, name, options.click_count)?
+}
+
+/// The bits of the buttons that are down, as in `buttons` of a mouse event.
+priv fn buttons_down(state: PageState) -> u64 { state.other_buttons + (if state.mouse_down { 1 } else { 0 }) }
 
 /// Turns the wheel where the mouse is: `dy` CSS pixels down and `dx` to the right.
 ///
@@ -62,10 +92,15 @@ pub fn Page.mouse_wheel(p: Page, dx: f64, dy: f64) needs { Browser } fails { Err
     }
 }
 
+/// The button that a move with these buttons down belongs to.
+priv fn held_button(buttons: u64) -> str {
+    if buttons % 2 == 1 { "left" } else if buttons % 4 >= 2 { "right" } else if buttons > 0 { "middle" } else { "none" }
+}
+
 /// Sends a mouse event for the mouse as it is remembered.
-priv fn send_mouse(p: Page, action: str, kind: str) needs { Browser } fails { Error } {
+priv fn send_mouse(p: Page, action: str, kind: str, button: str, clicks: u64) needs { Browser } fails { Error } {
     let state = Browser.page_state(p.session)
-    try { cdp_mouse_event(p.session, kind, state.mouse_x, state.mouse_y, state.mouse_down, modifier_bits(state.held), p.timeout_ms)? } catch {
+    try { cdp_button_event(p.session, kind, state.mouse_x, state.mouse_y, button, buttons_down(state), clicks, modifier_bits(state.held), p.timeout_ms)? } catch {
         e => fail timed_out(e, action, "", p.timeout_ms, NO_REPLY),
     }
 }
@@ -184,7 +219,7 @@ priv fn find_named(key: str, call: str) -> Key fails { Error } {
 }
 
 /// Presses the keys of `chord` in order and lets go of them in reverse, as the action `w`.
-priv fn press_chord(w: Wait, p: Page, chord: Chord) needs { Browser } fails { Error } {
+priv fn press_chord(w: Wait, p: Page, chord: Chord, delay_ms: u64 = 0) needs { Browser } fails { Error } {
     // Those that `key_down` holds already stay held.
     let held = Browser.page_state(p.session).held.clone()
     let added = [name.clone() for name in chord.modifiers if !held.contains(name)]
@@ -194,6 +229,7 @@ priv fn press_chord(w: Wait, p: Page, chord: Chord) needs { Browser } fails { Er
             send_key(w, p, name, true)?
         }
         send_key(w, p, chord.key, true)?
+        if delay_ms > 0 { Browser.pause(delay_ms)? }
         last_event(try send_key(w, p, chord.key, false))?
     }
     let count = added.len()
@@ -210,9 +246,9 @@ priv fn press_chord(w: Wait, p: Page, chord: Chord) needs { Browser } fails { Er
 ///
 /// The page sees `keydown`, `keyup` and `input` for each character. One that a US keyboard does not
 /// have, such as "é", arrives as text without a key. A line break presses Enter. `Locator.fill` is
-/// faster and replaces what was there.
-pub fn Page.type_text(p: Page, text: str) needs { Browser } fails { Error } {
-    let wait = wait_start("type_text", json_string(quoted(text)), p.timeout_ms)
+/// faster and replaces what was there. `delay_ms` is the pause after each character.
+pub fn Page.type_text(p: Page, text: str, delay_ms: u64 = 0) needs { Browser } fails { Error } {
+    let wait = wait_start("type_text", json_string(quoted(text)), p.timeout_ms.saturating_add(delay_ms.saturating_mul(text.len())))
     let at: u64 = 0
     while at < text.len() {
         let end = at + 1
@@ -226,5 +262,13 @@ pub fn Page.type_text(p: Page, text: str) needs { Browser } fails { Error } {
         } else {
             try { cdp_insert_text(p.session, character, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
         }
+        if delay_ms > 0 { Browser.pause(delay_ms)? }
     }
+}
+
+/// Puts `text` in the focused element at once, as when it is pasted. The page sees one `input` and no
+/// keys.
+pub fn Page.insert_text(p: Page, text: str) needs { Browser } fails { Error } {
+    let wait = wait_start("insert_text", json_string(quoted(text)), p.timeout_ms)
+    try { cdp_insert_text(p.session, text, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
 }

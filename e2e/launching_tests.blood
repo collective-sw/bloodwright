@@ -1,0 +1,126 @@
+// Options of a launch, profiles that stay, and proxies.
+
+namespace e2e
+
+@tag("chrome")
+test "a profile that stays keeps cookies and storage from one launch to the next" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite } {
+        let profile = new_profile_path()?
+        defer remove_folder(profile)
+        let options = bloodwright.LaunchOptions { profile_dir: profile.clone() }
+        with_site() { port =>
+            provide { bloodwright.Wire.Launch(options.clone()), bloodwright.Browser.Live } {
+                let context = bloodwright.default_context(bloodwright.ContextOptions { base_url: "http://127.0.0.1:$port" })?
+                let page = context.new_page()?
+                page.goto("/visits")?
+                context.add_cookies([bloodwright.Cookie { name: "login", value: "ada", domain: "127.0.0.1", expires: .Some(4_000_000_000) }])?
+                assert page.eval<str>("localStorage.visits")? == "1"
+                // It cannot be thrown away, but its pages can. The page of somebody else stays.
+                let other = bloodwright.new_page()?
+                context.close()?
+                assert refusal(try page.title()).contains("closed")
+                assert other.title()? == ""
+                other.close()?
+            }
+            provide { bloodwright.Wire.Launch(options.clone()), bloodwright.Browser.Live } {
+                let context = bloodwright.default_context(bloodwright.ContextOptions { viewport: .Some(bloodwright.Viewport { width: 321, height: 200 }) })?
+                let page = context.new_page()?
+                page.goto("http://127.0.0.1:$port/visits")?
+                assert page.eval<str>("localStorage.visits")? == "2"
+                assert page.eval<u64>("innerWidth")? == 321
+                assert [c.value.clone() for c in context.cookies()? if c.name == "login"] == ["ada"]
+                context.close()?
+                // Again, after it was closed.
+                let again = bloodwright.default_context()?
+                let second = again.new_page()?
+                assert second.eval<u64>("1 + 1")? == 2
+                again.close()?
+            }
+        }?
+    }
+}
+
+@tag("chrome")
+test "the options of a launch reach Chrome" {
+    provide { std.sys.Host } {
+        let options = bloodwright.LaunchOptions { env: [("TZ", "Asia/Tokyo"), ("BW_LAB", "a b")], ignore_default_args: ["--disable-component-update"], slow_mo_ms: 40 }
+        assert bloodwright.chrome_path(options)?.contains("headless-shell")
+        assert bloodwright.browser_name() == "chromium"
+        provide { bloodwright.Wire.Launch(options.clone()), bloodwright.Browser.Live } {
+            let context = bloodwright.new_context()?
+            let page = context.new_page()?
+            assert page.eval<str>("Intl.DateTimeFormat().resolvedOptions().timeZone")? == "Asia/Tokyo"
+            page.set_content("<input id=a>")?
+            page.locator("#a").focus()?
+            // Four keys go down and up again: eight events.
+            let begun = std.sys.Clock.now()
+            page.type_text("abcd")?
+            assert std.sys.Clock.now() - begun >= 320_000_000
+            assert page.locator("#a").value()? == "abcd"
+            context.close()?
+        }
+    }
+}
+
+@tag("chrome")
+test "a proxy gets the requests of the browser, or those of one context" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite } {
+        with_site() { port =>
+            let here = bloodwright.Proxy { server: "http://127.0.0.1:$port" }
+            let dead = bloodwright.Proxy { server: "127.0.0.1:1" }
+            provide { bloodwright.Wire.Launch(bloodwright.LaunchOptions { proxy: .Some(here.clone()) }), bloodwright.Browser.Live } {
+                let context = bloodwright.new_context()?
+                let page = context.new_page()?
+                page.goto("http://shop.test/")?
+                assert page.title()? == "Lab" && page.eval<str>("location.host")? == "shop.test"
+                context.close()?
+                // This machine is asked through the proxy too, unless it is said not to be.
+                let broken = bloodwright.new_context_with(bloodwright.ContextOptions { proxy: .Some(dead.clone()) })?
+                assert refusal(try broken.new_page()?.goto("http://127.0.0.1:$port/")) == "goto http://127.0.0.1:$port/: net::ERR_PROXY_CONNECTION_FAILED"
+                broken.close()?
+                let past = bloodwright.new_context_with(bloodwright.ContextOptions { proxy: .Some(bloodwright.Proxy { bypass: ["other.test", "127.0.0.1"], ..dead.clone() }) })?
+                past.new_page()?.goto("http://127.0.0.1:$port/")?
+                past.close()?
+                assert refusal(try bloodwright.default_context(bloodwright.ContextOptions { proxy: .Some(dead.clone()) })) == "default_context failed: the browser has its proxy already; set it in LaunchOptions"
+            }
+        }?
+    }
+}
+
+@tag("chrome")
+test "Wire.ConnectWith slows a running browser down" {
+    provide { std.sys.Host } {
+        let profile = new_profile_path()?
+        defer remove_folder(profile)
+        provide { bloodwright.Wire.Launch(bloodwright.LaunchOptions { profile_dir: profile.clone() }), bloodwright.Browser.Live } {
+            let pid = browser_pid()?
+            provide { bloodwright.Wire.ConnectWith(endpoint_of(profile)?, bloodwright.ConnectOptions { slow_mo_ms: 60, timeout_ms: 2_000 }), bloodwright.Browser.Live } {
+                assert browser_pid()? == pid
+                let context = bloodwright.new_context()?
+                let page = context.new_page()?
+                let begun = std.sys.Clock.now()
+                page.goto("about:blank#a")?
+                assert std.sys.Clock.now() - begun >= 60_000_000
+                context.close()?
+            }
+        }
+    }
+}
+
+@tag("chrome")
+test "downloads can go to a folder of the test's own, and stay there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = new_profile_path()?
+        defer remove_folder(folder)
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { accept_downloads: true, downloads_dir: folder.clone() })?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/events")?
+            page.locator("#save").click()?
+            let made = page.wait_for_download()?
+            assert made.path.starts_with("$folder/")
+            context.close()?
+            assert std.sys.Fs.read_text(made.path)? == "name\nZoë\n"
+        }?
+    }
+}

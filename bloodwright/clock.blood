@@ -1,0 +1,304 @@
+// A clock for the pages of a context that the test sets, stops and moves on.
+//
+// A script takes the place of `Date`, the timers, the animation frames, `performance.now` and the
+// idle callbacks in every document. It keeps a time of its own, which flows like the real one until
+// the test stops it. After each call, the state of that clock becomes part of the script that new
+// documents run first, so a navigation carries it on.
+
+namespace bloodwright
+
+/// The clock of a context: all its pages, open and to come, have the same. `Context.clock` and
+/// `Page.clock` give it.
+///
+/// While it stands still, no timer and no animation frame of the page comes, so a page can seem to
+/// hang. The calls of Bloodwright go by real time all along.
+pub struct Clock {
+    /// What the clock is remembered with: the id of a context, or the session of a page without one.
+    priv owner: str,
+    priv lone: bool = false,
+}
+
+/// What is remembered of the clock of a context.
+priv struct ClockMemory {
+    /// The state of the clock as JavaScript, or empty: the pages have their own clock.
+    state: str = "",
+    /// The calls that wait for the first page.
+    waiting: Vec<ClockCall> = [],
+    /// The script that starts the clock in new documents, by the session of its page.
+    scripts: Vec<(str, str)> = [],
+}
+
+/// One call of a `Clock`: its name for errors, and the arguments for `CLOCK_JS`.
+@derive(Eq, Show)
+priv struct ClockCall { name: str, js: str }
+
+pub fn Context.clock(c: Context) -> Clock { Clock { owner: c.id.clone() } }
+
+/// The clock of the page, which it shares with the other pages of its context.
+///
+/// A page that `bloodwright.new_page` opened has one of its own.
+pub fn Page.clock(p: Page) -> Clock { if p.context.is_empty() { Clock { owner: p.session.clone(), lone: true } } else { Clock { owner: p.context.clone() } } }
+
+/// Puts the clock in place, and lets it flow from `time` on, in milliseconds since 1970 as
+/// `epoch_ms` gives them. `None`: from the real time on.
+///
+/// Call it before the page loads. Timers that a page has started before stay real.
+pub fn Clock.install(c: Clock, time: Option<i64> = .None) needs { Browser } fails { Error } { turn(c, "install", "set", if time is .Some(ms) { "$ms" } else { "null" })? }
+
+/// Moves on by `ms` milliseconds at once, as when a laptop is closed and opened again: a timer that
+/// was due in between fires once, however often it would have.
+pub fn Clock.fast_forward(c: Clock, ms: u64) needs { Browser } fails { Error } { turn(c, "fast_forward", "jump", "$ms")? }
+
+/// Moves on by `ms` milliseconds and fires every timer on the way, each at its time.
+pub fn Clock.run_for(c: Clock, ms: u64) needs { Browser } fails { Error } { turn(c, "run_for", "run", "$ms")? }
+
+/// Moves on to `time` as `fast_forward` does, and stops there. `time` must not be in the past.
+pub fn Clock.pause_at(c: Clock, time: i64) needs { Browser } fails { Error } { turn(c, "pause_at", "pause", "$time")? }
+
+/// Lets the time flow again.
+pub fn Clock.resume(c: Clock) needs { Browser } fails { Error } { turn(c, "resume", "resume", "null")? }
+
+/// Makes `Date` say `time` from now on, whatever happens. Timers go on.
+pub fn Clock.set_fixed_time(c: Clock, time: i64) needs { Browser } fails { Error } { turn(c, "set_fixed_time", "fix", "$time")? }
+
+/// Makes `Date` say `time` now, and go on from there. No timer fires for it.
+pub fn Clock.set_system_time(c: Clock, time: i64) needs { Browser } fails { Error } { turn(c, "set_system_time", "set", "$time")? }
+
+/// The milliseconds since 1970 of a time such as "2026-12-24T18:30:00+01:00", or of a day such as
+/// "2026-12-24", which begins in UTC.
+pub fn epoch_ms(time: str) -> i64 fails { Error } {
+    let whole = if time.len() == 10 { "${time}T00:00:00Z" } else { time.clone() }
+    let at = try { std.time.parse_rfc3339(whole)? } catch {
+        std.Malformed { .. } => fail .Protocol { method: "epoch_ms", detail: "${json_string(quoted(time))} is not a time; write it as in \"2026-12-24\" or \"2026-12-24T18:30:00Z\", with Z or an offset such as +01:00 at its end" },
+    }
+    // Down, and not toward 1970.
+    let ms = at.ns / 1_000_000
+    if at.ns % 1_000_000 < 0 { ms - 1 } else { ms }
+}
+
+/// The milliseconds of a duration written as "08", "01:30" or "02:34:10": seconds, minutes and
+/// seconds, or hours too.
+pub fn duration_ms(text: str) -> u64 fails { Error } {
+    let parts = text.split(":")
+    let seconds: u64 = 0
+    let good = parts.len() <= 3
+    for i in 0..parts.len() {
+        let n = std.num.parse_u64(parts[i]) ?? 1_000
+        // Only the first part can be more than 59.
+        if n >= 1_000 || (i > 0 && (n > 59 || parts[i].len() != 2)) { good = false; break }
+        seconds = seconds * 60 + n
+    }
+    if !good { fail .Protocol { method: "duration_ms", detail: "${json_string(quoted(text))} is not a duration; write it as in \"08\", \"01:30\" or \"02:34:10\"" } }
+    seconds * 1_000
+}
+
+/// How often a call is made again because its page went to another document meanwhile.
+priv const CLOCK_TRIES: u64 = 3
+
+/// Makes one call on every page of the clock's context. Without a page, the next one that opens gets
+/// it.
+priv fn turn(c: Clock, name: str, act: str, value: str) needs { Browser } fails { Error } {
+    let call = ClockCall { name: name.clone(), js: "\"$act\", $value" }
+    let context = memory_of(c.owner)
+    let pages: Vec<str> = if c.lone { [c.owner.clone()] } else { context.pages }
+    let after = ""
+    for session in pages {
+        let r = try call_clock(c.owner, session, context.clock.state, call)
+        match move r {
+            .Ok(state) => if after.is_empty() { after = state },
+            .Err(e) => unless_gone(.Err(e))?,
+        }
+    }
+    note_in_context(c.owner, if after.is_empty() { .ClockWaits(call) } else { .ClockIs(after) })
+}
+
+/// Gives a new page of the context the clock that the others have.
+priv fn start_clock(session: str, context: str, clock: ClockMemory) needs { Browser } fails { Error } {
+    let state = clock.state.clone()
+    if clock.waiting.is_empty() {
+        let _ = cdp_evaluate(session, clock_js(state, "null, null"), COMMAND_TIMEOUT_MS)?
+        return keep_clock(context, session, state)?
+    }
+    for call in clock.waiting { state = call_clock(context, session, state, call)? }
+    note_in_context(context, .ClockIs(state))
+}
+
+/// Makes `call` in the document of one page, and in those to come. Returns the state of the clock
+/// after it.
+priv fn call_clock(owner: str, session: str, before: str, call: ClockCall) -> str needs { Browser } fails { Error } {
+    let tries: u64 = 1
+    loop {
+        let r = try cdp_evaluate(session, clock_js(before, call.js), COMMAND_TIMEOUT_MS)
+        match move r {
+            .Ok(value) => {
+                let said = try { std.json.decode<str>(value ?? "\"\"")? } catch { bad => fail .Decode { detail: bad.format() } }
+                if said.starts_with("!") { fail .Protocol { method: call.name.clone(), detail: said[1..said.len()].clone() } }
+                keep_clock(owner, session, said)?
+                return said
+            },
+            // A timer has sent the page on. The new document begins where the call began.
+            .Err(e) => {
+                if !is_context_lost(e) || tries == CLOCK_TRIES { fail timed_out(e, call.name, "", COMMAND_TIMEOUT_MS, SCRIPT_RUNNING) }
+                tries += 1
+            },
+        }
+    }
+}
+
+/// Makes `state` what new documents of the page begin with.
+priv fn keep_clock(owner: str, session: str, state: str) needs { Browser } fails { Error } {
+    let old = memory_of(owner).clock.scripts
+    let id = cdp_add_replaceable_script(session, clock_js(state, "null, null"))?
+    for (of, script) in old { if of == session { cdp_remove_init_script(session, script)? } }
+    note_in_context(owner, .ClockScript { session: session.clone(), id })
+    // A document that began in between has the old state. It takes over this one.
+    let r = try cdp_evaluate(session, clock_js(state, "null, null"), COMMAND_TIMEOUT_MS)
+    if r is .Err(e) && !is_context_lost(e) { fail e.clone() }
+}
+
+priv fn clock_js(state: str, call: str) -> str { "$CLOCK_JS(${if state.is_empty() { "null" } else { state.clone() }}, $call)" }
+
+/// Puts the clock into a document, unless it is there, with the state `from` if that is newer than
+/// its own. Then does `act` with `value`, in the frames of the same site too. Gives a promise of the
+/// state as JSON, or of `!` and a reason.
+///
+/// `s.time` is the time of the timers at the real time `s.at`. `Date` is `s.shift` ahead of it, or
+/// stands at `s.fixed`. `n` counts the calls.
+priv const CLOCK_JS: str = r#"((from, act, value) => {
+  const key = "__bloodwrightClock", w = globalThis;
+  const known = w[key];
+  const clock = known ?? (() => {
+    const RealDate = w.Date, realNow = w.performance.now.bind(w.performance), Channel = w.MessageChannel;
+    const after = w.setTimeout.bind(w), clear = w.clearTimeout.bind(w);
+    const frame = w.requestAnimationFrame?.bind(w), dropFrame = w.cancelAnimationFrame?.bind(w), dropIdle = w.cancelIdleCallback?.bind(w);
+    const wall = () => RealDate.now();
+    let s = { n: 0, time: wall(), at: wall(), shift: 0, fixed: null, flows: true };
+    // `busy`: a call moves the time by itself.
+    let busy = false, inside = false, last = 1e9, wake, origin;
+    const timers = new Map();
+    const ticks = () => s.flows && !busy ? s.time + wall() - s.at : s.time;
+    const now = () => s.fixed ?? ticks() + s.shift;
+    const passed = () => ticks() - origin;
+    const next = limit => {
+      let best;
+      for (const t of timers.values())
+        if (t.at <= limit && (!best || t.at < best.at || (t.at === best.at && t.order < best.order))) best = t;
+      return best;
+    };
+    const fire = t => {
+      if (t.every === null) timers.delete(t.id);
+      else { t.at = Math.max(t.at + t.every, ticks()); t.order = ++last; }
+      inside = true;
+      try { typeof t.fn === "function" ? t.fn.apply(w, t.args()) : (0, w.eval)(String(t.fn)); }
+      catch (e) { w.reportError(e); }
+      finally { inside = false; }
+    };
+    const arm = () => {
+      clear(wake);
+      if (!s.flows || busy) return;
+      const t = next(Infinity);
+      if (t) wake = after(pump, Math.min(Math.max(0, t.at - ticks()), 2 ** 31 - 1));
+    };
+    // One timer at a time, so that promises are settled between two.
+    const pump = () => {
+      if (!s.flows || busy) return;
+      const t = next(ticks());
+      if (t) fire(t);
+      arm();
+    };
+    const add = (fn, wait, every, args) => {
+      const id = ++last;
+      timers.set(id, { id, order: id, at: ticks() + wait, every, fn, args });
+      arm();
+      return id;
+    };
+    const drop = (id, real) => { if (timers.delete(Number(id))) arm(); else real?.(id); };
+    const ms = v => { v = Math.trunc(Number(v)); return v > 0 && v < 2 ** 31 ? v : 0; };
+    // A timer of 0 that sets itself again must not hold a call forever at one moment.
+    const soon = v => Math.max(v, busy || inside ? 1 : 0);
+
+    function FakeDate(...args) {
+      if (!new.target) return new RealDate(now()).toString();
+      return Reflect.construct(RealDate, args.length ? args : [now()], new.target);
+    }
+    Object.defineProperties(FakeDate, {
+      name: { value: "Date" }, length: { value: 7 }, prototype: { value: RealDate.prototype },
+      now: { value: () => now(), writable: true, configurable: true },
+      parse: { value: RealDate.parse, writable: true, configurable: true },
+      UTC: { value: RealDate.UTC, writable: true, configurable: true },
+    });
+    Object.defineProperty(RealDate.prototype, "constructor", { value: FakeDate, writable: true, configurable: true });
+    const put = (on, name, value) => Object.defineProperty(on, name, { value, writable: true, configurable: true, enumerable: true });
+    Object.defineProperty(w, "Date", { value: FakeDate, writable: true, configurable: true });
+    put(w, "setTimeout", function setTimeout(fn, wait, ...args) { return add(fn, soon(ms(wait)), null, () => args); });
+    put(w, "setInterval", function setInterval(fn, wait, ...args) { const every = Math.max(1, ms(wait)); return add(fn, every, every, () => args); });
+    put(w, "clearTimeout", function clearTimeout(id) { drop(id, clear); });
+    put(w, "clearInterval", function clearInterval(id) { drop(id, clear); });
+    if (frame) {
+      put(w, "requestAnimationFrame", function requestAnimationFrame(fn) { return add(fn, 16 - ticks() % 16, null, () => [passed()]); });
+      put(w, "cancelAnimationFrame", function cancelAnimationFrame(id) { drop(id, dropFrame); });
+      put(w, "requestIdleCallback", function requestIdleCallback(fn, options) {
+        const wait = timers.size ? Math.min(ms(options?.timeout) || 50, 50) : 0;
+        return add(fn, soon(wait), null, () => [{ didTimeout: false, timeRemaining: () => 0 }]);
+      });
+      put(w, "cancelIdleCallback", function cancelIdleCallback(id) { drop(id, dropIdle); });
+    }
+    put(w.performance, "now", function now() { return passed(); });
+    Object.defineProperty(w.performance, "timeOrigin", { get: () => origin + s.shift, configurable: true });
+    const format = w.Intl.DateTimeFormat.prototype;
+    const getFormat = Object.getOwnPropertyDescriptor(format, "format"), toParts = format.formatToParts;
+    Object.defineProperty(format, "format", { ...getFormat, get() { const of = getFormat.get.call(this); return date => of(date === undefined ? now() : date); } });
+    Object.defineProperty(format, "formatToParts", { value: function formatToParts(date) { return toParts.call(this, date === undefined ? now() : date); }, writable: true, configurable: true });
+
+    const settle = () => new Promise(done => {
+      const { port1, port2 } = new Channel();
+      port1.onmessage = () => { port1.close(); done(); };
+      port2.postMessage(0);
+    });
+    const until = async to => {
+      for (let t; (t = next(to));) { s.time = Math.max(s.time, t.at); fire(t); await settle(); }
+      s.time = to;
+    };
+    const jump = async to => {
+      const due = [...timers.values()].filter(t => t.at <= to).sort((a, b) => a.at - b.at || a.order - b.order);
+      due.forEach((t, i) => { t.at = to; t.order = i - due.length; });
+      s.time = to;
+      await until(to);
+    };
+    const acts = {
+      set: v => { s.fixed = null; s.shift = (v ?? wall()) - s.time; },
+      fix: v => { s.fixed = v; },
+      run: v => until(s.time + v),
+      jump: v => jump(s.time + v),
+      pause: async v => {
+        const by = v - now();
+        if (by < 0) throw new Error("the time " + v + " is " + -by + "ms in the past of the clock, which stands at " + now());
+        if (s.fixed !== null) { s.shift = s.fixed - s.time; s.fixed = null; }
+        await jump(s.time + by);
+        s.flows = false;
+      },
+      resume: () => { s.flows = true; },
+    };
+    const adopt = other => { if (other && other.n > s.n) { s = { ...other }; arm(); } };
+    const state = () => JSON.stringify({ ...s, time: ticks(), at: wall() });
+    const call = async (act, value) => {
+      s.time = ticks();
+      busy = true;
+      try { await acts[act](value); s.n += 1; }
+      finally { s.at = wall(); busy = false; arm(); }
+    };
+    const start = other => { adopt(other); origin = ticks() - Math.floor(realNow()); };
+    const made = { start, adopt, state, call, after, frame };
+    Object.defineProperty(w, key, { value: made });
+    return made;
+  })();
+  if (known) clock.adopt(from); else clock.start(from);
+  if (!act) return clock.state();
+  const everywhere = async (win, top) => {
+    for (let i = 0; i < win.frames.length; i++) {
+      // A frame of another site cannot be reached.
+      try { if (win.frames[i][key]) { await win.frames[i][key].call(act, value); await everywhere(win.frames[i]); } } catch {}
+    }
+  };
+  return clock.call(act, value).then(() => everywhere(w)).then(clock.state, e => "!" + e.message);
+})"#

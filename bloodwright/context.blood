@@ -6,20 +6,65 @@ namespace bloodwright
 pub fn version() -> str needs { Browser } fails { Error } { cdp_version()? }
 
 /// An isolated set of cookies and storage, like a fresh browser profile.
-pub struct Context { priv id: str, priv timeout_ms: u64, priv options: ContextOptions = ContextOptions {} }
+pub struct Context {
+    priv id: str,
+    priv timeout_ms: u64,
+    priv options: ContextOptions = ContextOptions {},
+    /// Whether it is the one that the browser came with, which cannot be closed.
+    priv lasting: bool = false,
+}
 
 /// The size of the part of a page that is visible, in CSS pixels.
 @derive(Copy, Eq, Show)
 pub struct Viewport { pub width: u64, pub height: u64 }
 
-/// How `new_context_with` sets up a context.
-@derive(Copy, Eq, Show)
+/// How `new_context_with` sets up a context. `bloodwright.devices` has ready ones for some devices.
+///
+/// All of it is for the pages that `Context.new_page` opens. A page that opens another one, as a pop
+/// up window, does not pass it on.
+@derive(Eq, Show)
 pub struct ContextOptions {
     /// The size that every page of the context starts with. `None`: whatever the browser gives it.
     pub viewport: Option<Viewport> = .None,
     /// Whether pages may download files, which `Page.wait_for_download` then gives. They are kept in
     /// the browser's temporary profile. `false`: every download is refused.
     pub accept_downloads: bool = false,
+    /// How many pixels of the screen make one CSS pixel. Needs a `viewport`.
+    pub device_scale_factor: Option<f64> = .None,
+    /// The screen that the window is on. `None`: as large as `viewport`, which it needs.
+    pub screen: Option<Viewport> = .None,
+    /// Whether the `viewport`, which it needs, is that of a phone or tablet: `<meta name="viewport">`
+    /// counts, and scroll bars take no room.
+    pub is_mobile: bool = false,
+    /// Whether the page finds a touch screen.
+    pub has_touch: bool = false,
+    /// Empty: that of the browser.
+    pub user_agent: str = "",
+    /// The language of the reader, such as "de-DE": of numbers and dates, and what servers are asked
+    /// for. Empty: that of the machine.
+    pub locale: str = "",
+    /// The time zone, such as "Europe/Berlin". Empty: that of the machine.
+    pub timezone: str = "",
+    /// Where the pages are, once `permissions` has `.Geolocation`. `Context.set_geolocation` moves them.
+    pub geolocation: Option<Geolocation> = .None,
+    /// What every site may do without asking, as in `Context.grant_permissions`.
+    pub permissions: Vec<Permission> = [],
+    /// The wishes of the reader, as in `Page.emulate_media`.
+    pub media: Media = Media {},
+    /// `false`: the pages run no script of their own. `eval` and the locators still work, but not what
+    /// waits for a frame or a timer, such as `click`.
+    pub java_script: bool = true,
+    /// What a relative address given to `Page.goto` is relative to, such as "http://localhost:3000".
+    pub base_url: str = "",
+    /// Cookies and local storage to start with, from `Context.storage_state` or `load_storage_state`.
+    pub storage_state: Option<StorageState> = .None,
+    /// Where the requests of the context go, instead of `LaunchOptions.proxy`.
+    pub proxy: Option<Proxy> = .None,
+    /// The attribute that `by_test_id` looks for. Empty: `data-testid`.
+    pub test_id_attribute: str = "",
+    /// The folder for the files of `accept_downloads`, from the root on. They stay there, under the
+    /// names that `Download.path` has. Empty: the browser's temporary profile.
+    pub downloads_dir: str = "",
 }
 
 /// Opens a context of its own for a test or a login. It lasts until it is closed or our
@@ -28,11 +73,34 @@ pub fn new_context() -> Context needs { Browser } fails { Error } { new_context_
 
 /// Opens a context as `new_context` does, set up by `options`.
 pub fn new_context_with(options: ContextOptions) -> Context needs { Browser } fails { Error } {
-    if options.viewport is .Some(size) { check_viewport("new_context_with", size)? }
-    let id = cdp_create_context()?
+    check_options(options)?
+    let id = if options.proxy is .Some(proxy) { cdp_create_context_with_proxy(proxy.server, bypass_list(proxy))? } else { cdp_create_context()? }
     errdefer dispose_quietly(id)
-    if options.accept_downloads { accept_downloads(id)? }
-    Context { id, timeout_ms: DEFAULT_TIMEOUT_MS, options }
+    let context = Context { id: id.clone(), timeout_ms: DEFAULT_TIMEOUT_MS, options: options.clone() }
+    set_up_context(context, options)?
+    context
+}
+
+/// The context that the browser came with. With `LaunchOptions.profile_dir`, its cookies and storage
+/// are those of that profile, and are still there at the next launch.
+///
+/// `Context.close` closes the pages that were opened with it, and nothing more. What is set for it,
+/// such as permissions, counts for all who use the same browser.
+pub fn default_context(options: ContextOptions = ContextOptions {}) -> Context needs { Browser } fails { Error } {
+    check_options(options)?
+    if options.proxy.is_some() { fail .Protocol { method: "default_context", detail: "the browser has its proxy already; set it in LaunchOptions" } }
+    let context = Context { id: cdp_default_context()?, timeout_ms: DEFAULT_TIMEOUT_MS, options: options.clone(), lasting: true }
+    set_up_context(context, options)?
+    context
+}
+
+/// The settings that belong to a whole context.
+priv fn set_up_context(context: Context, options: ContextOptions) needs { Browser } fails { Error } {
+    if options.accept_downloads {
+        if options.downloads_dir.is_empty() { accept_downloads(context.id)? } else { cdp_accept_downloads(context.id, options.downloads_dir)? }
+    }
+    if !options.permissions.is_empty() { context.grant_permissions(options.permissions)? }
+    if options.storage_state is .Some(state) { restore_storage(context, state)? }
 }
 
 priv fn dispose_quietly(id: str) needs { Browser } { cdp_dispose_context(id) ?? return }
@@ -52,4 +120,9 @@ pub fn new_page() -> Page needs { Browser } fails { Error } { open_page("", DEFA
 pub fn Context.new_page(c: Context) -> Page needs { Browser } fails { Error } { open_page(c.id, c.timeout_ms, c.options)? }
 
 /// Closes every page of the context and forgets its cookies and storage.
-pub fn Context.close(move c: Context) needs { Browser } fails { Error } { cdp_dispose_context(c.id)? }
+pub fn Context.close(move c: Context) needs { Browser } fails { Error } {
+    if c.lasting {
+        for session in memory_of(c.id).pages { unless_gone(try cdp_close_page(session))? }
+    } else { cdp_dispose_context(c.id)? }
+    Browser.change_page(c.id, .ContextClosed)
+}

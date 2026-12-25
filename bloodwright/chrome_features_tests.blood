@@ -1,0 +1,107 @@
+// PDF parameters, places in sources, and the sessions that belong to the user.
+
+namespace bloodwright
+
+@tag("unit")
+test "a PDF: the exact parameters" {
+    let zero = r#""marginTop":0.0,"marginRight":0.0,"marginBottom":0.0,"marginLeft":0.0"#
+    assert pdf_params(PdfOptions {}) == "{\"paperWidth\":8.5,\"paperHeight\":11.0,\"landscape\":false,\"scale\":1.0,\"printBackground\":false,$zero,\"pageRanges\":\"\",\"preferCSSPageSize\":false,\"generateDocumentOutline\":false,\"generateTaggedPDF\":false}"
+    let all = PdfOptions {
+        paper: .Inches { width: 2.0, height: 3.0 }, landscape: true, margins: Margins { top: 0.1, right: 0.2, bottom: 0.3, left: 0.4 }, scale: 0.5, background: true,
+        pages: "1-2", footer: .Some("<i>\"f\"</i>"), prefer_page_size: true, outline: true,
+    }
+    assert pdf_params(all) == r#"{"paperWidth":2.0,"paperHeight":3.0,"landscape":true,"scale":0.5,"printBackground":true,"marginTop":0.1,"marginRight":0.2,"marginBottom":0.3,"marginLeft":0.4,"pageRanges":"1-2","preferCSSPageSize":true,"generateDocumentOutline":true,"generateTaggedPDF":true,"displayHeaderFooter":true,"headerTemplate":"<span></span>","footerTemplate":"<i>\"f\"</i>"}"#
+    // Each A size is half of the one before.
+    let sizes: Vec<Paper> = [.A0, .A1, .A2, .A3, .A4, .A5, .A6]
+    for i in 1..sizes.len() {
+        let (width, height) = paper_size(sizes[i])
+        let (_, before) = paper_size(sizes[i - 1])
+        assert (height * 2.0 - before * (paper_size(sizes[i - 1]).0 / width)).abs() < 0.1 && height > width
+    }
+}
+
+@tag("unit")
+test "places in a source: from UTF-16 units to bytes" {
+    assert byte_places("plain").is_empty() && place_of([], 7) == 7
+    let text = "aé🧪b"
+    let places = byte_places(text)
+    assert places == [0, 1, 3, 3, 7, 8]
+    assert text[place_of(places, 1)..place_of(places, 4)] == "é🧪" && place_of(places, 99) == text.len()
+}
+
+@tag("unit")
+test "ranges that touch or overlap become one" {
+    assert merged_parts([(5, 7), (0, 2), (2, 3), (6, 6), (9, 12), (10, 11)]) == [(0, 3), (5, 7), (9, 12)]
+    assert merged_parts([]).is_empty()
+}
+
+@tag("unit")
+test "a user's session: all events are kept, none is answered, and ours are not disturbed" {
+    let paused = r#"{"method":"Fetch.requestPaused","sessionId":"R1","params":{"requestId":"1","request":{"url":"http://a.test/","method":"GET","headers":{}}}}"#
+    let asked = r#"{"method":"Page.javascriptDialogOpening","sessionId":"R1","params":{"type":"alert","message":"x"}}"#
+    let sent = r#"{"method":"Network.dataReceived","sessionId":"R1"}"#
+    let ours = event("Page.loadEventFired", "\"timestamp\":1")
+    let script: Vec<Canned> = [deliver([paused, asked.clone(), ours.clone(), sent, asked.clone()]), Canned { method: "Page.disable", events: [asked, r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"R1"}}"#], result: "{}" }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let session = raw_session("R1", 50)
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        // Nothing was sent to answer the request or the dialog.
+        assert Wire.FakeControl.sent().len() == 1
+        assert Browser.take_events("S1") == [ours]
+        assert session.wait_for_event("Page.javascriptDialogOpening")?.params.contains("alert")
+        assert [e.method.clone() for e in session.events()] == ["Network.dataReceived", "Page.javascriptDialogOpening"]
+        let _ = Browser.call("S1", "Page.disable", "{}", 100)?
+        // The session is over, and that is all it still says.
+        assert message(try session.wait_for_event("Page.x")) == "wait_for_event failed: the session is closed"
+        assert session.events().is_empty()
+    }
+    let m = mux_new()
+    mux_change_raw(mut m, "R1", true)
+    for i in 0..MAX_RAW_EVENTS + 5 { assert mux_keep_raw(mut m, "R1", "$i") }
+    assert !mux_keep_raw(mut m, "S1", "x")
+    let kept = mux_take_events(mut m, "R1")
+    assert kept.len() == MAX_RAW_EVENTS && kept[0] == "5"
+    // What is put back comes before what has come since.
+    assert mux_keep_raw(mut m, "R1", "c")
+    mux_give_back(mut m, "R1", ["a", "b"])
+    assert mux_take_events(mut m, "R1") == ["a", "b", "c"]
+}
+
+fn sheet_added(id: str, url: str) -> str { "{\"method\":\"CSS.styleSheetAdded\",\"sessionId\":\"R1\",\"params\":{\"header\":{\"styleSheetId\":\"$id\",\"sourceURL\":\"$url\"}}}" }
+
+@tag("unit")
+test "a style sheet: only the rules that were used, and no sheet that is gone or has no address" {
+    let script = answers([("Target.attachToTarget", r#"{"sessionId":"R1"}"#), ("DOM.enable", "{}"), ("CSS.startRuleUsageTracking", "{}"), ("CSS.getStyleSheetText", r#"{"text":"a{}b{}c{}"}"#), ("Target.detachFromTarget", "{}")])
+    script.push(Canned { method: "CSS.enable", events: [sheet_added("1", "http://a.test/a.css"), sheet_added("2", "http://a.test/b.css"), sheet_added("3", ""), r#"{"method":"CSS.styleSheetRemoved","sessionId":"R1","params":{"styleSheetId":"2"}}"#], result: "{}" })
+    script.push(Canned { method: "CSS.stopRuleUsageTracking", events: [], result: r#"{"ruleUsage":[{"styleSheetId":"1","startOffset":0,"endOffset":3,"used":true},{"styleSheetId":"1","startOffset":3,"endOffset":6,"used":false},{"styleSheetId":"9","startOffset":6,"endOffset":9,"used":true}]}"# })
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page()
+        page.start_css_coverage()?
+        assert page.stop_css_coverage()? == [CssCoverage { url: "http://a.test/a.css", text: "a{}b{}c{}", used: [(0, 3)] }]
+    }
+}
+
+@tag("unit")
+test "a trace: the exact commands" {
+    let script = answers([("Target.attachToBrowserTarget", r#"{"sessionId":"B1"}"#), ("Tracing.start", "{}"), ("IO.read", r#"{"data":"{\"a\":","eof":false}"#), ("IO.read", r#"{"data":"1}","eof":true}"#), ("IO.close", "{}"), ("Target.detachFromTarget", "{}")])
+    script.push(Canned { method: "Tracing.end", events: [r#"{"method":"Tracing.tracingComplete","sessionId":"B1","params":{"dataLossOccurred":false,"stream":"7"}}"#], result: "{}" })
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let trace = start_tracing(TracingOptions { categories: ["x", "-y"], screenshots: true })?
+        assert trace.stop()? == "{\"a\":1}"
+        let sent = Wire.FakeControl.sent()
+        assert sent[1] == r#"{"id":2,"method":"Tracing.start","sessionId":"B1","params":{"transferMode":"ReturnAsStream","traceConfig":{"excludedCategories":["y"],"includedCategories":["x","disabled-by-default-devtools.screenshot"]}}}"#
+        assert sent[3] == r#"{"id":4,"method":"IO.read","sessionId":"B1","params":{"handle":"7","size":1048576}}"#
+        assert sent[6] == r#"{"id":7,"method":"Target.detachFromTarget","params":{"sessionId":"B1"}}"#
+    }
+}
+
+@tag("unit")
+test "a test id attribute goes into every document, and must be a name" {
+    provide { std.sys.Clock.Test, Wire.Fake(answers([("Page.addScriptToEvaluateOnNewDocument", r#"{"identifier":"1"}"#)])), Browser.Live } {
+        set_up_page("S1", "C1", ContextOptions { test_id_attribute: "data-pw_1" })?
+        assert Wire.FakeControl.sent()[0].contains(r#""params":{"source":"globalThis.__bloodwrightTestId = \"data-pw_1\"","runImmediately":true}"#)
+    }
+    for bad in ["1a", "-a", "a]", "a\"", "é"] {
+        assert message(try check_options(ContextOptions { test_id_attribute: bad.clone() })) == "new_context_with failed: the test_id_attribute ${json_string(bad)} is not the name of an attribute"
+    }
+}

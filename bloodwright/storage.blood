@@ -1,0 +1,152 @@
+// What a context keeps of the sites it has visited: reading it, writing it to a file, and starting
+// another context with it. The file has the form that Playwright's `storageState` has, so that a
+// login saved by one can be used by the other.
+
+namespace bloodwright
+
+/// The cookies of a context and the local storage of its sites, usually a login.
+///
+/// Whoever has it is signed in. Keep its file out of a repository.
+@derive(Eq, Show)
+pub struct StorageState { pub cookies: Vec<Cookie> = [], pub origins: Vec<OriginStorage> = [] }
+
+/// The local storage of one site, such as "https://shop.test": names and values.
+@derive(Eq, Show)
+pub struct OriginStorage { pub origin: str, pub local_storage: Vec<(str, str)> = [] }
+
+/// The cookies of the context, and the local storage of every site that its pages have visited.
+///
+/// To read the storage, a page of its own goes to each site for a moment. No server is asked, and no
+/// script of the site runs. Sites without local storage are left out. Session storage and IndexedDB
+/// are not part of it.
+pub fn Context.storage_state(c: Context) -> StorageState needs { Browser } fails { Error } {
+    let cookies = c.cookies()?
+    let known = memory_of(c.id).origins
+    // A window that a page has opened has no page of ours. What it shows now is known.
+    for url in cdp_context_urls(c.id)? {
+        if storage_site(url) is .Some(origin) && !known.contains(origin) { known.push(origin) }
+    }
+    if known.is_empty() { return StorageState { cookies } }
+    let page = quiet_page(c.id)?
+    errdefer close_target_quietly(page.target)
+    let origins: Vec<OriginStorage> = []
+    for origin in known {
+        page.goto("$origin/")?
+        let items = page.eval<Vec<StorageItem>>("Object.entries(localStorage).map(([name, value]) => ({ name, value }))")?
+        if !items.is_empty() { origins.push(OriginStorage { origin: origin.clone(), local_storage: [(item.name.clone(), item.value.clone()) for item in items] }) }
+    }
+    cdp_close_target(page.target)?
+    StorageState { cookies, origins }
+}
+
+/// Puts `state` into a new context.
+priv fn restore_storage(c: Context, state: StorageState) needs { Browser } fails { Error } {
+    c.add_cookies(state.cookies)?
+    if state.origins.is_empty() { return }
+    let page = quiet_page(c.id)?
+    errdefer close_target_quietly(page.target)
+    for site in state.origins {
+        let items = std.text.join(["[${json_string(name)}, ${json_string(value)}]" for (name, value) in site.local_storage], ", ")
+        page.goto("${site.origin}/")?
+        page.run("for (const [name, value] of [$items]) localStorage.setItem(name, value)")?
+        note_in_context(c.id, .Visited(site.origin.clone()))
+    }
+    cdp_close_target(page.target)?
+}
+
+/// A page for the library itself: every address it goes to is an empty document, and nothing that
+/// the context or the test has set up for its pages is done to it.
+priv fn quiet_page(context: str) -> Page needs { Browser } fails { Error } {
+    let target = cdp_create_target(context)?
+    errdefer close_target_quietly(target)
+    let session = cdp_attach(target)?
+    cdp_enable_page_events(session)?
+    // A service worker of the site would answer before our route does.
+    cdp_bypass_service_workers(session)?
+    let page = Page { session, target: target.clone(), timeout_ms: DEFAULT_TIMEOUT_MS }
+    page.route("**", .Fulfill { status: 200, content_type: "text/html", body: "<!DOCTYPE html>" })?
+    page
+}
+
+/// The site of `url`, if it is one that has storage: "https://shop.test:8443".
+priv fn storage_site(url: str) -> Option<str> {
+    if !url.starts_with("http://") && !url.starts_with("https://") { return .None }
+    .Some(url[0..end_of_site(url)].clone())
+}
+
+// ---- Files -------------------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct CookieEntry { name: str, value: str, domain: str, path: str = "/", expires: f64 = -1.0, httpOnly: bool = false, secure: bool = false, sameSite: str = "Lax" }
+
+@derive(std.Json)
+priv struct StorageItem { name: str, value: str }
+
+@derive(std.Json)
+priv struct OriginEntry { origin: str, localStorage: Vec<StorageItem> = [] }
+
+@derive(std.Json)
+priv struct StorageFile { cookies: Vec<CookieEntry> = [], origins: Vec<OriginEntry> = [] }
+
+/// The state as JSON, in Playwright's form.
+pub fn StorageState.to_json(s: StorageState) -> str {
+    std.json.encode(StorageFile {
+        cookies: [CookieEntry {
+            name: cookie.name.clone(),
+            value: cookie.value.clone(),
+            domain: cookie.domain.clone(),
+            path: cookie.path.clone(),
+            expires: if cookie.expires is .Some(seconds) { seconds.to_f64() } else { -1.0 },
+            httpOnly: cookie.http_only,
+            secure: cookie.secure,
+            // Playwright needs one, and this is the rule that Chrome goes by without.
+            sameSite: if cookie.same_site is .Some(site) { same_site_name(site) } else { "Lax" },
+        } for cookie in s.cookies],
+        origins: [OriginEntry { origin: site.origin.clone(), localStorage: [StorageItem { name: name.clone(), value: value.clone() } for (name, value) in site.local_storage] } for site in s.origins],
+    })
+}
+
+/// Reads what `StorageState.to_json` or Playwright wrote. Members it does not know are passed over.
+pub fn read_storage_state(json: str) -> StorageState fails { Error } {
+    let file = try { std.json.decode<StorageFile>(json)? } catch { bad => fail .Protocol { method: "read_storage_state", detail: "not a storage state: ${bad.format()}" } }
+    let origins: Vec<OriginStorage> = []
+    for site in file.origins {
+        if storage_site(site.origin) != .Some(site.origin.clone()) { fail .Protocol { method: "read_storage_state", detail: "${json_string(quoted(site.origin))} is not a site; write it as in \"https://shop.test\"" } }
+        origins.push(OriginStorage { origin: site.origin.clone(), local_storage: [(item.name.clone(), item.value.clone()) for item in site.localStorage] })
+    }
+    StorageState {
+        cookies: [read_cookie(CookieRow { name: row.name.clone(), value: row.value.clone(), domain: row.domain.clone(), path: row.path.clone(), httpOnly: row.httpOnly, secure: row.secure, sameSite: .Some(row.sameSite.clone()), expires: row.expires }) for row in file.cookies],
+        origins,
+    }
+}
+
+/// Writes the state to a file that only its owner can read, in place of one that is there.
+pub fn StorageState.save(s: StorageState, path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let file = std.sys.AtomicFile.create(path, OWNER_ONLY)?
+        let written = try file.write_all(s.to_json())
+        if written is .Err(e) {
+            std.sys.AtomicFile.abort(move file)
+            fail e.clone()
+        }
+        std.sys.AtomicFile.commit(move file)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Protocol { method: "save", detail: "could not write $path: ${kind.message()}" },
+    }
+}
+
+/// Reading and writing for the owner, in the way of `chmod 600`.
+priv const OWNER_ONLY: u32 = 384
+
+/// Reads a file that `StorageState.save` or Playwright wrote, for `ContextOptions.storage_state`.
+pub fn load_storage_state(path: str) -> StorageState needs { std.sys.Fs } fails { Error } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail .Protocol { method: "load_storage_state", detail: "could not read $path: ${kind.message()}" },
+        std.Malformed { .. } => fail .Protocol { method: "load_storage_state", detail: "$path is not text" },
+    }
+    try { read_storage_state(text)? } catch {
+        Error.Protocol { detail, .. } => fail .Protocol { method: "load_storage_state", detail: "$path is $detail" },
+        e => fail e,
+    }
+}

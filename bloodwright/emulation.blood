@@ -1,0 +1,160 @@
+// What a page is told about the device, the place and the reader in front of it. A context sets it
+// for each page that it opens, and only what its options name costs a command.
+
+namespace bloodwright
+
+/// A place on Earth, in degrees, and how sure of it the device is, in meters.
+@derive(Copy, Eq, Show)
+pub struct Geolocation { pub latitude: f64, pub longitude: f64, pub accuracy: f64 = 0.0 }
+
+/// What a site has to ask its reader for.
+@derive(Copy, Eq, Show)
+pub enum Permission {
+    Geolocation,
+    Notifications,
+    Camera,
+    Microphone,
+    /// Read the clipboard, and write to it without a click before. Chrome has one permission for both.
+    Clipboard,
+    Midi,
+    /// MIDI with messages that can change the device.
+    MidiSysex,
+    BackgroundSync,
+    /// Accelerometer, gyroscope, magnetometer and light sensor. Chrome has one permission for all.
+    Sensors,
+    LocalFonts,
+    PaymentHandler,
+    StorageAccess,
+    /// Ask servers in the local network, and on this machine.
+    LocalNetwork,
+}
+
+/// The screen that a page believes to be on.
+@derive(Copy, Eq, Show)
+priv struct Device { size: Viewport, screen: Viewport, scale: f64, mobile: bool }
+
+/// The device of `options`, unless they say nothing beyond the size.
+priv fn device_of(options: ContextOptions) -> Option<Device> {
+    let .Some(size) = options.viewport else { return .None }
+    if options.device_scale_factor.is_none() && options.screen.is_none() && !options.is_mobile { return .None }
+    // To Chrome, a factor of 0 is that of the browser.
+    .Some(Device { size, screen: options.screen ?? size, scale: options.device_scale_factor ?? 0.0, mobile: options.is_mobile })
+}
+
+/// Fails for options that Chrome would refuse only at the first page, or drop in silence.
+priv fn check_options(options: ContextOptions) fails { Error } {
+    let call = "new_context_with"
+    if options.viewport is .Some(size) { check_viewport(call, size)? }
+    if options.screen is .Some(size) { check_viewport(call, size)? }
+    if options.viewport.is_none() && (options.device_scale_factor.is_some() || options.screen.is_some() || options.is_mobile) {
+        fail .Protocol { method: call, detail: "device_scale_factor, screen and is_mobile need a viewport" }
+    }
+    if options.device_scale_factor is .Some(scale) && !(scale > 0.0) { fail .Protocol { method: call, detail: "a device_scale_factor of $scale is not above 0" } }
+    if options.geolocation is .Some(place) { check_place(call, place)? }
+    if !options.base_url.is_empty() { check_base(options.base_url)? }
+    if options.proxy is .Some(proxy) {
+        if proxy_mistake(proxy) is .Some(why) { fail .Protocol { method: call, detail: why } }
+    }
+    for i in 0..options.test_id_attribute.len() {
+        let c = options.test_id_attribute.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if !letter && (i == 0 || !((c >= '0' && c <= '9') || c == '-')) { fail .Protocol { method: call, detail: "the test_id_attribute ${json_string(quoted(options.test_id_attribute))} is not the name of an attribute" } }
+    }
+    if !options.downloads_dir.is_empty() && !options.accept_downloads { fail .Protocol { method: call, detail: "downloads_dir needs accept_downloads: true" } }
+    if !options.downloads_dir.is_empty() && !options.downloads_dir.starts_with("/") { fail .Protocol { method: call, detail: "the downloads_dir ${json_string(options.downloads_dir)} must start at the root, with /" } }
+}
+
+priv fn check_place(call: str, place: Geolocation) fails { Error } {
+    // Written so that NaN fails too.
+    let why = if !(place.latitude >= -90.0 && place.latitude <= 90.0) { "the latitude ${place.latitude} is not between -90 and 90" }
+        else if !(place.longitude >= -180.0 && place.longitude <= 180.0) { "the longitude ${place.longitude} is not between -180 and 180" }
+        else if !(place.accuracy >= 0.0) { "the accuracy ${place.accuracy} is below 0" }
+        else { return }
+    fail .Protocol { method: call.clone(), detail: why }
+}
+
+/// Gives a page that was just opened in `context` all that the context is set to. Every page that a
+/// context gets should pass here once, before it loads anything.
+priv fn set_up_page(session: str, context: str, options: ContextOptions) needs { Browser } fails { Error } {
+    if device_of(options) is .Some(device) {
+        Browser.change_page(session, .Device(device))
+        cdp_set_device(session, device)?
+    } else if options.viewport is .Some(size) { cdp_set_viewport(session, size)? }
+    if options.has_touch { cdp_emulate_touch(session)? }
+    if !options.user_agent.is_empty() || !options.locale.is_empty() { cdp_set_user_agent(session, options.user_agent, options.locale, options.is_mobile)? }
+    if !options.locale.is_empty() { set_locale(session, options.locale)? }
+    if !options.timezone.is_empty() { set_timezone(session, options.timezone)? }
+    if options.media != (Media {}) { set_media(session, options.media)? }
+    if !options.test_id_attribute.is_empty() { cdp_add_script_now(session, "globalThis.__bloodwrightTestId = ${json_string(options.test_id_attribute)}")? }
+    if !options.java_script { cdp_disable_scripts(session)? }
+    // The default context of a browser has no name here, and nothing is remembered of it.
+    if context.is_empty() {
+        if options.geolocation is .Some(place) { cdp_set_geolocation(session, .Some(place))? }
+        return
+    }
+    let state = memory_of(context)
+    if state.geolocation is .Some(place) { cdp_set_geolocation(session, place)? } else if options.geolocation is .Some(first) { cdp_set_geolocation(session, .Some(first))? }
+    if !state.clock.state.is_empty() || !state.clock.waiting.is_empty() { start_clock(session, context, state.clock)? }
+    note_in_context(context, .PageOpened(session.clone()))
+}
+
+priv fn set_locale(session: str, locale: str) needs { Browser } fails { Error } {
+    try { cdp_set_locale(session, locale)? } catch {
+        Error.Protocol { detail: "Invalid locale name", .. } => fail .Protocol { method: "new_page", detail: "${json_string(locale)} is not a locale; use a name such as \"de-DE\"" },
+        e => fail e,
+    }
+}
+
+priv fn set_timezone(session: str, zone: str) needs { Browser } fails { Error } {
+    // Chrome takes any name, and then goes by UTC.
+    try { cdp_run(session, "new Intl.DateTimeFormat('en', { timeZone: ${json_string(zone)} }), undefined", COMMAND_TIMEOUT_MS)? } catch {
+        Error.Script { .. } => fail .Protocol { method: "new_page", detail: "${json_string(zone)} is not a time zone; use a name such as \"Europe/Berlin\"" },
+        e => fail e,
+    }
+    cdp_set_timezone(session, zone)?
+}
+
+/// Sets every wish of `media`.
+priv fn set_media(session: str, media: Media) needs { Browser } fails { Error } {
+    if media.media_type.is_none() && media.forced_colors.is_none() && media.more_contrast.is_none() { cdp_set_media(session, media)? } else { cdp_set_all_media(session, media)? }
+}
+
+/// Sets the size of the page and leaves the rest of its device as it is.
+priv fn resize_page(session: str, size: Viewport) needs { Browser } fails { Error } {
+    let .Some(before) = Browser.page_state(session).device else { return cdp_set_viewport(session, size)? }
+    let device = Device { size, ..before }
+    cdp_set_device(session, device)?
+    Browser.change_page(session, .Device(device))
+}
+
+/// Tells every page of the context, open or to come, that it is at `place`. `None`: the place cannot
+/// be found out, so the page gets an error instead.
+///
+/// A page may only ask for it with `Permission.Geolocation`.
+pub fn Context.set_geolocation(c: Context, place: Option<Geolocation>) needs { Browser } fails { Error } {
+    if place is .Some(known) { check_place("set_geolocation", known)? }
+    note_in_context(c.id, .Geolocation(place))
+    for session in memory_of(c.id).pages { unless_gone(try cdp_set_geolocation(session, place))? }
+}
+
+/// Lets the sites of the context do what `permissions` name without asking. `origin` is the one site
+/// this is for, such as "https://shop.test". Empty: every site.
+///
+/// Permissions add up over several calls. Chrome denies such a site everything that was never
+/// granted, instead of asking.
+pub fn Context.grant_permissions(c: Context, permissions: Vec<Permission>, origin: str = "") needs { Browser } fails { Error } {
+    note_in_context(c.id, .Granted(Grant { origin: origin.clone(), permissions: permissions.clone() }))
+    for grant in memory_of(c.id).granted {
+        if grant.origin != origin { continue }
+        try { cdp_grant_permissions(c.id, origin, grant.permissions)? } catch {
+            Error.Protocol { detail, .. } if !origin.is_empty() && detail.contains("origin") => fail .Protocol { method: "grant_permissions", detail: "${json_string(origin)} is not a site; write it as in \"https://shop.test\"" },
+            e => fail e,
+        }
+    }
+}
+
+/// Takes back all that `grant_permissions` and `ContextOptions.permissions` gave.
+pub fn Context.clear_permissions(c: Context) needs { Browser } fails { Error } {
+    note_in_context(c.id, .GrantsGone)
+    cdp_reset_permissions(c.id)?
+}

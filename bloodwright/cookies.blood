@@ -53,3 +53,64 @@ pub fn Context.cookies(c: Context) -> Vec<Cookie> needs { Browser } fails { Erro
 
 /// Deletes every cookie of the context. Pages keep their other storage.
 pub fn Context.clear_cookies(c: Context) needs { Browser } fails { Error } { cdp_clear_cookies(c.id)? }
+
+/// The cookies that a request to one of `urls` would take along.
+pub fn Context.cookies_for(c: Context, urls: Vec<str>) -> Vec<Cookie> needs { Browser } fails { Error } {
+    let places = [read_place("cookies_for", url)? for url in urls]
+    let all: Vec<Cookie> = []
+    for cookie in c.cookies()? {
+        let fits = false
+        for place in places { if goes_to(cookie, place) { fits = true } }
+        if fits { all.push(cookie.clone()) }
+    }
+    all
+}
+
+/// A cookie for the server and the folder of `url`: "https://shop.test/a/b" gives the domain
+/// "shop.test", the path "/a/", and `secure`.
+pub fn Cookie.for_url(url: str, name: str, value: str) -> Cookie fails { Error } {
+    let place = read_place("Cookie.for_url", url)?
+    let end = place.path.len()
+    while place.path.byte(end - 1) != '/' { end -= 1 }
+    Cookie { name: name.clone(), value: value.clone(), domain: place.host.clone(), path: place.path[0..end].clone(), secure: place.secure }
+}
+
+/// Which cookies `clear_cookies_where` deletes: those that fit every field that is set.
+@derive(Eq, Show)
+pub struct CookieFilter {
+    pub name: Option<str> = .None,
+    /// As `Context.cookies` tells it, with the leading dot if it has one.
+    pub domain: Option<str> = .None,
+    pub path: Option<str> = .None,
+}
+
+/// Deletes the cookies of the context that fit `filter`, and leaves the others alone.
+pub fn Context.clear_cookies_where(c: Context, filter: CookieFilter) needs { Browser } fails { Error } {
+    for cookie in c.cookies()? {
+        let fits = (filter.name ?? cookie.name) == cookie.name && (filter.domain ?? cookie.domain) == cookie.domain && (filter.path ?? cookie.path) == cookie.path
+        if fits { cdp_expire_cookie(c.id, cookie)? }
+    }
+}
+
+/// The parts of an address that decide which cookies it gets.
+priv struct CookiePlace { secure: bool, host: str, path: str }
+
+priv fn read_place(call: str, url: str) -> CookiePlace fails { Error } {
+    let .Some(site) = storage_site(url) else { fail .Protocol { method: call.clone(), detail: "${json_string(quoted(url))} is not an http or https address" } }
+    let secure = site.starts_with("https://")
+    let from = if secure { 8u64 } else { 7 }
+    // A name and a password can stand before the host.
+    for i in from..site.len() { if site.byte(i) == '@' { from = i + 1 } }
+    let host = site[from..site.len()].clone()
+    // An address of IPv6 has colons of its own, in brackets.
+    let port = end_at(host, if host.starts_with("[") { end_at(host, 0, "]") } else { 0 }, ":")
+    let path = url[site.len()..end_at(url, site.len(), "?#")].clone()
+    CookiePlace { secure, host: std.text.ascii_lower_str(host[0..port].clone()), path: if path.is_empty() { "/" } else { path } }
+}
+
+priv fn goes_to(cookie: Cookie, place: CookiePlace) -> bool {
+    let of_host = if cookie.domain.starts_with(".") { ".${place.host}".ends_with(cookie.domain) } else { place.host == cookie.domain }
+    let of_path = place.path.starts_with(cookie.path) && (cookie.path.ends_with("/") || place.path.len() == cookie.path.len() || place.path.byte(cookie.path.len()) == '/')
+    // Chrome trusts this machine without https.
+    of_host && of_path && (!cookie.secure || place.secure || place.host == "localhost")
+}

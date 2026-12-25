@@ -1,0 +1,44 @@
+// Chrome's own trace of what it does, for its Performance panel.
+
+namespace bloodwright
+
+/// What `start_tracing` records.
+pub struct TracingOptions {
+    /// Whether pictures of the pages are in it.
+    pub screenshots: bool = false,
+    /// Chrome's names for what is recorded. Empty: what the Performance panel shows.
+    pub categories: Vec<str> = [],
+}
+
+/// A trace that is being recorded.
+pub struct Trace { priv session: str }
+
+/// Starts to record what the whole browser does. Only one trace can run in a browser.
+///
+/// This is `Browser.startTracing` of Playwright, and not its trace viewer.
+pub fn start_tracing(options: TracingOptions = TracingOptions {}) -> Trace needs { Browser } fails { Error } {
+    let session = cdp_attach_browser()?
+    errdefer detach_quietly(session)
+    Browser.change_page(session, .RawSession(true))
+    cdp_start_tracing(session, options.categories, options.screenshots)?
+    Trace { session }
+}
+
+/// Ends the trace and returns it: JSON to open in the Performance panel of Chrome.
+pub fn Trace.stop(move t: Trace) -> str needs { Browser } fails { Error } {
+    let r = try finish_trace(t.session)
+    detach_quietly(t.session)
+    r?
+}
+
+priv fn finish_trace(session: str) -> str needs { Browser } fails { Error } {
+    cdp_end_tracing(session)?
+    let deadline = Browser.now_ms().saturating_add(COMMAND_TIMEOUT_MS)
+    loop {
+        for frame in Browser.take_events(session) {
+            if cdp_trace_stream(frame) is .Some(stream) { return cdp_read_stream(session, stream)? }
+        }
+        if Browser.now_ms() >= deadline { fail .Timeout { action: "stop", target: "", waited_ms: COMMAND_TIMEOUT_MS, last: "Chrome has not finished the trace" } }
+        Browser.pause(EVENT_WAIT_MS)?
+    }
+}

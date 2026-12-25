@@ -158,3 +158,42 @@ test "a page that never finishes handling a mouse or key event times out" {
         context.close()?
     }
 }
+
+@tag("chrome")
+test "the mouse has three buttons, clicks twice and holds on" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<!DOCTYPE html><body style='margin: 0; height: 300px'>one<script>window.seen = []; let since = 0; for (const t of ['mousedown', 'mouseup', 'click', 'dblclick', 'auxclick', 'contextmenu']) addEventListener(t, e => { if (t === 'mousedown') since = e.timeStamp; if (t === 'mouseup') window.held = e.timeStamp - since; e.preventDefault(); seen.push([t, e.button, e.buttons, e.detail].join(' ')) })</script>")?
+        page.mouse_dblclick(30.0, 40.0)?
+        assert page.eval<Vec<str>>("seen.splice(0)")? == ["mousedown 0 1 1", "mouseup 0 0 1", "click 0 0 1", "mousedown 0 1 2", "mouseup 0 0 2", "click 0 0 2", "dblclick 0 0 2"]
+        page.mouse_click(30.0, 40.0, bloodwright.MouseOptions { button: .Middle, delay_ms: 60 })?
+        assert page.eval<Vec<str>>("seen.splice(0)")? == ["mousedown 1 4 1", "mouseup 1 0 1", "auxclick 1 0 1"]
+        assert page.eval<f64>("held")? >= 55.0
+        page.mouse_down(bloodwright.MouseOptions { button: .Right })?
+        assert page.eval<str>("seen.shift()")? == "mousedown 2 2 1"
+        page.mouse_up(bloodwright.MouseOptions { button: .Right })?
+        assert page.eval<bool>("seen.includes('mouseup 2 0 1') && seen.some(s => s.startsWith('contextmenu 2'))")?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "text goes in at once or slowly, and a key can stay down" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<!DOCTYPE html><input id=a autofocus><script>window.seen = []; window.at = []; for (const t of ['keydown', 'keyup', 'input']) a.addEventListener(t, e => { seen.push(t); at.push(e.timeStamp) }); a.focus()</script>")?
+        page.insert_text("Zoë 🧪")?
+        assert page.eval<str>("a.value")? == "Zoë 🧪" && page.eval<Vec<str>>("seen.splice(0)")? == ["input"]
+        page.type_text("ab", 40)?
+        assert page.eval<str>("a.value")? == "Zoë 🧪ab"
+        assert page.eval<Vec<str>>("seen.splice(0)")? == ["keydown", "input", "keyup", "keydown", "input", "keyup"]
+        assert page.eval<f64>("at[4] - at[1]")? >= 35.0
+        page.run("at = []")?
+        page.press("c", 50)?
+        assert page.eval<f64>("at[2] - at[0]")? >= 45.0
+        assert refusal(try page.press("Fred", 50)).contains("press(\"Fred\")")
+        context.close()?
+    }
+}

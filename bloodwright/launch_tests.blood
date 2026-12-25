@@ -170,3 +170,98 @@ test "an error quotes the end of a long log" {
     assert !tail.contains("start")
     assert tail.len() == "; it printed: ".len() + MAX_LOG_TAIL
 }
+
+/// What a launch with `options` says before it starts anything.
+fn launch_mistake(options: LaunchOptions) -> str { message(try check_launch(options)) }
+
+@tag("unit")
+test "what would weaken the browser is refused before it starts" {
+    for flag in ["--remote-debugging-address", "--remote-debugging-port=0", "--user-data-dir", "-user-data-dir", "--use-mock-keychain", "--password-store=basic", "password-store"] {
+        assert launch_mistake(LaunchOptions { ignore_default_args: [flag.clone()] }) == "could not start Chrome: ignore_default_args cannot leave out \"$flag\", which keeps the browser and your data safe"
+    }
+    for arg in ["--remote-debugging-address=0.0.0.0", "-remote-debugging-address=192.168.1.2", "--remote-debugging-address=0.0.0.0/127.0.0.1", "--remote-debugging-address"] {
+        assert launch_mistake(LaunchOptions { args: ["--lang=de", arg.clone()] }) == "could not start Chrome: \"$arg\" in args would let other machines control the browser"
+    }
+    check_launch(LaunchOptions { args: ["--remote-debugging-address=127.0.0.1"], env: [("A", "b=c")] })?
+    for name in ["", "A=B", "BLOODWRIGHT_TEMP_PROFILE"] {
+        assert launch_mistake(LaunchOptions { env: [(name.clone(), "/")] }) == "could not start Chrome: \"$name\" cannot be a name in env"
+    }
+}
+
+@tag("unit")
+test "flags can be left out by name" {
+    let flags = chrome_flags(LaunchOptions { ignore_default_args: ["--headless", "--disable-background-networking=x"], args: ["--headless=old"] }, "/p")
+    assert !flags.contains("--headless=new") && !flags.contains("--disable-background-networking")
+    assert flags.contains("--headless=old") && flags.contains("--disable-component-update") && flags.contains("about:blank")
+}
+
+@tag("unit")
+test "a proxy becomes two flags, or is refused" {
+    let flags = chrome_flags(LaunchOptions { proxy: .Some(Proxy { server: "socks5://127.0.0.1:1080", bypass: [".shop.test", "localhost"] }) }, "/p")
+    assert flags.contains("--proxy-server=socks5://127.0.0.1:1080") && flags.contains("--proxy-bypass-list=<-loopback>,.shop.test,localhost")
+    assert bypass_list(Proxy { server: "x", bypass: ["<-loopback>"] }) == "<-loopback>"
+    for (server, why) in [
+        ("", "\"\" is not a proxy server; write it as in \"http://127.0.0.1:3128\""),
+        ("http=a;https=b", "\"http=a;https=b\" is not a proxy server; write it as in \"http://127.0.0.1:3128\""),
+        ("http://ada:pw@proxy.test:1", "a proxy server with a name and a password is not supported"),
+    ] {
+        assert launch_mistake(LaunchOptions { proxy: .Some(Proxy { server: server.clone() }) }) == "could not start Chrome: $why"
+        assert message(try check_options(ContextOptions { proxy: .Some(Proxy { server: server.clone() }) })) == "new_context_with failed: $why"
+    }
+    assert proxy_mistake(Proxy { server: "a:1", bypass: ["a,b"] }) == .Some("\"a,b\" in the bypass of a proxy is not one host")
+}
+
+@tag("unit")
+test "a channel names one browser, before the environment does" {
+    assert channel_candidates("/home/ada", "chrome-beta")? == ["google-chrome-beta", "/opt/google/chrome-beta/chrome", "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta", "/home/ada/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta"]
+    assert channel_candidates("/home/ada", "chromium-headless-shell")? == ["chrome-headless-shell", "chromium-headless-shell"]
+    let env = std.sys.EnvMap.from([("BLOODWRIGHT_CHROME", "/opt/env")])?
+    provide { std.sys.Env.Fixed(move env), Installed("/usr/bin/chromium") } {
+        assert chrome_path(LaunchOptions { channel: "chromium" })? == "/usr/bin/chromium"
+        assert chrome_path(LaunchOptions { channel: "chromium", executable: "/opt/mine" })? == "/opt/mine"
+        assert chrome_path()? == "/opt/env"
+        assert message(try chrome_path(LaunchOptions { channel: "opera" })) == "could not start Chrome: the channel \"opera\" is not known; use \"chrome\", \"chrome-beta\", \"chrome-dev\", \"chrome-canary\", \"chromium\" or \"chromium-headless-shell\""
+    }
+    provide { std.sys.Env.Empty, Installed("") } {
+        assert message(try chrome_path(LaunchOptions { channel: "chrome-dev" })) == "could not start Chrome: the channel \"chrome-dev\" is not installed"
+    }
+}
+
+@tag("unit")
+test "variables of the options win over ours" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/ada"), ("TZ", "UTC")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert watchdog_env("", [("TZ", "Asia/Tokyo"), ("B", "1")]) == ["BLOODWRIGHT_TEMP_PROFILE=", "HOME=/home/ada", "TZ=Asia/Tokyo", "B=1"]
+    }
+}
+
+@tag("unit")
+test "only what a person could watch is slowed down" {
+    provide { std.sys.Clock.Test } {
+        for (method, slowed) in [("Input.dispatchKeyEvent", true), ("Input.dispatchMouseEvent", true), ("Input.insertText", true), ("Page.navigate", true), ("Page.reload", true), ("Page.navigateToHistoryEntry", true), ("Runtime.evaluate", false), ("Page.enable", false), ("Input.setIgnoreInputEvents", false)] {
+            let before = std.sys.Clock.now()
+            slow_down(7, encode_command(3, "S1", method, "{\"x\":\"Input.dispatchKeyEvent\"}"))
+            assert std.sys.Clock.now() - before == (if slowed { 7_000_000 } else { 0 })
+        }
+        let before = std.sys.Clock.now()
+        slow_down(0, encode_command(3, "S1", "Page.navigate", "{}"))
+        assert std.sys.Clock.now() == before
+    }
+}
+
+@tag("unit")
+test "contexts: a proxy, a folder for downloads and the default context, as exact commands" {
+    let script = answers([("Target.createBrowserContext", r#"{"browserContextId":"C1"}"#), ("Browser.setDownloadBehavior", "{}"), ("Target.getBrowserContexts", r#"{"browserContextIds":[],"defaultBrowserContextId":"D1"}"#), ("Target.getBrowserContexts", r#"{"browserContextIds":[]}"#)])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let _ = new_context_with(ContextOptions { proxy: .Some(Proxy { server: "p:1", bypass: ["a"] }), accept_downloads: true, downloads_dir: "/d" })?
+        let _ = default_context()?
+        assert Wire.FakeControl.sent() == [
+            r#"{"id":1,"method":"Target.createBrowserContext","params":{"disposeOnDetach":true,"proxyServer":"p:1","proxyBypassList":"<-loopback>,a"}}"#,
+            r#"{"id":2,"method":"Browser.setDownloadBehavior","params":{"behavior":"allowAndName","browserContextId":"C1","downloadPath":"/d","eventsEnabled":true}}"#,
+            r#"{"id":3,"method":"Target.getBrowserContexts","params":{}}"#,
+        ]
+        assert message(try default_context()) == "Target.getBrowserContexts failed: this Chrome is too old: it does not name its default context"
+        assert message(try new_context_with(ContextOptions { downloads_dir: "/d" })) == "new_context_with failed: downloads_dir needs accept_downloads: true"
+        assert message(try new_context_with(ContextOptions { downloads_dir: "d", accept_downloads: true })) == "new_context_with failed: the downloads_dir \"d\" must start at the root, with /"
+    }
+}

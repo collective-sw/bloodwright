@@ -1,0 +1,105 @@
+// The options of a context: the exact commands, and addresses that are relative to its base.
+
+namespace bloodwright
+
+/// What Chrome answers when a context and one page of it are opened.
+fn opening(more: Vec<str>) -> Vec<Canned> {
+    let script = answers([
+        ("Target.createBrowserContext", r#"{"browserContextId":"C1"}"#),
+        ("Target.createTarget", r#"{"targetId":"T1"}"#),
+        ("Target.attachToTarget", r#"{"sessionId":"S1"}"#),
+        ("Page.enable", "{}"),
+        ("Page.setLifecycleEventsEnabled", "{}"),
+        ("Runtime.evaluate", r#"{"result":{"type":"undefined"}}"#),
+    ])
+    for answer in move done(more) { script.push(answer) }
+    script
+}
+
+/// Method and params of the commands sent so far that are about the settings of a page or context.
+fn settings_sent() -> Vec<str> needs { Wire.FakeControl } fails { std.json.Bad } {
+    let all: Vec<str> = []
+    for frame in Wire.FakeControl.sent() {
+        let command = std.json.Cursor.new(frame)
+        let method = command.str_or("method", "")?
+        if method.starts_with("Emulation.") || method.starts_with("Browser.") { all.push("$method ${raw_json(command.field("params")?)?}") }
+    }
+    all
+}
+
+@tag("unit")
+test "each option of a context is one command to its pages" {
+    let options = ContextOptions {
+        viewport: .Some(Viewport { width: 412, height: 915 }), screen: .Some(Viewport { width: 412, height: 1000 }), device_scale_factor: .Some(2.625), is_mobile: true, has_touch: true,
+        user_agent: "X (Linux; Android 14; Pixel 7) Y (a)", locale: "de-DE", timezone: "Asia/Tokyo",
+        geolocation: .Some(Geolocation { latitude: 1.5, longitude: -2.0, accuracy: 3.0 }), permissions: [.Geolocation, .Camera],
+        media: Media { media_type: .Some(.Print), more_contrast: .Some(true) }, java_script: false,
+    }
+    provide { std.sys.Clock.Test, Wire.Fake(opening(["Browser.grantPermissions", "Emulation.setDeviceMetricsOverride", "Emulation.setTouchEmulationEnabled", "Emulation.setUserAgentOverride", "Emulation.setLocaleOverride", "Emulation.setTimezoneOverride", "Emulation.setEmulatedMedia", "Emulation.setScriptExecutionDisabled", "Emulation.setGeolocationOverride"])), Browser.Live } {
+        let _ = new_context_with(options)?.new_page()?
+        assert settings_sent()? == [
+            r#"Browser.grantPermissions {"browserContextId":"C1","permissions":["geolocation","videoCapture"]}"#,
+            r#"Emulation.setDeviceMetricsOverride {"width":412,"height":915,"deviceScaleFactor":2.625,"mobile":true,"screenWidth":412,"screenHeight":1000,"screenOrientation":{"type":"portraitPrimary","angle":0}}"#,
+            r#"Emulation.setTouchEmulationEnabled {"enabled":true,"maxTouchPoints":1}"#,
+            r#"Emulation.setUserAgentOverride {"userAgent":"X (Linux; Android 14; Pixel 7) Y (a)","acceptLanguage":"de-DE","userAgentMetadata":{"platform":"Android","platformVersion":"14","architecture":"","model":"Pixel 7","mobile":true}}"#,
+            r#"Emulation.setLocaleOverride {"locale":"de-DE"}"#,
+            r#"Emulation.setTimezoneOverride {"timezoneId":"Asia/Tokyo"}"#,
+            r#"Emulation.setEmulatedMedia {"media":"print","features":[{"name":"prefers-reduced-motion","value":""},{"name":"prefers-color-scheme","value":""},{"name":"forced-colors","value":""},{"name":"prefers-contrast","value":"more"}]}"#,
+            r#"Emulation.setScriptExecutionDisabled {"value":true}"#,
+            r#"Emulation.setGeolocationOverride {"latitude":1.5,"longitude":-2.0,"accuracy":3.0}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "a context with no options costs no command, and is forgotten when it closes" {
+    provide { std.sys.Clock.Test, Wire.Fake(opening(["Target.disposeBrowserContext"])), Browser.Live } {
+        let context = new_context()?
+        let _ = context.new_page()?
+        assert settings_sent()?.is_empty()
+        assert Wire.FakeControl.sent().len() == 6
+        assert memory_of("C1").pages == ["S1"]
+        context.close()?
+        assert memory_of("C1").pages.is_empty()
+    }
+}
+
+@tag("unit")
+test "addresses are resolved as in a link" {
+    let cases: Vec<(str, str, str)> = [
+        ("", "/a", "/a"),
+        ("http://h:1", "a", "http://h:1/a"),
+        ("http://h:1", "", "http://h:1"),
+        ("http://h:1/x/y?q#f", "a/b", "http://h:1/x/a/b"),
+        ("http://h:1/x/y?q#f", "/a", "http://h:1/a"),
+        ("http://h:1/x/y?q#f", "?z", "http://h:1/x/y?z"),
+        ("http://h:1/x/y?q#f", "#z", "http://h:1/x/y?q#z"),
+        ("http://h:1/x/y?q#f", "", "http://h:1/x/y?q"),
+        ("http://h:1/x/?to=/a/b", "c", "http://h:1/x/c"),
+        ("http://h:1?q", "a", "http://h:1/a"),
+        ("https://h/x/", "//other/a", "https://other/a"),
+        ("https://h/x/", "http://o/", "http://o/"),
+        ("https://h/x/", "about:blank", "about:blank"),
+        ("https://h/x/", "data:text/html,a", "data:text/html,a"),
+        // A colon after a slash is no scheme, and neither is one after nothing.
+        ("https://h/x/", "a/b:c", "https://h/x/a/b:c"),
+        ("https://h/x/", ":c", "https://h/x/:c"),
+        ("https://h/x/", "1a:c", "https://h/x/1a:c"),
+        ("https://h/x/", "wéb:c", "https://h/x/wéb:c"),
+    ]
+    for (base, url, expected) in cases { assert resolve_address(base, url) == expected }
+    for bad in ["localhost:3000", "http://", "http:///a", "ftp://h/", "/a"] { assert message(try check_base(bad)) == "new_context_with failed: the base_url ${json_string(bad)} is not a whole address; write it as in \"http://localhost:3000\"" }
+    check_base("https://a")?
+}
+
+@tag("unit")
+test "places that are not on Earth are refused, NaN too" {
+    let nan = 0.0 / 0.0
+    for (place, why) in [
+        (Geolocation { latitude: -90.5, longitude: 0.0 }, "the latitude -90.5 is not between -90 and 90"),
+        (Geolocation { latitude: 0.0, longitude: -180.5 }, "the longitude -180.5 is not between -180 and 180"),
+        (Geolocation { latitude: 0.0, longitude: 0.0, accuracy: -1.0 }, "the accuracy -1.0 is below 0"),
+    ] { assert message(try check_place("x", place)) == "x failed: $why" }
+    assert (try check_place("x", Geolocation { latitude: nan, longitude: 0.0 })).is_err()
+    check_place("x", Geolocation { latitude: 90.0, longitude: -180.0 })?
+}

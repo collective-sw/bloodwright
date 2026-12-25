@@ -1,0 +1,159 @@
+// Which JavaScript and CSS of a page has been used.
+
+namespace bloodwright
+
+/// How `start_js_coverage` counts.
+@derive(Copy)
+pub struct JsCoverageOptions {
+    /// Whether scripts without an address count too, such as those that `eval` runs.
+    pub report_anonymous: bool = false,
+}
+
+/// The use of one script.
+@derive(Eq, Show)
+pub struct JsCoverage {
+    /// Empty for a script without an address.
+    pub url: str,
+    pub source: str,
+    pub functions: Vec<CoveredFunction>,
+}
+
+/// The use of one function. The first range is all of it, and the others are blocks inside.
+@derive(Eq, Show)
+pub struct CoveredFunction { pub name: str, pub ranges: Vec<CoveredRange> }
+
+/// A part of a source, from the byte `start` to before the byte `end`, and how often it has run.
+@derive(Copy, Eq, Show)
+pub struct CoveredRange { pub start: u64, pub end: u64, pub count: u64 }
+
+/// The use of one style sheet.
+@derive(Eq, Show)
+pub struct CssCoverage {
+    /// That of the page, for a sheet inside it.
+    pub url: str,
+    pub text: str,
+    /// The rules that something on the page has matched, as bytes from and to before.
+    pub used: Vec<(u64, u64)>,
+}
+
+/// Begins to count which JavaScript runs, in all documents that the page opens from now on.
+///
+/// It slows the page down. A script that is running already is counted from its next call on.
+pub fn Page.start_js_coverage(p: Page, options: JsCoverageOptions = JsCoverageOptions {}) needs { Browser } fails { Error } {
+    start_coverage(p, false, options.report_anonymous)?
+}
+
+/// Ends what `start_js_coverage` began and returns the use of each script.
+///
+/// Only the document that the page shows now counts: Chrome forgets the scripts of one that it left.
+pub fn Page.stop_js_coverage(p: Page) -> Vec<JsCoverage> needs { Browser } fails { Error } {
+    let run = stop_coverage(p, false)?
+    let session = run.session
+    let r: Result<Vec<JsCoverage>, Error> = try {
+        let found: Vec<JsCoverage> = []
+        for row in cdp_take_js_coverage(session)? {
+            if row.url.is_empty() && !run.anonymous { continue }
+            let source = cdp_script_source(session, row.scriptId)?
+            let places = byte_places(source)
+            found.push(JsCoverage {
+                url: row.url.clone(),
+                functions: [CoveredFunction {
+                    name: f.functionName.clone(),
+                    ranges: [CoveredRange { start: place_of(places, range.startOffset), end: place_of(places, range.endOffset), count: range.count } for range in f.ranges],
+                } for f in row.functions],
+                source,
+            })
+        }
+        found
+    }
+    detach_quietly(session)
+    r?
+}
+
+/// Begins to note which CSS rules are used, in all documents that the page opens from now on.
+pub fn Page.start_css_coverage(p: Page) needs { Browser } fails { Error } {
+    start_coverage(p, true, false)?
+}
+
+/// Ends what `start_css_coverage` began and returns the use of each style sheet, also of those that
+/// nothing matched.
+///
+/// Only the document that the page shows now counts, and only sheets that came with a document or
+/// from an address, not those that a script has made.
+pub fn Page.stop_css_coverage(p: Page) -> Vec<CssCoverage> needs { Browser } fails { Error } {
+    let session = stop_coverage(p, true)?.session
+    let r: Result<Vec<CssCoverage>, Error> = try {
+        let rules = cdp_stop_css_coverage(session)?
+        let sheets: Vec<SheetRow> = []
+        for frame in Browser.take_events(session) {
+            if cdp_sheet_added(frame) is .Some(sheet) { sheets.push(sheet) }
+            if cdp_sheet_removed(frame) is .Some(id) { sheets.retain({ sheet => sheet.styleSheetId != id }) }
+        }
+        let found: Vec<CssCoverage> = []
+        for sheet in sheets {
+            if sheet.sourceURL.is_empty() { continue }
+            let text = cdp_sheet_text(session, sheet.styleSheetId)?
+            let places = byte_places(text)
+            let used: Vec<(u64, u64)> = [(rule.startOffset.to_u64(), rule.endOffset.to_u64()) for rule in rules if rule.used && rule.styleSheetId == sheet.styleSheetId]
+            found.push(CssCoverage { url: sheet.sourceURL.clone(), text, used: [(place_of(places, from), place_of(places, to)) for (from, to) in merged_parts(used)] })
+        }
+        found
+    }
+    detach_quietly(session)
+    r?
+}
+
+/// A coverage that is running, in a session of its own.
+@derive(Eq, Show)
+priv struct CoverageRun { css: bool, session: str, anonymous: bool }
+
+priv fn coverage_name(css: bool) -> str { if css { "css_coverage" } else { "js_coverage" } }
+
+priv fn start_coverage(p: Page, css: bool, anonymous: bool) needs { Browser } fails { Error } {
+    for run in Browser.page_state(p.session).coverage {
+        if run.css == css { fail .Protocol { method: "start_${coverage_name(css)}", detail: "it is running already" } }
+    }
+    let session = cdp_attach(p.target)?
+    errdefer detach_quietly(session)
+    Browser.change_page(session, .RawSession(true))
+    if css { cdp_start_css_coverage(session)? } else { cdp_start_js_coverage(session)? }
+    Browser.change_page(p.session, .CoverageRuns(CoverageRun { css, session, anonymous }))
+}
+
+priv fn stop_coverage(p: Page, css: bool) -> CoverageRun needs { Browser } fails { Error } {
+    for run in Browser.page_state(p.session).coverage {
+        if run.css != css { continue }
+        Browser.change_page(p.session, .CoverageOver { css })
+        return run.clone()
+    }
+    fail .Protocol { method: "stop_${coverage_name(css)}", detail: "start_${coverage_name(css)} was not called on this page" }
+}
+
+/// Sorted, and with those that touch or lie in each other made one.
+priv fn merged_parts(move parts: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    parts.sort()
+    let all: Vec<(u64, u64)> = []
+    for (from, to) in parts {
+        let n = all.len()
+        if n > 0 && from <= all[n - 1].1 { all[n - 1].1 = std.num.max(all[n - 1].1, to) } else { all.push((from, to)) }
+    }
+    all
+}
+
+/// The byte of each UTF-16 unit of `text`, which is what Chrome counts. Empty when they are the same.
+priv fn byte_places(text: str) -> Vec<u64> {
+    let places: Vec<u64> = []
+    let plain = for i in 0..text.len() { if text.byte(i) >= 128 { break false } } else { true }
+    if plain { return places }
+    for i in 0..text.len() {
+        let first = text.byte(i)
+        // The later bytes of a character are none of its own.
+        if first >= 128 && first < 192 { continue }
+        places.push(i)
+        if first >= 240 { places.push(i) }
+    }
+    places.push(text.len())
+    places
+}
+
+priv fn place_of(places: Vec<u64>, unit: u64) -> u64 { if places.is_empty() { unit } else { places[std.num.min(unit, places.len() - 1)] } }
