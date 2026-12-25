@@ -21,6 +21,8 @@ fn use_frames(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error
     assert top.url()? == "http://127.0.0.1:$port/top"
     assert kid.url()? == "http://localhost:$port/kid"
     assert page.frame("nobody")?.is_none()
+    // Those of the frames are not those of the page.
+    assert page.events(.Load)?.len() == 1 && page.events(.DomContentLoaded)?.len() == 1
 
     // The tree.
     assert top.parent()?.is_none()

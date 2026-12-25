@@ -233,3 +233,48 @@ test "the exact commands of pages and frames" {
         ]
     }
 }
+
+@tag("unit")
+test "a frame and a worker are set up with what concerns them" {
+    let script = open_browser([[attached("S1", "S3", "F3", "iframe", "", true)], [attached("S1", "S4", "W4", "worker", "", true)]], [("Emulation.setDeviceMetricsOverride", "{}"), ("Emulation.setLocaleOverride", "{}")])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let _ = new_context()?.new_page()?
+        for method in ["Emulation.setDeviceMetricsOverride", "Emulation.setLocaleOverride"] { let _ = Browser.call("S1", method, "{}", 1_000)? }
+        let frame = std.text.join(next_batch()?, " ")
+        assert frame.contains("Emulation.setLocaleOverride") && frame.contains("Network.enable")
+        // The window has a size, and a frame does not have that one.
+        assert !frame.contains("Emulation.setDeviceMetricsOverride")
+        assert next_batch()? == [
+            r#"{"method":"Network.enable","sessionId":"S4","params":{"maxPostDataSize":1048576}}"#,
+            r#"{"method":"Runtime.enable","sessionId":"S4","params":{}}"#,
+            r#"{"method":"Target.setAutoAttach","sessionId":"S4","params":{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"}]}}"#,
+            r#"{"method":"Runtime.runIfWaitingForDebugger","sessionId":"S4","params":{}}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "a pop up that was not held is given once its first document is there" {
+    let made = "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T2\",\"type\":\"page\",\"url\":\"\",\"openerId\":\"T1\",\"browserContextId\":\"C1\"}}}"
+    let asked = in_session("S1", "Page.windowOpen", r#"{"url":"http://a/shop"}"#)
+    let script = open_browser([[asked, made, attached("", "S2", "T2", "page", ",\"openerId\":\"T1\"", false)]], [
+        ("Page.getFrameTree", r#"{"frameTree":{"frame":{"id":"T2","loaderId":"L1","url":"about:blank"}}}"#),
+        ("Page.getFrameTree", r#"{"frameTree":{"frame":{"id":"T2","loaderId":"L2","url":"http://a/shop"},"childFrames":[{"frame":{"id":"F5","parentId":"T2","loaderId":"L3","name":"in","url":"http://a/in"}}]}}"#),
+    ])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = new_context()?.new_page()?
+        let _ = next_batch()?
+        let .Some(.Popup(tab)) = Browser.next_event(query_page(page, .Popup)) else { fail wrong_event("test") }
+        // The empty document is only the way to the one that was asked for.
+        find_early_frames(tab)?
+        assert [frame.url.clone() for frame in Browser.frames("S2")] == ["http://a/shop", "http://a/in"]
+    }
+}
+
+@tag("unit")
+test "only text and bytes are messages of a WebSocket" {
+    for (code, wanted) in [("1", true), ("2", true), ("8", false), ("9", false)] {
+        let event = std.json.Cursor.new("{\"params\":{\"requestId\":\"R\",\"response\":{\"opcode\":$code,\"payloadData\":\"\"}}}")
+        assert (read_seen("Network.webSocketFrameReceived", event)? is .SocketSaid { .. }) == wanted
+    }
+}

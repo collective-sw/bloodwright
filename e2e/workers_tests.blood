@@ -32,6 +32,10 @@ test "the workers of a page: found, asked, heard and seen off" {
 
             assert worker.eval<str>("fetch('/data').then(r => r.text())")? == "data"
 
+            page.route("**/data", .Fulfill { status: 200, content_type: "text/plain", body: "mocked" })?
+            assert worker.eval<str>("fetch('/data').then(r => r.text())")? == "mocked"
+            page.unroute("**/data")?
+
             // The page ends one, and the other ends itself.
             page.run("window.v = new Worker('/worker.js'); 0")?
             let other = page.wait_for_worker()?
