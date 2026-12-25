@@ -161,6 +161,15 @@ test "the test and its steps have time limits" {
         assert late.message == "late: the test: timed out after 100ms"
         let skipped = attempt_test("skipped", TestOptions { timeout_ms: .Some(100) }) { => std.sys.Clock.sleep(std.time.nanos(101 * NS_PER_MS)); .Err(.Skipped { reason: "" }) }
         assert skipped.status == .Skipped
+        // The browser is still asked for a moment, so that a wait can have its last look.
+        let asked = attempt_test("asked", TestOptions { timeout_ms: .Some(100) }) { => try {
+            std.sys.Clock.sleep(std.time.nanos(350 * NS_PER_MS))
+            let _ = soft_value(try Browser.call("", "Page.enable", "{}", 9))
+            std.sys.Clock.sleep(std.time.nanos(NS_PER_MS))
+            let _ = Browser.call("", "Page.enable", "{}", 9)?
+        } }
+        assert asked.soft_failures == ["Page.enable failed: this test has no browser; provide ChromeTest in place of ApiTest"]
+        assert asked.error == "the test: timed out after 100ms"
     }
     let env = run_env([("BLOOD_TEST_TIMEOUT_MS", "60000")])?
     provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
