@@ -1,0 +1,255 @@
+// Network settings that last: headers that go along with every request, passwords, being offline, and
+// routes for all pages of a context.
+//
+// The settings of a context are remembered like the state of a page, under a name of their own, and
+// each page of the context knows that name. A page of a context without any gets no command.
+
+namespace bloodwright
+
+/// A name and a password that servers ask for, as in the window that a browser opens for that.
+@derive(Eq, Show)
+pub struct HttpCredentials {
+    pub username: str,
+    pub password: str,
+    /// The only site that gets them, such as "http://127.0.0.1:8080". `None`: every site that asks.
+    pub origin: Option<str> = .None,
+    /// Whether requests of `Context.request` and `new_api_context` send them before a server asks.
+    pub always: bool = false,
+}
+
+/// The settings of one page, or of a context for all of its pages.
+@derive(Eq, Show)
+priv struct Settings {
+    headers: Vec<(str, str)> = [],
+    offline: bool = false,
+    credentials: Option<HttpCredentials> = .None,
+    any_certificate: bool = false,
+    bypass_csp: bool = false,
+    no_workers: bool = false,
+}
+
+/// The name under which the settings of a context are remembered. No session of Chrome has a space.
+priv const CONTEXT_KEY: str = "context "
+
+priv fn settings_key(c: Context) -> str { "$CONTEXT_KEY${c.id}" }
+
+/// Tells a page that has just been opened which context it belongs to, and gives it what was set for
+/// that. Every way to open a page must call it.
+priv fn join_context(session: str, context: str) needs { Browser } fails { Error } {
+    if context.is_empty() { return }
+    let key = "$CONTEXT_KEY$context"
+    Browser.change_page(session, .Joined(key.clone()))
+    let owner = Browser.page_state(key)
+    refresh_stops(session)?
+    let has = owner.settings
+    if !has.headers.is_empty() { send_headers(session)? }
+    if has.offline { cdp_set_offline(session, true)? }
+    if has.any_certificate { cdp_ignore_certificates(session, true)? }
+    if has.bypass_csp { cdp_bypass_csp(session, true)? }
+    if has.no_workers { cdp_add_init_script(session, NO_WORKERS_JS)? }
+}
+
+/// The setting that has changed.
+@derive(Copy, Eq)
+priv enum Setting { Stops, Headers, Offline, AnyCertificate, BypassCsp, NoWorkers }
+
+/// Makes a change to the settings of `c`, and gives it to the pages that are open.
+priv fn change_settings(c: Context, move settings: Settings, what: Setting) needs { Browser } fails { Error } {
+    let key = settings_key(c)
+    Browser.change_page(key, .Settings(settings.clone()))
+    for session in Browser.page_state(key).members {
+        let done = try send_setting(session, settings, what)
+        // One that was closed meanwhile needs nothing.
+        if move done is .Err(e) && !page_is_gone(e) { fail e }
+    }
+}
+
+priv fn send_setting(session: str, settings: Settings, what: Setting) needs { Browser } fails { Error } {
+    match what {
+        .Stops => refresh_stops(session)?,
+        .Headers => send_headers(session)?,
+        .Offline => cdp_set_offline(session, settings.offline)?,
+        .AnyCertificate => cdp_ignore_certificates(session, settings.any_certificate)?,
+        .BypassCsp => cdp_bypass_csp(session, settings.bypass_csp)?,
+        .NoWorkers => cdp_add_init_script(session, NO_WORKERS_JS)?,
+    }
+}
+
+priv fn page_is_gone(e: Error) -> bool {
+    if e is .Protocol { detail, .. } { detail == PAGE_CLOSED || detail == PAGE_CRASHED } else { false }
+}
+
+/// The state of the context that a page belongs to. For a page without one, an empty state.
+priv fn context_state(page: PageState) -> PageState needs { Browser } {
+    if page.context.is_empty() { PageState { session: "" } } else { Browser.page_state(page.context) }
+}
+
+/// Tells Chrome which requests of the page it must stop, if that has changed.
+priv fn refresh_stops(session: str) needs { Browser } fails { Error } {
+    let page = Browser.page_state(session)
+    let owner = context_state(page)
+    let globs = route_globs(page.routes)
+    for glob in route_globs(owner.routes) { if !globs.contains(glob) { globs.push(glob.clone()) } }
+    // Chrome asks for a password only about requests that it stops.
+    let asks = owner.settings.credentials.is_some()
+    if asks { globs = ["*"] }
+    let stops: Vec<str> = if asks { ["password", "*"] } else { globs.clone() }
+    if stops == page.stops { return }
+    if globs.is_empty() {
+        Browser.change_page(session, .HoldNone)
+        cdp_stop_intercepting(session)?
+    } else if asks { cdp_intercept_with_passwords(session)? } else { cdp_intercept(session, globs)? }
+    Browser.change_page(session, .Stops(stops))
+}
+
+// ---- Headers -----------------------------------------------------------------------------------------
+
+/// Sends these headers along with every request of the page from now on, in place of those of an
+/// earlier call. With an empty list, no more.
+///
+/// They go to every site that the page asks. Those of the context go along too, unless the page has
+/// one with the same name.
+pub fn Page.set_extra_http_headers(p: Page, headers: Vec<(str, str)>) needs { Browser } fails { Error } {
+    if extra_fault(headers) is .Some(why) { fail .Protocol { method: "set_extra_http_headers", detail: why.clone() } }
+    let settings = Browser.page_state(p.session).settings
+    settings.headers = headers.clone()
+    Browser.change_page(p.session, .Settings(settings))
+    send_headers(p.session)?
+}
+
+/// The same for every page of the context, for those to come too.
+pub fn Context.set_extra_http_headers(c: Context, headers: Vec<(str, str)>) needs { Browser } fails { Error } {
+    if extra_fault(headers) is .Some(why) { fail .Protocol { method: "set_extra_http_headers", detail: why.clone() } }
+    let settings = Browser.page_state(settings_key(c)).settings
+    settings.headers = headers.clone()
+    change_settings(c, settings, .Headers)?
+}
+
+/// Chrome would stop the whole page for a header that belongs to the connection.
+priv fn extra_fault(headers: Vec<(str, str)>) -> Option<str> {
+    for (name, _) in headers { if is_connection_header(name) { return .Some("the header $name belongs to the connection, and only the browser can set it") } }
+    headers_fault(headers)
+}
+
+priv fn send_headers(session: str) needs { Browser } fails { Error } {
+    let page = Browser.page_state(session)
+    let all = context_state(page).settings.headers
+    for (name, value) in page.settings.headers { all = with_header(all, name, value) }
+    cdp_set_extra_headers(session, all)?
+}
+
+// ---- The rest, for a context ---------------------------------------------------------------------------
+
+/// Cuts every page of the context off from the network, or connects it again. Routes still answer.
+pub fn Context.set_offline(c: Context, offline: bool) needs { Browser } fails { Error } {
+    let settings = Browser.page_state(settings_key(c)).settings
+    settings.offline = offline
+    change_settings(c, settings, .Offline)?
+}
+
+/// Answers every server that asks the pages of the context for a name and a password. `None`: no more.
+///
+/// While it is on, every request of these pages stops for a moment, and Chrome uses no cache. A server
+/// that does not take them gets no second try, and the page gets its 401. Chrome remembers what a
+/// server has taken, for as long as the context is there.
+pub fn Context.set_http_credentials(c: Context, credentials: Option<HttpCredentials>) needs { Browser } fails { Error } {
+    if credentials is .Some(HttpCredentials { origin: .Some(site), .. }) && origin_of(site) != site {
+        fail .Protocol { method: "set_http_credentials", detail: "${json_string(site)} is not an origin; use one such as \"http://127.0.0.1:8080\", without a path" }
+    }
+    let settings = Browser.page_state(settings_key(c)).settings
+    settings.credentials = credentials.clone()
+    change_settings(c, settings, .Stops)?
+}
+
+/// Lets the pages of the context open https sites whose certificate is not good, such as one that a
+/// test server has made itself. A site that was opened meanwhile can stay open to them when it is
+/// turned off again.
+pub fn Context.set_ignore_https_errors(c: Context, ignore: bool) needs { Browser } fails { Error } {
+    let settings = Browser.page_state(settings_key(c)).settings
+    settings.any_certificate = ignore
+    change_settings(c, settings, .AnyCertificate)?
+}
+
+/// Runs scripts that the `Content-Security-Policy` of a page forbids. For documents that are opened
+/// after the call.
+pub fn Context.set_bypass_csp(c: Context, bypass: bool) needs { Browser } fails { Error } {
+    let settings = Browser.page_state(settings_key(c)).settings
+    settings.bypass_csp = bypass
+    change_settings(c, settings, .BypassCsp)?
+}
+
+/// Keeps pages from registering service workers, whose requests no route sees. For documents that are
+/// opened after the call, and it cannot be taken back.
+///
+/// The page gets no error: `register` never comes to an end.
+pub fn Context.block_service_workers(c: Context) needs { Browser } fails { Error } {
+    let settings = Browser.page_state(settings_key(c)).settings
+    if settings.no_workers { return }
+    settings.no_workers = true
+    change_settings(c, settings, .NoWorkers)?
+}
+
+priv const NO_WORKERS_JS: str = "if (navigator.serviceWorker) navigator.serviceWorker.register = () => new Promise(() => {})"
+
+/// The scheme, host and port of a URL: "http://127.0.0.1:8080". The usual port is left out.
+priv fn origin_of(url: str) -> str {
+    let .Some(at) = index_of(url, "://") else { return "" }
+    let end = at + 3
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    let site = std.text.ascii_lower_str(url[0..end].clone())
+    let usual = if site.starts_with("https:") { ":443" } else { ":80" }
+    if site.ends_with(usual) { site[0..site.len() - usual.len()].clone() } else { site }
+}
+
+/// What a server gets that asks for a password.
+@derive(Eq, Show)
+priv enum Login { Give { username: str, password: str }, Refuse, Default }
+
+/// `Fetch.authRequired`.
+@derive(Eq, Show)
+priv struct AuthAsked { id: str, origin: str, proxy: bool }
+
+/// The same request asks again when the server did not take the first answer.
+priv fn mux_login(mut m: Mux, session: str, asked: AuthAsked) -> Answer {
+    let at = page_index(mut m, session)
+    let context = m.pages[at].context.clone()
+    let known: Option<HttpCredentials> = if context.is_empty() { .None } else { m.pages[page_index(mut m, context)].settings.credentials.clone() }
+    let login: Login = .Default
+    if known is .Some(own) && !asked.proxy && (own.origin.is_none() || own.origin == .Some(origin_of(asked.origin))) {
+        login = if m.pages[at].logins.contains(asked.id) { .Refuse } else { .Give { username: own.username.clone(), password: own.password.clone() } }
+        if m.pages[at].logins.len() >= MAX_EARLY { m.pages[at].logins = [] }
+        m.pages[at].logins.push(asked.id.clone())
+    }
+    .Login { id: asked.id.clone(), login }
+}
+
+// ---- Routes for all pages of a context -----------------------------------------------------------------
+
+/// As `Page.route`, for every page of the context, also for those to come. The routes of a page come
+/// first, whenever they were set.
+pub fn Context.route(c: Context, pattern: str, reply: Reply, options: RouteOptions = RouteOptions {}) needs { Browser } fails { Error } {
+    let route = new_route("route", pattern, reply, options, c.timeout_ms)?
+    let key = settings_key(c)
+    if reply is .Ask && !Browser.page_state(key).asks { fail bad_pattern("route", pattern, NO_HANDLER) }
+    Browser.change_page(key, .Route(route))
+    change_settings(c, Browser.page_state(key).settings.clone(), .Stops)?
+}
+
+/// As `Page.route_manual`. Each held request is given by `next_route` of the page that has sent it.
+pub fn Context.route_manual(c: Context, pattern: str, options: RouteOptions = RouteOptions {}) needs { Browser } fails { Error } { c.route(pattern, .Hold, options)? }
+
+/// Takes back the route of the context that was set for `pattern`, which must be written the same.
+pub fn Context.unroute(c: Context, pattern: str) needs { Browser } fails { Error } {
+    let key = settings_key(c)
+    let state = Browser.page_state(key)
+    check_known("unroute", "the context", state.routes, pattern)?
+    Browser.change_page(key, .Unroute(pattern.clone()))
+    change_settings(c, state.settings, .Stops)?
+}
+
+/// Takes back every route of the context. Its pages keep their own.
+pub fn Context.unroute_all(c: Context) needs { Browser } fails { Error } {
+    let key = settings_key(c)
+    Browser.change_page(key, .UnrouteAll)
+    change_settings(c, Browser.page_state(key).settings.clone(), .Stops)?
+}

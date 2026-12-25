@@ -57,6 +57,14 @@ pub struct PageState {
     priv next_held_id: str = "",
     /// Whether there is a `RouteHandler`. The layer says so in its copies.
     priv asks: bool = false,
+    priv settings: Settings = Settings {},
+    /// The URL patterns at which Chrome stops the requests of the page.
+    priv stops: Vec<str> = [],
+    /// The ids of the requests for which a server was given a password.
+    priv logins: Vec<str> = [],
+    /// The sessions of the pages of a context, in the copy that `Browser.page_state` gives of its
+    /// state.
+    priv members: Vec<str> = [],
 }
 
 /// One change of a `PageState`, made by a call of the library.
@@ -83,6 +91,13 @@ pub enum PageChange {
     LetGo(str),
     /// The held request with this id goes on to the routes before.
     Again { id: str, changes: Overrides },
+    /// The page belongs to the context whose state is under this name.
+    Joined(str),
+    Settings(Settings),
+    /// Chrome stops the requests that fit these.
+    Stops(Vec<str>),
+    /// The context whose state this is was closed.
+    Gone,
 }
 
 /// What an event says that changes the state of its page.
@@ -104,6 +119,7 @@ priv enum News {
     HeadersTold { id: str, sent: bool, raw: str },
     /// The answer to a request that `PausedRoute.fetch` let go. The request stands still again.
     AnswerPaused { id: str, raw: str },
+    PasswordAsked(AuthAsked),
 }
 
 /// A request that goes out, as its event tells it.
@@ -134,6 +150,7 @@ priv enum Answer {
     Request { id: str, verdict: Verdict },
     /// The `RouteHandler` decides.
     Ask { request: Request, case: Case },
+    Login { id: str, login: Login },
 }
 
 priv fn change_state(mut s: PageState, move change: PageChange) {
@@ -157,6 +174,11 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .HoldNone => { for held in s.paused.clone() { let_go(mut s, held.case.paused.id) } },
         .HeldTold => tell_held(mut s),
         .LetGo(id) => let_go(mut s, id),
+        .Joined(key) => { s.context = key },
+        .Settings(settings) => { s.settings = settings },
+        .Stops(stops) => { s.stops = stops },
+        // `mux_change_page` sees to this one.
+        .Gone => {},
         .Again { id, changes } => {
             for held in s.paused {
                 if held.case.paused.id != id { continue }
@@ -183,7 +205,7 @@ priv fn hear(mut s: PageState, move news: News, now_ms: u64) -> Option<Answer> {
             for i in 0..s.downloads.len() { if s.downloads[i].id == id { s.downloads[i].end = .Some(path.clone()) } }
         },
         // The routes of its context count too, so `mux_hear` sees to these.
-        .RequestPaused(_) | .AnswerPaused { .. } => {},
+        .RequestPaused(_) | .AnswerPaused { .. } | .PasswordAsked(_) => {},
         .DialogOpened { kind, message } => {
             let answer = answer_dialog(s.answer, kind)
             if s.dialogs.len() >= MAX_DIALOGS {

@@ -527,6 +527,7 @@ priv fn auto_reply(answer: Answer) -> AutoReply {
         },
         .Request { id, verdict } => answer_request(id, verdict),
         .Ask { case, .. } => answer_request(case.paused.id, .Ask),
+        .Login { id, login } => answer_login(id, login),
     }
 }
 
@@ -578,6 +579,7 @@ priv fn read_news(method: str, event: std.json.Cursor, raw: str) -> News fails {
             .HeadersTold { id: event.field("params")?.field("requestId")?.as_str()?, sent: method == "Network.requestWillBeSentExtraInfo", raw: raw.clone() }
         },
         "Fetch.requestPaused" => read_pause(event.field("params")?, raw)?,
+        "Fetch.authRequired" => read_auth(event.field("params")?)?,
         "Page.frameNavigated" => {
             let frame = event.field("params")?.field("frame")?
             .DocumentShown { frame: frame.field("id")?.as_str()?, loader: frame.str_or("loaderId", "")?, top: frame.str_or("parentId", "")?.is_empty() }
@@ -754,4 +756,44 @@ priv fn cdp_answer_request(session: str, id: str, verdict: Verdict) needs { Brow
 priv fn cdp_paused_body(session: str, id: str) -> Vec<u8> needs { Browser } fails { Error } {
     let reply = cdp_command<BodyReply>(session, "Fetch.getResponseBody", "{\"requestId\":${json_string(id)}}", COMMAND_TIMEOUT_MS)?
     if reply.base64Encoded { decode_base64("route.fetch", reply.body)? } else { std.bytes.of_str(reply.body) }
+}
+
+// ---- Settings of the network (0.3) -----------------------------------------------------------
+
+/// Stops every request, and also when a server asks for a password.
+priv fn cdp_intercept_with_passwords(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Fetch.enable", r#"{"patterns":[{"urlPattern":"*"}],"handleAuthRequests":true}"#, COMMAND_TIMEOUT_MS)?
+}
+
+/// `Fetch.authRequired`.
+priv fn read_auth(params: std.json.Cursor) -> News fails { std.json.Bad } {
+    let challenge = params.field("authChallenge")?
+    .PasswordAsked(AuthAsked { id: params.field("requestId")?.as_str()?, origin: challenge.str_or("origin", "")?, proxy: challenge.str_or("source", "")? == "Proxy" })
+}
+
+priv fn answer_login(id: str, login: Login) -> AutoReply {
+    let response = match login {
+        .Give { username, password } => "{\"response\":\"ProvideCredentials\",\"username\":${json_string(username)},\"password\":${json_string(password)}}",
+        .Refuse => r#"{"response":"CancelAuth"}"#,
+        .Default => r#"{"response":"Default"}"#,
+    }
+    AutoReply { method: "Fetch.continueWithAuth", params: "{\"requestId\":${json_string(id)},\"authChallengeResponse\":$response}" }
+}
+
+/// Headers for every request of the page, in place of those before.
+priv fn cdp_set_extra_headers(session: str, headers: Vec<(str, str)>) needs { Browser } fails { Error } {
+    let all = std.text.join(["${json_string(name)}:${json_string(value)}" for (name, value) in headers], ",")
+    let _ = cdp_call(session, "Network.setExtraHTTPHeaders", "{\"headers\":{$all}}", COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_set_offline(session: str, offline: bool) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Network.emulateNetworkConditions", "{\"offline\":$offline,\"latency\":0,\"downloadThroughput\":-1,\"uploadThroughput\":-1}", COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_ignore_certificates(session: str, ignore: bool) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Security.setIgnoreCertificateErrors", "{\"ignore\":$ignore}", COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_bypass_csp(session: str, bypass: bool) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.setBypassCSP", "{\"enabled\":$bypass}", COMMAND_TIMEOUT_MS)?
 }

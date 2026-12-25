@@ -52,4 +52,7 @@ pub fn new_page() -> Page needs { Browser } fails { Error } { open_page("", DEFA
 pub fn Context.new_page(c: Context) -> Page needs { Browser } fails { Error } { open_page(c.id, c.timeout_ms, c.options)? }
 
 /// Closes every page of the context and forgets its cookies and storage.
-pub fn Context.close(move c: Context) needs { Browser } fails { Error } { cdp_dispose_context(c.id)? }
+pub fn Context.close(move c: Context) needs { Browser } fails { Error } {
+    cdp_dispose_context(c.id)?
+    Browser.change_page(settings_key(c), .Gone)
+}

@@ -1,0 +1,150 @@
+namespace bloodwright
+
+/// Replies to what opening a context and `pages` pages needs, and to the commands in `more`. The pages
+/// have the sessions S1, S2 and so on.
+fn with_pages(pages: u64, more: Vec<str>) -> Vec<Canned> {
+    let script: Vec<Canned> = [Canned { method: "Target.createBrowserContext", events: [], result: r#"{"browserContextId":"C1"}"# }]
+    for i in 1..pages + 1 {
+        script.push(Canned { method: "Target.createTarget", events: [], result: "{\"targetId\":\"T$i\"}" })
+        script.push(Canned { method: "Target.attachToTarget", events: [], result: "{\"sessionId\":\"S$i\"}" })
+        for method in ["Page.enable", "Page.setLifecycleEventsEnabled"] { script.push(canned(method)) }
+    }
+    for method in more { script.push(canned(method)) }
+    script
+}
+
+/// The commands sent so far with this method: the session, and the params.
+fn sent_to(method: str) -> Vec<str> needs { Wire.FakeControl } fails { std.json.Bad } {
+    let all: Vec<str> = []
+    for frame in Wire.FakeControl.sent() {
+        let command = std.json.Cursor.new(frame)
+        if command.str_or("method", "")? == method { all.push("${command.str_or("sessionId", "")?} ${raw_json(command.field("params")?)?}") }
+    }
+    all
+}
+
+@tag("unit")
+test "settings of a context reach its open pages and those to come, and cost nothing else" {
+    let more: Vec<str> = []
+    for method in ["Network.setExtraHTTPHeaders", "Network.emulateNetworkConditions", "Security.setIgnoreCertificateErrors", "Page.setBypassCSP", "Page.addScriptToEvaluateOnNewDocument", "Fetch.enable"] { for _ in 0..3 { more.push(method.clone()) } }
+    provide { std.sys.Clock.Test, Wire.Fake(with_pages(2, more)), Browser.Live } {
+        let context = new_context()?
+        let _ = context.new_page()?
+        let plain = Wire.FakeControl.sent().len()
+        context.set_extra_http_headers([("X-A", "1"), ("X-B", "\"2\"")])?
+        context.set_offline(true)?
+        context.set_ignore_https_errors(true)?
+        context.set_bypass_csp(true)?
+        context.block_service_workers()?
+        context.block_service_workers()?
+        context.route("**/a", .Abort)?
+        assert Wire.FakeControl.sent().len() == plain + 6
+        let _ = context.new_page()?
+        let headers = r#"{"headers":{"X-A":"1","X-B":"\"2\""}}"#
+        let offline = r#"{"offline":true,"latency":0,"downloadThroughput":-1,"uploadThroughput":-1}"#
+        let cases: Vec<(str, str)> = [
+            ("Network.setExtraHTTPHeaders", headers), ("Network.emulateNetworkConditions", offline), ("Security.setIgnoreCertificateErrors", r#"{"ignore":true}"#),
+            ("Page.setBypassCSP", r#"{"enabled":true}"#), ("Fetch.enable", r#"{"patterns":[{"urlPattern":"*/a"}]}"#),
+        ]
+        for (method, params) in cases { assert sent_to(method)? == ["S1 $params", "S2 $params"] }
+        assert params_of("Page.addScriptToEvaluateOnNewDocument")?.len() == 2
+    }
+}
+
+@tag("unit")
+test "a page of a context without settings gets no command for them" {
+    provide { std.sys.Clock.Test, Wire.Fake(with_pages(1, [])), Browser.Live } {
+        let _ = new_context()?.new_page()?
+        let sent = [std.json.Cursor.new(frame).field("method")?.as_str()? for frame in Wire.FakeControl.sent()]
+        assert sent == ["Target.createBrowserContext", "Target.createTarget", "Target.attachToTarget", "Page.enable", "Page.setLifecycleEventsEnabled", "Network.enable"]
+    }
+}
+
+@tag("unit")
+test "headers of a page go on top of those of its context" {
+    provide { std.sys.Clock.Test, Wire.Fake(with_pages(1, ["Network.setExtraHTTPHeaders" for _ in 0..3])), Browser.Live } {
+        let context = new_context()?
+        let page = context.new_page()?
+        context.set_extra_http_headers([("X-A", "1"), ("X-B", "2")])?
+        page.set_extra_http_headers([("x-a", "page")])?
+        page.set_extra_http_headers([])?
+        assert params_of("Network.setExtraHTTPHeaders")? == [r#"{"headers":{"X-A":"1","X-B":"2"}}"#, r#"{"headers":{"X-B":"2","x-a":"page"}}"#, r#"{"headers":{"X-A":"1","X-B":"2"}}"#]
+        assert message(try page.set_extra_http_headers([("Host", "x")])) == "set_extra_http_headers failed: the header Host belongs to the connection, and only the browser can set it"
+        assert message(try context.set_extra_http_headers([("X-A", "\n")])) == "set_extra_http_headers failed: the header X-A has the value \"\\n\", with characters that a header cannot have"
+    }
+}
+
+/// `Fetch.authRequired` of session S1.
+fn asked(id: str, origin: str, source: str) -> str {
+    event("Fetch.authRequired", "\"requestId\":\"$id\",\"request\":{},\"authChallenge\":{\"source\":\"$source\",\"origin\":\"$origin\",\"scheme\":\"basic\",\"realm\":\"x\"}")
+}
+
+@tag("unit")
+test "a server that asks gets the password once, and others get none" {
+    let script = with_pages(1, ["Fetch.enable", "Fetch.disable"])
+    script.push(deliver([asked("1", "http://h:81", "Server"), asked("1", "http://h:81", "Server"), asked("2", "http://other", "Server"), asked("3", "http://h:81", "Proxy")]))
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let context = new_context()?
+        let _ = context.new_page()?
+        assert message(try context.set_http_credentials(.Some(HttpCredentials { username: "a", password: "b", origin: .Some("http://h:81/x") }))) == "set_http_credentials failed: \"http://h:81/x\" is not an origin; use one such as \"http://127.0.0.1:8080\", without a path"
+        context.set_http_credentials(.Some(HttpCredentials { username: "ada", password: "p\"w", origin: .Some("http://h:81") }))?
+        assert params_of("Fetch.enable")? == [r#"{"patterns":[{"urlPattern":"*"}],"handleAuthRequests":true}"#]
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert params_of("Fetch.continueWithAuth")? == [
+            r#"{"requestId":"1","authChallengeResponse":{"response":"ProvideCredentials","username":"ada","password":"p\"w"}}"#,
+            r#"{"requestId":"1","authChallengeResponse":{"response":"CancelAuth"}}"#,
+            r#"{"requestId":"2","authChallengeResponse":{"response":"Default"}}"#,
+            r#"{"requestId":"3","authChallengeResponse":{"response":"Default"}}"#,
+        ]
+        context.set_http_credentials(.None)?
+        assert params_of("Fetch.disable")?.len() == 1
+    }
+}
+
+@tag("unit")
+test "routes of the page come before those of its context" {
+    let script = with_pages(1, ["Fetch.enable", "Fetch.enable", "Fetch.enable", "Fetch.enable", "Fetch.disable"])
+    script.push(deliver([paused("$i", "GET", "http://h/$i", "", "") for i in 1..4]))
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let context = new_context()?
+        let page = context.new_page()?
+        page.route("**/1", .Json("1"))?
+        page.route("**/2", .Fallback)?
+        context.route("**", .Abort)?
+        // Chrome knows of these patterns already.
+        context.route("**", .AbortWith(.TimedOut), RouteOptions { times: .Some(1) })?
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert params_of("Fetch.fulfillRequest")?.len() == 1
+        assert params_of("Fetch.failRequest")? == [r#"{"requestId":"2","errorReason":"TimedOut"}"#, r#"{"requestId":"3","errorReason":"Failed"}"#]
+        assert message(try context.unroute("**/1")) == "unroute(\"**/1\"): no such route; the context has routes for \"**\", \"**\""
+        context.unroute("**")?
+        page.unroute_all()?
+        assert params_of("Fetch.enable")?[3] == r#"{"patterns":[{"urlPattern":"*/1"},{"urlPattern":"*/2"}]}"# && params_of("Fetch.disable")?.len() == 1
+    }
+}
+
+@tag("unit")
+test "a closed context is forgotten, and so is a closed page of it" {
+    let gone = r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"S1"}}"#
+    let script = with_pages(1, ["Network.emulateNetworkConditions", "Target.disposeBrowserContext"])
+    script.push(Canned { method: "Browser.getVersion", events: [gone], result: "{}" })
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let context = new_context()?
+        let _ = context.new_page()?
+        context.set_offline(true)?
+        assert Browser.page_state("context C1").members == ["S1"]
+        let _ = Browser.call("", "Browser.getVersion", "{}", 100)?
+        assert Browser.page_state("context C1").members.is_empty()
+        context.set_offline(false)?
+        assert params_of("Network.emulateNetworkConditions")?.len() == 1
+        context.close()?
+        assert Browser.page_state("context C1").settings == (Settings {})
+    }
+}
+
+@tag("unit")
+test "the origin of a URL" {
+    for (url, origin) in [("http://H.test:80/a", "http://h.test"), ("https://h:443?x", "https://h"), ("https://h:80/", "https://h:80"), ("http://h:8080#a/b", "http://h:8080"), ("x", "")] {
+        assert origin_of(url) == origin
+    }
+}

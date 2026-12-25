@@ -1,0 +1,142 @@
+namespace e2e
+
+@tag("chrome")
+test "extra headers of a context and of a page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let early = context.new_page()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            early.goto("$base/")?
+            context.set_extra_http_headers([("X-Mine", "context"), ("Authorization", "all")])?
+            let late = context.new_page()?
+            late.set_extra_http_headers([("X-Mine", "page")])?
+            late.goto("$base/")?
+            for (page, mine) in [(early.clone(), "context"), (late.clone(), "page")] {
+                let seen = page.eval<Seen>("fetch('/echo').then(r => r.json())")?
+                assert seen.mine == mine && seen.authorization == "all"
+            }
+            context.set_extra_http_headers([])?
+            assert early.eval<Seen>("fetch('/echo').then(r => r.json())")?.mine == ""
+            assert refusal(try early.set_extra_http_headers([("Content-Length", "1")])) == "set_extra_http_headers failed: the header Content-Length belongs to the connection, and only the browser can set it"
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a context can be offline, and its routes still answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            page.goto("$base/")?
+            context.route("**/mock", .Json("1"))?
+            context.set_offline(true)?
+            assert page.eval<str>("ask('/data')")? == "failed" && !page.eval<bool>("navigator.onLine")?
+            assert page.eval<str>("ask('/mock')")? == "200 1"
+            assert refusal(try context.new_page()?.goto("$base/")) == "goto $base/: net::ERR_INTERNET_DISCONNECTED"
+            context.set_offline(false)?
+            assert page.eval<str>("ask('/data')")? == "200 {\"n\":7}"
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a server that wants a password gets it, or the page gets a 401" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            let none: Option<str> = .None
+            let cases: Vec<(str, Option<str>, u64)> = [("pw", none, 200), ("pw", .Some(base.clone()), 200), ("wrong", .None, 401), ("pw", .Some("http://other.test"), 401)]
+            for (password, origin, status) in cases {
+                let context = bloodwright.new_context()?
+                context.set_http_credentials(.Some(bloodwright.HttpCredentials { username: "ada", password: password.clone(), origin: origin.clone() }))?
+                let page = context.new_page()?
+                assert page.goto_status("$base/private")? == status
+                page.goto("$base/")?
+                // Routes are judged as before.
+                page.route("**/mock", .Json("1"))?
+                assert page.eval<str>("ask('/mock')")? == "200 1" && page.eval<str>("ask('/data')")? == "200 {\"n\":7}"
+                context.close()?
+            }
+        }?
+    }
+}
+
+@tag("chrome")
+test "a content security policy can be passed by" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            page.goto("$base/strict")?
+            assert page.eval<u64>("window.ran || 0")? == 0
+            context.set_bypass_csp(true)?
+            page.goto("$base/strict")?
+            assert page.eval<u64>("window.ran || 0")? == 1
+            // Chrome takes this one too. What it does needs a server with a bad certificate.
+            context.set_ignore_https_errors(true)?
+            context.set_ignore_https_errors(false)?
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "service workers can be kept away" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port =>
+            for blocked in [false, true] {
+                let context = bloodwright.new_context()?
+                if blocked { context.block_service_workers()? }
+                let page = context.new_page()?
+                page.goto("http://127.0.0.1:$port/")?
+                page.run("window.done = navigator.serviceWorker.register('/sw.js').then(() => 'yes'); undefined")?
+                // The browser works on one after the other, so the second is over only after the first.
+                assert page.eval<str>("Promise.race([done, ServiceWorkerContainer.prototype.register.call(navigator.serviceWorker, '/sw.js?2').then(() => 'no')])")? == (if blocked { "no" } else { "yes" })
+                context.close()?
+            }
+        }?
+    }
+}
+
+@tag("chrome")
+test "routes of a context are for all of its pages, and those of a page come first" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let other = bloodwright.new_context()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            let early = context.new_page()?
+            early.goto("$base/")?
+            early.route("**/data", .Json("\"page\""))?
+            context.route("**/{data,late}", .Json("\"context\""))?
+            context.route_manual("**/held")?
+            let late = context.new_page()?
+            late.goto("$base/")?
+            assert early.eval<str>("ask('/data')")? == "200 \"page\"" && early.eval<str>("ask('/late')")? == "200 \"context\""
+            assert late.eval<str>("ask('/data')")? == "200 \"context\""
+            // A held request goes to the page that has sent it.
+            late.run("ask('/held'); undefined")?
+            assert refusal(try early.clone().with_timeout(50).next_route()) == "next_route: timed out after 50ms; no request was held"
+            late.next_route()?.fulfill(bloodwright.Fulfillment.text("ok"))?
+            late.locator("#out").wait_for_text("200 ok")?
+            let stranger = other.new_page()?
+            stranger.goto("$base/")?
+            assert stranger.eval<str>("ask('/data')")? == "200 {\"n\":7}"
+
+            early.unroute("**/data")?
+            assert early.eval<str>("ask('/data')")? == "200 \"context\""
+            context.unroute("**/{data,late}")?
+            assert late.eval<str>("ask('/data')")? == "200 {\"n\":7}"
+            context.unroute_all()?
+            assert refusal(try context.unroute("**/held")) == "unroute(\"**/held\"): no such route; the context has no routes"
+        }?
+        context.close()?
+        other.close()?
+    }
+}

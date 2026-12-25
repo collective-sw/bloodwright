@@ -32,6 +32,7 @@ priv fn open_page(context: str, timeout_ms: u64, options: ContextOptions) -> Pag
     cdp_enable_page_events(session)?
     cdp_enable_network(session)?
     if options.viewport is .Some(size) { cdp_set_viewport(session, size)? }
+    join_context(session, context)?
     Page { session, target, timeout_ms, downloads: options.accept_downloads }
 }
 

@@ -83,6 +83,7 @@ priv fn mux_page_state(mut m: Mux, session: str) -> PageState {
     let i = page_index(mut m, session)
     let exchanges = std.mem.take(mut m.pages[i].traffic.exchanges)
     let copy = m.pages[i].clone()
+    if session.starts_with(CONTEXT_KEY) { copy.members = [page.session.clone() for page in m.pages if page.context == session] }
     m.pages[i].traffic.exchanges = exchanges
     copy
 }
@@ -99,6 +100,10 @@ priv fn mux_touch(mut m: Mux, session: str, now_ms: u64) {
 }
 
 priv fn mux_change_page(mut m: Mux, session: str, move change: PageChange) {
+    if change is .Gone {
+        m.pages.retain({ page => page.session != session })
+        return
+    }
     let i = page_index(mut m, session)
     change_state(mut m.pages[i], move change)
 }
@@ -112,6 +117,7 @@ priv fn mux_hear(mut m: Mux, session: str, move news: News, now_ms: u64) -> Opti
         return .None
     }
     if news is .RequestPaused(request) { return mux_rule(mut m, session, Case { paused: request.clone() }, now_ms) }
+    if news is .PasswordAsked(asked) { return .Some(mux_login(mut m, session, asked)) }
     let i = page_index(mut m, session)
     if news is .AnswerPaused { id, raw } {
         if answer_noted(mut m.pages[i], id, raw, now_ms) { return .None }

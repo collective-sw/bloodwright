@@ -134,11 +134,9 @@ priv fn route_stacks(route: Route) -> bool {
 /// server. Requests are answered during any call that talks to the browser.
 pub fn Page.route(p: Page, pattern: str, reply: Reply, options: RouteOptions = RouteOptions {}) needs { Browser } fails { Error } {
     let route = new_route("route", pattern, reply, options, p.timeout_ms)?
-    let state = Browser.page_state(p.session)
-    if reply is .Ask && !state.asks { fail bad_pattern("route", pattern, NO_HANDLER) }
+    if reply is .Ask && !Browser.page_state(p.session).asks { fail bad_pattern("route", pattern, NO_HANDLER) }
     Browser.change_page(p.session, .Route(route))
-    let after = route_globs(Browser.page_state(p.session).routes)
-    if after != route_globs(state.routes) { cdp_intercept(p.session, after)? }
+    refresh_stops(p.session)?
 }
 
 priv const NO_HANDLER: str = "nobody is there to ask; provide a RouteHandler and Browser.Answering in place of Browser.Live"
@@ -157,25 +155,17 @@ priv fn new_route(call: str, pattern: str, reply: Reply, options: RouteOptions, 
 /// Takes back the route that was set for `pattern`, which must be written the same. If there are
 /// several, all of them.
 ///
-/// Requests that a route holds go to the server once the page has no routes any more.
+/// Requests that a route holds go to the server once no route is left for the page.
 pub fn Page.unroute(p: Page, pattern: str) needs { Browser } fails { Error } {
-    let routes = Browser.page_state(p.session).routes
-    check_known("unroute", "the page", routes, pattern)?
+    check_known("unroute", "the page", Browser.page_state(p.session).routes, pattern)?
     Browser.change_page(p.session, .Unroute(pattern.clone()))
-    let left = route_globs(Browser.page_state(p.session).routes)
-    if left.is_empty() { stop_routes(p.session)? } else if left != route_globs(routes) { cdp_intercept(p.session, left)? }
+    refresh_stops(p.session)?
 }
 
-/// Takes back every route of the page.
+/// Takes back every route of the page. Those of its context stay.
 pub fn Page.unroute_all(p: Page) needs { Browser } fails { Error } {
-    if Browser.page_state(p.session).routes.is_empty() { return }
     Browser.change_page(p.session, .UnrouteAll)
-    stop_routes(p.session)?
-}
-
-priv fn stop_routes(session: str) needs { Browser } fails { Error } {
-    Browser.change_page(session, .HoldNone)
-    cdp_stop_intercepting(session)?
+    refresh_stops(p.session)?
 }
 
 priv fn check_known(call: str, owner: str, routes: Vec<Route>, pattern: str) fails { Error } {
@@ -548,10 +538,12 @@ pub fn Page.next_route(p: Page) -> PausedRoute needs { Browser } fails { Error }
         let state = Browser.page_state(p.session)
         if state.next_held is .Some(request) { return PausedRoute { id: state.next_held_id.clone(), session: p.session.clone(), timeout_ms: p.timeout_ms, request: request.clone() } }
         if Browser.now_ms() >= deadline {
-            let holds = ["" for route in state.routes if route.reply is .Hold || route.reply is .Ask].len() > 0
+            let all = state.routes.clone()
+            for route in context_state(state).routes { all.push(route.clone()) }
+            let holds = ["" for route in all if route.reply is .Hold || route.reply is .Ask].len() > 0
             let last = if !state.paused.is_empty() { "all ${state.paused.len()} held requests were returned before" }
-                else if !holds && state.context.is_empty() { "no route of the page holds requests; set one with route_manual" }
-                else { "no request was held" }
+                else if holds { "no request was held" }
+                else { "no route of the page holds requests; set one with route_manual" }
             fail .Timeout { action: "next_route", target: "", waited_ms: p.timeout_ms, last }
         }
         Browser.pause(EVENT_WAIT_MS)?
