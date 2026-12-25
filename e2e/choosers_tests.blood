@@ -1,0 +1,163 @@
+// The files that a page asks for, and folders.
+
+namespace e2e
+
+/// Buttons that open the dialog for files. `#loose` does so with an input that is in no document.
+const ASKING: str = "<button onclick='one.click()'>One</button><button onclick='many.click()'>Many</button><button onclick='tree.click()'>Tree</button><button id=loose>Loose</button>
+    <input id=one type=file hidden><input id=many type=file multiple hidden><input id=tree type=file webkitdirectory hidden>
+    <script>window.log = []; const told = e => log.push(e.type + ' ' + [...e.target.files].map(file => file.webkitRelativePath || file.name).join());
+    for (const kind of ['input', 'change']) addEventListener(kind, told, true);
+    loose.onclick = () => { const input = document.createElement('input'); input.type = 'file'; input.onchange = told; input.click(); }</script>"
+
+/// Makes a folder `papers` with three files, one of them in a folder below.
+fn make_papers(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let papers = "$dir/papers"
+    std.sys.Fs.make_dir_all("$papers/old")?
+    for name in ["a.txt", "b.txt", "old/c.txt"] { std.sys.Fs.write("$papers/$name", [120])? }
+    papers
+}
+
+@tag("chrome")
+test "a page that asks for files gets them from the test" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(ASKING)?
+        page.catch_file_choosers()?
+        page.by_text("One").click()?
+        let one = page.wait_for_file_chooser()?
+        assert !one.is_multiple()
+        assert one.page().title()? == page.title()?
+        assert one.element()?.eval<str>("el => el.id")? == "one"
+        one.set_files([upload("plain.html")])?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["input plain.html", "change plain.html"]
+
+        page.by_text("Many").click()?
+        let many = page.wait_for_file_chooser()?
+        assert many.is_multiple()
+        many.set_files([upload("plain.html"), upload("link.html")])?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["input plain.html,link.html", "change plain.html,link.html"]
+        many.set_files([])?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["input ", "change "]
+        many.set_file_data([bloodwright.FileData { name: "x.csv", bytes: [65] }])?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["input x.csv", "change x.csv"]
+
+        // An input that only a script knows.
+        page.by_text("Loose").click()?
+        page.wait_for_file_chooser()?.set_files([upload("link.html")])?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["change link.html"]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a request for files is an event like the others" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(ASKING)?
+        assert message(try page.wait_for_file_chooser()) == "wait_for_file_chooser failed: call page.catch_file_choosers() before the action that makes the page ask for files"
+        assert message(try page.wait_for_event(.FileChooser)) == "wait_for_file_chooser failed: call page.catch_file_choosers() before the action that makes the page ask for files"
+        // Without the call the test hears nothing, and so it is after the end of it.
+        page.by_text("One").click()?
+        page.catch_file_choosers()?
+        page.ignore_file_choosers()?
+        page.by_text("One").click()?
+        assert page.events(.FileChooser)?.is_empty()
+
+        page.catch_file_choosers()?
+        assert message(try page.clone().with_timeout(50).wait_for_file_chooser()) == "wait_for_file_chooser: timed out after 50ms; there was none"
+        // Another document of the same page.
+        page.set_content(ASKING)?
+        page.by_text("Many").click()?
+        let bloodwright.Event.FileChooser(chooser) = page.wait_for_event(.FileChooser)? else { assert false; return }
+        assert chooser.is_multiple()
+        assert page.events(.FileChooser)?.len() == 1
+        page.goto("about:blank")?
+        assert message(try chooser.set_files([upload("plain.html")])) == "file_chooser failed: the input is gone: the page has gone to another document"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a request for files that cannot be met says why" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(ASKING)?
+        page.catch_file_choosers()?
+        page.by_text("One").click()?
+        let one = page.wait_for_file_chooser()?
+        assert message(try one.set_files([upload("plain.html"), upload("link.html")])) == "file chooser: takes only one file, not 2, because it is not multiple"
+        assert message(try one.set_files(["e2e/pages"])) == "file chooser: cannot choose e2e/pages: it is a folder"
+        assert message(try one.set_files(["e2e/pages/none"])).starts_with("file chooser: cannot choose e2e/pages/none: ")
+        page.by_text("Tree").click()?
+        assert message(try page.wait_for_file_chooser()?.set_files([upload("plain.html")])) == "file chooser: takes a folder, because it has webkitdirectory, and not a file"
+        assert page.eval<Vec<str>>("log")?.is_empty()
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "an input with webkitdirectory gets all files of a folder" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let papers = make_papers(dir.path())?
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(ASKING)?
+        let tree = page.locator("#tree")
+        let sorted = "log.splice(0).map(line => line.split(/[ ,]/)).map(([kind, ...names]) => kind + ' ' + names.sort())"
+        let all = ["input papers/a.txt,papers/b.txt,papers/old/c.txt", "change papers/a.txt,papers/b.txt,papers/old/c.txt"]
+        tree.set_input_files([papers.clone()])?
+        assert page.eval<Vec<str>>(sorted)? == all
+        // The same one again, one without files, and one that the page has asked for.
+        tree.set_input_files([papers.clone()])?
+        assert page.eval<Vec<str>>(sorted)? == all
+        std.sys.Fs.make_dir_all("${dir.path()}/empty")?
+        tree.set_input_files(["${dir.path()}/empty"])?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["input ", "change "]
+        page.catch_file_choosers()?
+        page.by_text("Tree").click()?
+        page.wait_for_file_chooser()?.set_files([papers.clone()])?
+        assert page.eval<Vec<str>>(sorted)? == all
+        // An input whose page leaves as soon as it hears of the files.
+        page.run("document.getElementById('tree').onchange = () => { location = 'about:blank' }")?
+        tree.set_input_files([papers.clone()])?
+        page.wait_for_url("about:blank")?
+        page.set_content(ASKING)?
+
+        assert message(try tree.set_input_files([papers.clone(), upload("plain.html")])) == "locator(\"#tree\"): cannot choose $papers with other files: it is a folder"
+        assert message(try tree.set_input_files([upload("plain.html")])) == "locator(\"#tree\"): takes a folder, because it has webkitdirectory, and not a file"
+        assert page.eval<Vec<str>>("log")?.is_empty()
+        context.close()?
+    }
+}
+
+/// Files for an input in a frame of another site.
+fn ask_in_frame(port: u16) needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    let page = context.new_page()?
+    page.catch_file_choosers()?
+    page.goto("http://127.0.0.1:$port/top")?
+    let kid = frame_of(page, "kid")?
+    kid.run("document.body.innerHTML = '<input id=pick type=file>'")?
+    // Chrome draws no frame that is out of sight, and a click waits until its element is drawn.
+    page.run("scrollTo(0, 900)")?
+    kid.locator("#pick").click()?
+    let chooser = page.wait_for_file_chooser()?
+    chooser.set_files([upload("plain.html")])?
+    assert kid.eval<str>("pick.files[0].name + location.hostname")? == "plain.htmllocalhost"
+    context.close()?
+}
+
+@tag("chrome")
+test "a frame can ask for files, whatever process it is in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port => ask_in_frame(port)? }?
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => ask_in_frame(port)? }?
+    }
+}

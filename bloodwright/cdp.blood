@@ -1512,6 +1512,7 @@ priv fn read_seen(method: str, event: std.json.Cursor) -> Seen fails { std.json.
             if params.str_or("name", "")? != CALL_BINDING { return .Nothing }
             .Called { payload: params.str_or("payload", "")?, scope: params.field("executionContextId")?.as_u64()? }
         },
+        "Page.fileChooserOpened" => .FilesAsked { node: params.field("backendNodeId")?.as_u64()?, several: params.str_or("mode", "")? == "selectMultiple" },
         _ => .Nothing,
     }
 }
@@ -1692,4 +1693,24 @@ priv struct AgentReply { userAgent: str }
 /// What the browser calls itself.
 priv fn cdp_user_agent() -> str needs { Browser } fails { Error } {
     cdp_command<AgentReply>("", "Browser.getVersion", "{}", COMMAND_TIMEOUT_MS)?.userAgent
+}
+
+// ---- Files that a page asks for (0.4) ----------------------------------------------------------
+
+/// Whether a request of the page for files comes to us, as an event, and no dialog opens.
+priv fn cdp_catch_file_choosers(session: str, on: bool) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.setInterceptFileChooserDialog", "{\"enabled\":$on}", COMMAND_TIMEOUT_MS)?
+}
+
+/// The object of a node that an event has named.
+priv fn cdp_resolve_node(session: str, node: u64) -> RemoteValue needs { Browser } fails { Error } {
+    let method = "DOM.resolveNode"
+    let reply = cdp_call(session, method, "{\"backendNodeId\":$node}", COMMAND_TIMEOUT_MS)?
+    try { read_remote(std.json.Cursor.new(reply).field("object")?)? } catch { bad => fail unexpected_reply(method, bad) }
+}
+
+/// Chooses files on the disk, or one folder, in the input `object`.
+priv fn cdp_choose_files(session: str, object: str, paths: Vec<str>, timeout_ms: u64) needs { Browser } fails { Error } {
+    let all = std.text.join([json_string(path) for path in paths], ",")
+    let _ = cdp_call(session, "DOM.setFileInputFiles", "{\"files\":[$all],\"objectId\":${json_string(object)}}", timeout_ms)?
 }

@@ -76,6 +76,8 @@ pub struct PageState {
     /// The sessions of the pages of a context, in the copy that `Browser.page_state` gives of its
     /// state.
     priv members: Vec<str> = [],
+    /// Whether the page's requests for files come to the test.
+    priv catches_files: bool = false,
 }
 
 /// One change of a `PageState`, made by a call of the library.
@@ -124,6 +126,7 @@ pub enum PageChange {
     Stops(Vec<str>),
     /// The context whose state this is was closed.
     Gone,
+    CatchFiles(bool),
 }
 
 /// What an event says that changes the state of its page.
@@ -217,6 +220,7 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .Stops(stops) => { s.stops = stops },
         // `mux_change_page` sees to this one.
         .Gone => {},
+        .CatchFiles(on) => { s.catches_files = on },
         .Again { id, changes } => {
             for held in s.paused {
                 if held.case.paused.id != id { continue }
