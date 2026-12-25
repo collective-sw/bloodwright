@@ -16,7 +16,8 @@ pub fn run(words: Vec<str>) -> u8
             .Help => { say(HELP); 0 },
             .Version => { say("$VERSION\n"); 0 },
             .MergeReports => merge(args)?,
-            .Test => run_tests(args)?,
+            .ShowReport => show_report(args)?,
+            .Test => if args.ui { ui_mode(args, words)? } else { run_tests(args)? },
         }
     } catch {
         Trouble { message } => { std.sys.Stdio.eprintln("Error: $message"); FAILED },
@@ -120,9 +121,10 @@ priv fn run_watched(plan: Plan, look: Look, watch: Watch) -> u8
     report.cases = pick_cases(plan, listed_tests(verdict), find_places(plan.root, [plan.output.clone()])?, narrowing(plan)?)?
     if report.cases.is_empty() && !plan.pass_with_no_tests { fail Trouble { message: "no tests found" } }
     if plan.list {
-        say(list_text(report))
+        say(if has_ui_events(plan.reporters) { "$EVENT_MARK${begin_event(report, std.json.Value.Null)}\n" } else { list_text(report) })
         return 0
     }
+    report.metadata = with_git_info(report.metadata, plan.git, plan.root)
     clear_output(plan.output)?
     for p in plan.projects { clear_output(p.output)? }
     let progress = Progress { report, reporters: plan.reporters.clone(), look, env: [], read: Set.new(), told: 0, failures: 0, halt: .None }
@@ -132,12 +134,14 @@ priv fn run_watched(plan: Plan, look: Look, watch: Watch) -> u8
     }
     if progress.halt is .Some(why) {
         progress.report.interrupted = true
+        progress.report.timed_out = why is .OutOfTime
         progress.report.errors.push(halt_text(why, plan))
     }
     progress.report.duration_ms = (std.sys.Clock.now() - started) / 1_000_000
     write_last_run(plan.output, progress.report)?
     tell_end(plan, mut progress)
     drop_output(plan, progress.report)
+    if progress.halt.is_none() { show_after_run(plan.reporters, progress.report, watch)? }
     if progress.halt is .Some(why) { return halt_code(why) }
     if progress.report.ok() { 0 } else { FAILED }
 }
@@ -170,6 +174,7 @@ priv fn empty_report(plan: Plan) -> Report needs { std.sys.Clock } {
         workers: if workers == 0 { 8 } else { workers },
         shard: plan.shard,
         fail_on_flaky: plan.fail_on_flaky,
+        settings: settings_json(plan),
         projects: [ProjectInfo {
             name: p.name.clone(),
             output: p.output.clone(),
@@ -178,6 +183,9 @@ priv fn empty_report(plan: Plan) -> Report needs { std.sys.Clock } {
             timeout_ms: p.timeout_ms ?? DEFAULT_TIMEOUT_MS,
             options: p.options.encode(),
             metadata: if p.metadata.is_null() { "{}" } else { p.metadata.encode() },
+            test_dir: p.test_dir.clone(),
+            test_match: [g.text.clone() for g in p.test_match],
+            test_ignore: [g.text.clone() for g in p.test_ignore],
         } for p in plan.projects],
     }
 }
@@ -547,12 +555,13 @@ priv fn before_verdict(text: str) -> str {
 priv fn without_unit(text: str) -> str { if text.ends_with("()\n") { text[0..text.len() - 3].clone() } else { text.clone() } }
 
 /// Adds the attempt to its case and tells the live reporters.
-priv fn record(mut p: Progress, i: u64, move attempt: Attempt, will_retry: bool) needs { std.sys.Stdio } {
+priv fn record(mut p: Progress, i: u64, move attempt: Attempt, will_retry: bool) needs { std.sys.Stdio, std.sys.Env } {
     p.told += 1
     let will = will_retry && attempt.status.is_bad()
     for r in p.reporters {
         match r.name {
-            "list" => say("${list_line(p.look, p.told, p.report.cases[i], attempt)}\n"),
+            "list" => say("${list_line(p.look, p.told, p.report.cases[i], attempt)}\n${if wants(r, "printSteps", "BLOODWRIGHT_LIST_PRINT_STEPS") { listed_steps(p.look, attempt.steps, "       ") } else { "" }}"),
+            "ui-events" => say_events(test_end_events(p.report, p.report.cases[i], attempt, will)),
             "dot" => say("${dot_mark(p.look, attempt, will)}${if p.told % 80 == 0 { "\n" } else { "" }}"),
             "line" => {
                 let line = "[${p.told}/${p.report.cases.len()}] ${p.report.cases[i].label()}${if attempt.retry > 0 { " (retry #${attempt.retry})" } else { "" }}"
@@ -567,6 +576,7 @@ priv fn record(mut p: Progress, i: u64, move attempt: Attempt, will_retry: bool)
 
 priv fn tell_start(plan: Plan, p: Progress) needs { std.sys.Stdio } {
     for r in p.reporters {
+        if r.name == UI_EVENTS { say_events([begin_event(p.report, r.options)]) }
         if r.name == "list" || r.name == "line" || r.name == "dot" {
             say("Running ${count_of(p.report.cases.len(), "test", "tests")} using ${count_of(p.report.workers, "worker", "workers")}${if plan.shard is .Some(s) { ", shard ${s.current} of ${s.total}" } else { "" }}\n")
         }
@@ -574,7 +584,7 @@ priv fn tell_start(plan: Plan, p: Progress) needs { std.sys.Stdio } {
 }
 
 /// Writes all reports. One that cannot be written does not keep the others from it.
-priv fn tell_end(plan: Plan, mut p: Progress) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+priv fn tell_end(plan: Plan, mut p: Progress) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if p.look.tty { for r in p.reporters { if r.name == "line" { say("\r\u{1b}[2K") } } }
     for r in p.reporters { if r.name == "dot" { say("\n") } }
     if is_over(plan, p) { say("Testing stopped early after ${count_of(plan.max_failures, "failure", "failures")}, which is the limit.\n") }
@@ -583,32 +593,37 @@ priv fn tell_end(plan: Plan, mut p: Progress) needs { std.sys.Fs, std.sys.Stdio,
 }
 
 priv fn write_reports(reporters: Vec<ReporterSpec>, root: str, slow: Option<SlowTests>, quiet: bool, look: Look, mut report: Report)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock }
 {
     let notes: Vec<str> = []
+    let before = report.errors.len()
     for r in reporters {
         let written = match r.name {
             "json" => try write_or_say(json_report(report), report_target(r, "outputFile", "BLOODWRIGHT_JSON_OUTPUT_FILE"), root),
-            "junit" => try write_or_say(junit_report(report), report_target(r, "outputFile", "BLOODWRIGHT_JUNIT_OUTPUT_FILE"), root),
+            "junit" => try write_or_say(junit_report(report, junit_options(r, root)), report_target(r, "outputFile", "BLOODWRIGHT_JUNIT_OUTPUT_FILE"), root),
             "html" => {
                 let folder = below(root, or_else(report_target(r, "outputFolder", "BLOODWRIGHT_HTML_OUTPUT_DIR"), "bloodwright-report"))
                 notes.push("HTML report: ${std.path.relative(root, folder)}/index.html")
-                try write_html(report, folder, report_file(r, "title"))
+                try write_html(report, folder, report_file(r, "title"), report_target(r, "attachmentsBaseURL", "BLOODWRIGHT_HTML_ATTACHMENTS_BASE_URL"))
             },
             "blob" => try write_blob(report, below(root, or_else(report_target(r, "outputDir", "BLOODWRIGHT_BLOB_OUTPUT_DIR"), "blob-report"))),
             _ => std.Result<(), Trouble>.Ok(()),
         }
         if written is .Err(e) { report.errors.push(e.message.clone()) }
     }
+    replay_to_programs(reporters, mut report)
     let summed = false
     for r in reporters {
         match r.name {
             "list" | "line" | "dot" => if !summed { say(summary(look, report, quiet, true, slow)); summed = true },
             "github" => say(github_report(report)),
+            "ui-events" => say_events(end_events(report)),
             _ => {},
         }
     }
     if summed { for n in notes { say("\n  $n\n") } }
+    // Without a summary nobody else says that a report could not be written.
+    if !summed { for i in before..report.errors.len() { std.sys.Stdio.eprintln("Error: ${report.errors[i]}") } }
 }
 
 priv fn or_else(text: str, otherwise: str) -> str { if text.is_empty() { otherwise.clone() } else { text.clone() } }
@@ -637,7 +652,7 @@ priv fn drop_output(plan: Plan, report: Report) needs { std.sys.Fs } {
 }
 
 /// merge-reports: reads the blobs in a folder and writes the reports.
-priv fn merge(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Trouble } {
+priv fn merge(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Trouble } {
     let (config, root) = load_config(args)?
     let folder = if args.filters.is_empty() { "blob-report" } else { args.filters[0].clone() }
     let look = read_look()

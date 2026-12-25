@@ -1,0 +1,249 @@
+// The events of a run, one JSON object on a line, for reporters that are programs of their own and
+// for UI mode. Their names are those of the methods of Playwright's `Reporter`.
+//
+// Whoever learns of something first makes the lines with `begin_event`, `test_begin_event`,
+// `test_end_events` and `end_events`, in this order, and gives them to `tell_programs`.
+
+namespace runner
+
+/// Prints the events to standard output for UI mode, which starts the runner as its child.
+priv const UI_EVENTS: str = "ui-events"
+
+/// Stands before each event of `UI_EVENTS`, so that it is found among what others print there.
+priv const EVENT_MARK: str = "\u{1e}"
+
+/// How long a program has to take one event, and to end after the last one.
+priv const PROGRAM_NS: u64 = 30_000_000_000
+
+/// A name with a slash in it is the path of a program.
+priv fn is_program(name: str) -> bool { name.contains("/") }
+
+priv fn has_ui_events(reporters: Vec<ReporterSpec>) -> bool {
+    for r in reporters { if r.name == UI_EVENTS { return true } }
+    false
+}
+
+priv fn say_events(lines: Vec<str>) needs { std.sys.Stdio } { for line in lines { say("$EVENT_MARK$line\n") } }
+
+/// A switch of a reporter: the variable, where "0" and "false" stand for no, else the option.
+priv fn wants(r: ReporterSpec, key: str, variable: str) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(variable) is .Some(text) { return text != "0" && text != "false" }
+    match r.options.get_view(key) { .Some(v) => v.as_bool() ?? false, .None => false }
+}
+
+/// Whether a program prints something for the reader. It does unless its options say no.
+priv fn prints_itself(r: ReporterSpec) -> bool {
+    match r.options.get_view("printsToStdio") { .Some(v) => v.as_bool() ?? true, .None => true }
+}
+
+/// Begins an event. More members follow, and `end_event` makes it a line.
+priv fn new_event(name: str) -> std.json.Writer {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("event", name)
+    w
+}
+
+priv fn end_event(move w: std.json.Writer) -> str {
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// The run begins. `options` are those of the reporter, as JSON.
+priv fn begin_event(report: Report, options: std.json.Value) -> str {
+    let w = new_event("onBegin")
+    w.field("options", if options.is_null() { std.json.ObjectBuilder.finish(std.json.object()) } else { options.clone() })
+    put_config(mut w, report)
+    w.field_str("startTime", iso_time(report.started_ms))
+    w.field_array("tests") { mut w => for c in report.cases { put_case(mut w, c) } }
+    end_event(move w)
+}
+
+priv fn put_case(mut w: std.json.Writer, c: Case) {
+    w.object() { mut w =>
+        w.field_str("id", c.id)
+        w.field_str("title", c.title)
+        w.field_str("name", c.name)
+        w.field_str("project", c.project)
+        w.field_str("file", c.file)
+        w.field_u64("line", c.line)
+        w.field_array("tags") { mut w => for tag in c.tags { w.str(tag) } }
+        w.field_u64("repeatEachIndex", c.repeat)
+        w.field_u64("timeout", c.timeout_ms)
+        if !c.skip_reason.is_empty() { w.field_str("skipReason", c.skip_reason) }
+    }
+}
+
+priv fn put_attempt_of(mut w: std.json.Writer, c: Case, retry: u64) {
+    w.field_str("testId", c.id)
+    w.field_u64("retry", retry)
+}
+
+/// An attempt begins.
+priv fn test_begin_event(c: Case, retry: u64, started_ms: i64) -> str {
+    let w = new_event("onTestBegin")
+    put_attempt_of(mut w, c, retry)
+    w.field_str("startTime", iso_time(started_ms))
+    end_event(move w)
+}
+
+/// What an attempt printed, its steps, and its end.
+priv fn test_end_events(report: Report, c: Case, a: Attempt, will_retry: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if !a.stdout.is_empty() { out.push(output_event("onStdOut", c, a.retry, a.stdout)) }
+    if !a.stderr.is_empty() { out.push(output_event("onStdErr", c, a.retry, a.stderr)) }
+    step_events(c, a.retry, a.steps, "", mut out)
+    let w = new_event("onTestEnd")
+    put_attempt_of(mut w, c, a.retry)
+    w.field_str("status", a.status.word())
+    w.field_u64("duration", a.duration_ms)
+    w.field_str("startTime", iso_time(a.started_ms))
+    w.field_bool("willRetry", will_retry)
+    put_errors(mut w, report.root, c, a)
+    put_annotations(mut w, a.annotations)
+    put_attachments(mut w, a.attachments)
+    out.push(end_event(move w))
+    out
+}
+
+priv fn output_event(name: str, c: Case, retry: u64, text: str) -> str {
+    let w = new_event(name)
+    put_attempt_of(mut w, c, retry)
+    w.field_str("text", text)
+    end_event(move w)
+}
+
+/// `parent` is the id of the step around these, such as "2.1", or "" when there is none.
+priv fn step_events(c: Case, retry: u64, steps: Vec<Step>, parent: str, mut out: Vec<str>) {
+    for i in 0..steps.len() {
+        let s = steps[i]
+        let id = if parent.is_empty() { "${i + 1}" } else { "$parent.${i + 1}" }
+        let begun = new_event("onStepBegin")
+        put_step_of(mut begun, c, retry, id, parent, s.title)
+        out.push(end_event(move begun))
+        step_events(c, retry, s.steps, id, mut out)
+        let ended = new_event("onStepEnd")
+        put_step_of(mut ended, c, retry, id, parent, s.title)
+        ended.field_u64("duration", s.duration_ms)
+        if !s.error.is_empty() { put_error(mut ended, s.error) }
+        out.push(end_event(move ended))
+    }
+}
+
+priv fn put_error(mut w: std.json.Writer, text: str) { w.field_object("error") { mut w => w.field_str("message", text) } }
+
+priv fn put_step_of(mut w: std.json.Writer, c: Case, retry: u64, id: str, parent: str, title: str) {
+    put_attempt_of(mut w, c, retry)
+    w.field_str("stepId", id)
+    if !parent.is_empty() { w.field_str("parentId", parent) }
+    w.field_str("title", title)
+}
+
+/// The run is over: what went wrong outside of the tests, how it ended, and the last line of all.
+priv fn end_events(report: Report) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in report.errors {
+        let w = new_event("onError")
+        put_error(mut w, e)
+        out.push(end_event(move w))
+    }
+    let w = new_event("onEnd")
+    w.field_str("status", run_status(report))
+    w.field_str("startTime", iso_time(report.started_ms))
+    w.field_u64("duration", report.duration_ms)
+    out.push(end_event(move w))
+    out.push(end_event(new_event("onExit")))
+    out
+}
+
+/// The word of Playwright's `FullResult`.
+priv fn run_status(report: Report) -> str {
+    if report.timed_out { "timedout" } else if report.interrupted { "interrupted" } else if report.ok() { "passed" } else { "failed" }
+}
+
+/// The attempts of a finished run as they followed each other: when they began, then in the order
+/// of the tests.
+priv fn attempts_in_order(report: Report) -> Vec<(u64, u64)> {
+    let out: Vec<(i64, u64, u64)> = []
+    for i in 0..report.cases.len() { for n in 0..report.cases[i].attempts.len() { out.push((report.cases[i].attempts[n].started_ms, i, n)) } }
+    out.sort_by({ (a: (i64, u64, u64), b: (i64, u64, u64)) -> std.Ordering => match a.0.cmp(b.0) { .Equal => match a.2.cmp(b.2) { .Equal => a.1.cmp(b.1), o => o }, o => o } })
+    [(i, n) for (_, i, n) in out]
+}
+
+/// A program that reads the events on its standard input.
+priv struct Listener { child: std.sys.IoChild, name: str, heeds: bool = true }
+
+/// Starts the programs among the reporters and tells each that the run begins. One that cannot be
+/// started becomes an error of the run.
+priv fn open_programs(reporters: Vec<ReporterSpec>, mut report: Report) -> Vec<Listener> needs { std.sys.Process, std.sys.Clock } {
+    let out: Vec<Listener> = std.Vec.new_linear()
+    for r in reporters {
+        if !is_program(r.name) { continue }
+        let cmd = std.sys.command(below(report.root, r.name))
+        cmd.cwd = report.root.clone()
+        let streams = std.sys.SpawnOptions.piped()
+        streams.stdout = .Inherit
+        streams.stderr = .Inherit
+        match try std.sys.spawn_io(cmd, streams) {
+            .Ok(child) => {
+                let one = Listener { child: move child, name: r.name.clone() }
+                give_event(mut one, begin_event(report, r.options))
+                std.Vec.push_linear(mut out, move one)
+            },
+            .Err(e) => report.errors.push(io_trouble("cannot start the reporter ${r.name}", e).message.clone()),
+        }
+    }
+    out
+}
+
+/// Gives one event to every program.
+priv fn tell_programs(mut programs: Vec<Listener>, line: str) needs { std.sys.Clock } {
+    for i in 0..std.Vec.len_linear(programs) { give_event(mut programs[i], line) }
+}
+
+/// A program that has ended, or that does not read for a long time, gets nothing more.
+priv fn give_event(mut one: Listener, line: str) needs { std.sys.Clock } {
+    if !one.heeds { return }
+    let bytes = std.bytes.of_str("$line\n")
+    let from: u64 = 0
+    let deadline = std.sys.Clock.now() + PROGRAM_NS
+    while from < bytes.len() {
+        match try one.child.write_some(bytes.view_of()[from..bytes.len()]) {
+            .Ok(n) => from += n,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if std.sys.Clock.now() >= deadline { one.heeds = false; return }
+                std.sys.Clock.sleep(std.time.millis(2))
+            },
+            .Err(_) => { one.heeds = false; return },
+        }
+    }
+}
+
+/// Closes the input of the programs and waits for them. An exit code other than 0 is an error of
+/// the run, so a reporter can fail it.
+priv fn close_programs(move programs: Vec<Listener>, mut errors: Vec<str>) needs { std.sys.Process } {
+    std.Vec.drain_with(move programs) { move one =>
+        let Listener { child, name, .. } = move one
+        child.close_stdin()
+        let ended = child.wait_within(PROGRAM_NS) ?? .None
+        std.sys.IoChild.abort(move child)
+        match ended {
+            .Some(.Code { code }) => if code != 0 { errors.push("the reporter $name ended with exit code $code") },
+            .Some(_) => errors.push("the reporter $name was stopped by a signal"),
+            .None => errors.push("the reporter $name did not end within ${PROGRAM_NS / 1_000_000_000} seconds after the run and was stopped"),
+        }
+    }
+}
+
+/// Tells the programs a run that is over, from its begin to its end.
+priv fn replay_to_programs(reporters: Vec<ReporterSpec>, mut report: Report) needs { std.sys.Process, std.sys.Clock } {
+    let programs = open_programs(reporters, mut report)
+    for (i, n) in attempts_in_order(report) {
+        let c = report.cases[i]
+        let a = c.attempts[n]
+        tell_programs(mut programs, test_begin_event(c, a.retry, a.started_ms))
+        for line in test_end_events(report, c, a, n + 1 < c.attempts.len()) { tell_programs(mut programs, line) }
+    }
+    for line in end_events(report) { tell_programs(mut programs, line) }
+    close_programs(move programs, mut report.errors)
+}

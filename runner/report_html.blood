@@ -9,11 +9,22 @@ priv const HTML_MARK: str = "<!-- bloodwright-test report -->"
 /// A picture larger than this is linked, so that the page still opens.
 priv const MAX_INLINE_BYTES: u64 = 8_000_000
 
-/// Where an attachment is, as the page has it.
-priv enum Shown { Picture { data: str }, Linked { href: str }, Missing }
+/// A longer text of a snapshot is linked.
+priv const MAX_TEXT_BYTES: u64 = 262_144
 
-/// Writes the page to `<folder>/index.html`.
-priv fn write_html(report: Report, folder: str, title: str) needs { std.sys.Fs } fails { Trouble } {
+/// Where an attachment is, as the page has it.
+priv enum Shown {
+    Picture { data: str },
+    Linked { href: str },
+    /// A trace with a view of it: a script beside the page.
+    Traced { href: str, script: str },
+    /// One side of a comparison of texts.
+    Written { href: str, text: str },
+    Missing,
+}
+
+/// Writes the page to `<folder>/index.html`. `base` is where the files of `data/` will be, for reports that keep them on another server.
+priv fn write_html(report: Report, folder: str, title: str, base: str = "") needs { std.sys.Fs } fails { Trouble } {
     let index = "$folder/index.html"
     if std.sys.Fs.exists(index) ?? false {
         if !(std.sys.Fs.read_text(index) ?? "").contains(HTML_MARK) { fail Trouble { message: "$index is not a report of bloodwright-test, so it is not overwritten; choose another outputFolder" } }
@@ -22,10 +33,11 @@ priv fn write_html(report: Report, folder: str, title: str) needs { std.sys.Fs }
             try { std.sys.Fs.remove_tree("$folder/data")? } catch { e => fail io_trouble("cannot delete the files of the last html report", e) }
         }
     }
+    let from = if base.is_empty() { "data/" } else if base.ends_with("/") { base.clone() } else { "$base/" }
     let shown: Map<str, Shown> = Map.new()
     for c in report.cases {
         for a in c.attempts {
-            for x in a.attachments { if !shown.contains(x.path) { shown.insert(x.path.clone(), show_attachment(x, folder)?) } }
+            for x in a.attachments { if !shown.contains(x.path) { shown.insert(x.path.clone(), show_attachment(x, folder, from)?) } }
         }
     }
     try {
@@ -34,7 +46,7 @@ priv fn write_html(report: Report, folder: str, title: str) needs { std.sys.Fs }
     } catch { e => fail io_trouble("cannot write the html report", e) }
 }
 
-priv fn show_attachment(x: Attachment, folder: str) -> Shown needs { std.sys.Fs } fails { Trouble } {
+priv fn show_attachment(x: Attachment, folder: str, from: str) -> Shown needs { std.sys.Fs } fails { Trouble } {
     let size = match try std.sys.Fs.stat(x.path) {
         .Ok(stat) => stat.len,
         .Err(_) => return .Missing,
@@ -43,7 +55,28 @@ priv fn show_attachment(x: Attachment, folder: str) -> Shown needs { std.sys.Fs 
         let bytes = std.sys.Fs.read(x.path) ?? []
         return .Picture { data: "data:${x.content_type};base64,${std.enc.base64_str(bytes, std.enc.Base64.Standard)}" }
     }
-    .Linked { href: "data/${copy_into("$folder/data", x.path)?}" }
+    let name = copy_into("$folder/data", x.path)?
+    let href = "$from$name"
+    if is_trace(x) {
+        let script = write_trace_script(x.path, "$folder/data", name)?
+        if !script.is_empty() { return .Traced { href, script: "$from$script" } }
+    }
+    if side_of(x.name) is .Some(_) && x.content_type.starts_with("text/") && size <= MAX_TEXT_BYTES {
+        let text = std.sys.Fs.read_text(x.path) ?? return .Linked { href }
+        return .Written { href, text }
+    }
+    .Linked { href }
+}
+
+/// "menu" and "actual" for `menu-actual.png`, one of the files that a failed snapshot check leaves.
+priv fn side_of(name: str) -> Option<(str, str)> {
+    let dot = name.len()
+    for side in ["expected", "actual", "diff"] {
+        for ending in [".png", ".jpeg", ".jpg", ".txt", ".aria.yml", ".yml"] {
+            if name.ends_with("-$side$ending") { return .Some((name[0..dot - side.len() - ending.len() - 1].clone(), side.clone())) }
+        }
+    }
+    .None
 }
 
 /// Copies a file into `folder` under a name that no other file has, and returns the name.
@@ -92,10 +125,12 @@ priv fn outcome_word(o: Outcome) -> str {
 
 priv fn outcome_label(o: Outcome) -> str { if o is .NotRun { "did not run" } else { outcome_word(o) } }
 
-priv fn html_page(report: Report, title: str, shown: Map<str, Shown>) -> str {
+priv fn html_page(given: Report, title: str, shown: Map<str, Shown>) -> str {
+    // The page is no terminal, so the codes for colours would only be in the way.
+    let report = stripped(given)
     let name = if !title.is_empty() { title.clone() } else if !report.title.is_empty() { report.title.clone() } else { "Test report" }
     let t = report.totals()
-    let out = "<!DOCTYPE html>\n$HTML_MARK\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>${html_text(name)}</title>\n<style>$HTML_STYLE</style></head>\n<body>\n<header><h1>${html_text(name)}</h1>\n"
+    let out = "<!DOCTYPE html>\n$HTML_MARK\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>${html_text(name)}</title>\n<style>$HTML_STYLE$PARTS_STYLE</style></head>\n<body>\n<header><h1>${html_text(name)}</h1>\n"
     out.push("<p class=\"when\">Started ${iso_time(report.started_ms)}, took ${show_ms(report.duration_ms)}")
     if report.shard is .Some(s) { out.push(", shard ${s.current} of ${s.total}") }
     for tag in report.tags { out.push(" <span class=\"chip\">${html_text(tag)}</span>") }
@@ -107,6 +142,7 @@ priv fn html_page(report: Report, title: str, shown: Map<str, Shown>) -> str {
     out.push(filter_button("skipped", "Skipped", t.skipped))
     if t.not_run > 0 { out.push(filter_button("notrun", "Did not run", t.not_run)) }
     out.push("<input id=\"find\" type=\"search\" placeholder=\"Find a test\" aria-label=\"Find a test\"></nav></header>\n<main>\n")
+    out.push(html_about(report.metadata))
     if report.interrupted { out.push("<p class=\"notice\">The run was stopped before its end.</p>\n") }
     for e in report.errors { out.push("<pre class=\"error\">${html_text(e)}</pre>\n") }
     for file in files_of(report) {
@@ -114,9 +150,38 @@ priv fn html_page(report: Report, title: str, shown: Map<str, Shown>) -> str {
         for c in report.cases { if c.file == file { out.push(html_case(c, shown)) } }
         out.push("</section>\n")
     }
-    out.push("<p id=\"none\" hidden>No test fits.</p>\n</main>\n<script>$HTML_SCRIPT</script>\n</body></html>\n")
+    out.push("<p id=\"none\" hidden>No test fits.</p>\n</main>\n<script>$PARTS_SCRIPT$HTML_SCRIPT</script>\n</body></html>\n")
     out
 }
+
+/// The metadata of the run, with the commit and the CI job in words.
+priv fn html_about(metadata: str) -> str {
+    let all = (try std.json.Value.parse(metadata)).ok() ?? std.json.Value.Null
+    let rows = ""
+    for (key, value) in members(all) {
+        match key {
+            "gitCommit" => {
+                rows.push(about_row("Commit", "${said(value, ["shortHash"])} ${said(value, ["subject"])}"))
+                rows.push(about_row("Author", said(value.get("author") ?? std.json.Value.Null, ["name"])))
+                rows.push(about_row("Branch", said(value, ["branch"])))
+            },
+            "ci" => {
+                for (name, label) in [("buildHref", "CI job"), ("prHref", "Pull request"), ("commitHref", "Commit page")] {
+                    let href = said(value, [name.clone()])
+                    // An address from the environment, so only one that a browser opens as a page.
+                    if href.starts_with("https://") || href.starts_with("http://") { rows.push("<dt>$label</dt><dd><a href=\"${html_text(href)}\" rel=\"noreferrer\">${html_text(href)}</a></dd>") }
+                }
+            },
+            "gitDiff" => {},
+            _ => rows.push(about_row(key, value.as_str() ?? value.encode())),
+        }
+    }
+    let diff = said(all, ["gitDiff"])
+    if rows.is_empty() && diff.is_empty() { return "" }
+    "<details class=\"about\"><summary>About this run</summary><dl>$rows</dl>${if diff.is_empty() { "" } else { "<details><summary>Changes in the code</summary><pre>${html_text(diff)}</pre></details>" }}</details>\n"
+}
+
+priv fn about_row(name: str, value: str) -> str { if value.trim().is_empty() { "" } else { "<dt>${html_text(name)}</dt><dd>${html_text(value)}</dd>" } }
 
 priv fn filter_button(key: str, label: str, count: u64) -> str {
     "<button type=\"button\" data-show=\"$key\" aria-pressed=\"${key == "all"}\">$label <b>$count</b></button>"
@@ -143,7 +208,10 @@ priv fn html_attempt(c: Case, a: Attempt, shown: Map<str, Shown>) -> str {
     for n in a.annotations { out.push("<p class=\"note\"><b>${html_text(n.kind)}</b> ${html_text(n.description)}</p>\n") }
     for e in a.errors { out.push("<pre class=\"error\">${html_text(e)}</pre>\n") }
     if !a.steps.is_empty() { out.push("<h4>Steps</h4>\n${html_steps(a.steps)}") }
+    let compared = snapshots_of(a.attachments)
+    for name in compared { out.push(html_compare(name, a.attachments, shown)) }
     for x in a.attachments {
+        if side_of(x.name) is .Some((name, _)) { if compared.contains(name) { continue } }
         let name = html_text(if x.name.is_empty() { "attachment" } else { x.name })
         if shown.get_view(x.path) is .Some(how) { out.push(html_attachment(name, x, how)) }
     }
@@ -153,11 +221,51 @@ priv fn html_attempt(c: Case, a: Attempt, shown: Map<str, Shown>) -> str {
     out
 }
 
+/// The snapshots of which both sides are attached.
+priv fn snapshots_of(list: Vec<Attachment>) -> Vec<str> {
+    let (expected, actual): (Vec<str>, Vec<str>) = ([], [])
+    for x in list {
+        if side_of(x.name) is .Some((name, side)) {
+            if side == "expected" && !expected.contains(name) { expected.push(name.clone()) }
+            if side == "actual" { actual.push(name.clone()) }
+        }
+    }
+    [n.clone() for n in expected if actual.contains(n)]
+}
+
+/// Expected, actual and difference beside each other. The script adds the slider.
+priv fn html_compare(name: str, list: Vec<Attachment>, shown: Map<str, Shown>) -> str {
+    let out = "<div class=\"compare\"><h4>Snapshot ${html_text(name)}</h4>\n<div class=\"panes\">\n"
+    for (side, label) in [("expected", "Expected"), ("actual", "Actual"), ("diff", "Difference")] {
+        for x in list {
+            if side_of(x.name) != .Some((name.clone(), side.clone())) { continue }
+            let body = if shown.get_view(x.path) is .Some(how) { html_side(label, x, how) } else { "The file is not there any more." }
+            out.push("<figure data-pane=\"$side\"><figcaption>$label</figcaption>$body</figure>\n")
+            break
+        }
+    }
+    out.push("</div></div>\n")
+    out
+}
+
+priv fn html_side(label: str, x: Attachment, how: Shown) -> str {
+    match how {
+        .Picture { data } => "<img alt=\"$label\" src=\"${html_text(data)}\">",
+        .Written { href, text } => "<pre>${html_text(text)}</pre><a href=\"${html_text(href)}\" download>${html_text(x.name)}</a>",
+        .Linked { href } => if x.content_type.starts_with("image/") { "<img alt=\"$label\" src=\"${html_text(href)}\">" } else { "<a href=\"${html_text(href)}\" download>${html_text(x.name)}</a>" },
+        _ => "The file is not there any more.",
+    }
+}
+
+priv fn html_file(name: str, x: Attachment, href: str) -> str { "<p class=\"file\"><a href=\"${html_text(href)}\" download>$name</a> <span class=\"kind\">${html_text(x.content_type)}</span></p>\n" }
+
 priv fn html_attachment(name: str, x: Attachment, how: Shown) -> str {
     match how {
         .Picture { data } => "<figure><figcaption>$name</figcaption><img alt=\"$name\" src=\"${html_text(data)}\"></figure>\n",
         // Downloaded, not opened: the page of a test may hold scripts.
-        .Linked { href } => "<p class=\"file\"><a href=\"$href\" download>$name</a> <span class=\"kind\">${html_text(x.content_type)}</span></p>\n",
+        .Linked { href } => "${if x.content_type.starts_with("video/") { "<div class=\"video\" data-src=\"${html_text(href)}\" data-type=\"${html_text(x.content_type)}\"></div>" } else { "" }}${html_file(name, x, href)}",
+        .Traced { href, script } => "<div class=\"traced\" data-src=\"${html_text(script)}\" data-name=\"${script[path_start(script)..script.len()]}\"><button type=\"button\">Show the trace</button></div>${html_file(name, x, href)}",
+        .Written { href, .. } => html_file(name, x, href),
         .Missing => "<p class=\"file\">$name: the file is not there any more (${html_text(x.path)})</p>\n",
     }
 }
@@ -233,4 +341,5 @@ for (const b of buttons) b.onclick = () => {
     apply()
 }
 find.oninput = apply
+bloodwright.enhance(document)
 "#

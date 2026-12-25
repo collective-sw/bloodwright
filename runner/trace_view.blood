@@ -1,0 +1,62 @@
+// A trace for the page of a report: what `trace.zip` holds, as one JSON object that the script in
+// page_parts.blood can show. The zip itself stays as it is, for the trace viewer of Playwright.
+
+namespace runner
+
+/// A file of the trace larger than this is left out of the view.
+priv const TRACE_FILE_BYTES: u64 = 8_000_000
+priv const TRACE_ALL_BYTES: u64 = 64_000_000
+
+/// `{"events": [], "network": [], "files": {NAME: BASE64}, "left": N}`, or `.None` when `bytes` is
+/// not a trace. `left` counts the files that were too large.
+priv fn trace_model(bytes: std.bytes.Bytes) -> Option<str> {
+    let archive = zip.Archive.from_bytes(bytes) ?? return .None
+    let options = zip.Options.default()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let steps: u64 = 0
+    for (key, ending) in [("events", ".trace"), ("network", ".network")] {
+        w.key(key)
+        w.begin_array()
+        for entry in zip.Archive.entries(archive) {
+            if !entry.path.ends_with(ending) || entry.path.contains("/") { continue }
+            let text = std.text.from_utf8_lossy((zip.Archive.bytes(archive, entry.path, options) ?? return .None).view_of())
+            for line in text.split("\n") {
+                if line.is_empty() { continue }
+                // Only what is JSON gets into the page.
+                let one = (try std.json.Value.parse(line)).ok() ?? continue
+                w.value(one)
+                if key == "events" { steps += 1 }
+            }
+        }
+        w.end_array()
+    }
+    if steps == 0 { return .None }
+    let (left, sum): (u64, u64) = (0, 0)
+    w.key("files")
+    w.begin_object()
+    for entry in zip.Archive.entries(archive) {
+        if !entry.path.starts_with("resources/") { continue }
+        let file = zip.Archive.bytes(archive, entry.path, options) ?? { left += 1; continue }
+        if file.len() > TRACE_FILE_BYTES || sum + file.len() > TRACE_ALL_BYTES { left += 1; continue }
+        sum += file.len()
+        w.field_str(entry.path[10..entry.path.len()].clone(), std.enc.base64_str(file.view_of(), std.enc.Base64.Standard))
+    }
+    w.end_object()
+    w.field_u64("left", left)
+    w.end_object()
+    .Some(std.json.Writer.finish(move w))
+}
+
+/// Whether an attachment is a trace, going by its name and type.
+priv fn is_trace(x: Attachment) -> bool { x.content_type == "application/zip" && x.name == "trace" }
+
+/// Writes the view of a trace beside its zip as a script, because a page that was opened from a
+/// file may load a script and may not read a file. Returns the name, or "" when it is no trace.
+priv fn write_trace_script(path: str, folder: str, name: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let bytes = std.sys.Fs.read(path) ?? return ""
+    let model = trace_model(std.bytes.Bytes.from_vec(move bytes)) ?? return ""
+    let script = "$name.js"
+    try { std.sys.write_text("$folder/$script", "bloodwrightTrace(\"$script\", $model)\n")? } catch { e => fail io_trouble("cannot write the view of the trace $path", e) }
+    script
+}

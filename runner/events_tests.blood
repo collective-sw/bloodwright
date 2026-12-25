@@ -1,0 +1,111 @@
+namespace runner
+
+/// The names of the events, each with the test and the retry it is about.
+fn event_names(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines {
+        let v = json_of(line)
+        let about = said(v, ["testId"])
+        out.push(if about.is_empty() { said(v, ["event"]) } else { "${said(v, ["event"])} ${(v.get("retry") ?? std.json.Value.Null).encode()} ${said(v, ["stepId"])}".trim() })
+    }
+    out
+}
+
+test "an attempt is told as its output, its steps from outside to inside, and its end" {
+    let r = a_report()
+    let c = r.cases[1]
+    let a = c.attempts[0].clone()
+    a.stdout = "out"
+    a.stderr = "err"
+    let lines = test_end_events(r, c, a, true)
+    assert event_names(lines) == ["onStdOut 0", "onStdErr 0", "onStepBegin 0 1", "onStepBegin 0 1.1", "onStepEnd 0 1.1", "onStepEnd 0 1", "onTestEnd 0"]
+    assert lines[4] == "{\"event\":\"onStepEnd\",\"testId\":\"${c.id}\",\"retry\":0,\"stepId\":\"1.1\",\"parentId\":\"1\",\"title\":\"inner\",\"duration\":0,\"error\":{\"message\":\"no\"}}"
+    let end = json_of(lines[6])
+    assert said(end, ["status"]) == "failed"
+    assert (end.get("willRetry") ?? std.json.Value.Null).as_bool() == .Some(true)
+    assert (items(end, "errors")[0].get("location") ?? std.json.Value.Null).encode() == r#"{"file":"/w/shop_tests.blood","column":0,"line":12}"#
+    assert said(items(end, "attachments")[0], ["contentType"]) == "image/png"
+}
+
+test "the begin of a run has the options of the reporter, the config and the tests" {
+    let r = a_report()
+    r.settings = r#"{"maxFailures":3}"#
+    let v = json_of(begin_event(r, json_of(r#"{"channel":"tests"}"#)))
+    assert (v.get("options") ?? std.json.Value.Null).encode() == r#"{"channel":"tests"}"#
+    assert items(v, "tests").len() == 5
+    assert said(items(v, "tests")[0], ["id"]) == r.cases[0].id
+    assert whole_ms(v.get("config") ?? std.json.Value.Null, "maxFailures") == .Some(3)
+    assert (json_of(begin_event(r, std.json.Value.Null)).get("options") ?? std.json.Value.Null).encode() == "{}"
+}
+
+test "a run ends with its errors, its status and one last event" {
+    let r = a_report()
+    r.errors.push("the server went away")
+    assert event_names(end_events(r)) == ["onError", "onEnd", "onExit"]
+    assert said(json_of(end_events(r)[1]), ["status"]) == "failed"
+    r.interrupted = true
+    assert run_status(r) == "interrupted"
+    r.timed_out = true
+    assert run_status(r) == "timedout"
+    assert run_status(Report { root: "/", started_ms: 0 }) == "passed"
+}
+
+test "attempts are told in the order in which they ran" {
+    let r = a_report()
+    // The retries ran after the first runs of all tests.
+    r.cases[1].attempts[1].started_ms = 50
+    r.cases[2].attempts[1].started_ms = 60
+    r.cases[0].attempts[0].started_ms = 5
+    assert attempts_in_order(r) == [(1, 0), (2, 0), (4, 0), (0, 0), (1, 1), (2, 1)]
+}
+
+/// Runs `script` as a reporter of `a_report`, and gives the errors of the run after it.
+fn errors_after(folder: str, script: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.write_text("$folder/reporter.sh", script)?
+    let made = std.sys.command("/bin/chmod")
+    made.args = ["+x", "$folder/reporter.sh"]
+    let _ = std.sys.Process.run_status(made)?
+    let r = a_report()
+    r.root = folder.clone()
+    // More than a pipe holds at once.
+    r.cases[0].attempts[0].stdout = std.text.join(["a line of output" for _ in 0..20_000], "\n")
+    replay_to_programs([ReporterSpec { name: "list" }, ReporterSpec { name: "./reporter.sh", options: json_of(r#"{"to":"here"}"#) }], mut r)
+    r.errors
+}
+
+test "a program gets every event on its standard input and can fail the run" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let at = folder.path().clone()
+        assert errors_after(at, "#!/bin/sh\ncat >events.txt\n")? == []
+        let names = event_names((std.sys.Fs.read_text("$at/events.txt") ?? "").lines())
+        assert names[0] == "onBegin" && names[1] == "onTestBegin 0" && names[2] == "onStdOut 0" && names[3] == "onTestEnd 0"
+        assert names[names.len() - 2] == "onEnd" && names[names.len() - 1] == "onExit"
+        assert errors_after(at, "#!/bin/sh\ncat >/dev/null\nexit 3\n")? == ["the reporter ./reporter.sh ended with exit code 3"]
+        // One that reads nothing does not hold up the run.
+        assert errors_after(at, "#!/bin/sh\nexit 0\n")? == []
+        assert errors_after(at, "#!/bin/sh\nkill -9 $$$$\n")? == ["the reporter ./reporter.sh was stopped by a signal"]
+    }
+}
+
+test "a program that is not there is an error of the run" {
+    provide { std.sys.Host } {
+        let r = Report { root: "/nowhere-at-all", started_ms: 0 }
+        replay_to_programs([ReporterSpec { name: "./missing" }], mut r)
+        assert r.errors.len() == 1 && r.errors[0].starts_with("cannot start the reporter ./missing: ")
+    }
+}
+
+fn reporters_of(text: str) -> Vec<str> fails { Trouble } {
+    let config = parse_config(text, "c")?
+    [r.name.clone() for r in pick_reporters([], config.reporters, false, false)?]
+}
+
+test "a program is a reporter, and the runner speaks itself when the program does not" {
+    assert reporters_of(r#"{"reporter": "./mine"}"#)? == ["./mine"]
+    assert reporters_of(r#"{"reporter": [["tools/mine", {"printsToStdio": false}]]}"#)? == ["tools/mine", "dot"]
+    assert reporters_of(r#"{"reporter": [["tools/mine", {"printsToStdio": true}]]}"#)? == ["tools/mine"]
+    let e = (try reporters_of(r#"{"reporter": "mine"}"#)).err()
+    assert e == .Some(Trouble { message: "there is no reporter \"mine\"; there are list, line, dot, json, junit, github, html, blob, null, and the path of a program, such as ./my-reporter" })
+}

@@ -38,6 +38,7 @@ pub struct Plan {
     pub global_teardown: Vec<str>,
     pub shared_browser: bool,
     pub browser_script: str,
+    pub git: GitWish = GitWish {},
 }
 
 pub struct Project {
@@ -152,6 +153,7 @@ priv fn make_plan(args: Args, config: Config, root: str, cores: u64, in_ci: bool
         global_teardown: config.global_teardown.clone(),
         shared_browser: args.shared_browser || config.shared_browser,
         browser_script: config.browser_script.clone(),
+        git: config.git,
     }
 }
 
@@ -277,7 +279,8 @@ priv fn pick_reporters(named: Vec<str>, configured: Vec<ReporterSpec>, in_ci: bo
     if out.is_empty() { out.push(ReporterSpec { name: if in_ci { "dot" } else { "list" } }) }
     let speaks = false
     for r in out {
-        if !REPORTERS.contains(r.name) { fail Trouble { message: "there is no reporter \"${r.name}\"; there are ${std.text.join(REPORTERS, ", ")}" } }
+        if r.name == UI_EVENTS || (is_program(r.name) && prints_itself(r)) { speaks = true }
+        if !REPORTERS.contains(r.name) && r.name != UI_EVENTS && !is_program(r.name) { fail Trouble { message: "there is no reporter \"${r.name}\"; there are ${std.text.join(REPORTERS, ", ")}, and the path of a program, such as ./my-reporter" } }
         if r.name == "list" || r.name == "line" || r.name == "dot" || r.name == "null" { speaks = true }
         if (r.name == "json" || r.name == "junit") && report_file(r, "outputFile").is_empty() { speaks = true }
     }

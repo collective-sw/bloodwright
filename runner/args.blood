@@ -34,15 +34,24 @@ pub struct Args {
     pub only_changed: Option<str> = .None,
     pub test_list: Option<str> = .None,
     pub test_list_invert: Option<str> = .None,
+    /// For show-report.
+    pub host: Option<str> = .None,
+    pub port: Option<str> = .None,
+    /// Prints the address of a page and leaves the browser alone.
+    pub no_open: bool = false,
+    pub ui: bool = false,
+    pub ui_host: Option<str> = .None,
+    pub ui_port: Option<str> = .None,
 }
 
 @derive(Copy, std.Eq, std.Show)
-pub enum Command { Test, MergeReports, Help, Version }
+pub enum Command { Test, MergeReports, Help, Version, ShowReport }
 
 pub const VERSION: str = "bloodwright-test 0.5.0"
 
 pub const HELP: str = r#"usage: bloodwright-test [test] [options] [FILTER...]
        bloodwright-test merge-reports [--reporter NAMES] FOLDER
+       bloodwright-test show-report [--host HOST] [--port PORT] [--no-open] [FOLDER]
 
 Runs the tests of the Blood workspace or package in this folder. A FILTER is a part of a file path
 (with :LINE for one test) or a part of a test name. A test runs when one of them fits.
@@ -78,9 +87,14 @@ How they run
       --shared-browser      one headless browser for all tests
 
 What comes out
-      --reporter NAMES      list, line, dot, json, junit, github, html, blob, null; more than one with commas
+      --reporter NAMES      list, line, dot, json, junit, github, html, blob, null, or the path of a
+                            program; more than one with commas
       --output FOLDER       where tests write their files (test-results)
       --quiet               do not show what tests print
+      --ui                  a page to run tests from and to look at their results
+      --ui-host HOST        127.0.0.1, localhost or ::1
+      --ui-port PORT        0 for any free port
+      --no-open             print the address of the page and do not open the browser
   -c, --config FILE         the config file, or a folder with bloodwright.config.json
   -h, --help
   -V, --version
@@ -153,6 +167,12 @@ pub fn parse_args(words: Vec<str>) -> Args fails { Trouble } {
                 if own is .Some(text) { args.only_changed = .Some(text.clone()) } else if i < words.len() && !words[i].starts_with("-") { args.only_changed = .Some(words[i].clone()); i += 1 } else { args.only_changed = .Some("") }
                 taken = true
             },
+            "--host" => { args.host = .Some(value_of(name, own, words, mut i)?); taken = true },
+            "--port" => { args.port = .Some(value_of(name, own, words, mut i)?); taken = true },
+            "--ui-host" => { args.ui = true; args.ui_host = .Some(value_of(name, own, words, mut i)?); taken = true },
+            "--ui-port" => { args.ui = true; args.ui_port = .Some(value_of(name, own, words, mut i)?); taken = true },
+            "--ui" => args.ui = true,
+            "--no-open" => args.no_open = true,
             "--no-deps" => args.no_deps = true,
             "--last-failed" => args.last_failed = true,
             "-x" => args.max_failures = .Some(1),
@@ -175,8 +195,12 @@ pub fn parse_args(words: Vec<str>) -> Args fails { Trouble } {
         if rest[0] == "merge-reports" {
             args.command = .MergeReports
             let _ = rest.remove(0) ?? ""
+        } else if rest[0] == "show-report" {
+            args.command = .ShowReport
+            let _ = rest.remove(0) ?? ""
         } else if rest[0] == "test" { let _ = rest.remove(0) ?? "" }
     }
+    if !(args.command is .ShowReport) && (args.host.is_some() || args.port.is_some()) { fail Trouble { message: "--host and --port are for show-report; for UI mode there are --ui-host and --ui-port" } }
     args.filters = rest
     args
 }

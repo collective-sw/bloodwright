@@ -1,0 +1,111 @@
+// `show-report`: serves an html report on this machine and opens it in the default browser.
+
+namespace runner
+
+/// The port of Playwright's `show-report`.
+priv const REPORT_PORT: u16 = 9323
+
+priv fn port_number(text: str, option: str) -> u16 fails { Trouble } {
+    let n: u64 = std.num.parse_u64(text) ?? 65_536
+    if n > 65_535 { fail Trouble { message: "$option must be a port number, or 0 for any free port, not \"$text\"" } }
+    n.to_u16()
+}
+
+/// `show-report [FOLDER]`. Returns when Ctrl+C or a signal ends it.
+priv fn show_report(args: Args) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Signals } fails { Trouble }
+{
+    if args.filters.len() > 1 { fail Trouble { message: "show-report takes one folder" } }
+    let folder = if args.filters.is_empty() { default_report(args)? } else { below(here()?, args.filters[0]) }
+    let port: Option<u16> = match args.port { .Some(text) => .Some(port_number(text, "--port")?), .None => .None }
+    let signals = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch { e => fail io_trouble("cannot watch for signals", e) }
+    let watch = Watch { signals: move signals, deadline: 0 }
+    let result = try serve_report(folder, text_of(args.host, .None, "127.0.0.1"), port, may_open(args), watch)
+    let Watch { signals, .. } = move watch
+    std.sys.Signals.close(move signals) ?? ()
+    match move result { .Ok(_) => 0, .Err(e) => fail e }
+}
+
+/// Where the config has its html report, or else the usual place.
+priv fn default_report(args: Args) -> str needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let (config, root) = load_config(args)?
+    let named = env_text("BLOODWRIGHT_HTML_OUTPUT_DIR")
+    for r in config.reporters { if r.name == "html" && named.is_empty() { named = report_file(r, "outputFolder") } }
+    below(root, or_else(named, "bloodwright-report"))
+}
+
+/// Serves the report until a signal comes.
+priv fn serve_report(folder: str, host: str, port: Option<u16>, opens: bool, watch: Watch)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Signals } fails { Trouble }
+{
+    if !(std.sys.Fs.exists("$folder/index.html") ?? false) { fail Trouble { message: "there is no report in $folder" } }
+    let root = try { std.sys.Fs.resolve(folder)? } catch { e => fail io_trouble("cannot read the folder $folder", e) }
+    let site = open_near(host, port, REPORT_PORT)?
+    say("Serving the report at ${site_address(site)}. Press Ctrl+C to stop.\n")
+    if opens { open_browser(site_address(site)) }
+    loop {
+        // The time for the whole run, when there is one, was for the tests.
+        if look_out(watch) is .Some(.Signal { .. }) { break }
+        let moved = pump(mut site)
+        for i in 0..std.Vec.len_linear(site.peers) {
+            let .Some(request) = site.peers[i].request.clone() else { continue }
+            let reply = if is_meant(site, request) { report_reply(root, request) } else { refusal(403, "This server answers only on the address of this machine.") }
+            give(mut site.peers[i], reply, request.method == "HEAD")
+            moved = true
+        }
+        if !moved { std.sys.Clock.sleep(std.time.millis(15)) }
+    }
+    close_site(move site)
+}
+
+/// Listens on the port that was asked for, or on the usual one, or on any when that is taken.
+priv fn open_near(host: str, port: Option<u16>, usual: u16) -> Site needs { std.sys.Net } fails { Trouble } {
+    if port is .Some(n) { return open_site(host, n)? }
+    let _ = local_address(host, usual)?
+    match try open_site(host, usual) {
+        .Ok(site) => move site,
+        .Err(_) => open_site(host, 0)?,
+    }
+}
+
+/// A file of the report. Nothing outside of its folder is ever read.
+priv fn report_reply(root: str, request: Request) -> Reply needs { std.sys.Fs } {
+    if request.method != "GET" && request.method != "HEAD" { return Reply { status: 405, headers: [("Allow", "GET, HEAD")] } }
+    let missing = refusal(404, "There is no such file in the report.")
+    let name = if request.path == "/" { "index.html" } else { request.path[1..request.path.len()].clone() }
+    for part in name.split("/") { if part.is_empty() || part.starts_with(".") || part.contains("\\") || part.contains("\u{0}") { return missing } }
+    // A link in the folder could lead out of it.
+    let path = std.sys.Fs.resolve("$root/$name") ?? return missing
+    if !path.starts_with("$root/") { return missing }
+    let reply = file_reply(path, kind_of_file(path), request)
+    // The page itself has scripts. The files of the tests beside it have none that may run.
+    if name == "index.html" { reply.headers = [(key.clone(), value.clone()) for (key, value) in reply.headers if key != "Content-Security-Policy"] }
+    reply
+}
+
+/// What the option `open` of the html reporter wants after a run: "always", "on-failure" or
+/// "never". Without it nothing is opened.
+priv fn show_after_run(reporters: Vec<ReporterSpec>, report: Report, watch: Watch)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Signals } fails { Trouble }
+{
+    for r in reporters {
+        if r.name != "html" { continue }
+        let mode = report_target(r, "open", "BLOODWRIGHT_HTML_OPEN")
+        let port = env_text("BLOODWRIGHT_HTML_PORT")
+        if port.is_empty() { port = match r.options.get_view("port") { .Some(v) => v.encode(), .None => "" } }
+        if !shows_after(mode, report.ok(), in_ci(), std.sys.Stdio.is_tty(1))? { return }
+        let folder = below(report.root, or_else(report_target(r, "outputFolder", "BLOODWRIGHT_HTML_OUTPUT_DIR"), "bloodwright-report"))
+        serve_report(folder, or_else(report_target(r, "host", "BLOODWRIGHT_HTML_HOST"), "127.0.0.1"), if port.is_empty() { .None } else { .Some(port_number(port, "port of the html reporter")?) }, env_text("BLOODWRIGHT_NO_OPEN").is_empty(), watch)?
+        return
+    }
+}
+
+/// Only where somebody sits in front of a terminal.
+priv fn shows_after(mode: str, ok: bool, in_ci: bool, is_tty: bool) -> bool fails { Trouble } {
+    match mode {
+        "always" => is_tty && !in_ci,
+        "on-failure" => is_tty && !in_ci && !ok,
+        "never" | "" => false,
+        _ => fail Trouble { message: "open of the html reporter must be \"always\", \"on-failure\" or \"never\", not \"$mode\"" },
+    }
+}
