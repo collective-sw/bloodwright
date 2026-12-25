@@ -1,0 +1,145 @@
+namespace runner
+
+fn config_error(text: str) -> str {
+    match try parse_config(text, "c.json") { .Ok(_) => "no error", .Err(e) => e.message.clone() }
+}
+
+fn plan_of(config: str, args: Args) -> Plan fails { Trouble } { make_plan(args, parse_config(config, "c.json")?, "/w", 8, false, false)? }
+
+fn plan_error(config: str, args: Args) -> str {
+    match try plan_of(config, args) { .Ok(_) => "no error", .Err(e) => e.message.clone() }
+}
+
+fn names_of(plan: Plan) -> str { std.text.join(["${p.name}${if p.chosen { "" } else { "+" }}" for p in plan.projects], " ") }
+
+test "a config has the names of Playwright" {
+    let c = parse_config(r#"{"name": "Shop", "retries": 2, "testDir": "e2e", "grep": ["a", "b"], "grepInvert": "c", "workers": 3, "timeout": 0, "reporter": [["list"], ["html", {"outputFolder": "r"}]],
+        "shard": {"current": 1, "total": 3}, "maxFailures": 4, "forbidOnly": true, "globalSetup": "a", "globalTeardown": ["b", "c"], "sharedBrowser": true, "reportSlowTests": null,
+        "projects": [{"name": "phone", "use": {"a": 1}, "dependencies": ["phone2"], "teardown": "phone2"}, {"name": "phone2"}],
+        "webServer": {"command": "serve", "port": 3000, "env": {"A": "1"}, "gracefulShutdown": {"signal": "SIGINT", "timeout": 200}}}"#, "c.json")?
+    assert c.name == .Some("Shop")
+    assert c.common.retries == .Some(2)
+    assert c.common.grep == ["a", "b"]
+    assert c.common.grep_invert == ["c"]
+    assert c.common.workers == .Some("3")
+    assert c.common.timeout == .Some(0)
+    assert c.reporters.len() == 2
+    assert report_file(c.reporters[1], "outputFolder") == "r"
+    assert c.shard == .Some(Shard { current: 1, total: 3 })
+    assert c.max_failures == .Some(4)
+    assert c.forbid_only
+    assert c.global_setup == ["a"]
+    assert c.global_teardown == ["b", "c"]
+    assert c.shared_browser
+    assert c.projects[0].dependencies == ["phone2"]
+    assert c.servers[0].port == 3000
+    assert c.servers[0].env == [("A", "1")]
+    assert c.servers[0].stop_signal == "INT"
+    assert c.servers[0].stop_timeout_ms == 200
+}
+
+test "a config error names the file and the place" {
+    assert config_error(r#"{"retrys": 1}"#) == "c.json: retrys is not an option"
+    assert config_error(r#"{"projects": [{"name": "a"}, {"name": "b", "retries": "x"}]}"#) == "c.json: projects[1].retries must be a whole number"
+    assert config_error(r#"{"projects": [{"retries": 1}]}"#) == "c.json: projects[0].name must be there"
+    assert config_error(r#"{"projects": [{"name": "a"}, {"name": "a"}]}"#) == "c.json: two projects have the name \"a\""
+    assert config_error(r#"{"projects": [{"name": "a", "webServer": {}}]}"#) == "c.json: projects[0].webServer is not an option"
+    assert config_error(r#"{"snapshotPathTemplate": "x"}"#) == "c.json: snapshotPathTemplate is an option of Playwright that this runner does not have"
+    assert config_error(r#"{"fullyParallel": false}"#) == "c.json: fullyParallel cannot be false, because Blood has no order between tests; set workers to 1 instead"
+    assert config_error(r#"{"webServer": {"port": 1}}"#) == "c.json: webServer.command must be there"
+    assert config_error(r#"{"webServer": {"command": "x", "port": 1, "url": "http://localhost"}}"#) == "c.json: webServer.url and port cannot both be there"
+    assert config_error(r#"{"webServer": {"command": "x", "port": 70000}}"#) == "c.json: webServer.port must be a port number"
+    assert config_error(r#"{"repeatEach": 0}"#) == "c.json: repeatEach must be 1 or more"
+    assert config_error("{nope").starts_with("c.json is not JSON")
+    assert config_error("[]").starts_with("c.json")
+}
+
+test "the command line wins over the project, and the project over the config" {
+    let config = r#"{"retries": 1, "timeout": 10, "repeatEach": 2, "outputDir": "o", "use": {"a": 1, "b": 1}, "projects": [{"name": "p", "retries": 2, "use": {"b": 2}}, {"name": "q", "timeout": 20}]}"#
+    let plan = plan_of(config, Args {})?
+    assert plan.projects[0].retries == 2
+    assert plan.projects[1].retries == 1
+    assert plan.projects[0].timeout_ms == .Some(10)
+    assert plan.projects[1].timeout_ms == .Some(20)
+    assert plan.projects[0].repeat_each == 2
+    assert plan.projects[0].output == "/w/o"
+    assert plan.projects[0].options.encode() == r#"{"a":1,"b":2}"#
+    let args = Args { retries: .Some(0), timeout: .Some(5), output: .Some("/x"), trace: .Some("on"), headed: true }
+    let told = plan_of(config, args)?
+    assert told.projects[0].retries == 0
+    assert told.projects[1].timeout_ms == .Some(5)
+    assert told.output == "/x"
+    assert told.projects[0].options.encode() == r#"{"a":1,"b":2,"trace":"on","headless":false}"#
+}
+
+test "the port of the only server is the base of addresses" {
+    let server = "\"webServer\": {\"command\": \"x\", \"port\": 3000}"
+    assert plan_of("{$server}", Args {})?.projects[0].options.encode() == r#"{"baseURL":"http://localhost:3000"}"#
+    assert plan_of("{$server, \"use\": {\"baseURL\": \"b\"}}", Args {})?.projects[0].options.encode() == r#"{"baseURL":"b"}"#
+    assert plan_of("{$server, \"projects\": [{\"name\": \"p\", \"use\": {\"baseURL\": \"c\"}}]}", Args {})?.projects[0].options.encode() == r#"{"baseURL":"c"}"#
+    assert plan_of(r#"{"webServer": {"command": "x", "url": "http://localhost:1"}}"#, Args {})?.projects[0].options.encode() == "{}"
+}
+
+test "projects run after what they depend on, and tear-down comes last" {
+    let config = r#"{"projects": [{"name": "desk", "dependencies": ["setup"]}, {"name": "clean"}, {"name": "phone", "dependencies": ["setup"]}, {"name": "setup", "teardown": "clean"}, {"name": "alone"}]}"#
+    assert names_of(plan_of(config, Args {})?) == "setup+ desk phone alone clean+"
+    assert names_of(plan_of(config, Args { projects: ["phone"] })?) == "setup+ phone clean+"
+    assert names_of(plan_of(config, Args { projects: ["*e*"] })?) == "setup+ desk phone alone clean+"
+    assert names_of(plan_of(config, Args { projects: ["phone"], no_deps: true })?) == "phone"
+    assert names_of(plan_of(config, Args { projects: ["clean"] })?) == "clean"
+    assert plan_error(config, Args { projects: ["tablet"] }) == "no project fits \"tablet\"; there are \"desk\", \"clean\", \"phone\", \"setup\", \"alone\""
+    assert plan_error("{}", Args { projects: ["tablet"] }) == "no project fits \"tablet\", because the config has no projects"
+}
+
+test "projects that need each other are refused" {
+    assert plan_error(r#"{"projects": [{"name": "a", "dependencies": ["b"]}, {"name": "b", "dependencies": ["a"]}]}"#, Args {}) == "project \"a\" depends on itself"
+    assert plan_error(r#"{"projects": [{"name": "a", "dependencies": ["b"]}]}"#, Args {}) == "project \"a\" depends on \"b\", which is not a project"
+    assert plan_error(r#"{"projects": [{"name": "a", "teardown": "b"}]}"#, Args {}) == "project \"a\" has the teardown \"b\", which is not a project"
+}
+
+test "projects with names that look alike have folders of their own" {
+    let plan = plan_of(r#"{"projects": [{"name": "a b"}, {"name": "a/b"}]}"#, Args {})?
+    assert plan.projects[0].slug == "a-b"
+    assert plan.projects[1].slug == "a-b-1"
+}
+
+test "workers are a number or a part of the cores" {
+    assert parse_workers("3", 8)? == 3
+    assert parse_workers("50%", 8)? == 4
+    assert parse_workers("1%", 8)? == 1
+    assert plan_of(r#"{"workers": 4, "projects": [{"name": "a", "workers": 2}, {"name": "b", "workers": 9}, {"name": "c"}]}"#, Args {})?.projects.len() == 3
+    let plan = plan_of(r#"{"workers": 4, "projects": [{"name": "a", "workers": 2}, {"name": "b", "workers": 9}, {"name": "c"}]}"#, Args {})?
+    assert plan.projects[0].workers == 2
+    assert plan.projects[1].workers == 4
+    assert plan.projects[2].workers == 4
+    assert plan_error("{}", Args { workers: .Some("many") }) == "workers must be a number of 1 or more, or a part of the cores such as 50%, not \"many\""
+}
+
+test "one reporter always speaks" {
+    assert pick_reporters([], [], false, true)?[0].name == "list"
+    assert pick_reporters([], [], true, false)?[0].name == "dot"
+    let some = pick_reporters(["html"], [], false, true)?
+    assert some.len() == 2
+    assert some[1].name == "line"
+    assert pick_reporters(["json"], [], false, true)?.len() == 1
+    assert pick_reporters(["null"], [], false, true)?.len() == 1
+    match try pick_reporters(["nope"], [], false, true) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "there is no reporter \"nope\"; there are list, line, dot, json, junit, github, html, blob, null",
+    }
+}
+
+test "a pattern is a regular expression in any case, or between slashes" {
+    assert Pattern.parse("PAY.*card")?.fits("pay by card")
+    assert !Pattern.parse("/PAY/")?.fits("pay")
+    assert Pattern.parse("/PAY/i")?.fits("pay")
+    assert Pattern.parse("(?=.*@a)(?=.*@b)")?.fits("x @b @a")
+    assert !(try Pattern.parse("(")).is_ok()
+}
+
+test "a glob keeps to its folders" {
+    assert Pattern.glob("**/*_tests.blood")?.fits("/w/a/b_tests.blood")
+    assert !Pattern.glob("**/*_tests.blood")?.fits("/w/a/b.blood")
+    assert !Pattern.glob("/w/*.blood")?.fits("/w/a/b.blood")
+    assert Pattern.glob("**/{a,b}.blood")?.fits("/w/b.blood")
+}

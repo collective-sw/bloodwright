@@ -1,0 +1,101 @@
+// The junit reporter, for the test pages of CI systems.
+
+namespace runner
+
+/// Text for XML. Characters that XML does not allow are left out.
+priv fn xml_text(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let instead: Option<str> = match c {
+            '&' => .Some("&amp;"),
+            '<' => .Some("&lt;"),
+            '>' => .Some("&gt;"),
+            '"' => .Some("&quot;"),
+            '\n' | '\t' => .None,
+            _ => if c < 32 || c == 127 { .Some("") } else { .None },
+        }
+        if instead is .Some(s) {
+            out.push(text[from..i])
+            out.push(s)
+            from = i + 1
+        }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// As `xml_text`, for an attribute: a new line stays a new line.
+priv fn xml_attr(text: str) -> str { xml_text(text).replace("\n", "&#10;").replace("\t", "&#9;") }
+
+priv fn seconds_text(ms: u64) -> str {
+    let rest = ms % 1000
+    "${ms / 1000}.${rest / 100}${rest / 10 % 10}${rest % 10}"
+}
+
+/// One `testsuite` for each project and file.
+priv fn junit_report(report: Report) -> str {
+    let suites = ""
+    let done: Set<str> = Set.new()
+    let failures: u64 = 0
+    let skipped: u64 = 0
+    for first in report.cases {
+        if !done.insert("${first.project}\n${first.file}") { continue }
+        let body = ""
+        let (count, bad, left_out, time): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        for c in report.cases {
+            if c.project != first.project || c.file != first.file { continue }
+            count += 1
+            time += c.duration_ms()
+            match c.outcome() {
+                .Unexpected => bad += 1,
+                .Skipped | .NotRun => left_out += 1,
+                .Expected | .Flaky => {},
+            }
+            body.push(junit_case(report, c))
+        }
+        failures += bad
+        skipped += left_out
+        suites.push("<testsuite name=\"${xml_attr(first.file)}\" timestamp=\"${iso_time(report.started_ms)}\" hostname=\"${xml_attr(first.project)}\" tests=\"$count\" failures=\"$bad\" skipped=\"$left_out\" time=\"${seconds_text(time)}\" errors=\"0\">\n$body</testsuite>\n")
+    }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites id=\"\" name=\"${xml_attr(report.title)}\" tests=\"${report.cases.len()}\" failures=\"$failures\" skipped=\"$skipped\" errors=\"${report.errors.len()}\" time=\"${seconds_text(report.duration_ms)}\">\n$suites</testsuites>\n"
+}
+
+priv fn junit_case(report: Report, c: Case) -> str {
+    let out = "<testcase name=\"${xml_attr(c.name)}\" classname=\"${xml_attr(c.file)}\" time=\"${seconds_text(c.duration_ms())}\">\n"
+    let notes: Vec<Annotation> = if c.attempts.is_empty() { [] } else { c.attempts[c.attempts.len() - 1].annotations.clone() }
+    if !notes.is_empty() {
+        out.push("<properties>\n")
+        for a in notes { out.push("<property name=\"${xml_attr(a.kind)}\" value=\"${xml_attr(a.description)}\"/>\n") }
+        out.push("</properties>\n")
+    }
+    match c.outcome() {
+        .Skipped | .NotRun => out.push(if c.skip_reason.is_empty() { "<skipped/>\n" } else { "<skipped message=\"${xml_attr(c.skip_reason)}\"/>\n" }),
+        .Unexpected => out.push("<failure message=\"${xml_attr(first_line(all_errors(c)))}\" type=\"FAILURE\">${xml_text("${c.label()}\n\n${all_errors(c)}")}</failure>\n"),
+        .Expected | .Flaky => {},
+    }
+    let (printed_out, printed_err) = ("", "")
+    for a in c.attempts {
+        printed_out.push(a.stdout)
+        printed_err.push(a.stderr)
+        // The form that Jenkins and GitLab read attachments from.
+        for x in a.attachments { printed_out.push("\n[[ATTACHMENT|${std.path.relative(report.root, x.path)}]]\n") }
+    }
+    if !printed_out.is_empty() { out.push("<system-out>${xml_text(printed_out)}</system-out>\n") }
+    if !printed_err.is_empty() { out.push("<system-err>${xml_text(printed_err)}</system-err>\n") }
+    out.push("</testcase>\n")
+    out
+}
+
+/// The errors of all attempts, one after the other.
+priv fn all_errors(c: Case) -> str {
+    let texts: Vec<str> = []
+    for a in c.attempts { for e in a.errors { texts.push(if a.retry > 0 { "Retry #${a.retry}: $e" } else { e.clone() }) } }
+    std.text.join(texts, "\n\n")
+}
+
+priv fn first_line(text: str) -> str {
+    for line in text.lines() { if !line.trim().is_empty() { return line.trim() } }
+    ""
+}

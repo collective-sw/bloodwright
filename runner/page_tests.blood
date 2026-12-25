@@ -1,0 +1,31 @@
+// The html report in a real browser.
+
+namespace runner
+
+@tag("chrome")
+test "the page of the html report shows, filters and finds tests" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let shown: Map<str, Shown> = Map.new()
+        // One white pixel.
+        shown.insert("/w/none.png", .Picture { data: "data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACwAAAAAAQABAAACAkQBADs=" })
+        let report = a_report()
+        report.cases[1].title = "<script>window.bad = 1</script>"
+        report.cases[1].name = "shop.<script>window.bad = 1</script>"
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(html_page(report, "", shown))?
+        assert page.eval<bool>("window.bad === undefined")?
+        assert page.eval<u64>("document.querySelector('.failed img').naturalWidth")? == 1
+        let visible = "[...document.querySelectorAll('.test')].filter(t => t.checkVisibility()).map(t => t.dataset.outcome).join()"
+        assert page.eval<str>(visible)? == "passed,failed,flaky,notrun,skipped"
+        page.locator("[data-show=flaky]").click()?
+        assert page.eval<str>(visible)? == "flaky"
+        page.locator("[data-show=all]").click()?
+        page.locator("#find").fill("SHOP.good")?
+        assert page.eval<str>(visible)? == "passed"
+        page.locator("#find").fill("nothing like it")?
+        assert page.eval<str>(visible)? == ""
+        assert page.eval<bool>("document.getElementById('none').checkVisibility()")?
+        context.close()?
+    }
+}

@@ -1,0 +1,236 @@
+// The html reporter: one page that holds everything but large files. Pictures are inside the
+// page. Traces, videos and other files lie beside it in `data/` and are linked.
+
+namespace runner
+
+/// Tells our own report from a folder that belongs to someone else.
+priv const HTML_MARK: str = "<!-- bloodwright-test report -->"
+
+/// A picture larger than this is linked, so that the page still opens.
+priv const MAX_INLINE_BYTES: u64 = 8_000_000
+
+/// Where an attachment is, as the page has it.
+priv enum Shown { Picture { data: str }, Linked { href: str }, Missing }
+
+/// Writes the page to `<folder>/index.html`.
+priv fn write_html(report: Report, folder: str, title: str) needs { std.sys.Fs } fails { Trouble } {
+    let index = "$folder/index.html"
+    if std.sys.Fs.exists(index) ?? false {
+        if !(std.sys.Fs.read_text(index) ?? "").contains(HTML_MARK) { fail Trouble { message: "$index is not a report of bloodwright-test, so it is not overwritten; choose another outputFolder" } }
+        // The files of the last report. Nothing else is ever put there.
+        if std.sys.Fs.exists("$folder/data") ?? false {
+            try { std.sys.Fs.remove_tree("$folder/data")? } catch { e => fail io_trouble("cannot delete the files of the last html report", e) }
+        }
+    }
+    let shown: Map<str, Shown> = Map.new()
+    for c in report.cases {
+        for a in c.attempts {
+            for x in a.attachments { if !shown.contains(x.path) { shown.insert(x.path.clone(), show_attachment(x, folder)?) } }
+        }
+    }
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(index, html_page(report, title, shown))?
+    } catch { e => fail io_trouble("cannot write the html report", e) }
+}
+
+priv fn show_attachment(x: Attachment, folder: str) -> Shown needs { std.sys.Fs } fails { Trouble } {
+    let size = match try std.sys.Fs.stat(x.path) {
+        .Ok(stat) => stat.len,
+        .Err(_) => return .Missing,
+    }
+    if x.content_type.starts_with("image/") && size <= MAX_INLINE_BYTES {
+        let bytes = std.sys.Fs.read(x.path) ?? []
+        return .Picture { data: "data:${x.content_type};base64,${std.enc.base64_str(bytes, std.enc.Base64.Standard)}" }
+    }
+    .Linked { href: "data/${copy_into("$folder/data", x.path)?}" }
+}
+
+/// Copies a file into `folder` under a name that no other file has, and returns the name.
+priv fn copy_into(folder: str, path: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let base = path[path_start(path)..path.len()].clone()
+    let name = "${std.enc.hex_str(std.hash.blake3(path))[0..12]}-${safe_name(base)}"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        let _ = std.sys.Fs.copy_file(path, "$folder/$name")?
+    } catch { e => fail io_trouble("cannot copy the attachment $path", e) }
+    name
+}
+
+/// Where the last part of a path begins.
+priv fn path_start(path: str) -> u64 {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    i
+}
+
+/// A file name that needs no escapes in a link.
+priv fn safe_name(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_'
+        out.push(if plain { name[i..i + 1].clone() } else { "_" })
+    }
+    out
+}
+
+/// Text for the page. A quote is escaped too, so it fits in an attribute.
+priv fn html_text(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn outcome_word(o: Outcome) -> str {
+    match o {
+        .Expected => "passed",
+        .Unexpected => "failed",
+        .Flaky => "flaky",
+        .Skipped => "skipped",
+        .NotRun => "notrun",
+    }
+}
+
+priv fn outcome_label(o: Outcome) -> str { if o is .NotRun { "did not run" } else { outcome_word(o) } }
+
+priv fn html_page(report: Report, title: str, shown: Map<str, Shown>) -> str {
+    let name = if !title.is_empty() { title.clone() } else if !report.title.is_empty() { report.title.clone() } else { "Test report" }
+    let t = report.totals()
+    let out = "<!DOCTYPE html>\n$HTML_MARK\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>${html_text(name)}</title>\n<style>$HTML_STYLE</style></head>\n<body>\n<header><h1>${html_text(name)}</h1>\n"
+    out.push("<p class=\"when\">Started ${iso_time(report.started_ms)}, took ${show_ms(report.duration_ms)}")
+    if report.shard is .Some(s) { out.push(", shard ${s.current} of ${s.total}") }
+    for tag in report.tags { out.push(" <span class=\"chip\">${html_text(tag)}</span>") }
+    out.push("</p>\n<nav aria-label=\"Filter\">")
+    out.push(filter_button("all", "All", report.cases.len()))
+    out.push(filter_button("passed", "Passed", t.expected))
+    out.push(filter_button("failed", "Failed", t.unexpected))
+    out.push(filter_button("flaky", "Flaky", t.flaky))
+    out.push(filter_button("skipped", "Skipped", t.skipped))
+    if t.not_run > 0 { out.push(filter_button("notrun", "Did not run", t.not_run)) }
+    out.push("<input id=\"find\" type=\"search\" placeholder=\"Find a test\" aria-label=\"Find a test\"></nav></header>\n<main>\n")
+    if report.interrupted { out.push("<p class=\"notice\">The run was stopped before its end.</p>\n") }
+    for e in report.errors { out.push("<pre class=\"error\">${html_text(e)}</pre>\n") }
+    for file in files_of(report) {
+        out.push("<section><h2>${html_text(if file.is_empty() { "Tests without a known file" } else { file })}</h2>\n")
+        for c in report.cases { if c.file == file { out.push(html_case(c, shown)) } }
+        out.push("</section>\n")
+    }
+    out.push("<p id=\"none\" hidden>No test fits.</p>\n</main>\n<script>$HTML_SCRIPT</script>\n</body></html>\n")
+    out
+}
+
+priv fn filter_button(key: str, label: str, count: u64) -> str {
+    "<button type=\"button\" data-show=\"$key\" aria-pressed=\"${key == "all"}\">$label <b>$count</b></button>"
+}
+
+priv fn html_case(c: Case, shown: Map<str, Shown>) -> str {
+    let word = outcome_word(c.outcome())
+    let open = if c.outcome() is .Unexpected { " open" } else { "" }
+    let out = "<details class=\"test $word\" data-outcome=\"$word\"$open><summary><span class=\"mark\">${outcome_label(c.outcome())}</span> <span class=\"name\">${html_text(c.name)}</span>"
+    if !c.project.is_empty() { out.push(" <span class=\"chip\">${html_text(c.project)}</span>") }
+    if c.repeat > 0 { out.push(" <span class=\"chip\">repeat ${c.repeat}</span>") }
+    for tag in c.tags { out.push(" <span class=\"chip tag\">@${html_text(tag)}</span>") }
+    out.push(" <span class=\"time\">${show_ms(c.duration_ms())}</span></summary>\n<div class=\"body\">")
+    if !c.file.is_empty() { out.push("<p class=\"place\">${html_text(c.file)}:${c.line}</p>\n") }
+    if !c.skip_reason.is_empty() { out.push("<p>Skipped: ${html_text(c.skip_reason)}</p>\n") }
+    for a in c.attempts { if !(a.status is .Skipped) || !a.steps.is_empty() || !a.annotations.is_empty() { out.push(html_attempt(c, a, shown)) } }
+    out.push("</div></details>\n")
+    out
+}
+
+priv fn html_attempt(c: Case, a: Attempt, shown: Map<str, Shown>) -> str {
+    let out = "<article class=\"attempt\">"
+    if c.attempts.len() > 1 { out.push("<h3>${if a.retry == 0 { "First run" } else { "Retry #${a.retry}" }}: ${attempt_word(a.status)}, ${show_ms(a.duration_ms)}</h3>\n") }
+    for n in a.annotations { out.push("<p class=\"note\"><b>${html_text(n.kind)}</b> ${html_text(n.description)}</p>\n") }
+    for e in a.errors { out.push("<pre class=\"error\">${html_text(e)}</pre>\n") }
+    if !a.steps.is_empty() { out.push("<h4>Steps</h4>\n${html_steps(a.steps)}") }
+    for x in a.attachments {
+        let name = html_text(if x.name.is_empty() { "attachment" } else { x.name })
+        if shown.get_view(x.path) is .Some(how) { out.push(html_attachment(name, x, how)) }
+    }
+    if !a.stdout.trim().is_empty() { out.push("<details><summary>Standard output</summary><pre>${html_text(a.stdout)}</pre></details>\n") }
+    if !a.stderr.trim().is_empty() { out.push("<details><summary>Standard error</summary><pre>${html_text(a.stderr)}</pre></details>\n") }
+    out.push("</article>\n")
+    out
+}
+
+priv fn html_attachment(name: str, x: Attachment, how: Shown) -> str {
+    match how {
+        .Picture { data } => "<figure><figcaption>$name</figcaption><img alt=\"$name\" src=\"${html_text(data)}\"></figure>\n",
+        // Downloaded, not opened: the page of a test may hold scripts.
+        .Linked { href } => "<p class=\"file\"><a href=\"$href\" download>$name</a> <span class=\"kind\">${html_text(x.content_type)}</span></p>\n",
+        .Missing => "<p class=\"file\">$name: the file is not there any more (${html_text(x.path)})</p>\n",
+    }
+}
+
+priv fn attempt_word(s: Status) -> str { if s is .TimedOut { "timed out" } else { s.word() } }
+
+priv fn html_steps(steps: Vec<Step>) -> str {
+    let out = "<ol class=\"steps\">\n"
+    for s in steps {
+        out.push("<li${if s.error.is_empty() { "" } else { " class=\"bad\"" }}>${html_text(s.title)} <span class=\"time\">${show_ms(s.duration_ms)}</span>")
+        if !s.error.is_empty() { out.push("<pre class=\"error\">${html_text(s.error)}</pre>") }
+        if !s.steps.is_empty() { out.push(html_steps(s.steps)) }
+        out.push("</li>\n")
+    }
+    out.push("</ol>\n")
+    out
+}
+
+priv const HTML_STYLE: str = r#"
+:root { color-scheme: light dark; --ink: #1d2126; --soft: #5b6570; --line: #d9dee3; --paper: #fff; --shade: #f4f6f8; --good: #18794e; --bad: #c62a2f; --warn: #8a5a00 }
+@media (prefers-color-scheme: dark) { :root { --ink: #e8eaed; --soft: #9aa4ae; --line: #343b43; --paper: #15181c; --shade: #1e2328; --good: #4cc38a; --bad: #ff8589; --warn: #f1a10d } }
+* { box-sizing: border-box }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 15px/1.5 system-ui, sans-serif }
+header { position: sticky; top: 0; background: var(--paper); border-bottom: 1px solid var(--line); padding: 16px 24px 12px }
+main { padding: 8px 24px 48px; max-width: 1100px }
+h1 { font-size: 20px; margin: 0 }
+h2 { font: 600 14px/1.5 ui-monospace, monospace; margin: 24px 0 8px }
+h3, h4 { font-size: 14px; margin: 16px 0 6px }
+.when, .place, .time, .kind { color: var(--soft); font-size: 13px }
+.when { margin: 2px 0 12px }
+nav { display: flex; flex-wrap: wrap; gap: 8px }
+button, input { font: inherit; font-size: 14px; color: inherit; background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 5px 11px }
+button { cursor: pointer }
+button[aria-pressed=true] { background: var(--ink); color: var(--paper); border-color: var(--ink) }
+input { flex: 1 1 180px; max-width: 320px }
+.test { border: 1px solid var(--line); border-radius: 6px; margin: 6px 0 }
+.test > summary { cursor: pointer; padding: 8px 12px; overflow-wrap: anywhere }
+.test .body { padding: 0 16px 12px }
+.mark { display: inline-block; min-width: 62px; font-weight: 600; font-size: 13px }
+.passed .mark { color: var(--good) } .failed .mark { color: var(--bad) } .flaky .mark, .skipped .mark, .notrun .mark { color: var(--warn) }
+.chip { border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; font-size: 12px; white-space: nowrap }
+.tag { color: var(--soft) }
+pre { background: var(--shade); border-radius: 6px; padding: 10px 12px; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 ui-monospace, monospace }
+pre.error, .bad { color: var(--bad) }
+.attempt + .attempt { border-top: 1px solid var(--line); margin-top: 16px }
+.steps { margin: 0; padding-left: 24px }
+figure { margin: 12px 0 } figcaption { font-size: 13px; color: var(--soft) }
+img { max-width: 100%; border: 1px solid var(--line) }
+.notice { color: var(--warn); font-weight: 600 }
+"#
+
+priv const HTML_SCRIPT: str = r#"
+const buttons = [...document.querySelectorAll("[data-show]")], find = document.getElementById("find")
+let show = "all"
+function apply() {
+    const text = find.value.trim().toLowerCase()
+    let any = false
+    for (const section of document.querySelectorAll("section")) {
+        let some = false
+        for (const test of section.querySelectorAll(".test")) {
+            const fits = (show === "all" || test.dataset.outcome === show) && (section.firstElementChild.textContent + " " + test.firstElementChild.textContent).toLowerCase().includes(text)
+            test.hidden = !fits
+            some = some || fits
+        }
+        section.hidden = !some
+        any = any || some
+    }
+    document.getElementById("none").hidden = any
+}
+for (const b of buttons) b.onclick = () => {
+    show = b.dataset.show
+    for (const other of buttons) other.setAttribute("aria-pressed", other === b)
+    apply()
+}
+find.oninput = apply
+"#

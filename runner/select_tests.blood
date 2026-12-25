@@ -1,0 +1,113 @@
+namespace runner
+
+const SHOP: str = r#"// test "in a comment" {}
+namespace shop.till;
+
+test "adds" { assert true }
+
+@tag("money", "slow")
+@timeout(ms: 300)
+// Why it is slow.
+test "pays \"cash\" & $$5" {
+    test "not at the first column"
+}
+@skip("a ) in a text") @tag("x") test "on one line" {}
+@tag("lost")
+fn helper() {}
+test "has no tags" {}
+"#
+
+fn listed(names: Vec<str>) -> Vec<Listed> { [Listed { name: n.clone(), timeout_ms: 1, skip_reason: .None } for n in names] }
+
+fn places_of(tags: Vec<(str, str)>) -> Map<str, Place> {
+    let m: Map<str, Place> = Map.new()
+    for (name, tag) in tags { m.insert("shop.$name", Place { name: "shop.$name", title: name.clone(), file: "e2e/shop_tests.blood", line: 7, tags: if tag.is_empty() { [] } else { [tag.clone()] } }) }
+    m
+}
+
+fn picked(config: str, args: Args, narrow: Narrowing) -> str fails { Trouble } {
+    let plan = make_plan(args, parse_config(config, "c")?, "/w", 8, false, false)?
+    let cases = pick_cases(plan, listed(["shop.a", "shop.b", "shop.c", "shop.d", "shop.e"]), places_of([("a", ""), ("b", "slow"), ("c", ""), ("d", "slow"), ("e", "")]), narrow)?
+    std.text.join(["${if c.project.is_empty() { "" } else { "${c.project}:" }}${c.title}${if c.repeat > 0 { "${c.repeat}" } else { "" }}" for c in cases], " ")
+}
+
+test "tests are found in a source with their lines and tags" {
+    let found = places_in("s.blood", SHOP)
+    assert [p.name.clone() for p in found] == ["shop.till.adds", "shop.till.pays \"cash\" & $$5", "shop.till.on one line", "shop.till.has no tags"]
+    assert [p.line for p in found] == [4, 9, 12, 15]
+    assert found[1].tags == ["money", "slow"]
+    assert found[1].title == "pays \"cash\" & $$5"
+    assert found[2].tags == ["x"]
+    assert found[3].tags.is_empty()
+    assert found[0].tags.is_empty()
+}
+
+test "tests are in the order of their names, whatever the order of the answer" {
+    let v = std.json.decode<Verdict>(r#"{"choices": [{"name": "c", "limit_ms": 5, "observation": null}, {"name": "a", "limit_ms": 9, "observation": null}], "exclusions": [{"name": "b", "why": "later"}]}"#)?
+    let tests = listed_tests(v)
+    assert [t.name.clone() for t in tests] == ["a", "b", "c"]
+    assert tests[1].skip_reason == .Some("later")
+    assert tests[2].timeout_ms == 5
+}
+
+test "filters are parts of a path or a name" {
+    assert picked("{}", Args {}, Narrowing {})? == "a b c d e"
+    assert picked("{}", Args { filters: ["shop.b", "p.d"] }, Narrowing {})? == "b d"
+    assert picked("{}", Args { filters: ["./e2e/shop"] }, Narrowing {})? == "a b c d e"
+    assert picked("{}", Args { filters: ["shop_tests.blood:7"] }, Narrowing {})? == "a b c d e"
+    assert picked("{}", Args { filters: ["shop_tests.blood:8"] }, Narrowing {})? == ""
+    assert picked("{}", Args { grep: .Some("@slow") }, Narrowing {})? == "b d"
+    assert picked("{}", Args { grep_invert: .Some("@slow") }, Narrowing {})? == "a c e"
+    assert picked(r#"{"testDir": "e2"}"#, Args {}, Narrowing {})? == ""
+    assert picked(r#"{"testDir": "e2e", "testIgnore": "**/none*"}"#, Args {}, Narrowing {})? == "a b c d e"
+    assert picked(r#"{"testMatch": "**/other*"}"#, Args {}, Narrowing {})? == ""
+}
+
+test "the filters of a config and of the command line both count" {
+    assert picked(r#"{"grepInvert": "shop.a", "projects": [{"name": "p", "grep": "@slow"}, {"name": "q"}]}"#, Args { grep_invert: .Some("shop.b") }, Narrowing {})? == "p:d q:c q:d q:e"
+}
+
+test "a shard is the same part every time, and the parts are the whole" {
+    assert picked("{}", Args { shard: .Some(Shard { current: 1, total: 2 }) }, Narrowing {})? == "a c e"
+    assert picked("{}", Args { shard: .Some(Shard { current: 2, total: 2 }) }, Narrowing {})? == "b d"
+}
+
+test "a set-up project runs in full in every shard" {
+    let config = r#"{"projects": [{"name": "s", "grep": "shop.a"}, {"name": "p", "dependencies": ["s"]}]}"#
+    assert picked(config, Args { shard: .Some(Shard { current: 2, total: 2 }) }, Narrowing {})? == "s:a p:b p:d"
+    assert picked(config, Args { grep: .Some("shop.c") }, Narrowing {})? == "s:a p:c"
+    assert picked(config, Args { grep: .Some("nothing") }, Narrowing {})? == ""
+}
+
+test "repeats are cases of their own" {
+    assert picked("{}", Args { repeat_each: .Some(2), filters: ["shop.a", "shop.b"] }, Narrowing {})? == "a a1 b b1"
+}
+
+test "the last failures, the changed files and a list narrow the tests" {
+    assert picked("{}", Args {}, Narrowing { failed_ids: .Some([case_id("", "shop.c", 0)]) })? == "c"
+    assert picked("{}", Args {}, Narrowing { failed_ids: .Some([]) })? == ""
+    assert picked("{}", Args {}, Narrowing { changed: .Some(["e2e/other.blood"]) })? == ""
+    assert picked("{}", Args {}, Narrowing { changed: .Some(["e2e/shop_tests.blood"]) })? == "a b c d e"
+    assert picked("{}", Args {}, Narrowing { names: .Some(["shop.d", "e2e/shop_tests.blood:7 shop.a"]) })? == "a d"
+    assert picked("{}", Args {}, Narrowing { left_out: ["shop.d"] })? == "a b c e"
+}
+
+test "a test with the tag only leaves out the others, or is forbidden" {
+    let places = places_of([("a", ""), ("b", "only")])
+    let plan = make_plan(Args {}, Config {}, "/w", 1, false, false)?
+    assert [c.title.clone() for c in pick_cases(plan, listed(["shop.a", "shop.b"]), places, Narrowing {})?] == ["b"]
+    let strict = make_plan(Args { forbid_only: true }, Config {}, "/w", 1, false, false)?
+    match try pick_cases(strict, listed(["shop.a", "shop.b"]), places, Narrowing {}) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "--forbid-only: these tests have the tag \"only\":\n  e2e/shop_tests.blood:7 shop.b @only",
+    }
+}
+
+test "an option in the place of a revision is not given to git" {
+    provide { std.sys.Host } {
+        match try changed_files("/", "--output=x") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message == "--only-changed: \"--output=x\" is not a git revision",
+        }
+    }
+}

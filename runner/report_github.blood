@@ -1,0 +1,29 @@
+// The github reporter: annotations that GitHub Actions shows beside the lines of a change.
+
+namespace runner
+
+priv fn github_data(text: str) -> str { text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A") }
+
+priv fn github_property(text: str) -> str { github_data(text).replace(":", "%3A").replace(",", "%2C") }
+
+priv fn github_report(report: Report) -> str {
+    let out = ""
+    for c in report.cases {
+        let level = match c.outcome() {
+            .Unexpected => "error",
+            .Flaky => "warning",
+            _ => "",
+        }
+        if level.is_empty() { continue }
+        for a in c.attempts {
+            if !a.status.is_bad() { continue }
+            let text = std.text.join(a.errors, "\n\n")
+            let place = error_place(text, c) ?? (c.file.clone(), c.line)
+            let title = if a.retry > 0 { "${c.label()} (retry #${a.retry})" } else { c.label() }
+            out.push("::$level file=${github_property(place.0)},title=${github_property(title)},line=${place.1}::${github_data(text)}\n")
+        }
+    }
+    for e in report.errors { out.push("::error title=${github_property("Error outside of the tests")}::${github_data(e)}\n") }
+    out.push("::notice title=${github_property("Test run summary")}::${github_data(summary(Look { color: false, tty: false }, report, true, false, .None).trim())}\n")
+    out
+}

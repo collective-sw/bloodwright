@@ -1,0 +1,15 @@
+/// bloodwright-test: runs the tests of a Blood workspace through `blood test`, with retries,
+/// projects, shards, reports, a web server and a config file.
+Package {
+    name: "runner"
+    entry: "runner.main"
+    // .Net only to see whether the web server of a config answers on this machine.
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        // --grep takes regular expressions, as Playwright's does.
+        Dep { name: "regex", source: .Blood, caps: [] }
+    ]
+    // The html report is tested in a real browser.
+    test_deps: [Dep { name: "bloodwright", source: .Path { path: "../bloodwright" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

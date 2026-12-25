@@ -1,0 +1,201 @@
+// What a run is made of: test cases, their attempts, and how they came out. Every reporter
+// reads this, and a blob report is this as JSON.
+
+namespace runner
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum Status {
+    @std.Json(rename: "passed") Passed,
+    @std.Json(rename: "failed") Failed,
+    @std.Json(rename: "timedOut") TimedOut,
+    @std.Json(rename: "skipped") Skipped,
+    @std.Json(rename: "interrupted") Interrupted,
+}
+
+/// The word that reports use.
+pub fn Status.word(s: Status) -> str {
+    match s {
+        .Passed => "passed",
+        .Failed => "failed",
+        .TimedOut => "timedOut",
+        .Skipped => "skipped",
+        .Interrupted => "interrupted",
+    }
+}
+
+pub fn Status.is_bad(s: Status) -> bool { s is .Failed | .TimedOut }
+
+/// How a test case came out over all its attempts.
+@derive(Copy, std.Eq, std.Show)
+pub enum Outcome { Expected, Unexpected, Flaky, Skipped, NotRun }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Step {
+    pub title: str,
+    pub duration_ms: u64 = 0,
+    /// Empty when the step went well.
+    pub error: str = "",
+    pub steps: Vec<Step> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Attachment {
+    pub name: str,
+    pub content_type: str,
+    /// Absolute.
+    pub path: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Annotation {
+    pub kind: str,
+    pub description: str = "",
+}
+
+/// One run of one test case.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Attempt {
+    pub retry: u64,
+    pub status: Status,
+    /// Milliseconds since 1970.
+    pub started_ms: i64,
+    pub duration_ms: u64,
+    pub errors: Vec<str> = [],
+    pub steps: Vec<Step> = [],
+    pub attachments: Vec<Attachment> = [],
+    pub annotations: Vec<Annotation> = [],
+    pub stdout: str = "",
+    pub stderr: str = "",
+    /// The folder that the test wrote to. Empty when it wrote nothing.
+    pub folder: str = "",
+}
+
+/// One test in one project, once for each repeat.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Case {
+    /// Stays the same from run to run.
+    pub id: str,
+    pub project: str,
+    /// As `blood test` has it: the namespace, a dot, and the title.
+    pub name: str,
+    pub title: str,
+    /// Relative to the root of the run. Empty when the source was not found.
+    pub file: str = "",
+    pub line: u64 = 0,
+    pub tags: Vec<str> = [],
+    pub repeat: u64 = 0,
+    pub timeout_ms: u64 = 0,
+    /// Why `@skip` leaves it out. Such a case has one attempt with the status skipped.
+    pub skip_reason: str = "",
+    pub attempts: Vec<Attempt> = [],
+}
+
+pub fn Case.outcome(c: Case) -> Outcome {
+    let n = c.attempts.len()
+    if n == 0 { return .NotRun }
+    match c.attempts[n - 1].status {
+        .Skipped => .Skipped,
+        .Interrupted => .NotRun,
+        .Failed | .TimedOut => .Unexpected,
+        .Passed => if n > 1 { .Flaky } else { .Expected },
+    }
+}
+
+/// All attempts together.
+pub fn Case.duration_ms(c: Case) -> u64 {
+    let sum: u64 = 0
+    for a in c.attempts { sum += a.duration_ms }
+    sum
+}
+
+/// The test for a reader: "[phone] shop_tests.blood:12 shop.adds".
+pub fn Case.label(c: Case) -> str {
+    let s = ""
+    if !c.project.is_empty() { s.push("[${c.project}] ") }
+    if !c.file.is_empty() { s.push("${c.file}:${c.line} ") }
+    s.push(c.name)
+    if c.repeat > 0 { s.push(" (repeat ${c.repeat})") }
+    for tag in c.tags { s.push(" @$tag") }
+    s
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct Shard { pub current: u64, pub total: u64 }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProjectInfo {
+    pub name: str,
+    pub output: str,
+    pub retries: u64,
+    pub repeat_each: u64,
+    pub timeout_ms: u64,
+    /// The options of the project, as JSON text.
+    pub options: str,
+    /// Any JSON the config had for it.
+    pub metadata: str = "{}",
+}
+
+/// A finished run. This is also what a blob report holds.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Report {
+    pub title: str = "",
+    pub root: str,
+    pub metadata: str = "{}",
+    /// Tags of the whole run, from the config.
+    pub tags: Vec<str> = [],
+    pub started_ms: i64,
+    pub duration_ms: u64 = 0,
+    pub workers: u64 = 0,
+    pub shard: Option<Shard> = .None,
+    pub projects: Vec<ProjectInfo> = [],
+    pub cases: Vec<Case> = [],
+    /// What went wrong outside of the tests.
+    pub errors: Vec<str> = [],
+    pub interrupted: bool = false,
+    pub fail_on_flaky: bool = false,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Totals { pub expected: u64 = 0, pub unexpected: u64 = 0, pub flaky: u64 = 0, pub skipped: u64 = 0, pub not_run: u64 = 0 }
+
+pub fn Report.totals(r: Report) -> Totals {
+    let t = Totals {}
+    for c in r.cases {
+        match c.outcome() {
+            .Expected => t.expected += 1,
+            .Unexpected => t.unexpected += 1,
+            .Flaky => t.flaky += 1,
+            .Skipped => t.skipped += 1,
+            .NotRun => t.not_run += 1,
+        }
+    }
+    t
+}
+
+/// Whether the run as a whole went well.
+pub fn Report.ok(r: Report) -> bool {
+    let t = r.totals()
+    r.errors.is_empty() && !r.interrupted && t.unexpected == 0 && (t.flaky == 0 || !r.fail_on_flaky)
+}
+
+/// The same text for the same test in every run.
+priv fn case_id(project: str, name: str, repeat: u64) -> str {
+    let digest = std.hash.blake3("$project\n$name\n$repeat")
+    std.enc.hex_str(digest)[0..20].clone()
+}
+
+/// Text that is safe as the name of a folder, for people to read.
+priv fn slug(text: str) -> str {
+    let out = ""
+    let gap = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !plain { gap = true; continue }
+        if gap && !out.is_empty() { out.push("-") }
+        gap = false
+        out.push(text[i..i + 1])
+    }
+    if out.len() > 60 { out = out[0..60].clone() }
+    if out.is_empty() { "project" } else { out }
+}

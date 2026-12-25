@@ -1,0 +1,155 @@
+// Which tests run: the list of `blood test`, cut down by files, patterns, shards and the last run.
+
+namespace runner
+
+/// The tag that stands for `test.only`: when a test has it, only tests that have it run.
+pub const ONLY_TAG: str = "only"
+
+/// A test as `blood test --list` has it.
+@derive(std.Eq, std.Show)
+priv struct Listed { name: str, timeout_ms: u64, skip_reason: Option<str> }
+
+priv fn listed_tests(verdict: Verdict) -> Vec<Listed> {
+    let out: Vec<Listed> = [Listed { name: c.name.clone(), timeout_ms: c.limit_ms, skip_reason: .None } for c in verdict.choices]
+    for x in verdict.exclusions { out.push(Listed { name: x.name.clone(), timeout_ms: 0, skip_reason: .Some(x.why.clone()) }) }
+    out.sort_by({ (a: Listed, b: Listed) -> std.Ordering => a.name.cmp(b.name) })
+    out
+}
+
+/// What the filters need to know from outside the plan.
+priv struct Narrowing {
+    /// `.None`: do not look at the last run.
+    failed_ids: Option<Vec<str>> = .None,
+    /// `.None`: do not look at git. Paths relative to the root.
+    changed: Option<Vec<str>> = .None,
+    names: Option<Vec<str>> = .None,
+    left_out: Vec<str> = [],
+}
+
+/// The cases of all projects in the order they run in, each project with its repeats.
+priv fn pick_cases(plan: Plan, tests: Vec<Listed>, places: Map<str, Place>, narrow: Narrowing) -> Vec<Case> fails { Trouble } {
+    let cases: Vec<Case> = []
+    let chosen: Vec<bool> = []
+    for project in plan.projects {
+        for t in tests {
+            let c = make_case(project, t, places)
+            if !in_project(project, plan.root, c) { continue }
+            if project.chosen && !asked_for(plan, narrow, c) { continue }
+            for repeat in 0..project.repeat_each {
+                let again = c.clone()
+                again.repeat = repeat
+                again.id = case_id(project.name, t.name, repeat)
+                if project.chosen && narrow.failed_ids is .Some(ids) { if !ids.contains(again.id) { continue } }
+                cases.push(again)
+                chosen.push(project.chosen)
+            }
+        }
+    }
+    let only: Vec<str> = [c.label() for c in cases if c.tags.contains(ONLY_TAG)]
+    if plan.forbid_only && !only.is_empty() {
+        fail Trouble { message: "--forbid-only: these tests have the tag \"$ONLY_TAG\":\n  ${std.text.join(only, "\n  ")}" }
+    }
+    let out: Vec<Case> = []
+    let turn: u64 = 0
+    let asked: u64 = 0
+    for i in 0..cases.len() {
+        if chosen[i] {
+            if !only.is_empty() && !cases[i].tags.contains(ONLY_TAG) { continue }
+            if plan.shard is .Some(s) {
+                // Taken in turn from the sorted list, so that slow neighbours spread over the
+                // shards, and every machine comes to the same split.
+                turn += 1
+                if (turn - 1) % s.total != s.current - 1 { continue }
+            }
+            asked += 1
+        }
+        out.push(cases[i].clone())
+    }
+    // Set-up is for the tests that need it. Without those there is nothing to set up.
+    if asked == 0 { out.clear() }
+    out
+}
+
+priv fn make_case(project: Project, t: Listed, places: Map<str, Place>) -> Case {
+    let c = Case { id: "", project: project.name.clone(), name: t.name.clone(), title: t.name.clone(), timeout_ms: t.timeout_ms }
+    if places.get_view(t.name) is .Some(place) {
+        c.title = place.title.clone()
+        c.file = place.file.clone()
+        c.line = place.line
+        c.tags = place.tags.clone()
+    }
+    if t.skip_reason is .Some(why) { c.skip_reason = if why.is_empty() { "left out" } else { why.clone() } }
+    c
+}
+
+/// Whether the config of the project takes the test.
+priv fn in_project(project: Project, root: str, c: Case) -> bool {
+    let path = "$root/${c.file}"
+    if project.test_dir != root && !path.starts_with("${project.test_dir}/") { return false }
+    if !project.test_match.is_empty() && !any_fits(project.test_match, path) { return false }
+    if any_fits(project.test_ignore, path) { return false }
+    let subject = grep_subject(c)
+    if !project.grep.is_empty() && !any_fits(project.grep, subject) { return false }
+    !any_fits(project.grep_invert, subject)
+}
+
+/// Whether the command line asks for the test.
+priv fn asked_for(plan: Plan, narrow: Narrowing, c: Case) -> bool {
+    let subject = grep_subject(c)
+    if plan.grep is .Some(p) { if !p.fits(subject) { return false } }
+    if plan.grep_invert is .Some(p) { if p.fits(subject) { return false } }
+    if narrow.changed is .Some(files) { if !files.contains(c.file) { return false } }
+    if narrow.names is .Some(names) { if !is_named(names, c) { return false } }
+    if is_named(narrow.left_out, c) { return false }
+    if plan.filters.is_empty() { return true }
+    for f in plan.filters { if filter_fits(plan.root, f, c) { return true } }
+    false
+}
+
+/// What a pattern of --grep is held against: the project, the file, the name and the tags.
+priv fn grep_subject(c: Case) -> str {
+    let s = "${c.project} ${c.file} ${c.name}"
+    for tag in c.tags { s.push(" @$tag") }
+    s
+}
+
+/// A part of the path or of the name, or the path with the line of the test.
+priv fn filter_fits(root: str, filter: str, c: Case) -> bool {
+    if c.name.contains(filter) { return true }
+    if c.file.is_empty() { return false }
+    let path = "$root/${c.file}"
+    let wanted = if filter.starts_with("./") { filter[2..filter.len()].clone() } else { filter.clone() }
+    if path.contains(wanted) { return true }
+    "$path:${c.line}".ends_with(wanted) && wanted.contains(":")
+}
+
+/// Whether a line of a --test-list file is this test: its name, or its line in --list.
+priv fn is_named(names: Vec<str>, c: Case) -> bool { names.contains(c.name) || names.contains(c.label()) }
+
+/// The lines of a list of tests. Empty lines and those that start with # do not count.
+priv fn read_test_list(path: str) -> Vec<str> needs { std.sys.Fs } fails { Trouble } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Trouble { message: "cannot read the test list $path: ${kind.message()}" },
+        std.Malformed { .. } => fail Trouble { message: "the test list $path is not text" },
+    }
+    [line.trim() for line in text.lines() if !line.trim().is_empty() && !line.trim().starts_with("#")]
+}
+
+/// The files that git sees as changed since `since`, new ones included.
+priv fn changed_files(root: str, since: str) -> Vec<str> needs { std.sys.Process } fails { Trouble } {
+    if since.starts_with("-") { fail Trouble { message: "--only-changed: \"$since\" is not a git revision" } }
+    let files = git_lines(root, ["diff", "--name-only", "--relative", if since.is_empty() { "HEAD" } else { since.clone() }, "--"])?
+    for f in move git_lines(root, ["ls-files", "--others", "--exclude-standard"])? { files.push(f) }
+    files
+}
+
+priv fn git_lines(root: str, words: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Trouble } {
+    let cmd = std.sys.command("git")
+    cmd.args = words.clone()
+    cmd.cwd = root.clone()
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => fail Trouble { message: "--only-changed: git ${words[0]} failed: ${output.stderr.trim()}" },
+        std.sys.IoError { kind, .. } => fail Trouble { message: "--only-changed: cannot run git: ${kind.message()}" },
+    }
+    [line.clone() for line in out.stdout.lines() if !line.is_empty()]
+}

@@ -1,0 +1,11 @@
+namespace runner
+
+/// Why the runner stopped: a mistake in the command line or the config, or something it could
+/// not start or read. The text is for people.
+@derive(std.Eq, std.Show)
+pub struct Trouble { pub message: str }
+
+priv fn io_trouble(what: str, e: std.sys.IoError) -> Trouble {
+    let place = if e.path.is_empty() { "" } else { " (${e.path})" }
+    Trouble { message: "$what: ${e.kind.message()}$place" }
+}

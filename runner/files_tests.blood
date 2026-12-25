@@ -1,0 +1,114 @@
+// What the runner writes and deletes, and what it reads from the tests.
+
+namespace runner
+
+fn trouble_of(result: std.Result<(), Trouble>) -> str { match result { .Ok(_) => "no error", .Err(e) => e.message.clone() } }
+
+fn report_with(path: str, kind: str) -> Report {
+    let a = Attempt { retry: 0, status: .Failed, started_ms: 0, duration_ms: 1, errors: ["no"], attachments: [Attachment { name: "a file", content_type: kind.clone(), path: path.clone() }] }
+    Report { root: "/w", started_ms: 0, cases: [Case { id: case_id("", "x", 0), project: "", name: "x", title: "x", attempts: [a] }] }
+}
+
+test "a picture goes into the page, and another file beside it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.write("$root/a b.png", [1, 2, 3])?
+        write_html(report_with("$root/a b.png", "image/png"), "$root/r", "")?
+        assert std.sys.Fs.read_text("$root/r/index.html")?.contains("src=\"data:image/png;base64,AQID\"")
+        assert !std.sys.Fs.exists("$root/r/data")?
+        write_html(report_with("$root/a b.png", "text/html"), "$root/r", "")?
+        let copies = std.sys.Fs.list("$root/r/data")?
+        assert copies.len() == 1
+        assert copies[0].name.ends_with("-a_b.png")
+        assert std.sys.Fs.read_text("$root/r/index.html")?.contains("<a href=\"data/${copies[0].name}\" download>a file</a>")
+        // The next report leaves no files of the last one.
+        write_html(report_with("$root/none", "text/plain"), "$root/r", "")?
+        assert !std.sys.Fs.exists("$root/r/data")?
+    }
+}
+
+test "a page that is not a report stays" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text("$root/index.html", "mine")?
+        std.sys.Fs.make_dir_all("$root/data")?
+        assert trouble_of(try write_html(report_with("$root/none", "text/plain"), root, "")) == "$root/index.html is not a report of bloodwright-test, so it is not overwritten; choose another outputFolder"
+        assert std.sys.Fs.read_text("$root/index.html")? == "mine"
+        assert std.sys.Fs.exists("$root/data")?
+    }
+}
+
+test "clearing deletes the folders of earlier runs and nothing else" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        open_run_folder("$root/ours")?
+        std.sys.Fs.make_dir_all("$root/theirs")?
+        std.sys.write_text("$root/file", "x")?
+        clear_output(root)?
+        assert !std.sys.Fs.exists("$root/ours")?
+        assert std.sys.Fs.exists("$root/theirs")?
+        assert std.sys.Fs.exists("$root/file")?
+        clear_output("$root/not there")?
+    }
+}
+
+test "the failures of a run are read by the next" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert read_last_failed(root).is_empty()
+        write_last_run(root, report_with("/none", "text/plain"))?
+        assert read_last_failed(root) == [case_id("", "x", 0)]
+        assert std.sys.Fs.read_text("$root/.last-run.json")?.contains("\"status\":\"failed\"")
+    }
+}
+
+test "blobs of several machines become one report" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text("$root/trace.zip", "z")?
+        let one = report_with("$root/trace.zip", "application/zip")
+        one.shard = .Some(Shard { current: 1, total: 2 })
+        one.duration_ms = 5
+        let two = Report { root: "/w", started_ms: -4, duration_ms: 9, shard: .Some(Shard { current: 2, total: 2 }), cases: [Case { id: "other", project: "", name: "y", title: "y" }, one.cases[0].clone()], errors: ["e"] }
+        two.cases[1].attempts = [Attempt { retry: 0, status: .Passed, started_ms: 0, duration_ms: 1 }]
+        write_blob(one, "$root/b")?
+        write_blob(two, "$root/b")?
+        let all = read_blobs("$root/b")?
+        assert [c.name.clone() for c in all.cases] == ["x", "y"]
+        // It failed on one machine, so it failed.
+        assert all.cases[0].outcome() is .Unexpected
+        assert all.shard.is_none()
+        assert all.started_ms == -4
+        assert all.duration_ms == 9
+        assert all.errors == ["e"]
+        assert std.sys.Fs.read_text(all.cases[0].attempts[0].attachments[0].path)? == "z"
+        std.sys.write_text("$root/b/report-3.json", "{}")?
+        match try read_blobs("$root/b") { .Ok(_) => assert false, .Err(e) => assert e.message.starts_with("$root/b/report-3.json is not a blob report: ") }
+        match try read_blobs("$root/r") { .Ok(_) => assert false, .Err(e) => assert e.message.starts_with("cannot read the folder $root/r") }
+        std.sys.Fs.make_dir_all("$root/empty")?
+        match try read_blobs("$root/empty") { .Ok(_) => assert false, .Err(e) => assert e.message == "there are no blob reports in $root/empty" }
+    }
+}
+
+test "a result of a test is read, with whatever is missing left empty" {
+    let all = read_result("/o/x", r#"{"name": "n", "status": "failed", "duration_ms": 12.7, "error": {"message": "m"}, "soft_failures": ["a", {"message": "b"}], "steps": [{"title": "s", "error": null}], "attachments": [{"name": "f", "path": "f.txt", "contentType": "text/plain"}, {"name": "no path"}, {"name": "g", "path": "/abs/g", "content_type": "x"}]}"#)
+    let .Some(f) = all else { assert false; return }
+    assert f.duration_ms == .Some(12)
+    assert f.error == "m"
+    assert f.soft_failures == ["a", "b"]
+    assert f.steps == [Step { title: "s" }]
+    assert [a.path.clone() for a in f.attachments] == ["/o/x/f.txt", "/abs/g"]
+    assert f.annotations.is_empty()
+    assert read_result("/o", "{}").is_none()
+    assert read_result("/o", "[nope").is_none()
+}

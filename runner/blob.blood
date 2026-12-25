@@ -1,0 +1,82 @@
+// The blob reporter and merge-reports: the parts of a run on several machines become one report.
+
+namespace runner
+
+/// Writes the run and copies of its files to `folder`.
+priv fn write_blob(report: Report, folder: str) needs { std.sys.Fs } fails { Trouble } {
+    let copy = report.clone()
+    for c in mut copy.cases {
+        for a in mut c.attempts {
+            for x in mut a.attachments {
+                if std.sys.Fs.exists(x.path) ?? false { x.path = "data/${copy_into("$folder/data", x.path)?}" }
+            }
+        }
+    }
+    let name = match report.shard { .Some(s) => "report-${s.current}.json", .None => "report.json" }
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder/$name", std.json.encode(copy))?
+    } catch { e => fail io_trouble("cannot write the blob report", e) }
+}
+
+/// Reads all blob reports in `folder`, in the order of their names, and joins them.
+priv fn read_blobs(folder: str) -> Report needs { std.sys.Fs } fails { Trouble } {
+    let names: Vec<str> = []
+    let entries = try { std.sys.Fs.list(folder)? } catch { e => fail io_trouble("cannot read the folder $folder", e) }
+    for e in entries { if e.name.starts_with("report") && e.name.ends_with(".json") { names.push(e.name.clone()) } }
+    names.sort()
+    let parts: Vec<Report> = []
+    for name in names {
+        let text = std.sys.Fs.read_text("$folder/$name") ?? ""
+        let part = try { std.json.decode<Report>(text)? } catch { e => fail Trouble { message: "$folder/$name is not a blob report: ${e.format()}" } }
+        for c in mut part.cases {
+            for a in mut c.attempts { for x in mut a.attachments { x.path = std.path.join(folder, x.path) } }
+        }
+        parts.push(part)
+    }
+    if parts.is_empty() { fail Trouble { message: "there are no blob reports in $folder" } }
+    merge_reports(parts)
+}
+
+/// Joins the parts of one run. A test that is in several, such as a set-up test, counts once:
+/// the part in which it failed wins.
+pub fn merge_reports(parts: Vec<Report>) -> Report {
+    let all = parts[0].clone()
+    all.shard = .None
+    let place: Map<str, u64> = Map.new()
+    for i in 0..all.cases.len() { place.insert(all.cases[i].id.clone(), i) }
+    for n in 1..parts.len() {
+        let part = parts[n]
+        all.started_ms = std.num.min(all.started_ms, part.started_ms)
+        all.duration_ms = std.num.max(all.duration_ms, part.duration_ms)
+        all.interrupted = all.interrupted || part.interrupted
+        all.fail_on_flaky = all.fail_on_flaky || part.fail_on_flaky
+        for e in part.errors { if !all.errors.contains(e) { all.errors.push(e.clone()) } }
+        for p in part.projects {
+            let known = false
+            for q in all.projects { if q.name == p.name { known = true } }
+            if !known { all.projects.push(p.clone()) }
+        }
+        for c in part.cases {
+            if place.lookup(c.id) is .Some(at) {
+                if worse(c.outcome(), all.cases[at].outcome()) { all.cases[at] = c.clone() }
+            } else {
+                place.insert(c.id.clone(), all.cases.len())
+                all.cases.push(c.clone())
+            }
+        }
+    }
+    all
+}
+
+priv fn badness(o: Outcome) -> u64 {
+    match o {
+        .NotRun => 0,
+        .Skipped => 1,
+        .Expected => 2,
+        .Flaky => 3,
+        .Unexpected => 4,
+    }
+}
+
+priv fn worse(a: Outcome, b: Outcome) -> bool { badness(a) > badness(b) }

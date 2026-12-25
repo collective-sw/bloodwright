@@ -1,0 +1,62 @@
+// Regular expressions for --grep, and globs for the files of a config.
+
+namespace runner
+
+pub struct Pattern { priv matcher: regex.PcreMatcher, pub text: str }
+
+/// `checkout` or `/checkout/i`. As with Playwright, a pattern without slashes does not look at
+/// capital letters.
+pub fn Pattern.parse(text: str) -> Pattern fails { Trouble } {
+    let body = text.clone()
+    let any_case = true
+    if text.len() > 1 && text.starts_with("/") {
+        let last = text.len() - 1
+        while last > 0 && text.byte(last) != '/' { last -= 1 }
+        let flags: view str = text[last + 1..text.len()]
+        if last > 0 && (flags == "" || flags == "i" || flags == "g" || flags == "gi" || flags == "ig") {
+            body = text[1..last].clone()
+            any_case = flags.contains("i")
+        }
+    }
+    compile(body, text, any_case)?
+}
+
+/// A glob for the path of a file: `*` within a folder, `**` over folders, `?` one letter, and
+/// `{a,b}` for either. It may begin at any folder.
+pub fn Pattern.glob(glob: str) -> Pattern fails { Trouble } {
+    let out = "(^|/)"
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < glob.len() {
+        let end = i + 1
+        while end < glob.len() && !glob.is_char_boundary(end) { end += 1 }
+        let c: view str = glob[i..end]
+        match c {
+            "*" => {
+                if glob[i..glob.len()].starts_with("**/") { out.push("(.*/)?"); end = i + 3 } else if glob[i..glob.len()].starts_with("**") { out.push(".*"); end = i + 2 } else { out.push("[^/]*") }
+            },
+            "?" => out.push("[^/]"),
+            "{" => { out.push("("); depth += 1 },
+            "}" if depth > 0 => { out.push(")"); depth -= 1 },
+            "," if depth > 0 => out.push("|"),
+            "." | "(" | ")" | "[" | "]" | "+" | "^" | "|" | "\\" | "}" => out.push("\\$c"),
+            _ => if c == "$$" { out.push("\\$$") } else { out.push(c) },
+        }
+        i = end
+    }
+    compile("$out$$", glob, false)?
+}
+
+priv fn compile(body: str, shown: str, any_case: bool) -> Pattern fails { Trouble } {
+    let matcher = try { regex.compile_pcre_with(body, regex.PcreOptions { case_insensitive: any_case, need_captures: false })? } catch {
+        regex.Refused { why, .. } => fail Trouble { message: "\"$shown\" is not a pattern: $why" },
+    }
+    Pattern { matcher, text: shown.clone() }
+}
+
+pub fn Pattern.fits(p: Pattern, text: str) -> bool { p.matcher.find(text).is_some() }
+
+priv fn any_fits(patterns: Vec<Pattern>, text: str) -> bool {
+    for p in patterns { if p.fits(text) { return true } }
+    false
+}

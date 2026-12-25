@@ -1,0 +1,129 @@
+// Programs that live as long as the run: web servers and the shared browser. Each runs under a
+// small shell script in a process group of its own. The script holds the end of a pipe, so it
+// stops the program however the runner ends, even with kill -9. It signals only its own group.
+
+namespace runner
+
+/// `$1` is the command. Prints "started PID" and "exited CODE" to the runner on its standard
+/// output; what the program prints goes to standard error, line by line and with a name.
+priv const SERVER_GUARD: str = r#"[ "$(ps -o pgid= -p $$ | tr -d ' ')" = "$$" ] || { echo "refused"; exit 97; }
+exec 3<&0 5>&1 </dev/null
+trap : TERM INT HUP
+say() {
+    trap '' TERM INT HUP
+    if [ "$1" = 1 ]; then
+        while IFS= read -r line || [ -n "$line" ]; do printf '[%s] %s\n' "$BLOODWRIGHT_GUARD_NAME" "$line" >&2; done
+    else
+        cat >/dev/null
+    fi
+}
+serve() {
+    sh -c "$1" 3<&- 5>&- &
+    pid=$!
+    echo "started $pid" >&5
+    (
+        exec >/dev/null 2>&1
+        while read -r _; do :; done <&3
+        trap '' TERM INT HUP
+        kill -s "$BLOODWRIGHT_GUARD_SIGNAL" 0
+        tries=0
+        while kill -0 "$pid" && [ "$tries" -lt "$BLOODWRIGHT_GUARD_TRIES" ]; do sleep 0.1; tries=$((tries + 1)); done
+        kill -9 0
+    ) 5>&- &
+    trap : TERM INT HUP
+    wait "$pid"
+    code=$?
+    echo "exited $code" >&5
+}
+{ { serve "$1" 2>&1 >&4 4>&- | say "$BLOODWRIGHT_GUARD_ERR" 4>&- 5>&- 3<&-; } 4>&1 | say "$BLOODWRIGHT_GUARD_OUT" 5>&- 3<&-; } 2>&2
+"#
+
+/// `$1` starts the browser and `$2` stops it. Prints the address once.
+priv const BROWSER_GUARD: str = r#"trap '' TERM INT HUP
+exec 3<&0 </dev/null
+vars=$("$1" 3<&-) || exit 1
+eval "$vars"
+printf '%s\n' "$BLOODWRIGHT_ENDPOINT"
+while read -r _; do :; done <&3
+"$2" 3<&-
+"#
+
+/// Runs its arguments as a command. When the runner closes the pipe, or ends, the command gets
+/// TERM: `blood test` then stops the tests that it has started.
+priv const CALL_GUARD: str = r#"exec 3<&0 </dev/null
+"$@" 3<&- &
+pid=$!
+( while read -r _; do :; done; kill "$pid" ) <&3 >/dev/null 2>&1 &
+watcher=$!
+exec 3<&-
+wait "$pid"
+code=$?
+kill "$watcher" 2>/dev/null
+exit "$code"
+"#
+
+/// A running guard. It must be given to `stop_guard`.
+priv struct Guard { child: std.sys.IoChild, name: str, stop_ns: u64 }
+
+priv fn start_guard(name: str, script: str, words: Vec<str>, cwd: str, env: Vec<(str, str)>, stop_ms: u64) -> Guard
+    needs { std.sys.Process, std.sys.Env } fails { Trouble }
+{
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", script.clone(), "bloodwright-guard"]
+    for w in words { cmd.args.push(w.clone()) }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(child_env(env))
+    let streams = std.sys.SpawnOptions.piped()
+    streams.stderr = .Inherit
+    let child = try { std.sys.spawn_io(cmd, streams)? } catch { e => fail io_trouble("cannot start $name", e) }
+    Guard { child: move child, name: name.clone(), stop_ns: stop_ms * 1_000_000 }
+}
+
+/// Closes the pipe, waits for the script to stop its program, and stops the group by force if it
+/// does not.
+priv fn stop_guard(move guard: Guard) needs { std.sys.Process } {
+    let Guard { child, stop_ns, .. } = move guard
+    child.close_stdin()
+    let _ = child.wait_within(stop_ns) ?? .None
+    std.sys.IoChild.abort(move child)
+}
+
+/// The lines that the script has printed so far, without waiting for more than a moment.
+priv fn guard_said(mut guard: Guard, mut heard: std.bytes.Bytes) -> Vec<str> {
+    // Nothing to read, or the end of the pipe: what was heard before still counts.
+    let _ = guard.child.read_stdout_within(mut heard, 1_000_000) ?? 0
+    std.text.from_utf8_lossy(heard.view_of()).lines()
+}
+
+/// Runs a set-up or tear-down command and waits for it. Its output goes to ours.
+priv fn run_hook(command: str, root: str, env: Vec<(str, str)>, watch: Watch) -> Option<Halt>
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Trouble }
+{
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", command.clone()]
+    cmd.cwd = root.clone()
+    cmd.env = .Some(child_env(env))
+    let streams = std.sys.SpawnOptions.piped()
+    streams.stdin = .Null
+    streams.stdout = .Inherit
+    streams.stderr = .Inherit
+    let child = try { std.sys.spawn_io(cmd, streams)? } catch { e => fail io_trouble("cannot start \"$command\"", e) }
+    let halt: Option<Halt> = .None
+    let ended: Option<std.sys.Exit> = .None
+    while ended.is_none() && halt.is_none() {
+        ended = child.wait_within(BEAT_NS) ?? .Some(std.sys.Exit.Unknown)
+        halt = look_out(watch)
+    }
+    if ended.is_none() {
+        std.sys.Process.kill(child.pid().to_u64(), 15) ?? ()
+        let _ = child.wait_within(STOP_NS) ?? .None
+        std.sys.IoChild.abort(move child)
+        return halt
+    }
+    let _ = std.sys.IoChild.close_exit(move child) ?? .Unknown
+    match ended {
+        .Some(.Code { code }) if code == 0 => .None,
+        .Some(.Code { code }) => fail Trouble { message: "\"$command\" ended with exit code $code" },
+        _ => fail Trouble { message: "\"$command\" was stopped by a signal" },
+    }
+}
