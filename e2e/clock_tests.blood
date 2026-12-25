@@ -41,6 +41,10 @@ test "run_for fires every timer at its time, with what promises do in between" {
         assert date_of(page)? == NOON + 3_500
         page.clock().run_for(1_500)?
         assert log_of(page)?.ends_with("ev:4000 late:5000 ev:5000")
+        // A timer that a promise sets on the way comes at its time too, all in one call.
+        page.run("log = []; const begun = since(); setTimeout(async () => { await null; setTimeout(() => note('chained', since() - begun), 300) }, 200)")?
+        page.clock().run_for(5_000)?
+        assert log_of(page)?.contains("chained:500")
         context.close()?
     }
 }

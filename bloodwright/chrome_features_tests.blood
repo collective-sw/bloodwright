@@ -61,6 +61,24 @@ test "a user's session: all events are kept, none is answered, and ours are not 
     assert !mux_keep_raw(mut m, "S1", "x")
     let kept = mux_take_events(mut m, "R1")
     assert kept.len() == MAX_RAW_EVENTS && kept[0] == "5"
+    // What is put back comes before what has come since.
+    assert mux_keep_raw(mut m, "R1", "c")
+    mux_give_back(mut m, "R1", ["a", "b"])
+    assert mux_take_events(mut m, "R1") == ["a", "b", "c"]
+}
+
+fn sheet_added(id: str, url: str) -> str { "{\"method\":\"CSS.styleSheetAdded\",\"sessionId\":\"R1\",\"params\":{\"header\":{\"styleSheetId\":\"$id\",\"sourceURL\":\"$url\"}}}" }
+
+@tag("unit")
+test "a style sheet: only the rules that were used, and no sheet that is gone or has no address" {
+    let script = answers([("Target.attachToTarget", r#"{"sessionId":"R1"}"#), ("DOM.enable", "{}"), ("CSS.startRuleUsageTracking", "{}"), ("CSS.getStyleSheetText", r#"{"text":"a{}b{}c{}"}"#), ("Target.detachFromTarget", "{}")])
+    script.push(Canned { method: "CSS.enable", events: [sheet_added("1", "http://a.test/a.css"), sheet_added("2", "http://a.test/b.css"), sheet_added("3", ""), r#"{"method":"CSS.styleSheetRemoved","sessionId":"R1","params":{"styleSheetId":"2"}}"#], result: "{}" })
+    script.push(Canned { method: "CSS.stopRuleUsageTracking", events: [], result: r#"{"ruleUsage":[{"styleSheetId":"1","startOffset":0,"endOffset":3,"used":true},{"styleSheetId":"1","startOffset":3,"endOffset":6,"used":false},{"styleSheetId":"9","startOffset":6,"endOffset":9,"used":true}]}"# })
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page()
+        page.start_css_coverage()?
+        assert page.stop_css_coverage()? == [CssCoverage { url: "http://a.test/a.css", text: "a{}b{}c{}", used: [(0, 3)] }]
+    }
 }
 
 @tag("unit")
