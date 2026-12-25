@@ -76,6 +76,7 @@ pub layer Browser.InTest: Browser needs { Browser, Test } {
     fn times(key: str) -> Times { Browser.times(key) }
     fn engine(name: str) -> Option<str> { Browser.engine(name) }
     fn test_rules() -> TestRules { rules_of(Test.state()) }
+    fn context_apart(id: str) { Test.change(.Apart(id.clone())) }
     fn is_stepping() -> bool { Browser.is_stepping() }
     fn stepping() -> Option<Inspector> { Browser.stepping() }
     fn is_taping() -> bool { Browser.is_taping() }
@@ -118,7 +119,7 @@ pub layer Wire.Usual: Wire
 priv fn usual_browser() -> std.sync.Shared<std.sync.Mutex<LiveBrowser>>
     needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
-{ connect_or_launch(LaunchOptions {})? }
+{ connect_or_launch(usual_launch()?)? }
 
 priv const NO_BROWSER: str = "this test has no browser; provide ChromeTest in place of ApiTest"
 
@@ -156,7 +157,8 @@ pub layer Browser.Nowhere: Browser needs { std.sys.Clock } {
 
 /// All that a test in Chrome needs: `provide { bloodwright.ChromeTest } { .. }`.
 ///
-/// The browser is that of `BLOODWRIGHT_ENDPOINT`, or one of its own.
+/// The browser is that of `BLOODWRIGHT_ENDPOINT`, or one of its own. The settings `headless`, `channel` and
+/// `debug` of the project say how that one starts.
 pub bundle ChromeTest = { std.sys.Host, Wire.Usual, Browser.Live, Browser.InTest, Test.Live, Http.Live }
 
 /// `ChromeTest` without the connection, for a test that starts its browser with options:
@@ -180,6 +182,8 @@ priv struct TestSetup {
     /// `BLOODWRIGHT_RETRY`.
     retry: str = "",
     snapshots: str = "",
+    /// `PWDEBUG`.
+    debug: bool = false,
     /// How long `blood test` lets a test run.
     patience_ms: u64 = BLOOD_TEST_MS,
 }
@@ -195,6 +199,7 @@ priv fn read_setup() -> TestSetup needs { std.sys.Env } {
         settings: std.sys.Env.var_non_empty("BLOODWRIGHT_PROJECT_OPTIONS") ?? "",
         retry: std.sys.Env.var_non_empty("BLOODWRIGHT_RETRY") ?? "",
         snapshots: std.sys.Env.var_non_empty("BLOODWRIGHT_SNAPSHOT_DIR") ?? "",
+        debug: asks_for_debug(std.sys.Env.var_non_empty("PWDEBUG") ?? ""),
         patience_ms: std.num.parse_u64(said) ?? BLOOD_TEST_MS,
     }
 }
@@ -265,6 +270,8 @@ pub struct TestState {
     priv retry: u64 = 0,
     priv limits: Vec<Limit> = [],
     priv allowed_ms: u64 = 0,
+    /// Whether somebody watches, and nothing has a limit.
+    priv watched: bool = false,
     priv expected: TestStatus = .Passed,
     priv steps: Vec<TestStep> = [],
     /// Whether a step has failed, and nobody has said why.
@@ -286,6 +293,8 @@ pub struct TestState {
     /// What the project and the options say about snapshots and checks.
     priv rules: SnapshotRules = SnapshotRules {},
     priv checks: CheckTimes = CheckTimes {},
+    /// The contexts that are not of the test, such as that of the inspector.
+    priv apart: Vec<str> = [],
     /// How many snapshots without a name there were.
     priv unnamed: u64 = 0,
 }
@@ -305,8 +314,10 @@ pub enum TestChange {
     /// It is an error if it passes.
     ExpectFailure,
     SnapshotNamed,
+    /// This context is not one of the test.
+    Apart(str),
     BodyEnds,
-    /// What is done after the body gets this long.
+    /// What is done after the body gets this long. 0: as long as it likes.
     WrapUp(u64),
     Over,
 }
@@ -327,6 +338,7 @@ pub struct TestStart {
     priv file: str = "",
     priv rules: SnapshotRules = SnapshotRules {},
     priv checks: CheckTimes = CheckTimes {},
+    priv watched: bool = false,
 }
 
 priv fn rules_of(t: TestState) -> TestRules { TestRules { snapshots: t.rules.clone(), times: t.checks.clone(), owner: owner_in(t) } }
@@ -340,15 +352,15 @@ priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
     match move change {
         .Begin(start) => {
             let setup = t.setup.clone()
-            let TestStart { name, retry, allowed_ms, folder, writes, snapshot_dir, annotations, file, rules, checks } = move start
-            t = TestState { setup, name, running: true, began: now, retry, folder, writes, snapshot_dir, annotations, file, rules, checks }
+            let TestStart { name, retry, allowed_ms, folder, writes, snapshot_dir, annotations, file, rules, checks, watched } = move start
+            t = TestState { setup, name, running: true, began: now, retry, folder, writes, snapshot_dir, annotations, file, rules, checks, watched }
             allow(mut t, allowed_ms)
         },
         .StepBegins { name, boxed, timeout_ms } => {
             explain_steps(mut t, CAUGHT)
             let at = t.steps.len()
             let parent: Option<u64> = if t.open.is_empty() { .None } else { .Some(t.open[t.open.len() - 1]) }
-            if timeout_ms > 0 { t.limits.push(Limit { what: "the step ${json_string(name)}", allowed_ms: timeout_ms, ends: now.saturating_add(timeout_ms), step: .Some(at) }) }
+            if timeout_ms > 0 && !t.watched { t.limits.push(Limit { what: "the step ${json_string(name)}", allowed_ms: timeout_ms, ends: now.saturating_add(timeout_ms), step: .Some(at) }) }
             t.steps.push(TestStep { name, parent, boxed, began: now })
             t.open.push(at)
         },
@@ -372,14 +384,17 @@ priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
         .Annotate(one) => t.annotations.push(one),
         .Allow(ms) => allow(mut t, ms),
         .ExpectFailure => { t.expected = .Failed },
+        .Apart(id) => t.apart.push(id),
         .SnapshotNamed => { t.unnamed += 1 },
         .BodyEnds => { t.late = over_limit(t.limits, now) },
+        .WrapUp(0) => { t.limits = [] },
         .WrapUp(ms) => { t.limits = [Limit { what: "what is done after the test", allowed_ms: ms, ends: now.saturating_add(ms) }] },
         .Over => { t.running = false; t.limits = [] },
     }
 }
 
-priv fn allow(mut t: TestState, ms: u64) {
+priv fn allow(mut t: TestState, wanted: u64) {
+    let ms: u64 = if t.watched { 0 } else { wanted }
     t.allowed_ms = ms
     t.limits.retain({ limit => limit.step.is_some() })
     if ms > 0 { t.limits.push(Limit { what: "the test", allowed_ms: ms, ends: t.began.saturating_add(ms) }) }
@@ -472,6 +487,12 @@ pub struct TestOptions {
     /// The source of the test, such as "e2e/shop_tests.blood". Blood does not tell it. Only a
     /// `snapshotPathTemplate` that asks for the file needs it.
     pub file: str = "",
+    /// Pauses `page_test` at its start and after a failure, with the inspector of `Page.pause`, and takes away
+    /// all limits but those of the checks. `None`: as `debug` of the project or `PWDEBUG` says. Those also give
+    /// the browser of `ChromeTest` a window, for which it is too late here.
+    pub debug: Option<bool> = .None,
+    /// How it pauses then.
+    pub pause: PauseOptions = PauseOptions {},
 }
 
 /// What came of a test.
@@ -540,7 +561,12 @@ pub fn attempt_page_test(name: str, options: TestOptions = TestOptions {}, body:
             .Err(e) => return finish_test(plan, .Err(e), .Some(context), .None),
         }
     }
-    let outcome: Result<(), Error> = match try context.new_page() { .Ok(page) => body(page), .Err(e) => .Err(e.clone()) }
+    let opened = try {
+        let page = context.new_page()?
+        if plan.settings.debug { page.pause(options.pause)? }
+        page
+    }
+    let outcome: Result<(), Error> = match opened { .Ok(page) => body(page), .Err(e) => .Err(e.clone()) }
     finish_test(plan, move outcome, .Some(context), move recordings)
 }
 
@@ -564,6 +590,7 @@ priv struct TestPlan {
     video: RecordingMode = .Off,
     retry: u64 = 0,
     title: str = "",
+    pause: PauseOptions = PauseOptions {},
 }
 
 /// Where the files go when `BLOODWRIGHT_OUTPUT` is not set and a file is wanted all the same.
@@ -584,7 +611,11 @@ priv fn begin_test(name: str, options: TestOptions) -> TestPlan needs { Test, Br
     Test.change(.Begin(start.clone()))
     if name.is_empty() { fail .Check { detail: "a test needs a name" } }
     if !setup.retry.is_empty() { start.retry = std.num.parse_u64(setup.retry) ?? fail .Check { detail: "BLOODWRIGHT_RETRY must be a number, not ${json_string(quoted(setup.retry))}" } }
-    let settings = with_options(read_project(setup.settings)?, options)
+    let project = read_project(setup.settings)?
+    project.debug = project.debug || setup.debug
+    let settings = with_options(project, options)
+    if settings.debug { settings = without_hurry(settings) }
+    start.watched = settings.debug
     start.allowed_ms = settings.timeout_ms ?? start.allowed_ms
     start.rules = settings.snapshots.clone()
     start.checks = settings.checks.clone()
@@ -597,7 +628,7 @@ priv fn begin_test(name: str, options: TestOptions) -> TestPlan needs { Test, Br
     let (writes, retry) = (start.writes, start.retry)
     Test.change(.Begin(start))
     if writes { prepare_folder()? }
-    TestPlan { settings, screenshot, page_files, others: [one.context.id.clone() for one in Browser.contexts()], trace, video, retry, title: name.clone() }
+    TestPlan { settings, screenshot, page_files, others: [one.context.id.clone() for one in Browser.contexts()], trace, video, retry, title: name.clone(), pause: options.pause.clone() }
 }
 
 /// How long the files may take, and then closing the context.
@@ -615,8 +646,16 @@ priv fn finish_test(plan: TestPlan, move outcome: Result<(), Error>, own: Option
     let failed = ended.status == .Failed
     let notes: Vec<str> = []
     let pages: Vec<Page> = []
-    for one in Browser.contexts() { if !plan.others.contains(one.context.id) { for page in Browser.pages(one.context.id) { pages.push(page.clone()) } } }
+    for one in Browser.contexts() { if !plan.others.contains(one.context.id) && !state.apart.contains(one.context.id) { for page in Browser.pages(one.context.id) { pages.push(page.clone()) } } }
     for i in 0..pages.len() { keep_page(plan, pages[i], i + 1, failed, state.retry, mut notes) }
+    if plan.settings.debug {
+        Test.change(.WrapUp(0))
+        let held = try {
+            if failed && !pages.is_empty() { hold_failure(pages[pages.len() - 1], plan.pause, ended.error)? }
+            end_stepping()?
+        }
+        if held is .Err(e) { notes.push("the pause after the test broke off: ${e.message()}") }
+    }
     // The recordings end while their context is open. Those of a test that was skipped are dropped.
     if move recordings is .Some(running) {
         Test.change(.WrapUp(WRAP_UP_MS))

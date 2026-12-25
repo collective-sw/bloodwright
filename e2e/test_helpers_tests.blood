@@ -129,3 +129,35 @@ test "checks wait as long as the project says, and as long as the test says afte
         }
     }
 }
+
+// ---- A test that pauses ------------------------------------------------------------------------------
+
+// Never set `headless`, `debug` or `PWDEBUG` in the environment of a test here: `ChromeTest` would open a
+// window. `TestOptions.debug` does not.
+
+@tag("chrome")
+test "a watched test pauses at its start and at its failure, and goes on when somebody says so" {
+    provide { std.tasks.PoolTasks, Diary, bloodwright.ChromeTest } {
+        with_site() { port =>
+            let options = bloodwright.TestOptions { debug: .Some(true), expect_timeout_ms: .Some(60), timeout_ms: .Some(1), pause: bloodwright.PauseOptions { headless: true, script: pressing(port, "the test failed") } }
+            let failed = bloodwright.attempt_page_test("watched", options) { page => try {
+                page.set_content("<title>Shop</title><p>soup</p>")?
+                page.locator("p").click()?
+                page.locator("h1").expect(.Visible)?
+            } }
+            assert failed.error.contains("timed out after 60ms") && failed.message.contains("\n  page 1: about:blank \"Shop\"") && !failed.message.contains("page 2")
+            // One that passes has only the pause at its start, and leaves no inspector behind.
+            let passed = bloodwright.attempt_page_test("passes", options) { page => try { page.set_content("<p>x</p>")? } }
+            assert passed.status == .Passed && bloodwright.contexts().is_empty() && !bloodwright.Browser.is_stepping()
+            // Without a window and without `headless`, nobody could go on, so nothing stops.
+            let alone = bloodwright.attempt_page_test("alone", bloodwright.TestOptions { debug: .Some(true) }) { _ => try { bloodwright.fail_check("no")? } }
+            assert alone.message == "alone: no\n  page 1: about:blank"
+            let context = bloodwright.new_context()?
+            let page = context.new_page()?
+            page.goto("http://127.0.0.1:$port/said")?
+            let said = page.locator("body").text()?
+            context.close()?
+            assert difference(said, "page.pause()\nclick locator(\"p\")\nexpect(Visible) locator(\"h1\")\nthe test failed: ${failed.error}\npage.pause()") == ""
+        }?
+    }
+}

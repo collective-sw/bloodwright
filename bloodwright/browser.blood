@@ -53,6 +53,12 @@ pub service Browser {
     /// What the project of the running test says about checks and snapshots. Only `Browser.InTest` knows a
     /// test.
     fn test_rules() -> TestRules { TestRules {} }
+    /// A test has opened a context, or is about to close one. `Browser.InTest` records it if the test wants
+    /// that.
+    fn context_opened(c: Context) fails { Error } {}
+    fn context_closing(c: Context) {}
+    /// This context is the library's own and not one of the test, such as that of the inspector.
+    fn context_apart(id: str) {}
     /// Whether an inspector is asked before each action, and which.
     fn is_stepping() -> bool { false }
     fn stepping() -> Option<Inspector> { .None }

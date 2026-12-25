@@ -24,6 +24,11 @@ priv struct ProjectSettings {
     page_files: Option<ArtifactMode> = .None,
     trace: Option<RecordingMode> = .None,
     video: Option<RecordingMode> = .None,
+    /// How the browser of `ChromeTest` starts.
+    headless: bool = true,
+    channel: str = "",
+    /// Whether a test pauses at its start and at its failure, and has no limits.
+    debug: bool = false,
     /// `snapshotPathTemplate`, `ignoreSnapshots`, `updateSnapshots` and what `expect` says about snapshots.
     snapshots: SnapshotRules = SnapshotRules {},
     /// What `expect` says about times.
@@ -111,7 +116,15 @@ priv fn read_settings(json: str) -> ProjectSettings fails { Error, std.json.Bad 
             "expect" => read_expect(v, mut s.snapshots, mut s.checks)?,
             // What the paths of the project begin with, for `{testDir}`.
             "testdir" => { s.snapshots.test_dir = v.as_str()? },
-            "browsername" | "headless" | "channel" => {},
+            "headless" => { s.headless = v.as_bool()? },
+            "channel" => {
+                let name = v.as_str()?
+                let known = try channel_candidates("", name)
+                if known is .Err(.Launch { detail }) { fail bad_project(detail) }
+                s.channel = name
+            },
+            "debug" => { s.debug = v.as_bool()? },
+            "browsername" => {},
             _ => fail bad_project("there is no setting ${json_string(quoted(key))}"),
         }
     }
@@ -161,6 +174,7 @@ priv fn with_options(base: ProjectSettings, own: TestOptions) -> ProjectSettings
     if own.page_files.is_some() { s.page_files = own.page_files }
     if own.trace.is_some() { s.trace = own.trace }
     if own.video.is_some() { s.video = own.video }
+    if own.debug is .Some(debug) { s.debug = debug }
     // A state of the test's own takes the place of the project's file.
     if own.context.storage_state.is_some() { s.state_file = "" }
     s
