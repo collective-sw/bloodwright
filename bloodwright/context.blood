@@ -6,21 +6,50 @@ namespace bloodwright
 pub fn version() -> str needs { Browser } fails { Error } { cdp_version()? }
 
 /// An isolated set of cookies and storage, like a fresh browser profile.
-pub struct Context { priv id: str, priv timeout_ms: u64 }
+pub struct Context { priv id: str, priv timeout_ms: u64, priv options: ContextOptions = ContextOptions {} }
+
+/// The size of the part of a page that is visible, in CSS pixels.
+@derive(Copy, Eq, Show)
+pub struct Viewport { pub width: u64, pub height: u64 }
+
+/// How `new_context_with` sets up a context.
+@derive(Copy, Eq, Show)
+pub struct ContextOptions {
+    /// The size that every page of the context starts with. `None`: whatever the browser gives it.
+    pub viewport: Option<Viewport> = .None,
+    /// Whether pages may download files, which `Page.wait_for_download` then gives. They are kept in
+    /// the browser's temporary profile. `false`: every download is refused.
+    pub accept_downloads: bool = false,
+}
 
 /// Opens a context of its own for a test or a login. It lasts until it is closed or our
 /// connection to the browser ends.
-pub fn new_context() -> Context needs { Browser } fails { Error } {
-    Context { id: cdp_create_context()?, timeout_ms: DEFAULT_TIMEOUT_MS }
+pub fn new_context() -> Context needs { Browser } fails { Error } { new_context_with(ContextOptions {})? }
+
+/// Opens a context as `new_context` does, set up by `options`.
+pub fn new_context_with(options: ContextOptions) -> Context needs { Browser } fails { Error } {
+    if options.viewport is .Some(size) { check_viewport("new_context_with", size)? }
+    let id = cdp_create_context()?
+    errdefer dispose_quietly(id)
+    if options.accept_downloads { accept_downloads(id)? }
+    Context { id, timeout_ms: DEFAULT_TIMEOUT_MS, options }
+}
+
+priv fn dispose_quietly(id: str) needs { Browser } { cdp_dispose_context(id) ?? return }
+
+/// Chrome takes a size of 0 for "no size of its own", and does nothing.
+priv fn check_viewport(call: str, size: Viewport) fails { Error } {
+    if size.width > 0 && size.height > 0 { return }
+    fail .Protocol { method: call.clone(), detail: "a viewport of ${size.width} by ${size.height} has nothing to show; both sides must be at least 1" }
 }
 
 /// A page in the browser's default context.
 ///
 /// All users of a shared browser share that context, and its pages stay open until they are
 /// closed. A test is better off with `new_context`.
-pub fn new_page() -> Page needs { Browser } fails { Error } { open_page("", DEFAULT_TIMEOUT_MS)? }
+pub fn new_page() -> Page needs { Browser } fails { Error } { open_page("", DEFAULT_TIMEOUT_MS, ContextOptions {})? }
 
-pub fn Context.new_page(c: Context) -> Page needs { Browser } fails { Error } { open_page(c.id, c.timeout_ms)? }
+pub fn Context.new_page(c: Context) -> Page needs { Browser } fails { Error } { open_page(c.id, c.timeout_ms, c.options)? }
 
 /// Closes every page of the context and forgets its cookies and storage.
 pub fn Context.close(move c: Context) needs { Browser } fails { Error } { cdp_dispose_context(c.id)? }

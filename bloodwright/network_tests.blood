@@ -1,0 +1,235 @@
+namespace bloodwright
+
+fn evaluated() -> Canned { Canned { method: "Runtime.evaluate", events: [], result: r#"{"result":{"type":"number","value":0}}"# } }
+
+/// An event of session S1. `params` is the inside of the object.
+fn event(method: str, params: str) -> str { "{\"method\":\"$method\",\"params\":{$params},\"sessionId\":\"S1\"}" }
+
+/// A request of the document L1 in the frame T1. `more` are further members, with a comma before.
+fn sent(id: str, method: str, url: str, more: str) -> str {
+    event("Network.requestWillBeSent", "\"requestId\":\"$id\",\"loaderId\":\"L1\",\"frameId\":\"T1\",\"request\":{\"url\":\"$url\",\"method\":\"$method\",\"headers\":{}}$more")
+}
+
+fn answered(id: str, status: u64) -> str { event("Network.responseReceived", "\"requestId\":\"$id\",\"response\":{\"url\":\"\",\"status\":$status}") }
+
+fn ended(id: str) -> str { event("Network.loadingFinished", "\"requestId\":\"$id\"") }
+
+fn paused(id: str, method: str, url: str, headers: str, more: str) -> str {
+    event("Fetch.requestPaused", "\"requestId\":\"$id\",\"request\":{\"url\":\"$url\",\"method\":\"$method\",\"headers\":{$headers}}$more")
+}
+
+/// The commands sent so far with this method, by their params.
+fn params_of(method: str) -> Vec<str> needs { Wire.FakeControl } fails { std.json.Bad } {
+    let all: Vec<str> = []
+    for frame in Wire.FakeControl.sent() {
+        let command = std.json.Cursor.new(frame)
+        if command.str_or("method", "")? == method { all.push(raw_json(command.field("params")?)?) }
+    }
+    all
+}
+
+/// Hands `events` to a page, as if they had come during some call.
+fn deliver(move events: Vec<str>) -> Canned { Canned { method: "Page.enable", events, result: "{}" } }
+
+@tag("unit")
+test "routes are switched on with the first and off with the last" {
+    let script = done(["Fetch.enable", "Fetch.enable", "Fetch.enable", "Fetch.disable"])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page()
+        page.route("**/a", .Abort)?
+        // Another answer, and another method, are no news for Chrome.
+        page.route("**/a", .Json("{}"))?
+        page.route("POST **/a", .Json("{}"))?
+        page.route("**/{b,c}?x", .Continue)?
+        page.unroute("**/{b,c}?x")?
+        page.unroute("**/a")?
+        page.unroute("POST **/a")?
+        assert Wire.FakeControl.sent() == [
+            r#"{"id":1,"method":"Fetch.enable","sessionId":"S1","params":{"patterns":[{"urlPattern":"*/a"}]}}"#,
+            r#"{"id":2,"method":"Fetch.enable","sessionId":"S1","params":{"patterns":[{"urlPattern":"*/a"},{"urlPattern":"*/b\\?x"},{"urlPattern":"*/c\\?x"}]}}"#,
+            r#"{"id":3,"method":"Fetch.enable","sessionId":"S1","params":{"patterns":[{"urlPattern":"*/a"}]}}"#,
+            r#"{"id":4,"method":"Fetch.disable","sessionId":"S1","params":{}}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "a paused request is answered during any call, by the last route that fits" {
+    let origin = r#""oRigin":"http://b""#
+    let cases: Vec<(str, str, str)> = [
+        (paused("R", "GET", "http://h/a", "", ""), "Fetch.fulfillRequest", r#"{"requestId":"R","responseCode":200,"responseHeaders":[{"name":"Content-Type","value":"application/json"}],"body":"eyJ4Ijoiw6kifQ=="}"#),
+        (paused("R", "POST", "http://h/a", "", ""), "Fetch.failRequest", r#"{"requestId":"R","errorReason":"Failed"}"#),
+        (paused("R", "GET", "http://h/b", "", ""), "Fetch.fulfillRequest", r#"{"requestId":"R","responseCode":404,"responseHeaders":[{"name":"Content-Type","value":"text/plain"}],"body":"bm8="}"#),
+        (paused("R", "GET", "http://h/c", "", ""), "Fetch.continueRequest", r#"{"requestId":"R"}"#),
+        (paused("R", "GET", "http://h/nobody", "", ""), "Fetch.continueRequest", r#"{"requestId":"R"}"#),
+        // The server sent it on from elsewhere.
+        (paused("R", "GET", "http://h/a", "", r#","redirectedRequestId":"R0""#), "Fetch.continueRequest", r#"{"requestId":"R"}"#),
+        // Another site asks.
+        (paused("R", "GET", "http://h/a", origin, ""), "Fetch.fulfillRequest", r#"{"requestId":"R","responseCode":200,"responseHeaders":[{"name":"Access-Control-Allow-Origin","value":"http://b"},{"name":"Access-Control-Allow-Credentials","value":"true"},{"name":"Content-Type","value":"application/json"}],"body":"eyJ4Ijoiw6kifQ=="}"#),
+        (paused("R", "OPTIONS", "http://h/a", "$origin,\"Access-Control-Request-Method\":\"PUT\",\"Access-Control-Request-Headers\":\"x-a\"", ""), "Fetch.fulfillRequest", r#"{"requestId":"R","responseCode":204,"responseHeaders":[{"name":"Access-Control-Allow-Origin","value":"http://b"},{"name":"Access-Control-Allow-Credentials","value":"true"},{"name":"Access-Control-Allow-Methods","value":"PUT"},{"name":"Access-Control-Allow-Headers","value":"x-a"}],"body":""}"#),
+        (paused("R", "OPTIONS", "http://h/a", "$origin,\"Access-Control-Request-Method\":\"POST\"", ""), "Fetch.failRequest", r#"{"requestId":"R","errorReason":"Failed"}"#),
+    ]
+    for (event, method, params) in cases {
+        let script = done(["Fetch.enable", "Fetch.enable", "Fetch.enable"])
+        script.push(deliver([event.clone()]))
+        provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+            let page = test_page()
+            page.route("**/{a,b,c}", .Json("{\"x\":\"é\"}"))?
+            page.route("POST **/a", .Abort)?
+            page.route("**/b", .Fulfill { status: 404, content_type: "text/plain", body: "no" })?
+            page.route("**/c", .Continue)?
+            let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+            assert params_of(method)? == [params.clone()]
+            // It is over with that, and nobody finds it among the events.
+            assert Browser.take_events("S1").is_empty()
+        }
+    }
+}
+
+@tag("unit")
+test "a refused route changes nothing" {
+    provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        let page = test_page()
+        for (reply, why) in [
+            (Reply.Fulfill { status: 199, content_type: "", body: "" }, "the status 199 is not between 200 and 599"),
+            (.Fulfill { status: 600, content_type: "", body: "" }, "the status 600 is not between 200 and 599"),
+            (.Fulfill { status: 200, content_type: "a\r\nb: c", body: "" }, "the content type \"a\\r\\nb: c\" has characters that a header cannot have"),
+        ] {
+            assert message(try page.route("**/a", reply)) == "route(\"**/a\"): $why"
+        }
+        assert Wire.FakeControl.sent().is_empty() && Browser.page_state("S1").routes.is_empty()
+    }
+}
+
+@tag("unit")
+test "requests are remembered with their bodies and answers, one for each step of a redirect" {
+    let events: Vec<str> = [
+        sent("1", "POST", "http://h/a", ""),
+        event("Network.requestWillBeSent", r#""requestId":"2","loaderId":"L1","frameId":"T1","request":{"url":"http://h/b","method":"POST","postData":"{\"n\":1}"}"#),
+        answered("2", 201),
+        sent("1", "GET", "http://h/c", r#","redirectResponse":{"status":303}"#),
+        // These are not the page's requests to a server.
+        sent("3", "GET", "data:,x", ""),
+        sent("4", "GET", "blob:http://h/1", ""),
+        sent("5", "OPTIONS", "http://h/b", r#","initiator":{"type":"preflight"}"#),
+    ]
+    let script: Vec<Canned> = [deliver(events), evaluated(), evaluated()]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page().with_timeout(100)
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert page.requests("**")? == [
+            Request { url: "http://h/a", method: "POST", post_data: .None },
+            Request { url: "http://h/b", method: "POST", post_data: .Some("{\"n\":1}") },
+            Request { url: "http://h/c", method: "GET", post_data: .None },
+        ]
+        assert page.wait_for_response("**")? == Response { url: "http://h/a", status: 303 }
+        assert page.wait_for_response("**")? == Response { url: "http://h/b", status: 201 }
+        assert message(try page.wait_for_response("**")) == "wait_for_response \"**\": timed out after 100ms; 1 of 3 fitting requests had no answer"
+        // The requests have not been returned yet, whatever the answers.
+        assert page.wait_for_request("POST **")?.url == "http://h/a"
+        assert page.wait_for_request("**")?.url == "http://h/b"
+        assert Browser.exchanges("S1", .Document("1"))[0].request.url == "http://h/c"
+        page.forget_requests()?
+        assert message(try page.wait_for_request("**")) == "wait_for_request \"**\": timed out after 100ms; the page has sent no request"
+    }
+}
+
+@tag("unit")
+test "the oldest requests are forgotten, but not those of documents" {
+    let t = Traffic {}
+    for i in 0..MAX_EXCHANGES + 5 {
+        let loader = if i == 0 { "0" } else { "L" }
+        request_sent(mut t, Sent { id: "$i", request: Request { url: "http://h/$i", method: "GET", post_data: .None }, frame: "T1", loader, redirect_status: .None, counts: true }, 0)
+    }
+    assert t.exchanges.len() == MAX_EXCHANGES
+    assert t.exchanges[0].id == "0" && t.exchanges[1].id == "6"
+}
+
+@tag("unit")
+test "NetworkIdle waits 500 ms from the last end, and names what is running" {
+    let script: Vec<Canned> = [deliver([sent("1", "GET", "http://h/a", ""), sent("2", "GET", "http://h/b", ""), sent("3", "POST", "http://h/beacon", r#","type":"Ping""#), ended("2")]), evaluated(), evaluated(), deliver([ended("1")])]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page().with_timeout(700)
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert message(try page.wait_for_load_state(.NetworkIdle)) == "wait_for_load_state .NetworkIdle: timed out after 700ms; 1 request was still running: GET http://h/a"
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        let over = Browser.now_ms()
+        page.wait_for_load_state(.NetworkIdle)?
+        assert Browser.now_ms() - over == 500
+    }
+}
+
+@tag("unit")
+test "a mouse or key event counts as something that happens" {
+    let script = events_done("Mouse", 1)
+    script.push(evaluated())
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        std.sys.Clock.sleep(std.time.millis(5_000))
+        test_page().mouse_down()?
+        let clicked = Browser.now_ms()
+        test_page().wait_for_load_state(.NetworkIdle)?
+        assert Browser.now_ms() - clicked == 500
+    }
+}
+
+@tag("unit")
+test "a new document ends what the one before was loading" {
+    let t = Traffic {}
+    for (id, frame, loader) in [("1", "T1", "L1"), ("2", "F2", "L2"), ("3", "F3", "L3"), ("4", "F2", "L4")] {
+        request_sent(mut t, Sent { id: id.clone(), request: Request { url: "http://h/$id", method: "GET", post_data: .None }, frame: frame.clone(), loader: loader.clone(), redirect_status: .None, counts: true }, 0)
+    }
+    // A frame shows a new document, whose request goes on.
+    document_shown(mut t, "F2", "L4", false, 7)
+    assert [f.id.clone() for f in t.flights] == ["1", "3", "4"] && t.changed_ms == 7
+    document_shown(mut t, "T1", "L5", true, 8)
+    assert t.flights.is_empty()
+}
+
+@tag("unit")
+test "goto_status gives the status of the document that arrives" {
+    let started = r#"{"id":1,"result":{"frameId":"T1","loaderId":"L1"}}"#
+    let cases: Vec<(str, u64)> = [("http://h/", 404), ("file:///a", 0)]
+    for (url, status) in cases {
+        let events: Vec<str> = [sent("L1", "GET", url, ""), answered("L1", 404), started.clone(), committed("T1", "L1"), loaded("T1", "L1")]
+        provide { std.sys.Clock.Test, Wire.Fake([Canned { method: "Page.navigate", events, result: "" }]), Browser.Live } {
+            assert test_page().goto_status(url)? == status
+        }
+    }
+}
+
+@tag("unit")
+test "downloads: the exact command, and only into a profile of ours" {
+    let line = "/x/chrome --headless --user-data-dir=/tmp/a b/bloodwright-Q1 --flag about:blank"
+    let answered: Vec<(str, str)> = [("Target.createBrowserContext", r#"{"browserContextId":"C1"}"#), ("SystemInfo.getInfo", "{\"commandLine\":${json_string(line)}}"), ("Browser.setDownloadBehavior", "{}")]
+    provide { std.sys.Clock.Test, Wire.Fake(answers(answered)), Browser.Live } {
+        let _ = new_context_with(ContextOptions { accept_downloads: true })?
+        assert Wire.FakeControl.sent()[2] == r#"{"id":3,"method":"Browser.setDownloadBehavior","params":{"behavior":"allowAndName","browserContextId":"C1","downloadPath":"/tmp/a b/bloodwright-Q1/bloodwright-downloads","eventsEnabled":true}}"#
+    }
+    for line in ["chrome", "chrome --user-data-dir=/Users/ada/Chrome --x", "chrome --user-data-dir=bloodwright-1", "chrome --user-data-dir=/tmp/bloodwright-1/other"] {
+        let answered: Vec<(str, str)> = [("Target.createBrowserContext", r#"{"browserContextId":"C1"}"#), ("SystemInfo.getInfo", "{\"commandLine\":${json_string(line)}}"), ("Target.disposeBrowserContext", "{}")]
+        provide { std.sys.Clock.Test, Wire.Fake(answers(answered)), Browser.Live } {
+            let r = try new_context_with(ContextOptions { accept_downloads: true })
+            assert message(move r) == "new_context_with failed: accept_downloads needs a browser that Bloodwright started, whose temporary profile takes the files"
+            assert Wire.FakeControl.sent()[2].contains("Target.disposeBrowserContext")
+        }
+    }
+}
+
+@tag("unit")
+test "each download is returned once, when it is over" {
+    let begun = event("Page.downloadWillBegin", r#""guid":"G1","suggestedFilename":"a.csv""#)
+    let other = event("Page.downloadWillBegin", r#""guid":"G2","suggestedFilename":"b.csv""#)
+    let script: Vec<Canned> = [
+        deliver([begun, other, r#"{"method":"Browser.downloadProgress","params":{"guid":"G1","state":"inProgress"}}"#]),
+        deliver([r#"{"method":"Browser.downloadProgress","params":{"guid":"G2","state":"canceled"}}"#, r#"{"method":"Browser.downloadProgress","params":{"guid":"G1","state":"completed","filePath":"/tmp/G1"}}"#]),
+    ]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page().with_timeout(50)
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert message(try page.wait_for_download()) == "wait_for_download: timed out after 50ms; \"a.csv\" was still loading"
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert page.wait_for_download()? == Download { suggested_name: "a.csv", path: "/tmp/G1" }
+        assert message(try page.wait_for_download()) == "wait_for_download failed: the download of \"b.csv\" was broken off"
+        assert Browser.page_state("S1").downloads.is_empty()
+    }
+}

@@ -1,0 +1,230 @@
+// The mouse and the keyboard of a page, moved by hand. `Locator.click`, `fill` and `press` wait for
+// their element. Nothing here waits for anything but the page's own handling of the event.
+//
+// Where the mouse is and which keys are held is remembered with the page, in `PageState`, so every
+// clone of a `Page` moves the same mouse.
+
+namespace bloodwright
+
+// ---- Mouse -----------------------------------------------------------------------------------
+
+/// Moves the mouse to a place in the visible part of the page, in CSS pixels from its top left.
+///
+/// Returns when the page has seen the move, which can take until it paints its next frame, at most
+/// about 17 ms on an idle machine.
+pub fn Page.mouse_move(p: Page, x: f64, y: f64) needs { Browser } fails { Error } { p.mouse_move_steps(x, y, 1)? }
+
+/// Moves the mouse to a place in `steps` equal steps, as a hand does.
+///
+/// The page sees one move for each step. Libraries for dragging often need two or more. 0 steps
+/// count as 1.
+pub fn Page.mouse_move_steps(p: Page, x: f64, y: f64, steps: u64) needs { Browser } fails { Error } {
+    let start = Browser.page_state(p.session)
+    let count = std.num.max(steps, 1)
+    for i in 1..=count {
+        let part = i.to_f64() / count.to_f64()
+        // The last step is exact, whatever rounding does to the others.
+        let at_x = if i == count { x } else { start.mouse_x + (x - start.mouse_x) * part }
+        let at_y = if i == count { y } else { start.mouse_y + (y - start.mouse_y) * part }
+        Browser.change_page(p.session, .MouseAt { x: at_x, y: at_y })
+        send_mouse(p, "mouse_move", "mouseMoved")?
+    }
+}
+
+/// Presses the left button where the mouse is. It stays down until `mouse_up`.
+pub fn Page.mouse_down(p: Page) needs { Browser } fails { Error } {
+    Browser.change_page(p.session, .MouseButton { down: true })
+    send_mouse(p, "mouse_down", "mousePressed")?
+}
+
+/// Lets go of the left button where the mouse is.
+pub fn Page.mouse_up(p: Page) needs { Browser } fails { Error } {
+    Browser.change_page(p.session, .MouseButton { down: false })
+    send_mouse(p, "mouse_up", "mouseReleased")?
+}
+
+/// Moves the mouse to a place and clicks there with the left button, whatever is there.
+///
+/// Prefer `Locator.click`, which waits for its element and makes sure to hit it.
+pub fn Page.mouse_click(p: Page, x: f64, y: f64) needs { Browser } fails { Error } {
+    p.mouse_move(x, y)?
+    p.mouse_down()?
+    p.mouse_up()?
+}
+
+/// Turns the wheel where the mouse is: `dy` CSS pixels down and `dx` to the right.
+///
+/// The page scrolls a moment after this returns. Wait for what you expect to see.
+pub fn Page.mouse_wheel(p: Page, dx: f64, dy: f64) needs { Browser } fails { Error } {
+    let state = Browser.page_state(p.session)
+    try { cdp_mouse_wheel(p.session, state.mouse_x, state.mouse_y, dx, dy, modifier_bits(state.held), p.timeout_ms)? } catch {
+        e => fail timed_out(e, "mouse_wheel", "", p.timeout_ms, NO_REPLY),
+    }
+}
+
+/// Sends a mouse event for the mouse as it is remembered.
+priv fn send_mouse(p: Page, action: str, kind: str) needs { Browser } fails { Error } {
+    let state = Browser.page_state(p.session)
+    try { cdp_mouse_event(p.session, kind, state.mouse_x, state.mouse_y, state.mouse_down, modifier_bits(state.held), p.timeout_ms)? } catch {
+        e => fail timed_out(e, action, "", p.timeout_ms, NO_REPLY),
+    }
+}
+
+// ---- Keyboard --------------------------------------------------------------------------------
+
+/// The keys that change what others do: name, `code`, Windows key code and Chrome's bit.
+priv fn modifier_keys() -> Vec<(str, str, u64, u64)> {
+    [("Alt", "AltLeft", 18, 1), ("Control", "ControlLeft", 17, 2), ("Meta", "MetaLeft", 91, 4), ("Shift", "ShiftLeft", 16, 8)]
+}
+
+/// Chrome's bit for the modifier `name`, or 0 when that is another key.
+priv fn modifier_bit(name: str) -> u64 {
+    for (known, _, _, bit) in modifier_keys() {
+        if known == name { return bit }
+    }
+    0
+}
+
+priv fn modifier_bits(held: Vec<str>) -> u64 {
+    let bits: u64 = 0
+    for name in held { bits += modifier_bit(name) }
+    bits
+}
+
+/// The key `name`, which may be a modifier. Fails as `find_key` does.
+priv fn find_any_key(name: str) -> Key fails { Error } {
+    for (known, code, windows_code, _) in move modifier_keys() {
+        if known == name { return Key { key: known, code, windows_code, text: "", shift: false } }
+    }
+    find_key(name)?
+}
+
+/// A key that is pressed while modifiers are held, such as "Control+Shift+A".
+@derive(Eq, Show)
+priv struct Chord { modifiers: Vec<str>, key: str }
+
+/// Splits the name of a key at its plus signs. The plus sign itself is a key too: "+", "Control++".
+priv fn read_chord(name: str) -> Chord fails { Error } {
+    if name == "+" || !name.contains("+") { return Chord { modifiers: [], key: name.clone() } }
+    let on_plus = name.ends_with("++")
+    let parts = if on_plus { name[0..name.len() - 2].clone().split("+") } else { name.split("+") }
+    let key = if on_plus { "+" } else { parts.pop() ?? "" }
+    for part in parts {
+        if modifier_bit(part) == 0 { fail .Selector { target: "press(${json_string(name)})", detail: "${json_string(part)} is not Shift, Control, Alt or Meta" } }
+    }
+    // An unknown key is told with the whole name.
+    let _ = try { find_any_key(key)? } catch {
+        Error.Selector { detail, .. } => fail .Selector { target: "press(${json_string(name)})", detail },
+        e => fail e,
+    }
+    Chord { modifiers: move parts, key }
+}
+
+/// `key` as it is with the held modifiers: Shift changes the character, and the others keep it from
+/// being typed.
+priv fn with_modifiers(move key: Key, bits: u64) -> Key {
+    let shifted = if bits >= 8 { shifted_key(move key) } else { key }
+    if bits % 8 > 0 { Key { text: "", ..shifted } } else { shifted }
+}
+
+/// The key as Shift makes it: "a" gives "A" and "1" gives "!".
+priv fn shifted_key(move key: Key) -> Key {
+    if key.shift || key.text.is_empty() || key.key == " " || key.key == "Enter" { return key }
+    let character = std.text.ascii_upper_str(key.key)
+    for (plain, shifted, _, _) in move symbol_keys() {
+        if plain == key.key { character = shifted }
+    }
+    Key { key: character.clone(), text: character, shift: true, ..key }
+}
+
+/// The editing command that macOS menus give to a key with Meta. Pages in headless Chrome have no
+/// menu, so it goes along with the key.
+priv fn editing_command(code: str, bits: u64) -> str {
+    match code {
+        "KeyA" if bits == 4 => "selectAll",
+        "KeyZ" if bits == 4 => "undo",
+        "KeyZ" if bits == 12 => "redo",
+        _ => "",
+    }
+}
+
+/// Sends one half of a key press with the modifiers that are held now, as part of the action `w`.
+priv fn send_key(w: Wait, p: Page, name: str, down: bool) needs { Browser } fails { Error } {
+    let bits = modifier_bits(Browser.page_state(p.session).held)
+    let key = with_modifiers(find_any_key(name)?, bits)
+    // A key such as "A" or "?" implies Shift, held or not.
+    let sent = if key.shift && bits < 8 { bits + 8 } else { bits }
+    let command = if down { editing_command(key.code, bits) } else { "" }
+    try { cdp_key_event(p.session, key, down, sent, command, answer_time(w))? } catch { e => fail during(w, e, NO_REPLY) }
+}
+
+/// Presses one key and does not let go. `key_up` does.
+///
+/// The names are those of `press`, and also Shift, Control, Alt and Meta. A held modifier counts for
+/// every key and mouse event until `key_up`.
+pub fn Page.key_down(p: Page, key: str) needs { Browser } fails { Error } {
+    let _ = find_named(key, "key_down")?
+    if modifier_bit(key) > 0 { Browser.change_page(p.session, .KeyHeld(key.clone())) }
+    send_key(wait_start("key_down", json_string(key), p.timeout_ms), p, key, true)?
+}
+
+/// Lets go of a key.
+pub fn Page.key_up(p: Page, key: str) needs { Browser } fails { Error } {
+    let _ = find_named(key, "key_up")?
+    if modifier_bit(key) > 0 { Browser.change_page(p.session, .KeyFree(key.clone())) }
+    send_key(wait_start("key_up", json_string(key), p.timeout_ms), p, key, false)?
+}
+
+/// `find_any_key`, for an error that names the call.
+priv fn find_named(key: str, call: str) -> Key fails { Error } {
+    try { find_any_key(key)? } catch {
+        Error.Selector { detail, .. } => fail .Selector { target: "$call(${json_string(key)})", detail },
+        e => fail e,
+    }
+}
+
+/// Presses the keys of `chord` in order and lets go of them in reverse, as the action `w`.
+priv fn press_chord(w: Wait, p: Page, chord: Chord) needs { Browser } fails { Error } {
+    // Those that `key_down` holds already stay held.
+    let held = Browser.page_state(p.session).held.clone()
+    let added = [name.clone() for name in chord.modifiers if !held.contains(name)]
+    let pressed = try {
+        for name in added {
+            Browser.change_page(p.session, .KeyHeld(name.clone()))
+            send_key(w, p, name, true)?
+        }
+        send_key(w, p, chord.key, true)?
+        last_event(try send_key(w, p, chord.key, false))?
+    }
+    let count = added.len()
+    for i in 0..count {
+        let name = added[count - 1 - i].clone()
+        // After a failure too, so that no modifier stays held for the rest of the test.
+        Browser.change_page(p.session, .KeyFree(name.clone()))
+        if pressed.is_ok() { last_event(try send_key(w, p, name, false))? }
+    }
+    pressed?
+}
+
+/// Types `text` in the focused element, key by key.
+///
+/// The page sees `keydown`, `keyup` and `input` for each character. One that a US keyboard does not
+/// have, such as "é", arrives as text without a key. A line break presses Enter. `Locator.fill` is
+/// faster and replaces what was there.
+pub fn Page.type_text(p: Page, text: str) needs { Browser } fails { Error } {
+    let wait = wait_start("type_text", json_string(quoted(text)), p.timeout_ms)
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at + 1
+        while !text.is_char_boundary(end) { end += 1 }
+        let character = text[at..end].clone()
+        at = end
+        let name = if character == "\n" || character == "\r" { "Enter" } else { character.clone() }
+        if (try find_key(name)).is_ok() {
+            send_key(wait, p, name, true)?
+            send_key(wait, p, name, false)?
+        } else {
+            try { cdp_insert_text(p.session, character, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
+        }
+    }
+}

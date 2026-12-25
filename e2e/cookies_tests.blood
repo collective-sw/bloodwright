@@ -1,0 +1,89 @@
+namespace e2e
+
+fn echo(page: bloodwright.Page) -> Echo needs { bloodwright.Browser } fails { bloodwright.Error } {
+    page.eval<Echo>("JSON.parse(document.body.innerText)")?
+}
+
+@tag("chrome")
+test "cookies set before the first navigation sign a user in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        context.add_cookies([
+            bloodwright.Cookie { name: "session", value: "abc.def", domain: "localhost", http_only: true },
+            bloodwright.Cookie { name: "user_id", value: "test-user-id", domain: "localhost" },
+            bloodwright.Cookie { name: "user_name", value: "Test User", domain: "localhost" },
+        ])?
+        let page = context.new_page()?
+        let stranger = bloodwright.new_context()?
+        let other = stranger.new_page()?
+        with_site() { port =>
+            // The server sees all three, whatever the port.
+            page.goto("http://localhost:$port/echo")?
+            assert echo(page)?.cookie == "session=abc.def; user_id=test-user-id; user_name=Test User"
+            // The page sees those that are not `http_only`.
+            assert page.eval<str>("document.cookie")? == "user_id=test-user-id; user_name=Test User"
+            // Another host and another context see none.
+            page.goto("http://127.0.0.1:$port/echo")?
+            assert echo(page)?.cookie == ""
+            other.goto("http://localhost:$port/echo")?
+            assert echo(other)?.cookie == ""
+        }?
+        context.close()?
+        stranger.close()?
+    }
+}
+
+@tag("chrome")
+test "cookies gives back what was set, by us and by the server, and clear_cookies deletes it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        assert context.cookies()?.is_empty()
+        let full = bloodwright.Cookie { name: "full", value: "\"é\\\"", domain: ".example.com", path: "/a", http_only: true, secure: true, same_site: .Some(.None), expires: .Some(1_800_000_000) }
+        context.add_cookies([full.clone()])?
+        assert context.cookies()? == [full]
+        // The same name, domain and path: the new value replaces the old one.
+        let lax = bloodwright.Cookie { name: "theme", value: "dark", domain: "localhost", same_site: .Some(.Lax) }
+        context.add_cookies([bloodwright.Cookie { value: "light", ..lax.clone() }, lax.clone()])?
+        context.clear_cookies()?
+        assert context.cookies()?.is_empty()
+        context.add_cookies([lax.clone()])?
+        with_site() { port =>
+            page.goto("http://localhost:$port/sign-in")?
+            let all = context.cookies()?
+            assert all.len() == 2
+            assert all.contains(lax)
+            assert all.contains(bloodwright.Cookie { name: "from", value: "server", domain: "localhost", http_only: true })
+            context.clear_cookies()?
+            page.goto("http://localhost:$port/echo")?
+            assert echo(page)?.cookie == ""
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a cookie that Chrome refuses, or would drop in silence, is named" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let good = bloodwright.Cookie { name: "good", value: "1", domain: "localhost" }
+        let rules = "it needs a name or a value, a domain, a path that starts with /, and no control characters or semicolons"
+        for (bad, why) in [
+            (bloodwright.Cookie { name: "a;b", ..good.clone() }, "cookie \"a;b\": $rules"),
+            (bloodwright.Cookie { name: "nowhere", domain: "", ..good.clone() }, "cookie \"nowhere\": $rules"),
+            (bloodwright.Cookie { name: "path", path: "a", ..good.clone() }, "cookie \"path\": $rules"),
+            (bloodwright.Cookie { name: "site", same_site: .Some(.None), ..good.clone() }, "cookie \"site\": same_site .None needs secure: true"),
+        ] {
+            assert refusal(try context.add_cookies([bad.clone()])) == "add_cookies failed: $why"
+        }
+        assert context.cookies()?.is_empty()
+        let gone = context.clone()
+        context.close()?
+        assert refusal(try gone.cookies()) == "Storage.getCookies failed: the context is closed"
+    }
+}
+
+/// The message of a call that must fail.
+fn refusal<T>(move r: Result<T, bloodwright.Error>) -> str {
+    match move r { .Ok(_) => "no error", .Err(e) => e.message() }
+}
