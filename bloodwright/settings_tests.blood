@@ -69,7 +69,7 @@ test "headers of a page go on top of those of its context" {
         page.set_extra_http_headers([("x-a", "page")])?
         page.set_extra_http_headers([])?
         assert params_of("Network.setExtraHTTPHeaders")? == [r#"{"headers":{"X-A":"1","X-B":"2"}}"#, r#"{"headers":{"X-B":"2","x-a":"page"}}"#, r#"{"headers":{"X-A":"1","X-B":"2"}}"#]
-        assert message(try page.set_extra_http_headers([("Host", "x")])) == "set_extra_http_headers failed: the header Host belongs to the connection, and only the browser can set it"
+        assert message(try page.set_extra_http_headers([("Host", "x")])) == "set_extra_http_headers failed: the header Host belongs to the connection and cannot be set"
         assert message(try context.set_extra_http_headers([("X-A", "\n")])) == "set_extra_http_headers failed: the header X-A has the value \"\\n\", with characters that a header cannot have"
     }
 }

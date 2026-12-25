@@ -36,7 +36,8 @@ pub enum HttpFailure {
 priv const MAX_ANSWER_BYTES: u64 = 256 * 1024 * 1024
 
 /// The real connection: HTTP/1.1, over TLS for https. Certificates must be good, and this cannot be
-/// switched off: provide `std.sys.TlsRoots` with the one of a test server instead.
+/// switched off: provide a `std.sys.TlsRoots` with the authority
+/// of a test server instead.
 pub layer Http.Live: Http needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     fn send(request: HttpRequest) -> HttpAnswer fails { HttpFailure } { http_send(request)? }
     fn now_ms() -> u64 { std.sys.Clock.wall().ns.to_u64() / NS_PER_MS }

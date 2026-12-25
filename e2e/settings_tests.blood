@@ -18,7 +18,7 @@ test "extra headers of a context and of a page" {
             }
             context.set_extra_http_headers([])?
             assert early.eval<Seen>("fetch('/echo').then(r => r.json())")?.mine == ""
-            assert refusal(try early.set_extra_http_headers([("Content-Length", "1")])) == "set_extra_http_headers failed: the header Content-Length belongs to the connection, and only the browser can set it"
+            assert refusal(try early.set_extra_http_headers([("Content-Length", "1")])) == "set_extra_http_headers failed: the header Content-Length belongs to the connection and cannot be set"
         }?
         context.close()?
     }

@@ -178,6 +178,19 @@ test "a broken connection is tried again as often as asked, and the time is for 
 }
 
 @tag("unit")
+test "a request after a redirect has the time that is left" {
+    let script: Vec<Result<HttpAnswer, HttpFailure>> = [answer(302, [("Location", "/b")], ""), answer(302, [("Location", "/c")], ""), answer(200, [], "")]
+    provide { std.sys.Clock.Test, Http.Fake(move script) } {
+        let api = new_api_context()?
+        // Every look at the clock takes 30 ms.
+        std.sys.Clock.Test.set_step(std.time.millis(30))
+        let late = failed_with(try api.get("http://h/a", ApiCall { timeout_ms: .Some(80) }))
+        assert late == "api.get http://h/c: timed out after 80ms; there was no answer yet"
+        assert [r.timeout_ms for r in Http.FakeControl.requests()] == [50, 20]
+    }
+}
+
+@tag("unit")
 test "what cannot be asked" {
     provide { std.sys.Clock.Test, Http.Fake([]) } {
         let api = new_api_context()?

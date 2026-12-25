@@ -69,6 +69,17 @@ test "routes fall back to those before them, with their changes, and count their
 }
 
 @tag("unit")
+test "of two routes that fall back, the one that is asked last has the last word" {
+    provide { std.sys.Clock.Test, Wire.Fake(after_routes(2, [deliver([paused("R", "GET", "http://h/a", "", "")])])), Browser.Live } {
+        let page = test_page()
+        page.route("**/a", .FallbackWith(Overrides { method: .Some("PUT"), set_headers: [("x-a", "first")] }))?
+        page.route("GET **/a", .FallbackWith(Overrides { method: .Some("GET"), url: .Some("http://h/a"), set_headers: [("X-A", "last"), ("x-b", "1")] }))?
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert params_of("Fetch.continueRequest")? == [r#"{"requestId":"R","url":"http://h/a","method":"PUT","headers":[{"name":"x-b","value":"1"},{"name":"x-a","value":"first"}]}"#]
+    }
+}
+
+@tag("unit")
 test "the same pattern replaces a route, and unroute_all ends them all" {
     let script = done(["Fetch.enable", "Fetch.enable", "Fetch.disable"])
     provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {

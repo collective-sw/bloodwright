@@ -127,7 +127,7 @@ pub fn Context.set_extra_http_headers(c: Context, headers: Vec<(str, str)>) need
 
 /// Chrome would stop the whole page for a header that belongs to the connection.
 priv fn extra_fault(headers: Vec<(str, str)>) -> Option<str> {
-    for (name, _) in headers { if is_connection_header(name) { return .Some("the header $name belongs to the connection, and only the browser can set it") } }
+    for (name, _) in headers { if is_connection_header(name) { return .Some("the header $name belongs to the connection and cannot be set") } }
     headers_fault(headers)
 }
 

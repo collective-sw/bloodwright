@@ -72,11 +72,14 @@ test "bodies of requests: text, bytes, forms and those over 1 MiB" {
             page.run("ask('/echo?bytes', { method: 'POST', body: new Uint8Array([0, 255, 1]) })")?
             page.run("ask('/echo?form', { method: 'POST', body: new URLSearchParams([['name', 'Zoë & Bob'], ['seats', '2']]) })")?
             page.run("ask('/big', { method: 'POST', body: 'é'.repeat(600000) })")?
+            page.run("ask('/echo?text', { method: 'POST', body: 'a=1&b=2' })")?
             page.run("ask('/data')")?
             assert page.wait_for_request("**/echo?bytes")?.post_data_bytes()? == .Some([0, 255, 1])
             let form = page.wait_for_request("**/echo?form")?
             assert form.form() == [("name", "Zoë & Bob"), ("seats", "2")]
             assert form.post_data_bytes()? == .Some(std.bytes.of_str("name=Zo%C3%AB+%26+Bob&seats=2"))
+            let text = page.wait_for_request("**/echo?text")?
+            assert text.post_data == .Some("a=1&b=2") && text.form().is_empty()
             let big = page.wait_for_request("**/big")?
             assert big.post_data.is_none()
             assert (big.post_data_bytes()? ?? []).len() == 1_200_000
