@@ -110,6 +110,7 @@ priv struct CoverageRun { css: bool, session: str, anonymous: bool }
 priv fn coverage_name(css: bool) -> str { if css { "css_coverage" } else { "js_coverage" } }
 
 priv fn start_coverage(p: Page, css: bool, anonymous: bool) needs { Browser } fails { Error } {
+    tape_step(p.session, if css { "start_css_coverage" } else { "start_js_coverage" })
     for run in Browser.page_state(p.session).coverage {
         if run.css == css { fail .Protocol { method: "start_${coverage_name(css)}", detail: "it is running already" } }
     }
@@ -121,6 +122,7 @@ priv fn start_coverage(p: Page, css: bool, anonymous: bool) needs { Browser } fa
 }
 
 priv fn stop_coverage(p: Page, css: bool) -> CoverageRun needs { Browser } fails { Error } {
+    tape_step(p.session, if css { "stop_css_coverage" } else { "stop_js_coverage" })
     for run in Browser.page_state(p.session).coverage {
         if run.css != css { continue }
         Browser.change_page(p.session, .CoverageOver { css })

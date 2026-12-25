@@ -1,0 +1,426 @@
+// Recordings for the trace viewer of Playwright.
+
+namespace e2e
+
+const BOOTH: str = r#"<!DOCTYPE html><title>Booth</title><link rel=stylesheet href="/booth.css">
+<h1>Booth</h1><label>Name <input id=name></label><label>Code <input id=code type=password></label>
+<label><input type=checkbox id=vip> VIP</label><select id=day><option>Friday</option><option>Saturday</option></select>
+<button id=send>Send</button><p id=out></p><iframe id=inner srcdoc="<p id=deep>deep</p>"></iframe><img src="/dot.png" alt="">
+<script>
+    send.onclick = async () => {
+        console.log('sending', { name: document.querySelector('#name').value })
+        const answer = await fetch('/api/seat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: document.querySelector('#name').value }) })
+        out.textContent = (await answer.json()).seat
+        setTimeout(() => { throw new TypeError('lost the plan') }, 0)
+    }
+</script>"#
+
+layer Booth: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/booth", 0)?
+        b.add(.Get, "/booth.css", 1)?
+        b.add(.Post, "/api/seat", 2)?
+        b.add(.Get, "/dot.png", 3)?
+        b.add(.Get, "/more", 4)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id() {
+            0 => html(200, BOOTH),
+            1 => http.Response.text(200, "h1 { color: rgb(1, 2, 3) }").with_content_type("text/css"),
+            2 => http.Response.text(200, "{\"seat\":\"A7\"}").with_content_type("application/json"),
+            4 => html(200, "<title>More</title><p id=text>more</p>"),
+            _ => http.Response.bytes(200, std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", .Standard) ?? []).with_content_type("image/png"),
+        }
+    }
+}
+
+@derive(std.Json, Copy)
+struct TracePoint { x: f64, y: f64 }
+
+@derive(std.Json)
+struct TracePlace { file: str, line: u64, column: u64 }
+
+@derive(std.Json)
+struct TraceFault { message: str }
+
+/// Any line of `trace.trace`, with what the tests read of it.
+@derive(std.Json)
+struct TraceLine {
+    r#type: str, callId: Option<str>, class: Option<str>, method: Option<str>, title: Option<str>, parentId: Option<str>, pageId: Option<str>,
+    startTime: Option<f64>, endTime: Option<f64>, beforeSnapshot: Option<str>, afterSnapshot: Option<str>, point: Option<TracePoint>,
+    stack: Option<Vec<TracePlace>>, error: Option<TraceFault>, sha1: Option<str>, timestamp: Option<f64>, messageType: Option<str>, text: Option<str>, version: Option<u64>,
+}
+
+/// A step of a recording, from its two lines, and `params` as they are written.
+struct TraceStep { call: str, params: str, before: TraceLine, after: TraceLine }
+
+fn unzipped(path: str) -> zip.Archive needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } { zip.Archive.from_bytes(std.sys.Fs.read(path)?)? }
+
+fn zipped_text(archive: zip.Archive, name: str) -> str fails { zip.Error, std.Malformed } { std.text.from_utf8_slice(zip.Archive.bytes(archive, name, zip.Options.default())?)?.clone() }
+
+fn trace_lines(archive: zip.Archive, name: str = "trace.trace") -> Vec<TraceLine> fails { zip.Error, std.Malformed, std.json.Bad } {
+    [std.json.decode<TraceLine>(line)? for line in zipped_text(archive, name)?.split("\n") if !line.is_empty()]
+}
+
+fn trace_steps(archive: zip.Archive, name: str = "trace.trace") -> Vec<TraceStep> fails { zip.Error, std.Malformed, std.json.Bad } {
+    let steps: Vec<TraceStep> = []
+    let lines = trace_lines(archive, name)?
+    let texts = zipped_text(archive, name)?.split("\n")
+    for i in 0..lines.len() {
+        let before = lines[i].clone()
+        if before.r#type != "before" { continue }
+        for after in lines {
+            if after.r#type != "after" || after.callId != before.callId { continue }
+            let params = std.json.Cursor.new(texts[i]).field("params")?.raw()?
+            steps.push(TraceStep { call: "${before.class ?? ""}.${before.method ?? ""}", params: std.text.from_utf8_slice(params)?.clone(), before: before.clone(), after: after.clone() })
+        }
+    }
+    steps
+}
+
+/// How a step has failed, up to what the page said last. Empty: it has not.
+fn fault_of(step: TraceStep) -> str { if step.after.error is .Some(fault) { fault.message.split(";")[0].clone() } else { "" } }
+
+/// The line about how a whole page looked, by its name in the steps.
+fn look_named(looks: Vec<(str, str)>, name: Option<str>) -> str {
+    for (known, line) in looks { if known == (name ?? "") && line.contains("\"isMainFrame\":true") { return line.clone() } }
+    "none"
+}
+
+@tag("chrome")
+test "a trace has the steps of a test with what they were given, when they ran and how they failed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Booth, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = "${folder.path()}/steps.zip"
+        let source = "${folder.path()}/order.blood"
+        std.sys.Fs.write(source, std.bytes.of_str("test \"order\" {\n}\n"))?
+        let context = bloodwright.new_context()?.with_timeout(300)
+        let page = context.new_page()?
+        let tracing = context.tracing()
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/more")?
+            tracing.start(bloodwright.TraceRecording { sources: true, title: "Ordering" })?
+            page.goto("http://127.0.0.1:$port/booth")?
+            tracing.group("order", .Some(bloodwright.SourcePlace { file: source.clone(), line: 1, column: 3 }))?
+            page.locator("#name").fill("Zo\u{EB} \"Z\"")?
+            tracing.group("inner")?
+            page.locator("#vip").check()?
+            tracing.group_end()?
+            assert (try page.locator("#none").click()).is_err()
+            tracing.group_end()?
+            tracing.group_end()?
+            assert page.locator("#name").value()? == "Zo\u{EB} \"Z\""
+            tracing.stop(path)?
+            // Nothing is noted any more.
+            page.locator("#vip").uncheck()?
+        }?
+        context.close()?
+
+        let file = unzipped(path)?
+        let head = trace_lines(file)?[0].clone()
+        assert head.r#type == "context-options" && head.version == .Some(8) && head.title == .Some("Ordering")
+        let steps = trace_steps(file)?
+        assert [step.call.clone() for step in steps] == ["Frame.goto", "Tracing.tracingGroup", "Frame.fill", "Tracing.tracingGroup", "Frame.check", "Frame.click", "Frame.inputValue"]
+        assert steps[2].params == "{\"selector\":\"locator(\\\"#name\\\")\",\"value\":\"Zo\u{EB} \\\"Z\\\"\"}"
+        // In their groups.
+        let order = steps[1].before.callId.clone()
+        let inner = steps[3].before.callId.clone()
+        assert [step.before.parentId.clone() for step in steps] == [.None, .None, order.clone(), order.clone(), inner, order, .None]
+        assert steps[1].before.title == .Some("order") && steps[3].before.title == .Some("inner")
+        let .Some(places) = steps[1].before.stack else { assert "a place" == ""; return }
+        assert places.len() == 1 && places[0].file == source && places[0].line == 1 && places[0].column == 3
+        assert zipped_text(file, "resources/src@${std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(source)))}.txt")? == "test \"order\" {\n}\n"
+        // One after the other, and a group for as long as what is in it.
+        for i in 0..steps.len() {
+            let (start, end) = (steps[i].before.startTime ?? -1.0, steps[i].after.endTime ?? -1.0)
+            assert start > 0.0 && end >= start
+            if i > 0 { assert start >= (steps[i - 1].before.startTime ?? 0.0) }
+        }
+        assert (steps[1].after.endTime ?? 0.0) >= (steps[5].after.endTime ?? 0.0) && (steps[3].after.endTime ?? 0.0) <= (steps[5].before.startTime ?? 0.0)
+        assert (steps[5].after.endTime ?? 0.0) - (steps[5].before.startTime ?? 0.0) >= 299.0
+        // Only the click has failed, though the check has tried more than once.
+        assert [fault_of(step) for step in steps] == ["", "", "", "", "", "click locator(\"#none\"): timed out after 300ms", ""]
+        assert steps[4].after.point.is_some() && steps[2].after.point.is_none()
+        // Without `snapshots`, no page was looked at, and without `screenshots` there is no film.
+        assert trace_lines(file)?.all({ line => line.r#type != "frame-snapshot" && line.r#type != "screencast-frame" && line.beforeSnapshot.is_none() })
+    }
+}
+
+/// What each kind of call is in a trace, in the order of the test.
+const EVERY_CALL: str = "BrowserContext.newPage Frame.goto Page.reload Page.goBack Page.goForward Frame.fill Frame.fill Frame.press Frame.type Frame.focus Frame.blur Frame.hover Frame.dblclick Frame.inputValue Frame.getAttribute Frame.queryCount Frame.isVisible Frame.isHidden Frame.isEnabled Frame.isEditable Bloodwright.is_in_viewport Bloodwright.bounding_box Frame.innerHTML Frame.evalOnSelector Frame.queryCount Bloodwright.all_texts Bloodwright.scroll_into_view Bloodwright.select_text Frame.dispatchEvent Frame.waitForSelector Frame.check Frame.uncheck Frame.check Frame.isChecked Frame.selectOption Page.mouseMove Page.mouseDown Page.mouseUp Page.mouseClick Page.mouseClick Page.mouseWheel Page.keyboardDown Page.keyboardUp Page.keyboardType Page.keyboardInsertText Frame.waitForTimeout Frame.evaluateExpression Frame.evaluateExpression Page.screenshot Page.screenshot Page.pdf Frame.ariaSnapshot Page.setViewportSize Page.emulateMedia Page.bringToFront Page.requestGC Frame.evaluateExpression Frame.evaluateExpression Frame.evaluateExpression Frame.evaluateExpressionHandle JSHandle.evaluateExpression Frame.waitForFunction Bloodwright.wait_for_load_state Bloodwright.wait_for_url Frame.innerText Frame.evaluateExpression BrowserContext.setOffline BrowserContext.setOffline BrowserContext.setExtraHTTPHeaders BrowserContext.setGeolocation BrowserContext.grantPermissions BrowserContext.clearPermissions BrowserContext.cookies BrowserContext.clearCookies BrowserContext.addInitScript Page.exposeBinding Page.setNetworkInterceptionPatterns Page.setNetworkInterceptionPatterns Bloodwright.clock_install Bloodwright.clock_fast_forward BrowserContext.storageState APIRequestContext.fetch Bloodwright.wait_for_request Bloodwright.wait_for_console Bloodwright.wait_for_popup Bloodwright.wait_for_dialog Frame.evaluateExpression Frame.goto Frame.click Frame.setContent Page.close"
+
+@tag("chrome")
+test "every kind of call is one step of a trace, whatever it sends" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Booth, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live, bloodwright.Http.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = "${folder.path()}/every.zip"
+        let context = bloodwright.new_context()?
+        context.tracing().start()?
+        with_site() { port =>
+            let page = context.new_page()?
+            let _ = page.goto_with("http://127.0.0.1:$port/booth", bloodwright.NavigationOptions {})?
+            page.reload()?
+            page.go_back()?
+            page.go_forward()?
+            let box = page.locator("#name")
+            box.fill("Ada")?
+            box.clear()?
+            box.press("a")?
+            box.press_sequentially("bc")?
+            box.focus()?
+            box.blur()?
+            box.hover()?
+            box.dblclick()?
+            let _ = box.value()?
+            let _ = box.attr("id")?
+            let _ = box.count()?
+            let _ = box.is_visible()?
+            let _ = box.is_hidden()?
+            let _ = box.is_enabled()?
+            let _ = box.is_editable()?
+            let _ = box.is_in_viewport()?
+            let _ = box.bounding_box()?
+            let _ = box.inner_html()?
+            let _ = box.eval<str>("el.id")?
+            let _ = box.all()?
+            let _ = box.all_texts()?
+            box.scroll_into_view()?
+            box.select_text()?
+            box.dispatch_event("input")?
+            box.wait_for()?
+            page.locator("#vip").check()?
+            page.locator("#vip").uncheck()?
+            page.locator("#vip").set_checked(true)?
+            let _ = page.locator("#vip").is_checked()?
+            let _ = page.locator("#day").select_options([.Index(1)])?
+            page.mouse_move(1.0, 2.0)?
+            page.mouse_down()?
+            page.mouse_up()?
+            page.mouse_click(3.0, 4.0)?
+            page.mouse_dblclick(3.0, 4.0)?
+            page.mouse_wheel(0.0, 10.0)?
+            page.key_down("Shift")?
+            page.key_up("Shift")?
+            page.type_text("x")?
+            page.insert_text("y")?
+            page.wait_ms(5)?
+            let _ = page.title()?
+            let _ = page.content()?
+            let _ = page.screenshot()?
+            let _ = page.screenshot_full()?
+            let _ = page.pdf()?
+            let _ = page.aria_snapshot()?
+            page.set_viewport(500, 400)?
+            page.emulate_media(bloodwright.Media {})?
+            page.bring_to_front()?
+            page.request_gc()?
+            page.add_script_tag(.Content("window.a = 1"))?
+            page.add_style_tag(.Content("p { color: red }"))?
+            page.run("window.b = 2")?
+            let h = page.eval_handle("document.body")?
+            let _ = h.eval<str>("b => b.id")?
+            page.wait_for_function("window.b === 2")?
+            page.wait_for_load_state(.NetworkIdle)?
+            page.wait_for_url("booth")?
+            let frame = page.frames()?[1].clone()
+            let _ = frame.locator("#deep").text()?
+            let _ = frame.eval<u64>("2")?
+            context.set_offline(true)?
+            context.set_offline(false)?
+            context.set_extra_http_headers([("X-A", "1")])?
+            context.set_geolocation(.Some(bloodwright.Geolocation { latitude: 1.0, longitude: 2.0 }))?
+            context.grant_permissions([.Geolocation])?
+            context.clear_permissions()?
+            let _ = context.cookies()?
+            context.clear_cookies()?
+            context.add_init_script("window.c = 1")?
+            page.expose_function("hello")?
+            page.route("**/never", .Abort)?
+            page.unroute("**/never")?
+            context.clock().install()?
+            page.clock().fast_forward(10)?
+            let _ = context.storage_state()?
+            let _ = context.request().get("http://127.0.0.1:$port/booth.css")?
+            let hasty = page.clone().with_timeout(300)
+            let _ = try hasty.wait_for_request("**/nothing")
+            let _ = try hasty.wait_for_console("never")
+            let _ = try hasty.wait_for_popup()
+            let _ = try hasty.wait_for_dialog()
+            let _ = try page.eval<u64>("nope()")
+            let _ = try page.goto("http://127.0.0.1:$port/none")
+            let _ = try hasty.locator("#name").click()
+            page.set_content("<p>hi")?
+            page.close()?
+        }?
+        context.tracing().stop(path)?
+        context.close()?
+        let steps = trace_steps(unzipped(path)?)?
+        assert std.text.join([step.call.clone() for step in steps], " ") == EVERY_CALL
+        // Those that were to fail did, with their own words.
+        let failed = ["${step.call}: ${fault_of(step)}" for step in steps if step.after.error.is_some()]
+        assert failed == [
+            "Bloodwright.wait_for_request: wait_for_request \"**/nothing\": timed out after 300ms",
+            "Bloodwright.wait_for_console: wait_for_console \"never\": timed out after 300ms",
+            "Bloodwright.wait_for_popup: wait_for_popup: timed out after 300ms",
+            "Bloodwright.wait_for_dialog: wait_for_dialog: timed out after 300ms",
+            "Frame.evaluateExpression: JavaScript threw: ReferenceError: nope is not defined",
+            "Frame.click: click locator(\"#name\"): timed out after 300ms",
+        ]
+    }
+}
+
+@tag("chrome")
+test "a trace has the requests with their bodies, and what the pages said" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Booth, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = "${folder.path()}/said.zip"
+        let context = bloodwright.new_context()?
+        context.tracing().start(bloodwright.TraceRecording { name: "said" })?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/booth")?
+            page.locator("#name").fill("Ada")?
+            page.locator("#send").click()?
+            let _ = page.wait_for_page_error("lost the plan")?
+            page.run("confirm('Sure?')")?
+            page.run("open('/more')")?
+            let more = page.wait_for_popup()?
+            more.locator("#text").wait_for_text("more")?
+            more.close()?
+            context.tracing().stop(path)?
+            let file = unzipped(path)?
+            let net = zipped_text(file, "said.network")?
+            // As their hashes, which are the names of the files.
+            let sent = "a3cfe35c756314f438712cf84d1a96a42080d47f.json"
+            let got = "ff0a936d4f6efb824e28caa5a14f6d36298fed70.json"
+            assert zipped_text(file, "resources/$sent")? == "{\"name\":\"Ada\"}" && zipped_text(file, "resources/$got")? == "{\"seat\":\"A7\"}"
+            let row = ""
+            for line in net.split("\n") { if line.contains("\"method\":\"POST\"") { row = line.clone() } }
+            let entry = std.json.Cursor.new(row).field("snapshot")?
+            assert entry.field("request")?.field("postData")?.field("_sha1")?.as_str()? == sent
+            assert entry.field("response")?.field("content")?.field("_sha1")?.as_str()? == got
+            assert entry.field("request")?.field("url")?.as_str()? == "http://127.0.0.1:$port/api/seat" && entry.field("response")?.field("status")?.as_u64()? == 200
+            // On the clock of the steps: the click sent it.
+            let at = entry.field("_monotonicTime")?.as_f64()?
+            for step in trace_steps(file, "said.trace")? { if step.call == "Frame.click" { assert at >= (step.before.startTime ?? 0.0) && at <= (step.after.endTime ?? 0.0) + 200.0 } }
+
+            let lines = trace_lines(file, "said.trace")?
+            let events: Vec<str> = []
+            for line in lines {
+                if line.r#type == "console" { events.push("${line.messageType ?? ""} ${line.text ?? ""}") }
+                if line.r#type == "event" { events.push("${line.method ?? ""}") }
+            }
+            assert std.text.join(events, ", ") == "page, log sending {name: Ada}, pageError, dialog, page, pageClosed"
+            assert zipped_text(file, "said.trace")?.contains("\"message\":\"lost the plan\"")
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a trace shows how a page looked before and after each step, and what it looked like meanwhile" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Booth, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = "${folder.path()}/looks.zip"
+        let context = bloodwright.new_context()?
+        context.tracing().start(bloodwright.TraceRecording { screenshots: true, snapshots: true })?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/booth")?
+            let html = page.content()?
+            page.locator("#name").fill("Ada")?
+            page.locator("#code").fill("hidden")?
+            page.locator("#vip").check()?
+            let _ = page.locator("#name").value()?
+            // Looking has changed nothing.
+            assert page.content()? == html
+            page.locator("#send").click()?
+            page.locator("#out").wait_for_text("A7")?
+            context.tracing().stop(path)?
+        }?
+        context.close()?
+
+        let file = unzipped(path)?
+        let steps = trace_steps(file)?
+        let looks: Vec<(str, str)> = []
+        for line in zipped_text(file, "trace.trace")?.split("\n") {
+            if line.starts_with("{\"type\":\"frame-snapshot\"") { looks.push((std.json.Cursor.new(line).field("snapshot")?.field("snapshotName")?.as_str()?, line.clone())) }
+        }
+        let fill = steps[3].clone()
+        assert fill.call == "Frame.fill" && look_named(looks, fill.before.beforeSnapshot).contains("\"__playwright_value_\":\"\"") && !look_named(looks, fill.before.beforeSnapshot).contains("Ada")
+        assert look_named(looks, fill.after.afterSnapshot).contains("\"__playwright_value_\":\"Ada\"")
+        // What one step left is what the next one found.
+        for i in 2..steps.len() { assert steps[i].before.beforeSnapshot == steps[i - 1].after.afterSnapshot }
+        let code = look_named(looks, steps[4].after.afterSnapshot)
+        assert code.contains("\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}")
+        assert !zipped_text(file, "trace.trace")?.contains("\"__playwright_value_\":\"hidden\"")
+        assert !code.contains("\"__playwright_checked_\":\"true\"") && look_named(looks, steps[5].after.afterSnapshot).contains("\"__playwright_checked_\":\"true\"")
+        // One that changed nothing shares its look, and the last one has one too.
+        assert steps[6].call == "Frame.inputValue" && steps[6].before.beforeSnapshot == steps[6].after.afterSnapshot
+        assert look_named(looks, steps[steps.len() - 1].after.afterSnapshot).contains("A7")
+        // No script can run in the viewer, and the frame has a look of its own.
+        assert !code.contains("lost the plan") && code.contains("/snapshot/frame@")
+        assert looks.any({ look => look.1.contains("\"isMainFrame\":false") && look.1.contains("deep") })
+
+        let film = [line.clone() for line in trace_lines(file)? if line.r#type == "screencast-frame"]
+        assert film.len() >= 2
+        let at = 0.0
+        for picture in film {
+            let bytes = zip.Archive.bytes(file, "resources/${picture.sha1 ?? ""}", zip.Options.default())?
+            assert bytes.len() > 1_000 && bytes[0] == 0xFF && bytes[1] == 0xD8
+            assert (picture.timestamp ?? 0.0) > at
+            at = picture.timestamp ?? 0.0
+        }
+        // On the clock of the steps.
+        assert at >= (steps[0].before.startTime ?? 0.0) && at <= (steps[steps.len() - 1].after.endTime ?? 0.0) + 100.0
+    }
+}
+
+@tag("chrome")
+test "a recording is written in chunks, and a chunk can be dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let (one, two) = ("${folder.path()}/one.zip", "${folder.path()}/two.zip")
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<input id=field>")?
+        let tracing = context.tracing()
+        assert refusal(try tracing.stop(one)) == "tracing.stop failed: the context is not recorded; call start first"
+        assert refusal(try tracing.start_chunk()) == "tracing.start_chunk failed: the context is not recorded; call start first"
+        assert refusal(try tracing.group("g")) == "tracing.group failed: the context is not recorded; call start first"
+        assert refusal(try tracing.start(bloodwright.TraceRecording { name: "a/b" })) == "tracing.start failed: the name \"a/b\" has a slash in it"
+        tracing.start(bloodwright.TraceRecording { snapshots: true, title: "whole" })?
+        assert refusal(try tracing.start()) == "tracing.start failed: the context is recorded already; call stop first"
+        assert refusal(try tracing.start_chunk()) == "tracing.start_chunk failed: the last chunk has not ended; call stop_chunk first"
+        page.locator("#field").fill("one")?
+        tracing.stop_chunk(one)?
+        assert refusal(try tracing.stop_chunk(one)) == "tracing.stop_chunk failed: no chunk is recorded; call start_chunk first"
+        assert refusal(try tracing.group_end()) == "tracing.group_end failed: no chunk is recorded; call start_chunk first"
+        page.locator("#field").press("a")?
+        tracing.start_chunk()?
+        page.locator("#field").fill("dropped")?
+        tracing.stop_chunk()?
+        tracing.start_chunk("second")?
+        page.locator("#field").clear()?
+        assert refusal(try tracing.stop("${folder.path()}/")) == "tracing.stop failed: the path \"${folder.path()}/\" names no file"
+        // It is over all the same.
+        assert refusal(try tracing.stop()) == "tracing.stop failed: the context is not recorded; call start first"
+        tracing.start(bloodwright.TraceRecording { title: "again" })?
+        page.locator("#field").focus()?
+        tracing.stop(two)?
+        context.close()?
+
+        let first = unzipped(one)?
+        assert [step.params.clone() for step in trace_steps(first)?] == ["{\"selector\":\"locator(\\\"#field\\\")\",\"value\":\"one\"}"]
+        assert trace_lines(first)?[0].title == .Some("whole")
+        let last = unzipped(two)?
+        assert [step.call.clone() for step in trace_steps(last)?] == ["Frame.focus"] && trace_lines(last)?[0].title == .Some("again")
+    }
+}

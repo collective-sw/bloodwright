@@ -13,7 +13,7 @@ priv struct BufferedEvent { session: str, frame: str }
 /// sessions of open pages that have crashed, what is remembered of each page, the life around the
 /// pages, which is the matter of `life.blood`, the events of the user's own sessions, and what must
 /// be answered.
-priv struct Mux { last_id: u64, last_told_id: u64 = 1_000_000_000, events: Vec<BufferedEvent>, crashed: Vec<str>, pages: Vec<PageState>, raw: Vec<RawEvents> = [], life: Life = Life {}, answers: Vec<(str, Answer)> = [] }
+priv struct Mux { last_id: u64, last_told_id: u64 = 1_000_000_000, events: Vec<BufferedEvent>, crashed: Vec<str>, pages: Vec<PageState>, raw: Vec<RawEvents> = [], life: Life = Life {}, answers: Vec<(str, Answer)> = [], studio: Studio = Studio {} }
 
 /// The unread events of a session that belongs to the user, as in `CdpSession`.
 priv struct RawEvents { session: str, frames: Vec<str> }
@@ -186,7 +186,11 @@ priv fn mux_see(mut m: Mux, session: str, move seen: Seen) -> Vec<Command> {
         let joined = m.pages[by].joined.clone()
         let i = page_index(mut m, m.life.pages[before].page.session.clone())
         m.pages[i].answer = answer
-        m.pages[i].joined = joined
+        m.pages[i].joined = joined.clone()
+        if !joined.is_empty() {
+            let plan = film_plan(m.pages[page_index(mut m, joined)])
+            if plan is .Some(wanted) { commands.push(cdp_film_command(m.life.pages[before].page.session, wanted)) }
+        }
     }
     commands
 }

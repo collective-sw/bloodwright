@@ -70,6 +70,7 @@ priv fn read_call(page: Page, session: str, scope: u64, payload: str) -> Option<
 /// Do not wait for the promise in `eval`: nobody could answer the call then. The same name again
 /// changes nothing.
 pub fn Page.expose_function(p: Page, name: str) needs { Browser } fails { Error } {
+    tape_step(p.session, "expose_function(name)", name)
     check_name("expose_function", name)?
     install_script(whole_page(p), expose_script(name))?
 }
@@ -77,6 +78,7 @@ pub fn Page.expose_function(p: Page, name: str) needs { Browser } fails { Error 
 /// Gives all pages of the context, those that are open and those to come, a function `name`, as
 /// `Page.expose_function` does.
 pub fn Context.expose_function(c: Context, name: str) needs { Browser } fails { Error } {
+    tape_context_step(c.id, "expose_function(name)", name)
     check_name("expose_function", name)?
     let script = expose_script(name)
     Browser.change_life(.ScriptExposed { context: c.id.clone(), script: script.clone() })
@@ -129,6 +131,7 @@ priv fn add_context_scripts(p: Page, context: str) needs { Browser } fails { Err
 /// changes nothing. One that is not valid JavaScript is `Error.Script`: at once when a page is open,
 /// and from `new_page` when there is none yet.
 pub fn Context.add_init_script(c: Context, script: str) needs { Browser } fails { Error } {
+    tape_context_step(c.id, "add_init_script(source)", script)
     for one in Browser.contexts() { if one.context.id == c.id && one.inits.contains(script) { return } }
     let open = c.pages()?
     if !open.is_empty() { check_init_script(open[0], script)? }
@@ -172,6 +175,7 @@ pub fn BindingCall.resolve(c: BindingCall, json: str) needs { Browser } fails { 
 pub fn BindingCall.reject(c: BindingCall, message: str) needs { Browser } fails { Error } { settle_call(c, "reject", "false, ${json_string(message)}")? }
 
 priv fn settle_call(c: BindingCall, action: str, outcome: str) needs { Browser } fails { Error } {
+    tape_step(c.page.session, "$action(name)", c.name)
     let script = "if (!__bloodwright_calls.settle(${c.id}, $outcome)) throw new Error(\"answered\")"
     match try cdp_run_in(c.session, c.scope, script) {
         .Ok(_) => {},

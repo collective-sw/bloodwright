@@ -19,6 +19,7 @@ pub fn Page.mouse_move(p: Page, x: f64, y: f64) needs { Browser } fails { Error 
 /// The page sees one move for each step. Libraries for dragging often need two or more. 0 steps
 /// count as 1.
 pub fn Page.mouse_move_steps(p: Page, x: f64, y: f64, steps: u64) needs { Browser } fails { Error } {
+    tape_step(p.session, "mouse_move(to)", "$x, $y")
     let start = Browser.page_state(p.session)
     let count = std.num.max(steps, 1)
     for i in 1..=count {
@@ -55,12 +56,15 @@ pub fn Page.mouse_up(p: Page, options: MouseOptions = MouseOptions {}) needs { B
 /// Prefer `Locator.click`, which waits for its element and makes sure to hit it.
 pub fn Page.mouse_click(p: Page, x: f64, y: f64, options: MouseOptions = MouseOptions {}) needs { Browser } fails { Error } {
     if options.click_count == 0 { fail .Protocol { method: "mouse_click", detail: "a click_count of 0 clicks nothing" } }
-    p.mouse_move(x, y)?
-    for n in 1..=options.click_count {
-        p.mouse_down(MouseOptions { click_count: n, ..options })?
-        if options.delay_ms > 0 { Browser.pause(options.delay_ms)? }
-        p.mouse_up(MouseOptions { click_count: n, ..options })?
-    }
+    tape_call(p.session, "mouse_click(at)", "$x, $y")
+    tape_over(try {
+        p.mouse_move(x, y)?
+        for n in 1..=options.click_count {
+            p.mouse_down(MouseOptions { click_count: n, ..options })?
+            if options.delay_ms > 0 { Browser.pause(options.delay_ms)? }
+            p.mouse_up(MouseOptions { click_count: n, ..options })?
+        }
+    })?
 }
 
 /// Clicks twice in a place, so that the page gets two clicks and a `dblclick`. `options.click_count`
@@ -70,6 +74,7 @@ pub fn Page.mouse_dblclick(p: Page, x: f64, y: f64, options: MouseOptions = Mous
 }
 
 priv fn turn_button(p: Page, action: str, options: MouseOptions, down: bool) needs { Browser } fails { Error } {
+    tape_step(p.session, if down { "mouse_down" } else { "mouse_up" })
     let (name, bit): (str, u64) = match options.button {
         .Left => ("left", 1),
         .Right => ("right", 2),
@@ -86,9 +91,10 @@ priv fn buttons_down(state: PageState) -> u64 { state.other_buttons + (if state.
 ///
 /// The page scrolls a moment after this returns. Wait for what you expect to see.
 pub fn Page.mouse_wheel(p: Page, dx: f64, dy: f64) needs { Browser } fails { Error } {
+    tape_step(p.session, "mouse_wheel(by)", "$dx, $dy")
     let state = Browser.page_state(p.session)
     try { cdp_mouse_wheel(p.session, state.mouse_x, state.mouse_y, dx, dy, modifier_bits(state.held), p.timeout_ms)? } catch {
-        e => fail timed_out(e, "mouse_wheel", "", p.timeout_ms, NO_REPLY),
+        e => fail tape_failed(timed_out(e, "mouse_wheel", "", p.timeout_ms, NO_REPLY)),
     }
 }
 
@@ -101,7 +107,7 @@ priv fn held_button(buttons: u64) -> str {
 priv fn send_mouse(p: Page, action: str, kind: str, button: str, clicks: u64) needs { Browser } fails { Error } {
     let state = Browser.page_state(p.session)
     try { cdp_button_event(p.session, kind, state.mouse_x, state.mouse_y, button, buttons_down(state), clicks, modifier_bits(state.held), p.timeout_ms)? } catch {
-        e => fail timed_out(e, action, "", p.timeout_ms, NO_REPLY),
+        e => fail tape_failed(timed_out(e, action, "", p.timeout_ms, NO_REPLY)),
     }
 }
 

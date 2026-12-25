@@ -42,6 +42,7 @@ priv fn join_context(session: str, context: str) needs { Browser } fails { Error
     let owner = Browser.page_state(key)
     refresh_stops(session)?
     if !owner.recorder.runs.is_empty() { cdp_keep_bodies(session)? }
+    if film_plan(owner) is .Some(plan) { cdp_start_film(session, plan)? }
     let has = owner.settings
     if !has.headers.is_empty() { send_headers(session)? }
     if has.offline { cdp_set_offline(session, true)? }
@@ -56,6 +57,16 @@ priv enum Setting { Stops, Headers, Offline, AnyCertificate, BypassCsp, NoWorker
 
 /// Makes a change to the settings of `c`, and gives it to the pages that are open.
 priv fn change_settings(c: Context, move settings: Settings, what: Setting) needs { Browser } fails { Error } {
+    let name = match what {
+        .Headers => "set_extra_http_headers",
+        .Offline => "set_offline(offline)",
+        .AnyCertificate => "set_ignore_https_errors",
+        .BypassCsp => "set_bypass_csp",
+        .NoWorkers => "block_service_workers",
+        // The calls that change those tell it themselves.
+        .Stops => "",
+    }
+    if !name.is_empty() { tape_context_step(c.id, name, if what is .Offline { "${settings.offline}" } else { "" }) }
     let key = settings_key(c)
     Browser.change_page(key, .Settings(settings.clone()))
     for session in Browser.page_state(key).members {
@@ -114,6 +125,7 @@ pub fn Page.set_extra_http_headers(p: Page, headers: Vec<(str, str)>) needs { Br
     if extra_fault(headers) is .Some(why) { fail .Protocol { method: "set_extra_http_headers", detail: why.clone() } }
     let settings = Browser.page_state(p.session).settings
     settings.headers = headers.clone()
+    tape_step(p.session, "set_extra_http_headers")
     Browser.change_page(p.session, .Settings(settings))
     send_headers(p.session)?
 }
@@ -159,6 +171,7 @@ pub fn Context.set_http_credentials(c: Context, credentials: Option<HttpCredenti
     }
     let settings = Browser.page_state(settings_key(c)).settings
     settings.credentials = credentials.clone()
+    tape_context_step(c.id, "set_http_credentials")
     change_settings(c, settings, .Stops)?
 }
 
@@ -229,6 +242,7 @@ priv fn mux_login(mut m: Mux, session: str, asked: AuthAsked) -> Answer {
 /// As `Page.route`, for every page of the context, also for those to come. The routes of a page come
 /// first, whenever they were set.
 pub fn Context.route(c: Context, pattern: str, reply: Reply, options: RouteOptions = RouteOptions {}) needs { Browser } fails { Error } {
+    tape_context_step(c.id, "route(pattern)", pattern)
     let route = new_route("route", pattern, reply, options, c.timeout_ms)?
     let key = settings_key(c)
     if reply is .Ask && !Browser.page_state(key).asks { fail bad_pattern("route", pattern, NO_HANDLER) }
@@ -241,6 +255,7 @@ pub fn Context.route_manual(c: Context, pattern: str, options: RouteOptions = Ro
 
 /// Takes back the route of the context that was set for `pattern`, which must be written the same.
 pub fn Context.unroute(c: Context, pattern: str) needs { Browser } fails { Error } {
+    tape_context_step(c.id, "route(unroute)", pattern)
     let key = settings_key(c)
     let state = Browser.page_state(key)
     check_known("unroute", "the context", state.routes, pattern)?
@@ -250,6 +265,7 @@ pub fn Context.unroute(c: Context, pattern: str) needs { Browser } fails { Error
 
 /// Takes back every route of the context. Its pages keep their own.
 pub fn Context.unroute_all(c: Context) needs { Browser } fails { Error } {
+    tape_context_step(c.id, "route(unroute)", "all")
     let key = settings_key(c)
     Browser.change_page(key, .UnrouteAll)
     change_settings(c, Browser.page_state(key).settings.clone(), .Stops)?

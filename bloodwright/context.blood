@@ -123,7 +123,10 @@ priv fn check_viewport(call: str, size: Viewport) fails { Error } {
 /// closed. A test is better off with `new_context`.
 pub fn new_page() -> Page needs { Browser } fails { Error } { open_page("", DEFAULT_TIMEOUT_MS, ContextOptions {})? }
 
-pub fn Context.new_page(c: Context) -> Page needs { Browser } fails { Error } { open_page(c.id, c.timeout_ms, c.options)? }
+pub fn Context.new_page(c: Context) -> Page needs { Browser } fails { Error } {
+    tape_context_call(c.id, "new_page")
+    tape_over(try open_page(c.id, c.timeout_ms, c.options))?
+}
 
 /// Closes every page of the context and forgets its cookies and storage.
 ///

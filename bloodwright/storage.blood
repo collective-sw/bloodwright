@@ -25,6 +25,11 @@ pub struct OriginStorage {
 /// script of the site runs. Sites without local storage are left out. IndexedDB is part of it only when
 /// `options` says so, and session storage never.
 pub fn Context.storage_state(c: Context, options: StorageOptions = StorageOptions {}) -> StorageState needs { Browser } fails { Error } {
+    tape_context_call(c.id, "storage_state")
+    tape_over(try read_storage(c, options))?
+}
+
+priv fn read_storage(c: Context, options: StorageOptions) -> StorageState needs { Browser } fails { Error } {
     let cookies = c.cookies()?
     let known = memory_of(c.id).origins
     // A window that a page has opened has no page of ours. What it shows now is known.

@@ -98,6 +98,13 @@ priv const CLOCK_TRIES: u64 = 3
 /// Makes one call on every page of the clock's context. Without a page, the next one that opens gets
 /// it.
 priv fn turn(c: Clock, name: str, act: str, value: str) needs { Browser } fails { Error } {
+    let told = if value == "null" { "" } else { value.clone() }
+    let called = if told.is_empty() { "clock_$name" } else { "clock_$name(time)" }
+    if c.lone { tape_call(c.owner, called, told) } else { tape_context_call(c.owner, called, told) }
+    tape_over(try turn_clock(c, name, act, value))?
+}
+
+priv fn turn_clock(c: Clock, name: str, act: str, value: str) needs { Browser } fails { Error } {
     let call = ClockCall { name: name.clone(), js: "\"$act\", $value" }
     let context = memory_of(c.owner)
     let pages: Vec<str> = if c.lone { [c.owner.clone()] } else { context.pages }

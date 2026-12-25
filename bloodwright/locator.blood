@@ -245,6 +245,7 @@ priv fn watching_wait(l: Locator, action: str) -> Wait needs { Browser } { Wait 
 /// Waits until the one element is there and `look` finds it ready.
 priv fn await_element(l: Locator, action: str, look: str, arg: str) -> Probe needs { Browser } fails { Error } {
     let wait = locator_wait(l, action)
+    if !arg.is_empty() { tape_param(action, arg) }
     wait_ready(mut wait, l.session, chain_js(l, .One, look, arg))?
 }
 

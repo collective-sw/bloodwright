@@ -173,7 +173,10 @@ pub struct TapOptions {
 /// Gives the page a touch screen, or takes it away. `tap` and `touch_tap` need one.
 ///
 /// Call it before `goto`, because pages often look for a touch screen only once, while they load.
-pub fn Page.set_touch(p: Page, on: bool) needs { Browser } fails { Error } { cdp_set_touch(p.session, on)? }
+pub fn Page.set_touch(p: Page, on: bool) needs { Browser } fails { Error } {
+    tape_step(p.session, "set_touch")
+    cdp_set_touch(p.session, on)?
+}
 
 /// Taps the element with a finger. The page gets touch events, and then the click that comes of them.
 ///

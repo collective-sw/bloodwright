@@ -75,6 +75,11 @@ pub fn Page.goto_status(p: Page, url: str) -> u64 needs { Browser } fails { Erro
 /// Goes to `url` and waits for `load`. Returns Chrome's id of the document, if there is a new one.
 priv fn navigate(p: Page, address: str) -> Option<str> needs { Browser } fails { Error } {
     let url = resolve_address(p.base_url, address)
+    tape_call(p.session, "goto(url)", url)
+    tape_over(try navigate_to(p, url))?
+}
+
+priv fn navigate_to(p: Page, url: str) -> Option<str> needs { Browser } fails { Error } {
     let deadline = Browser.now_ms().saturating_add(p.navigation_ms)
     let _ = Browser.take_events(p.session)
     let started = try { cdp_navigate(p.session, url, p.navigation_ms)? } catch {
@@ -93,6 +98,11 @@ priv fn navigate(p: Page, address: str) -> Option<str> needs { Browser } fails {
 /// The page keeps its URL and its global variables, so a second `set_content` cannot declare the
 /// same top level `const` or `let` again. Go to `about:blank` first for a clean start.
 pub fn Page.set_content(p: Page, html: str) needs { Browser } fails { Error } {
+    tape_call(p.session, "set_content(html)", html)
+    tape_over(try write_content(p, html))?
+}
+
+priv fn write_content(p: Page, html: str) needs { Browser } fails { Error } {
     let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
     let _ = Browser.take_events(p.session)
     let frame = try { replace_document(p.session, html, deadline)? } catch { e => fail timed_out(e, "set_content", "", p.timeout_ms, STILL_LOADING) }
@@ -202,6 +212,11 @@ pub fn Page.go_forward(p: Page) needs { Browser } fails { Error } {
 }
 
 priv fn step_to(p: Page, action: str, history: History, index: u64) needs { Browser } fails { Error } {
+    tape_call(p.session, if action == "go_back" { "go_back" } else { "go_forward" })
+    tape_over(try walk_to(p, action, history, index))?
+}
+
+priv fn walk_to(p: Page, action: str, history: History, index: u64) needs { Browser } fails { Error } {
     let url = history.entries[index].url.clone()
     let _ = Browser.take_events(p.session)
     let deadline = Browser.now_ms().saturating_add(p.navigation_ms)
@@ -217,6 +232,11 @@ priv fn step_to(p: Page, action: str, history: History, index: u64) needs { Brow
 
 /// Loads the page again and waits for its `load` event. Has 30 seconds, as `goto` has.
 pub fn Page.reload(p: Page) needs { Browser } fails { Error } {
+    tape_call(p.session, "reload")
+    tape_over(try load_again(p))?
+}
+
+priv fn load_again(p: Page) needs { Browser } fails { Error } {
     let _ = Browser.take_events(p.session)
     let deadline = Browser.now_ms().saturating_add(p.navigation_ms)
     cdp_reload(p.session)?
@@ -253,7 +273,9 @@ pub fn Page.eval<T: std.Json>(p: Page, expression: str) -> T needs { Browser } f
 
 /// Not generic, so that `eval` stays small for every `T`.
 priv fn page_evaluate(p: Page, expression: str) -> Option<str> needs { Browser } fails { Error } {
-    try { cdp_evaluate(p.session, expression, COMMAND_TIMEOUT_MS)? } catch {
+    tape_call(p.session, "eval(expression)", expression)
+    let r = try cdp_evaluate(p.session, expression, COMMAND_TIMEOUT_MS)
+    try { tape_over(move r)? } catch {
         e => fail timed_out(e, "eval", "", COMMAND_TIMEOUT_MS, SCRIPT_RUNNING),
     }
 }
@@ -262,7 +284,9 @@ priv fn page_evaluate(p: Page, expression: str) -> Option<str> needs { Browser }
 ///
 /// Takes whole statements, and awaits the last value if it is a promise.
 pub fn Page.run(p: Page, script: str) needs { Browser } fails { Error } {
-    try { cdp_run(p.session, script, COMMAND_TIMEOUT_MS)? } catch {
+    tape_call(p.session, "eval(expression)", script)
+    let r = try cdp_run(p.session, script, COMMAND_TIMEOUT_MS)
+    try { tape_over(move r)? } catch {
         e => fail timed_out(e, "run", "", COMMAND_TIMEOUT_MS, SCRIPT_RUNNING),
     }
 }
@@ -337,6 +361,7 @@ pub fn Page.emulate_media(p: Page, media: Media) needs { Browser } fails { Error
 /// The document that is open now does not run it, and `set_content` opens no new document. Scripts
 /// run in the order they were added. One that is not valid JavaScript is `Error.Script` at once.
 pub fn Page.add_init_script(p: Page, script: str) needs { Browser } fails { Error } {
+    tape_step(p.session, "add_init_script(source)", script)
     check_init_script(p, script)?
     cdp_add_init_script(p.session, script)?
 }
@@ -352,7 +377,10 @@ priv fn check_init_script(p: Page, script: str) needs { Browser } fails { Error 
 ///
 /// Only for a test that something does not happen. To wait for something that does, use a call that
 /// waits for it: those return as soon as it is there.
-pub fn Page.wait_ms(_p: Page, ms: u64) needs { Browser } fails { Error } { Browser.pause(ms)? }
+pub fn Page.wait_ms(p: Page, ms: u64) needs { Browser } fails { Error } {
+    tape_call(p.session, "wait_ms(waitTimeout)", "$ms")
+    tape_over(try Browser.pause(ms))?
+}
 
 // ---- Dialogs -----------------------------------------------------------------------------------
 
@@ -380,6 +408,7 @@ pub fn Page.dialogs(p: Page) -> Vec<Dialog> needs { Browser } fails { Error } {
 /// Every dialog is returned once, oldest first, so call it after the action that opens one. It has
 /// been answered when this returns.
 pub fn Page.wait_for_dialog(p: Page) -> Dialog needs { Browser } fails { Error } {
+    tape_step(p.session, "wait_for_dialog")
     let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
     loop {
         let state = Browser.page_state(p.session)
@@ -391,7 +420,7 @@ pub fn Page.wait_for_dialog(p: Page) -> Dialog needs { Browser } fails { Error }
         }
         if Browser.now_ms() >= deadline {
             let last = if state.dialogs.is_empty() { "no dialog opened" } else { "no dialog opened after the ${state.dialogs.len()} before" }
-            fail .Timeout { action: "wait_for_dialog", target: "", waited_ms: p.timeout_ms, last }
+            fail tape_failed(Error.Timeout { action: "wait_for_dialog", target: "", waited_ms: p.timeout_ms, last })
         }
         Browser.pause(EVENT_WAIT_MS)?
     }
@@ -414,9 +443,15 @@ priv fn settle(p: Page) needs { Browser } fails { Error } {
 pub fn Page.screenshot(p: Page, options: ShotOptions = ShotOptions {}) -> Png needs { Browser } fails { Error } { Png { bytes: picture(.Page(p.clone()), shot_of(options))? } }
 
 /// A PNG of the whole page, also of what is below the visible part.
-pub fn Page.screenshot_full(p: Page) -> Png needs { Browser } fails { Error } { Png { bytes: cdp_full_screenshot(p.session)? } }
+pub fn Page.screenshot_full(p: Page) -> Png needs { Browser } fails { Error } {
+    tape_call(p.session, "screenshot")
+    Png { bytes: tape_over(try cdp_full_screenshot(p.session))? }
+}
 
 pub fn Page.close(move p: Page) needs { Browser } fails { Error } {
-    before_page_closes(p.session)?
-    cdp_close_target(p.target)?
+    tape_call(p.session, "close")
+    tape_over(try {
+        before_page_closes(p.session)?
+        cdp_close_target(p.target)?
+    })?
 }

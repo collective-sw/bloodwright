@@ -1,0 +1,101 @@
+// The lines of a recording for the trace viewer, and what becomes a step of it.
+
+namespace bloodwright
+
+fn a_tape(options: TraceRecording) -> Tape { Tape { context: "C1", options: options.clone(), clock: 1_000.0, wall: 1_800_000_000_000.0 } }
+
+@tag("unit")
+test "a call gets the name that the viewer knows, or its own" {
+    assert wait_step("click", "locator(\"#a\")") == TapeStep { call: "Frame.click", params: [("selector", "\"locator(\\\"#a\\\")\"")] }
+    assert wait_step("press", "\"Tab\"") == TapeStep { call: "Page.keyboardPress", params: [("key", "\"Tab\"")] }
+    assert wait_step("press", "locator(\"#a\")").call == "Frame.press"
+    assert wait_step("expect(Visible)", "locator(\"#a\")") == TapeStep { call: "Frame.expect", title: "expect(Visible)", params: [("selector", "\"locator(\\\"#a\\\")\"")] }
+    assert wait_step("wait_for_load_state", ".Load") == TapeStep { call: "Bloodwright.wait_for_load_state", params: [("state", "\"Load\"")] }
+    assert taped_step("S1/F1", "goto(url)", "http://h/\"") == TapeStep { call: "Frame.goto", params: [("url", "\"http://h/\\\"\"")], page: "S1", command: ANY_COMMAND }
+    assert taped_step("S1", "wait_for_request(url)", "**/a") == TapeStep { call: "Bloodwright.wait_for_request", title: "wait for request {url}", params: [("url", "\"**/a\"")], page: "S1", command: ANY_COMMAND }
+    // Not an argument, but a part of the name.
+    let binding = taped_step("S1", "next_binding_call(\"f\")", "")
+    assert binding.title == "next binding call(\"f\")" && binding.params.is_empty()
+}
+
+@tag("unit")
+test "a long argument is cut between two characters" {
+    assert tape_value("é") == "\"é\""
+    let long = tape_value("a${"é".repeat(MAX_TAPED)}")
+    assert long.len() == MAX_TAPED + 4 && long.ends_with("é...\"")
+}
+
+@tag("unit")
+test "a step is written with its group, its looks, its place and its error" {
+    let tape = a_tape(TraceRecording {})
+    let step = TapeStep { call: "Frame.click", params: [("selector", "\"a\"")], target: "T1", number: 3, group: 2, start: 1_000.5, end: 1_010.25, error: "no \"a\"", point: .Some((1.5, 2.0)), before: "look@1", after: "look@2", place: .Some(SourcePlace { file: "a.blood", line: 7 }) }
+    let lines: Vec<str> = []
+    step_lines(tape, step, mut lines)
+    assert std.text.join(lines, "\n") == r#"{"type":"before","callId":"call@3","startTime":1000.5,"class":"Frame","method":"click","params":{"selector":"a"},"pageId":"page@T1","parentId":"call@2","beforeSnapshot":"look@1","stack":[{"file":"a.blood","line":7,"column":1}]}
+{"type":"input","callId":"call@3","point":{"x":1.5,"y":2.0}}
+{"type":"after","callId":"call@3","endTime":1010.25,"point":{"x":1.5,"y":2.0},"afterSnapshot":"look@2","error":{"name":"Error","message":"no \"a\""}}"#
+    lines = []
+    step_lines(tape, TapeStep { call: "Bloodwright.wait_for_popup", number: 1, start: 5.0 }, mut lines)
+    assert std.text.join(lines, "\n") == r#"{"type":"before","callId":"call@1","startTime":5.0,"class":"Bloodwright","method":"wait_for_popup","params":{},"title":"wait for popup"}
+{"type":"after","callId":"call@1","endTime":5.0}"#
+}
+
+@tag("unit")
+test "the first line of a trace says whose it is" {
+    let context = Context { id: "C1", timeout_ms: 5000, options: ContextOptions { viewport: .Some(Viewport { width: 800, height: 600 }), base_url: "http://h/", test_id_attribute: "data-qa" } }
+    assert head_line(context, Tape { title: "Order \"1\"", ..a_tape(TraceRecording {}) })
+        == r#"{"version":8,"type":"context-options","origin":"library","libraryName":"bloodwright","browserName":"chromium","sdkLanguage":"javascript","options":{"viewport":{"width":800,"height":600},"baseURL":"http://h/"},"wallTime":1800000000000.0,"monotonicTime":1000.0,"testIdAttributeName":"data-qa","contextId":"browser-context@C1","title":"Order \"1\""}"#
+}
+
+@tag("unit")
+test "what a page says becomes a line, and most events do not" {
+    let said = event_line(.Asked { kind: "prompt", message: "Name?", default_value: "Ada" }, .Nothing, "T1", 12.5)
+    assert said == r#"{"type":"event","time":12.5,"class":"BrowserContext","method":"dialog","params":{"pageId":"page@T1","type":"prompt","message":"Name?","defaultValue":"Ada"},"pageId":"page@T1"}"#
+    assert event_line(.Threw { message: "m", name: "TypeError", stack: "s" }, .Nothing, "T1", 1.0).contains(r#""error":{"error":{"name":"TypeError","message":"m","stack":"s"}}"#)
+    assert event_line(.Nothing, .Nothing, "T1", 1.0) == ""
+}
+
+fn a_picture(target: str, at: f64) -> FilmFrame { FilmFrame { target: target.clone(), at, width: 8, height: 6, data: "" } }
+
+@tag("unit")
+test "pictures that come too fast take the place of the last one, page by page" {
+    let film: Vec<FilmFrame> = []
+    let all: Vec<(str, f64)> = [("A", 1.0), ("A", 1.01), ("B", 1.011), ("A", 1.02), ("A", 1.03), ("A", 1.05), ("B", 1.06), ("A", 2.0)]
+    for (target, at) in all { keep_picture(mut film, a_picture(target, at)) }
+    assert ["${one.target} ${one.at}" for one in film] == ["A 1.0", "B 1.011", "A 1.05", "B 1.06", "A 2.0"]
+}
+
+@tag("unit")
+test "pictures are asked for, read and answered" {
+    let ask = cdp_film_command("S1", FilmPlan { width: 800, height: 600, quality: 80 })
+    assert ask.method == "Page.startScreencast" && ask.params == r#"{"format":"jpeg","quality":80,"maxWidth":800,"maxHeight":600}"#
+    let .Some((picture, number)) = cdp_read_picture(r#"{"method":"Page.screencastFrame","params":{"data":"/9j/","metadata":{"offsetTop":0,"deviceWidth":1280,"deviceHeight":720,"timestamp":1800000000.25},"sessionId":4}}"#) else { assert "a picture" == ""; return }
+    assert number == 4 && picture.at == 1_800_000_000.25 && picture.width == 1280 && picture.height == 720 && picture.data == "/9j/"
+    assert cdp_seen_picture_command("S1", 4).params == r#"{"sessionId":4}"#
+    assert cdp_read_picture("{}").is_none()
+    let tape = a_tape(TraceRecording {})
+    assert film_line(tape, FilmFrame { target: "T1", ..picture }) == r#"{"type":"screencast-frame","pageId":"page@T1","sha1":"page@T1-1800000000250.jpeg","width":1280,"height":720,"timestamp":1250.0,"frameSwapWallTime":1800000000250.0}"#
+}
+
+@tag("unit")
+test "nobody is asked for anything while nothing is recorded, and pages of others give no pictures" {
+    provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        assert !Browser.is_taping()
+        tape_call("S1", "goto(url)", "x")
+        tape_wait("click", "locator(\"a\")")
+        assert (try tape_over<u64>(.Ok(1))) == .Ok(1)
+        Browser.tape(.Started(a_tape(TraceRecording {})))
+        assert Browser.is_taping()
+        // A step of a page that nobody records is dropped.
+        tape_call("S9", "goto(url)", "x")
+        assert (try tape_over<u64>(.Ok(1))) == .Ok(1)
+        let .Some(tape) = Browser.take_tape("C1") else { assert "a tape" == ""; return }
+        assert tape.steps.is_empty() && Browser.take_tape("C2").is_none()
+        Browser.tape(.Over("C1"))
+        assert !Browser.is_taping()
+        assert Wire.FakeControl.sent().is_empty()
+    }
+    assert film_plan(PageState { session: "x" }).is_none()
+    assert film_plan(PageState { session: "x", taped: .Some(TapeState { options: TraceRecording {}, chunk: true }) }).is_none()
+    assert film_plan(PageState { session: "x", taped: .Some(TapeState { options: TraceRecording { screenshots: true }, chunk: true }) }) == .Some(FilmPlan { width: 800, height: 600, quality: 80 })
+}

@@ -1,0 +1,43 @@
+// Pictures of a page while it changes, which Chrome sends as they are drawn. `Tracing` wants them for its
+// film strip and `ContextOptions.record_video` for a video. A page sends them once, for both.
+
+namespace bloodwright
+
+/// How large the pictures of a context may be. They keep the shape of the page.
+@derive(Copy, Eq, Show)
+priv struct FilmPlan { width: u64, height: u64, quality: u64 }
+
+/// What a context wants from its pages, when this is the state of its settings.
+priv fn film_plan(owner: PageState) -> Option<FilmPlan> {
+    if owner.taped is .Some(TapeState { options: TraceRecording { screenshots: true, .. }, .. }) { return .Some(FilmPlan { width: 800, height: 600, quality: 80 }) }
+    .None
+}
+
+/// Asks the open pages of a context for pictures.
+priv fn film_pages(c: Context) needs { Browser } fails { Error } {
+    let owner = Browser.page_state(settings_key(c))
+    let .Some(plan) = film_plan(owner) else { return }
+    for session in owner.members { cdp_start_film(session, plan)? }
+}
+
+/// Lets the pages rest, unless something else wants their pictures.
+priv fn rest_film(c: Context) needs { Browser } fails { Error } {
+    let owner = Browser.page_state(settings_key(c))
+    if film_plan(owner).is_some() { return }
+    for session in owner.members { cdp_stop_film(session)? }
+}
+
+/// Takes in a picture of `session`. Returns what Chrome must hear before it sends the next one, or
+/// `None` when nobody of ours has asked for it.
+priv fn mux_films(mut m: Mux, session: str, frame: str) -> Option<Command> {
+    let context = m.pages[page_index(mut m, session)].joined.clone()
+    if context.is_empty() { return .None }
+    let owner = page_index(mut m, context)
+    if film_plan(m.pages[owner]).is_none() { return .None }
+    let .Some((picture, number)) = cdp_read_picture(frame) else { return .None }
+    if life_page(m.life, session) is .Some(at) {
+        let picture = FilmFrame { target: m.life.pages[at].page.target.clone(), ..picture }
+        if tape_of(m.studio, m.life.pages[at].context) is .Some(i) && m.studio.tapes[i].options.screenshots { keep_picture(mut m.studio.tapes[i].film, picture.clone()) }
+    }
+    .Some(cdp_seen_picture_command(session, number))
+}

@@ -135,6 +135,7 @@ priv fn route_stacks(route: Route) -> bool {
 /// route, unless the new one has `times` or falls back. A request that no route is for goes to the
 /// server. Requests are answered during any call that talks to the browser.
 pub fn Page.route(p: Page, pattern: str, reply: Reply, options: RouteOptions = RouteOptions {}) needs { Browser } fails { Error } {
+    tape_step(p.session, "route(pattern)", pattern)
     let route = new_route("route", pattern, reply, options, p.timeout_ms)?
     if reply is .Ask && !Browser.page_state(p.session).asks { fail bad_pattern("route", pattern, NO_HANDLER) }
     Browser.change_page(p.session, .Route(route))
@@ -159,6 +160,7 @@ priv fn new_route(call: str, pattern: str, reply: Reply, options: RouteOptions, 
 ///
 /// Requests that a route holds go to the server once no route is left for the page.
 pub fn Page.unroute(p: Page, pattern: str) needs { Browser } fails { Error } {
+    tape_step(p.session, "route(unroute)", pattern)
     check_known("unroute", "the page", Browser.page_state(p.session).routes, pattern)?
     Browser.change_page(p.session, .Unroute(pattern.clone()))
     refresh_stops(p.session)?
@@ -166,6 +168,7 @@ pub fn Page.unroute(p: Page, pattern: str) needs { Browser } fails { Error } {
 
 /// Takes back every route of the page. Those of its context stay.
 pub fn Page.unroute_all(p: Page) needs { Browser } fails { Error } {
+    tape_step(p.session, "route(unroute)", "all")
     Browser.change_page(p.session, .UnrouteAll)
     refresh_stops(p.session)?
 }
@@ -552,6 +555,7 @@ pub struct PausedRoute {
 /// answer: `goto` does, so a route that holds the document itself makes it fail. Use a reply, or a
 /// `RouteHandler`, for that.
 pub fn Page.next_route(p: Page) -> PausedRoute needs { Browser } fails { Error } {
+    tape_step(p.session, "next_route")
     let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
     loop {
         Browser.change_page(p.session, .HeldTold)
@@ -568,7 +572,7 @@ pub fn Page.next_route(p: Page) -> PausedRoute needs { Browser } fails { Error }
             let last = if !state.paused.is_empty() { "all ${state.paused.len()} held requests were returned before" }
                 else if holds { "no request was held" }
                 else { "no route of the page holds requests; set one with route_manual" }
-            fail .Timeout { action: "next_route", target: "", waited_ms: p.timeout_ms, last }
+            fail tape_failed(Error.Timeout { action: "next_route", target: "", waited_ms: p.timeout_ms, last })
         }
         Browser.pause(EVENT_WAIT_MS)?
     }
@@ -652,6 +656,7 @@ pub fn PausedRoute.fallback(r: PausedRoute, changes: Overrides = Overrides {}) n
 /// The browser sends the request, so it has the cookies of the context, and cookies that come back
 /// are kept. A redirect is an answer too: to follow it, let it go on with `continue_with`.
 pub fn PausedRoute.fetch(r: PausedRoute, changes: Overrides = Overrides {}) -> Fulfillment needs { Browser } fails { Error } {
+    tape_step(r.session, "route_fetch(url)", r.request.url)
     let held = still_held(r, "route.fetch")?
     check_changes("route.fetch", held, changes)?
     let deadline = Browser.now_ms().saturating_add(r.timeout_ms)
@@ -688,6 +693,7 @@ priv fn read_answer(raw: str) -> Fulfillment fails { std.json.Bad } {
 
 /// Tells Chrome what becomes of the request. When Chrome refuses that, the request still waits.
 priv fn settle_paused(r: PausedRoute, verdict: Verdict) needs { Browser } fails { Error } {
+    tape_step(r.session, match verdict { .Give { .. } => "fulfill(url)", .Refuse(_) => "abort(url)", _ => "continue_with(url)" }, r.request.url)
     note_given(r, verdict)
     cdp_answer_request(r.home, r.id, verdict)?
     Browser.change_page(r.session, .LetGo(r.id.clone()))
@@ -754,4 +760,7 @@ pub layer Browser.Answering: Browser needs { Wire, std.sys.Clock, RouteHandler }
     fn is_lost() -> bool {
         std.sync.Shared.with_mutex(mux) { mut m => m.life.lost }
     }
+    fn is_taping() -> bool { live_taping(mux) }
+    fn tape(move note: TapeNote) { live_tape(mux, move note) }
+    fn take_tape(context: str) -> Option<Tape> { std.sync.Shared.with_mutex(mux) { mut m => studio_take(mut m, context) } }
 }

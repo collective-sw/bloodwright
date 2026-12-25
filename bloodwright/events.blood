@@ -245,6 +245,7 @@ priv fn answer_of(one: Exchange) -> Response { Response { url: one.request.url.c
 
 /// Waits for the next entry of the log that fits `query`.
 priv fn next_logged(p: Page, action: str, query: EventQuery) -> Event needs { Browser } fails { Error } {
+    tape_step(p.session, action)
     let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
     loop {
         if Browser.next_event(query) is .Some(event) { return event }
@@ -253,7 +254,7 @@ priv fn next_logged(p: Page, action: str, query: EventQuery) -> Event needs { Br
             if has_happened(session, .Close) { fail .Protocol { method: action.clone(), detail: PAGE_CLOSED } }
             if has_happened(session, .Crash) { fail .Protocol { method: action.clone(), detail: PAGE_CRASHED } }
         }
-        if Browser.now_ms() >= deadline { fail no_event(action, query, p.timeout_ms) }
+        if Browser.now_ms() >= deadline { fail tape_failed(no_event(action, query, p.timeout_ms)) }
         Browser.pause(EVENT_WAIT_MS)?
     }
 }
@@ -341,11 +342,12 @@ pub fn Context.wait_for_event(c: Context, kind: EventKind) -> Event needs { Brow
 }
 
 priv fn next_in_context(c: Context, action: str, kind: EventKind) -> Event needs { Browser } fails { Error } {
+    tape_context_step(c.id, action)
     let query = EventQuery { source: .Context(c.id.clone()), kind }
     let deadline = Browser.now_ms().saturating_add(c.timeout_ms)
     loop {
         if Browser.next_event(query) is .Some(event) { return event }
-        if Browser.now_ms() >= deadline { fail no_event(action, query, c.timeout_ms) }
+        if Browser.now_ms() >= deadline { fail tape_failed(no_event(action, query, c.timeout_ms)) }
         Browser.pause(EVENT_WAIT_MS)?
     }
 }

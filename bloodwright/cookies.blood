@@ -86,10 +86,13 @@ pub struct CookieFilter {
 
 /// Deletes the cookies of the context that fit `filter`, and leaves the others alone.
 pub fn Context.clear_cookies_where(c: Context, filter: CookieFilter) needs { Browser } fails { Error } {
-    for cookie in c.cookies()? {
-        let fits = (filter.name ?? cookie.name) == cookie.name && (filter.domain ?? cookie.domain) == cookie.domain && (filter.path ?? cookie.path) == cookie.path
-        if fits { cdp_expire_cookie(c.id, cookie)? }
-    }
+    tape_context_call(c.id, "clear_cookies")
+    tape_over(try {
+        for cookie in c.cookies()? {
+            let fits = (filter.name ?? cookie.name) == cookie.name && (filter.domain ?? cookie.domain) == cookie.domain && (filter.path ?? cookie.path) == cookie.path
+            if fits { cdp_expire_cookie(c.id, cookie)? }
+        }
+    })?
 }
 
 /// The parts of an address that decide which cookies it gets.
