@@ -515,8 +515,8 @@ priv fn set_mode(d: RecordedDocument, tool: RecorderTool) -> bool needs { Browse
     }
 }
 
-/// Ends the recording. The pages stay as they are.
-pub fn CodeRecorder.stop(move r: CodeRecorder) needs { Browser } fails { Error } {
+/// Ends the recording. The pages stay as they are, and the actions can still be read.
+pub fn CodeRecorder.stop(mut r: CodeRecorder) needs { Browser } fails { Error } {
     Browser.change_life(.Recording { context: r.context.id.clone(), commands: [], tabs: false })
     r.use_tool(.Off)?
 }

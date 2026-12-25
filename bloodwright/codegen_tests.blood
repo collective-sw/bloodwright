@@ -101,3 +101,11 @@ test "every device that has a name is known by it" {
     assert device_named("iPhone 99").is_none()
     assert device_code("iPhone 99") == ""
 }
+
+test "the browser of the recorder has a window and is as safe as any other" {
+    let flags = chrome_flags(LaunchOptions { headless: false, args: ["--no-startup-window"] }, "/tmp/profile")
+    assert flags == [
+        "--user-data-dir=/tmp/profile", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
+        "--use-mock-keychain", "--password-store=basic", "--disable-background-networking", "--disable-component-update", "about:blank", "--no-startup-window",
+    ]
+}

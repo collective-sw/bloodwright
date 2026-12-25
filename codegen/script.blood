@@ -1,0 +1,45 @@
+// A recording without a person, for tests: a file says what the person would do, and the library does it with
+// the mouse and the keys of the page. Hidden behind `--headless --events FILE`.
+
+namespace codegen
+
+/// One thing that the person does. `target` is a locator as the inspector writes it.
+@derive(std.Json)
+struct Move { act: str, target: str = "", value: str = "", page: u64 = 0 }
+
+fn read_moves(path: str) -> Vec<Move> needs { std.sys.Fs } fails { Misused } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => fail Misused { why: "cannot read the events in $path" } }
+    try { std.json.decode<Vec<Move>>(text)? } catch { bad => fail Misused { why: "the events in $path make no sense: ${bad.format()}" } }
+}
+
+/// Does one of them in the pages of the recording.
+fn act(mut i: bloodwright.Inspector, m: Move) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let pages = i.recorder.pages()
+    if m.act == "press button" { return i.page().by_role("button").named_exact(m.value).click()? }
+    if m.page >= pages.len() { fail .Protocol { method: "act", detail: "there is no page ${m.page}" } }
+    let page = pages[m.page].clone()
+    match m.act {
+        // As from the address bar.
+        "goto" => return page.goto(m.value)?,
+        "back" => return page.go_back()?,
+        "forward" => return page.go_forward()?,
+        "reload" => return page.reload()?,
+        "press" if m.target.is_empty() => return page.press(m.value)?,
+        "close" => return page.close()?,
+        _ => {},
+    }
+    let l = page.locator_from_code(m.target)?
+    match m.act {
+        "click" => l.click()?,
+        "dblclick" => l.dblclick()?,
+        "right click" => l.click(bloodwright.ClickOptions { button: .Right })?,
+        "type" => l.press_sequentially(m.value)?,
+        "fill" => l.fill(m.value)?,
+        "press" => l.press(m.value)?,
+        "select" => { l.focus()?; page.press(m.value)? },
+        // For the tools of the inspector: only the mouse, since no click arrives.
+        "tap" => { l.hover()?; page.mouse_down()?; page.mouse_up()? },
+        "wait" => l.wait_for()?,
+        other => fail .Protocol { method: "act", detail: "there is no act $other" },
+    }
+}

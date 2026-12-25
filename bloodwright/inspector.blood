@@ -166,8 +166,8 @@ pub fn Inspector.update(mut i: Inspector) -> bool needs { Browser } fails { Erro
 pub fn Inspector.close(move i: Inspector) needs { Browser } fails { Error } {
     let Inspector { recorder, context, .. } = move i
     for page in recorder.pages() { clear_marks(page) }
-    context.close()?
     recorder.stop()?
+    context.close()?
 }
 
 priv fn show_view(mut i: Inspector) needs { Browser } fails { Error } {

@@ -1,0 +1,183 @@
+// The command line of `bloodwright-codegen`, from words to what is recorded and how. Its options are those of
+// `npx playwright codegen` that have a meaning here.
+
+namespace codegen
+
+const USAGE: str = r#"Usage: bloodwright-codegen [options] [url]
+
+Opens a browser, records what you do in it, and writes a test in Blood.
+
+Options:
+  -o, --output FILE            write the test to FILE as it grows; without it, print it at the end
+      --package NAME           the package that the test is for (default: recorded)
+      --name TEXT              the name of the test (default: recorded)
+      --device NAME            emulate a device, such as "iPhone 13" or "Pixel 7 landscape"
+      --viewport-size SIZE     the size of the page in pixels, such as "1280, 720"
+      --color-scheme SCHEME    light or dark
+      --geolocation PLACE      latitude and longitude, such as "37.819722,-122.478611"
+      --lang LANGUAGE          the language of the reader, such as en-GB
+      --timezone ZONE          the time zone, such as Europe/Rome
+      --user-agent TEXT        what the browser calls itself
+      --load-storage FILE      start with the cookies and the local storage in FILE
+      --save-storage FILE      write the cookies and the local storage to FILE at the end
+      --test-id-attribute NAME the attribute for by_test_id (default: data-testid)
+      --channel NAME           an installed browser: chrome, chrome-beta, chrome-dev, chrome-canary, chromium
+      --executable PATH        the program of the browser
+  -h, --help                   show this
+
+It ends when you close the recorded pages or the browser.
+"#
+
+/// Everything that the command line says.
+@derive(Eq, Show)
+struct Options {
+    help: bool = false,
+    url: str = "",
+    output: str = "",
+    package: str = "recorded",
+    name: str = "recorded",
+    device: str = "",
+    viewport: Option<bloodwright.Viewport> = .None,
+    color_scheme: Option<bloodwright.ColorScheme> = .None,
+    geolocation: Option<bloodwright.Geolocation> = .None,
+    lang: str = "",
+    timezone: str = "",
+    user_agent: str = "",
+    load_storage: str = "",
+    save_storage: str = "",
+    test_id_attribute: str = "",
+    channel: str = "",
+    executable: str = "",
+    /// For tests, and not in the help: no window, and a file with what a person would do.
+    headless: bool = false,
+    events: str = "",
+}
+
+/// What is wrong with the command line.
+struct Misused { why: str }
+
+fn read_options(args: Vec<str>) -> Options fails { Misused } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if !word.starts_with("-") || word == "-" {
+            if !o.url.is_empty() { fail Misused { why: "there is more than one address: ${o.url} and $word" } }
+            o.url = word
+            continue
+        }
+        let (name, joined): (str, Option<str>) = match try word.find("=") {
+            .Ok(at) if word.starts_with("--") => (word[0..at].clone(), .Some(word[at + 1..word.len()].clone())),
+            _ => (word.clone(), .None),
+        }
+        if name is "-h" | "--help" { o.help = true; continue }
+        if name == "--headless" { o.headless = true; continue }
+        if !KNOWN.contains(name) { fail Misused { why: "there is no option $name" } }
+        let value = match joined {
+            .Some(value) => value.clone(),
+            .None => {
+                if i >= args.len() { fail Misused { why: "$name needs a value" } }
+                i += 1
+                args[i - 1].clone()
+            },
+        }
+        if value.trim().is_empty() { fail Misused { why: "$name needs a value" } }
+        set_option(mut o, name, value)?
+    }
+    if !o.channel.is_empty() && !o.executable.is_empty() { fail Misused { why: "--channel and --executable both name a browser" } }
+    if !o.events.is_empty() && !o.headless { fail Misused { why: "--events needs --headless" } }
+    o
+}
+
+const KNOWN: Vec<str> = [
+    "-o", "--output", "--package", "--name", "--device", "--viewport-size", "--color-scheme", "--geolocation", "--lang", "--timezone", "--user-agent",
+    "--load-storage", "--save-storage", "--test-id-attribute", "--channel", "--executable", "--events",
+]
+
+fn set_option(mut o: Options, name: str, value: str) fails { Misused } {
+    match name {
+        "-o" | "--output" => { o.output = value.clone() },
+        "--package" => {
+            if !is_namespace(value) { fail Misused { why: "$value cannot be the name of a package" } }
+            o.package = value.clone()
+        },
+        "--name" => { o.name = value.clone() },
+        "--device" => {
+            if bloodwright.device_named(value).is_none() { fail Misused { why: "there is no device $value; the known ones are ${std.text.join(bloodwright.device_names(), ", ")}, each also with \" landscape\"" } }
+            o.device = value.clone()
+        },
+        "--viewport-size" => {
+            let parts = value.split(",")
+            let sides: Vec<u64> = []
+            for part in parts { sides.push(std.num.parse_u64(part.trim()) ?? 0) }
+            if sides.len() != 2 || sides.contains(0) { fail Misused { why: "$value is not a size; write it as in --viewport-size \"800,600\"" } }
+            o.viewport = .Some(bloodwright.Viewport { width: sides[0], height: sides[1] })
+        },
+        "--color-scheme" => {
+            o.color_scheme = .Some(match value { "light" => .Light, "dark" => .Dark, _ => fail Misused { why: "$value is not a color scheme; use light or dark" } })
+        },
+        "--geolocation" => {
+            let parts = value.split(",")
+            let place: Vec<f64> = []
+            for part in parts { if (try std.num.parse_f64(part.trim())) is .Ok(number) { place.push(number) } }
+            if parts.len() != 2 || place.len() != 2 { fail Misused { why: "$value is not a place; write it as in --geolocation \"37.819722,-122.478611\"" } }
+            o.geolocation = .Some(bloodwright.Geolocation { latitude: place[0], longitude: place[1] })
+        },
+        "--lang" => { o.lang = value.clone() },
+        "--timezone" => { o.timezone = value.clone() },
+        "--user-agent" => { o.user_agent = value.clone() },
+        "--load-storage" => { o.load_storage = value.clone() },
+        "--save-storage" => { o.save_storage = value.clone() },
+        "--test-id-attribute" => { o.test_id_attribute = value.clone() },
+        "--channel" => { o.channel = value.clone() },
+        "--executable" => { o.executable = value.clone() },
+        "--events" => { o.events = value.clone() },
+        _ => fail Misused { why: "there is no option $name" },
+    }
+}
+
+/// Whether `name` can stand after `namespace`: names with dots between them.
+fn is_namespace(name: str) -> bool {
+    for part in name.split(".") {
+        if part.is_empty() || (part.byte(0) >= '0' && part.byte(0) <= '9') { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false }
+        }
+    }
+    true
+}
+
+/// The browser to start. A window, unless this is a test of the command itself.
+///
+/// Without `--no-startup-window` there would be an empty window that belongs to no recording.
+fn launch_options(o: Options) -> bloodwright.LaunchOptions {
+    bloodwright.LaunchOptions { headless: o.headless, channel: o.channel.clone(), executable: o.executable.clone(), args: ["--no-startup-window"] }
+}
+
+/// The options of the recorded context, without the storage that it starts with.
+fn context_options(o: Options) -> bloodwright.ContextOptions {
+    let c = bloodwright.device_named(o.device) ?? bloodwright.ContextOptions {}
+    if o.viewport is .Some(size) { c.viewport = .Some(size) }
+    if o.color_scheme is .Some(scheme) { c.media.color_scheme = .Some(scheme) }
+    if o.geolocation is .Some(place) {
+        c.geolocation = .Some(place)
+        c.permissions = [.Geolocation]
+    }
+    if !o.user_agent.is_empty() { c.user_agent = o.user_agent.clone() }
+    c.locale = o.lang.clone()
+    c.timezone = o.timezone.clone()
+    c.test_id_attribute = o.test_id_attribute.clone()
+    c
+}
+
+fn code_options(o: Options) -> bloodwright.CodeOptions {
+    bloodwright.CodeOptions { name: o.name.clone(), package: o.package.clone(), device: o.device.clone(), context: context_options(o), storage_path: o.load_storage.clone(), channel: o.channel.clone() }
+}
+
+/// An address as a person writes it: "localhost:3000" is a server.
+fn full_address(url: str) -> str {
+    for start in ["about:", "data:", "file:", "http://", "https://", "chrome:"] { if url.starts_with(start) { return url.clone() } }
+    "http://$url"
+}

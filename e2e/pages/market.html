@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Market</title>
+<h1>Market</h1>
+<p id="reader"></p>
+<label>Name <input id="name"></label>
+<label>Notes "to $you" <textarea></textarea></label>
+<label><input type="checkbox"> Gift wrap</label>
+<label>Size <select><option value="s">Small</option><option value="l">Large</option></select></label>
+<ul><li>Apple <button>Add</button></li><li>Pear <button>Add</button></li></ul>
+<p data-testid="basket" data-pw="till">Basket: 0</p>
+<button id="ask">Ask</button>
+<a href="market.html?page=2">Next page</a>
+<a href="market-help.html" target="_blank">Help</a>
+<a href="data:text/csv,a,b" download="prices.csv">Prices</a>
+<iframe name="pay" srcdoc="<label>Card <input></label><button onclick=&quot;this.textContent = 'Paid'&quot;>Pay</button>"></iframe>
+<script>
+  let count = 0;
+  for (const button of document.querySelectorAll("li button")) button.onclick = () => document.querySelector("[data-testid]").textContent = `Basket: ${++count}`;
+  document.getElementById("ask").onclick = () => alert("Sure?\n\"$5\" \\ {x}");
+  const phone = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  document.getElementById("reader").textContent = `${phone}, ${navigator.language}, ${zone}, ${innerWidth} by ${innerHeight}, ${navigator.userAgent.includes("Tester") ? "tester" : "someone"}`;
+</script>
+</html>

@@ -1,0 +1,107 @@
+// Click through a site in a browser, and get a test in Blood:
+//
+//   blood build codegen.main -o bloodwright-codegen
+//   ./bloodwright-codegen --output shop/checkout_tests.blood http://localhost:3000
+
+namespace codegen
+
+/// How often it looks for something new, in milliseconds.
+const LOOK_MS: u64 = 40
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len()) is .Some(word) { args.push(word.clone()) }
+        try {
+            let o = read_options(args)?
+            if o.help { std.sys.Stdio.write_out(USAGE)?; return 0 }
+            let moves: Vec<Move> = if o.events.is_empty() { [] } else { read_moves(o.events)? }
+            check_browser(o)?
+            provide { bloodwright.Wire.Launch(launch_options(o)), bloodwright.Browser.Live } { record(o, moves)?; 0 }
+        } catch {
+            Misused { why } => { std.sys.Stdio.eprintln("bloodwright-codegen: $why\nTry bloodwright-codegen --help."); 2 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bloodwright-codegen: ${kind.message()} $path"); 1 },
+            e => { std.sys.Stdio.eprintln("bloodwright-codegen: ${e.message()}"); 1 },
+        }
+    }
+}
+
+/// The headless shell starts and shows nothing, and the person would wait for a window that never comes.
+fn check_browser(o: Options) needs { std.sys.Process, std.sys.Env } fails { Misused, bloodwright.Error } {
+    if o.headless { return }
+    let path = bloodwright.chrome_path(launch_options(o))?
+    if path.contains("headless-shell") || path.contains("headless_shell") { fail Misused { why: "$path has no window; name a full Chrome with --channel or --executable" } }
+}
+
+fn record(o: Options, moves: Vec<Move>) needs { bloodwright.Browser, std.sys.Fs, std.sys.Stdio } fails { bloodwright.Error, std.sys.IoError } {
+    let options = context_options(o)
+    options.accept_downloads = true
+    if !o.load_storage.is_empty() { options.storage_state = .Some(bloodwright.load_storage_state(o.load_storage)?) }
+    let context = bloodwright.new_context_with(options)?
+    let page = context.new_page()?
+    // Opened last, the recorded page would be under it.
+    let i = context.record(bloodwright.RecorderOptions { follow_tabs: true })?.inspect(code_options(o))?
+    let written: str = ""
+    let ended = try follow(mut i, page, o, moves, mut written)
+    keep(o, i.code(), mut written)?
+    if o.output.is_empty() { std.sys.Stdio.write_out(i.code())? }
+    // The browser can go at any moment, and that is a normal end.
+    let finished = if ended.is_ok() { try finish(mut i, context, o) } else { ended }
+    match finished {
+        .Err(.Closed { .. }) => if !o.save_storage.is_empty() { std.sys.Stdio.eprintln("bloodwright-codegen: the browser was closed before its storage could be read. Close the recorded pages first.") },
+        .Err(e) => fail e.clone(),
+        .Ok(_) => {},
+    }
+}
+
+fn finish(mut i: bloodwright.Inspector, context: bloodwright.Context, o: Options) needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    i.recorder.stop()?
+    if !o.save_storage.is_empty() { context.storage_state()?.save(o.save_storage)? }
+}
+
+/// Records until the recorded pages are closed. `Error.Closed`: the browser is.
+fn follow(mut i: bloodwright.Inspector, page: bloodwright.Page, o: Options, moves: Vec<Move>, mut written: str) needs { bloodwright.Browser, std.sys.Fs, std.sys.Stdio } fails { bloodwright.Error } {
+    if !o.url.is_empty() {
+        let there = try i.recorder.goto(page, full_address(o.url))
+        match there {
+            .Err(.Closed { during }) => fail .Closed { during: during.clone() },
+            // The person can go somewhere else.
+            .Err(e) => std.sys.Stdio.eprintln("bloodwright-codegen: ${e.message()}"),
+            .Ok(_) => {},
+        }
+    }
+    for one in moves {
+        act(mut i, one)?
+        settle(mut i)?
+        keep(o, i.code(), mut written)?
+    }
+    // The person is done, and closes what is open.
+    if !moves.is_empty() { for open in i.recorder.pages() { open.clone().close()? } }
+    loop {
+        let _ = i.update()?
+        keep(o, i.code(), mut written)?
+        if i.recorder.pages().is_empty() { return }
+        page.wait_ms(LOOK_MS)?
+    }
+}
+
+/// Reads until nothing new has come for a while.
+fn settle(mut i: bloodwright.Inspector) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let code = i.code()
+    let quiet: u64 = 0
+    while quiet < 5 {
+        let _ = i.update()?
+        i.recorder.watch(LOOK_MS)?
+        let now = i.code()
+        if now == code { quiet += 1 } else { quiet = 0; code = now }
+    }
+}
+
+/// Writes the test, if there is a file for it and something is new.
+fn keep(o: Options, code: str, mut written: str) needs { std.sys.Fs } fails { bloodwright.Error } {
+    if o.output.is_empty() || code == written { return }
+    try { std.sys.Fs.write(o.output, std.bytes.of_str(code))? } catch {
+        std.sys.IoError { kind, .. } => fail .Protocol { method: "output", detail: "could not write ${o.output}: ${kind.message()}" },
+    }
+    written = code.clone()
+}
