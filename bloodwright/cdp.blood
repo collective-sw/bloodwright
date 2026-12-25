@@ -368,3 +368,45 @@ priv fn cdp_mouse_second_click(session: str, x: f64, y: f64, timeout_ms: u64) ne
         let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
     }
 }
+
+// ---- For the locators of 0.3 -----------------------------------------------------------------
+
+/// Presses or releases a mouse button, as the click number `count` of a row. Returns when the page
+/// has handled that.
+priv fn cdp_mouse_button(session: str, mouse: MouseAt, down: bool, count: u64, timeout_ms: u64) needs { Browser } fails { Error } {
+    let kind = if down { "mousePressed" } else { "mouseReleased" }
+    let (name, bit): (str, u64) = match mouse.button {
+        .Left => ("left", 1),
+        .Right => ("right", 2),
+        .Middle => ("middle", 4),
+    }
+    let buttons: u64 = if down { bit } else { 0 }
+    let params = "{\"type\":\"$kind\",\"x\":${mouse.x},\"y\":${mouse.y},\"button\":\"$name\",\"buttons\":$buttons,\"clickCount\":$count${held_member(mouse.held)}}"
+    let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
+}
+
+/// Moves the mouse, with the left button down when `pressed`, and waits until the page has handled
+/// that.
+priv fn cdp_mouse_glide(session: str, x: f64, y: f64, pressed: bool, held: u64, timeout_ms: u64) needs { Browser } fails { Error } {
+    let button = if pressed { ",\"button\":\"left\",\"buttons\":1" } else { "" }
+    let _ = cdp_call(session, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y$button${held_member(held)}}", timeout_ms)?
+}
+
+priv fn held_member(held: u64) -> str { if held == 0 { "" } else { ",\"modifiers\":$held" } }
+
+/// Presses or releases a key that types nothing here, while the modifiers `held` are down.
+priv fn cdp_modifier_key(session: str, key: Key, down: bool, held: u64, timeout_ms: u64) needs { Browser } fails { Error } {
+    let kind = if down { "rawKeyDown" } else { "keyUp" }
+    let params = "{\"type\":\"$kind\",\"key\":${json_string(key.key)},\"code\":\"${key.code}\",\"windowsVirtualKeyCode\":${key.windows_code},\"modifiers\":$held}"
+    let _ = cdp_call(session, "Input.dispatchKeyEvent", params, timeout_ms)?
+}
+
+/// Presses a key while the modifiers `held` are down. `command` is what the editor of macOS does
+/// with it, such as `selectAll`, or empty.
+priv fn cdp_chord_key(session: str, key: Key, held: u64, command: str, timeout_ms: u64) needs { Browser } fails { Error } {
+    let kind = if key.text.is_empty() { "rawKeyDown" } else { "keyDown" }
+    let text = if key.text.is_empty() { "" } else { ",\"text\":${json_string(key.text)}" }
+    let commands = if command.is_empty() { "" } else { ",\"commands\":[\"$command\"]" }
+    let params = "{\"type\":\"$kind\",\"key\":${json_string(key.key)},\"code\":\"${key.code}\",\"windowsVirtualKeyCode\":${key.windows_code},\"modifiers\":$held$text$commands}"
+    let _ = cdp_call(session, "Input.dispatchKeyEvent", params, timeout_ms)?
+}

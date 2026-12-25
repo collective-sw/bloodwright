@@ -1,0 +1,172 @@
+// More ways to find elements and to choose among them. Like those in `locator.blood`, each only adds
+// a step, and all steps are taken in one look at the page.
+
+namespace bloodwright
+
+/// By XPath. The path does not go into shadow roots.
+///
+/// The same as `locator("xpath=...")`. It must find elements, not texts or attributes.
+pub fn Page.locator_xpath(p: Page, path: str) -> Locator { locate(p, .Css("xpath=$path")) }
+
+/// By XPath, inside this one. A path that starts with `/` starts at each match, not at the document.
+pub fn Locator.locator_xpath(l: Locator, path: str) -> Locator { then_by(l, .Css("xpath=$path")) }
+
+/// By ARIA role, whether or not the element is hidden from assistive technology.
+pub fn Page.by_role_or_hidden(p: Page, role: str) -> Locator { locate(p, .AnyRole(role.clone())) }
+
+/// By ARIA role, hidden or not, inside this one.
+pub fn Locator.by_role_or_hidden(l: Locator, role: str) -> Locator { then_by(l, .AnyRole(role.clone())) }
+
+/// By the `alt` text of an image that contains `text`, in any case.
+pub fn Page.by_alt_text(p: Page, text: str) -> Locator { locate(p, .Alt(.Part(text.clone()))) }
+
+/// By the `alt` text of an image that contains `text`, in any case, inside this one.
+pub fn Locator.by_alt_text(l: Locator, text: str) -> Locator { then_by(l, .Alt(.Part(text.clone()))) }
+
+/// By the `alt` text of an image that is `text` and nothing more, in the same case.
+pub fn Page.by_alt_text_exact(p: Page, text: str) -> Locator { locate(p, .Alt(.Exact(text.clone()))) }
+
+/// By the `alt` text of an image that is `text` and nothing more, in the same case, inside this one.
+pub fn Locator.by_alt_text_exact(l: Locator, text: str) -> Locator { then_by(l, .Alt(.Exact(text.clone()))) }
+
+/// By the `alt` text of an image that matches a pattern, as in `by_text_matching`.
+pub fn Page.by_alt_text_matching(p: Page, pattern: str) -> Locator { locate(p, .Alt(.Pattern(pattern.clone()))) }
+
+/// By the `alt` text of an image that matches a pattern, as in `by_text_matching`, inside this one.
+pub fn Locator.by_alt_text_matching(l: Locator, pattern: str) -> Locator { then_by(l, .Alt(.Pattern(pattern.clone()))) }
+
+/// By `placeholder` that contains `text`, in any case.
+pub fn Page.by_placeholder(p: Page, text: str) -> Locator { locate(p, .Placeholder(.Part(text.clone()))) }
+
+/// By `placeholder` that contains `text`, in any case, inside this one.
+pub fn Locator.by_placeholder(l: Locator, text: str) -> Locator { then_by(l, .Placeholder(.Part(text.clone()))) }
+
+/// By `placeholder` that is `text` and nothing more, in the same case.
+pub fn Page.by_placeholder_exact(p: Page, text: str) -> Locator { locate(p, .Placeholder(.Exact(text.clone()))) }
+
+/// By `placeholder` that is `text` and nothing more, in the same case, inside this one.
+pub fn Locator.by_placeholder_exact(l: Locator, text: str) -> Locator { then_by(l, .Placeholder(.Exact(text.clone()))) }
+
+/// By `placeholder` that matches a pattern, as in `by_text_matching`.
+pub fn Page.by_placeholder_matching(p: Page, pattern: str) -> Locator { locate(p, .Placeholder(.Pattern(pattern.clone()))) }
+
+/// By `placeholder` that matches a pattern, as in `by_text_matching`, inside this one.
+pub fn Locator.by_placeholder_matching(l: Locator, pattern: str) -> Locator { then_by(l, .Placeholder(.Pattern(pattern.clone()))) }
+
+/// By `title` that contains `text`, in any case.
+pub fn Page.by_title(p: Page, text: str) -> Locator { locate(p, .Title(.Part(text.clone()))) }
+
+/// By `title` that contains `text`, in any case, inside this one.
+pub fn Locator.by_title(l: Locator, text: str) -> Locator { then_by(l, .Title(.Part(text.clone()))) }
+
+/// By `title` that is `text` and nothing more, in the same case.
+pub fn Page.by_title_exact(p: Page, text: str) -> Locator { locate(p, .Title(.Exact(text.clone()))) }
+
+/// By `title` that is `text` and nothing more, in the same case, inside this one.
+pub fn Locator.by_title_exact(l: Locator, text: str) -> Locator { then_by(l, .Title(.Exact(text.clone()))) }
+
+/// By `title` that matches a pattern, as in `by_text_matching`.
+pub fn Page.by_title_matching(p: Page, pattern: str) -> Locator { locate(p, .Title(.Pattern(pattern.clone()))) }
+
+/// By `title` that matches a pattern, as in `by_text_matching`, inside this one.
+pub fn Locator.by_title_matching(l: Locator, pattern: str) -> Locator { then_by(l, .Title(.Pattern(pattern.clone()))) }
+
+// ---- Choosing among the matches --------------------------------------------------------------
+
+/// Only the matches whose text does not contain `text`, in any case.
+pub fn Locator.filter_not_text(l: Locator, text: str) -> Locator { then_by(l, .HasNoText(.Part(text.clone()))) }
+
+/// Only the matches whose text is not exactly `text`.
+pub fn Locator.filter_not_text_exact(l: Locator, text: str) -> Locator { then_by(l, .HasNoText(.Exact(text.clone()))) }
+
+/// Only the matches whose text does not match a pattern, as in `by_text_matching`.
+pub fn Locator.filter_not_text_matching(l: Locator, pattern: str) -> Locator { then_by(l, .HasNoText(.Pattern(pattern.clone()))) }
+
+/// Only the matches that have a match of `inner` in them.
+///
+/// `inner` starts at each match and not at the document: `rows.filter_has(page.by_role("button"))`.
+pub fn Locator.filter_has(l: Locator, inner: Locator) -> Locator { then_by(l, with_other(l, inner, "filter_has()", .Has(all_steps(inner)))) }
+
+/// Only the matches that have no match of `inner` in them.
+pub fn Locator.filter_has_not(l: Locator, inner: Locator) -> Locator { then_by(l, with_other(l, inner, "filter_has_not()", .HasNot(all_steps(inner)))) }
+
+/// Only the matches that are visible, in the sense of `wait_for`.
+pub fn Locator.filter_visible(l: Locator) -> Locator { then_by(l, .Shown(true)) }
+
+/// Only the matches that are not visible.
+pub fn Locator.filter_hidden(l: Locator) -> Locator { then_by(l, .Shown(false)) }
+
+/// Only the elements that both locators match: `page.by_role("button").and(page.by_title("Save"))`.
+pub fn Locator.and(l: Locator, other: Locator) -> Locator { then_by(l, with_other(l, other, "and()", .And(all_steps(other)))) }
+
+/// The elements that either locator matches, in the order of the document.
+///
+/// When both match something, add `first` where one element is needed.
+pub fn Locator.or(l: Locator, other: Locator) -> Locator { then_by(l, with_other(l, other, "or()", .Or(all_steps(other)))) }
+
+/// `step`, unless the two locators are for different pages.
+priv fn with_other(l: Locator, other: Locator, call: str, move step: By) -> By {
+    if l.session == other.session { step } else { .Foreign(call.clone()) }
+}
+
+/// Only the matches that are checked, or are not. What is neither, as a checkbox that is
+/// indeterminate, passes for none of them.
+pub fn Locator.checked(l: Locator, want: bool) -> Locator { then_by(l, .State(.Checked, want)) }
+
+/// Only the matches that are disabled, by themselves or by what they are in, or are not.
+pub fn Locator.disabled(l: Locator, want: bool) -> Locator { then_by(l, .State(.Disabled, want)) }
+
+/// Only the matches that are expanded, or collapsed. One that says neither passes for none of them.
+pub fn Locator.expanded(l: Locator, want: bool) -> Locator { then_by(l, .State(.Expanded, want)) }
+
+/// Only the buttons that are pressed, or are not.
+pub fn Locator.pressed(l: Locator, want: bool) -> Locator { then_by(l, .State(.Pressed, want)) }
+
+/// Only the matches that are selected, or are not.
+pub fn Locator.selected(l: Locator, want: bool) -> Locator { then_by(l, .State(.Selected, want)) }
+
+// ---- Frames ----------------------------------------------------------------------------------
+
+/// The document in the `<iframe>` that this locator matches, to find elements in, as
+/// `frame_locator` gives it.
+pub fn Locator.content_frame(l: Locator) -> Locator { then_by(l, .Enter) }
+
+/// The `<iframe>` element that a `frame_locator` or `content_frame` goes into. For any other
+/// locator, the `<iframe>` that its element is in.
+pub fn Locator.owner(l: Locator) -> Locator {
+    match l.by {
+        .Frame(css) => Locator { by: .Css(css.clone()), about: "", ..l.clone() },
+        // The step before is the `<iframe>` itself.
+        .Enter if l.index.is_none() && !l.before.is_empty() => {
+            let before = l.before.clone()
+            let Step { by, index } = before.pop() ?? return then_by(l, .Owner)
+            Locator { by, index, before, about: "", ..l.clone() }
+        },
+        _ => then_by(l, .Owner),
+    }
+}
+
+// ---- About the locator itself ----------------------------------------------------------------
+
+/// The same locator with a name for people. Messages show it after the calls that made the locator.
+pub fn Locator.describe(l: Locator, description: str) -> Locator { Locator { about: description.clone(), ..l.clone() } }
+
+/// What `describe` said, if anything.
+pub fn Locator.description(l: Locator) -> Option<str> { if l.about.is_empty() { .None } else { .Some(l.about.clone()) } }
+
+/// The calls that made the locator, as messages show them.
+pub fn Locator.to_string(l: Locator) -> str { locator_target(l) }
+
+/// The page of the locator.
+pub fn Locator.page(l: Locator) -> Page { l.owner.clone() }
+
+/// A locator for each match right now, by its place. Does not wait.
+///
+/// Each is `nth` of this one and looks again on every use, so it can mean another element once the
+/// page has changed.
+pub fn Locator.all(l: Locator) -> Vec<Locator> needs { Browser } fails { Error } {
+    let matched = look_now(l, "all", .Every, LOOK_NO_FURTHER)?.count
+    // `nth` replaces an `nth` that is there.
+    if l.index is .Some(i) { return if matched > i { [l.clone()] } else { [] } }
+    [l.clone().nth(i) for i in 0..matched]
+}
