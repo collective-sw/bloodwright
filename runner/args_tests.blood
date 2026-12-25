@@ -72,7 +72,7 @@ test "merge-reports is a command of its own" {
 
 test "the errors of a command line say what is wrong" {
     assert args_error("--nope") == "--nope is not an option; --help lists them"
-    assert args_error("--ui") == "--ui is not an option; --help lists them"
+    assert args_error("--port 1") == "--host and --port are for show-report; for UI mode there are --ui-host and --ui-port"
     assert args_error("--retries") == "--retries needs a value"
     assert args_error("--retries two") == "--retries needs a whole number, not \"two\""
     assert args_error("--repeat-each 0") == "--repeat-each must be 1 or more"
@@ -80,7 +80,7 @@ test "the errors of a command line say what is wrong" {
 }
 
 test "the help names every option that the reader knows, and has no dashes as pauses" {
-    for name in ["--grep", "--grep-invert", "--project", "--no-deps", "--shard", "--last-failed", "--only-changed", "--test-list", "--test-list-invert", "--list", "--retries", "--repeat-each", "--workers", "--timeout", "--global-timeout", "-x", "--max-failures", "--forbid-only", "--fail-on-flaky-tests", "--pass-with-no-tests", "--update-snapshots", "--trace", "--headed", "--shared-browser", "--reporter", "--output", "--quiet", "--config", "--help", "--version"] {
+    for name in ["--grep", "--grep-invert", "--project", "--no-deps", "--shard", "--last-failed", "--only-changed", "--test-list", "--test-list-invert", "--list", "--retries", "--repeat-each", "--workers", "--timeout", "--global-timeout", "-x", "--max-failures", "--forbid-only", "--fail-on-flaky-tests", "--pass-with-no-tests", "--update-snapshots", "--trace", "--headed", "--shared-browser", "--reporter", "--ui", "--ui-host", "--ui-port", "--no-open", "show-report", "--output", "--quiet", "--config", "--help", "--version"] {
         assert HELP.contains(name)
     }
     assert !HELP.contains("—") && !HELP.contains("–") && !HELP.contains(" - ")

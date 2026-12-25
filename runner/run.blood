@@ -16,6 +16,7 @@ pub fn run(words: Vec<str>) -> u8
             .Help => { say(HELP); 0 },
             .Version => { say("$VERSION\n"); 0 },
             .MergeReports => merge(args)?,
+            .ShowReport => show_report(args)?,
             .Test => run_tests(args)?,
         }
     } catch {
@@ -140,6 +141,7 @@ priv fn run_watched(plan: Plan, look: Look, watch: Watch) -> u8
     write_last_run(plan.output, progress.report)?
     tell_end(plan, mut progress)
     drop_output(plan, progress.report)
+    if progress.halt.is_none() { show_after_run(plan.reporters, progress.report, watch)? }
     if progress.halt is .Some(why) { return halt_code(why) }
     if progress.report.ok() { 0 } else { FAILED }
 }
@@ -594,6 +596,7 @@ priv fn write_reports(reporters: Vec<ReporterSpec>, root: str, slow: Option<Slow
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock }
 {
     let notes: Vec<str> = []
+    let before = report.errors.len()
     for r in reporters {
         let written = match r.name {
             "json" => try write_or_say(json_report(report), report_target(r, "outputFile", "BLOODWRIGHT_JSON_OUTPUT_FILE"), root),
@@ -619,6 +622,8 @@ priv fn write_reports(reporters: Vec<ReporterSpec>, root: str, slow: Option<Slow
         }
     }
     if summed { for n in notes { say("\n  $n\n") } }
+    // Without a summary nobody else says that a report could not be written.
+    if !summed { for i in before..report.errors.len() { std.sys.Stdio.eprintln("Error: ${report.errors[i]}") } }
 }
 
 priv fn or_else(text: str, otherwise: str) -> str { if text.is_empty() { otherwise.clone() } else { text.clone() } }

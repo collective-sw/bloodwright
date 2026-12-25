@@ -17,7 +17,7 @@ priv fn with_git_info(metadata: str, wish: GitWish, root: str) -> str needs { st
     if !all.is_object() { all = std.json.ObjectBuilder.finish(std.json.object()) }
     let ci = ci_info()
     let in_ci = !ci.is_null()
-    if in_ci && all.get_view("ci").is_none() { all = with_member(all, "ci", ci.clone()) }
+    if in_ci && all.get_view("ci").is_none() { all = with_member(all, "ci", ci) }
     if (wish.commit ?? in_ci) && all.get_view("gitCommit").is_none() {
         let commit = commit_info(root)
         if !commit.is_null() { all = with_member(all, "gitCommit", commit) }

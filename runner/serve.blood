@@ -1,0 +1,317 @@
+// A small HTTP server for a reader on this machine: show-report and UI mode. It listens on the
+// loopback address only and answers in the one thread of the runner, so nothing can outlive it.
+//
+// The official `http` package would need the caps .Random and .Scheduler, which the runner does
+// not have. What is here is GET, HEAD and POST with one answer for each connection.
+
+namespace runner
+
+/// The addresses that a page can be served on: this machine, and no other.
+priv fn local_address(host: str, port: u16) -> std.sys.SocketAddr fails { Trouble } {
+    match host {
+        "127.0.0.1" | "localhost" => std.sys.SocketAddr.localhost(port),
+        "::1" | "[::1]" => std.sys.SocketAddr.localhost_v6(port),
+        _ => fail Trouble { message: "the host \"$host\" is not this machine; pages are served on 127.0.0.1, localhost or ::1 only, because they show what the tests have seen" },
+    }
+}
+
+/// A listening server and the connections it has.
+priv struct Site { listener: std.os.Fd, host: str, port: u16, peers: Vec<Peer> }
+
+/// One connection: what it has asked, and what it still has to get.
+priv struct Peer {
+    fd: std.os.Fd,
+    heard: std.bytes.Bytes,
+    /// Set once the whole request is here, until it is answered.
+    request: Option<Request>,
+    reply: std.bytes.Bytes,
+    sent: u64,
+    /// On the clock of `std.sys.Clock.now`.
+    since: u64,
+    over: bool,
+}
+
+@derive(std.Eq, std.Show)
+priv struct Request {
+    method: str,
+    /// Without the escapes.
+    path: str,
+    query: Vec<(str, str)>,
+    /// Names in small letters.
+    headers: Vec<(str, str)>,
+    body: str,
+}
+
+priv struct Reply { status: u64, kind: str = "text/plain; charset=utf-8", headers: Vec<(str, str)> = [], body: Vec<u8> = [] }
+
+priv const MAX_HEAD_BYTES: u64 = 16_384
+priv const MAX_BODY_BYTES: u64 = 1_048_576
+priv const MAX_PEERS: u64 = 64
+/// For a request to arrive, and for an answer to be taken.
+priv const PEER_NS: u64 = 30_000_000_000
+
+/// The first value for `name`, or "".
+priv fn value_for(list: Vec<(str, str)>, name: str) -> str {
+    for (key, value) in list { if key == name { return value.clone() } }
+    ""
+}
+
+priv enum Parsed { More, Refused { status: u64 }, Whole { request: Request } }
+
+/// Owned parts of a text.
+priv fn parts_of(text: str, by: str) -> Vec<str> { [p.clone() for p in text.split(by)] }
+
+priv fn is_text(bytes: [u8]) -> bool { (try std.text.from_utf8_slice(bytes)).is_ok() }
+
+/// Reads a request from its first bytes on.
+priv fn parse_request(bytes: [u8]) -> Parsed {
+    let text = std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len(), MAX_HEAD_BYTES)])
+    let end = text.find("\r\n\r\n") ?? std.u64.MAX
+    if end == std.u64.MAX { return if bytes.len() >= MAX_HEAD_BYTES { .Refused { status: 431 } } else { .More } }
+    let lines = parts_of(text[0..end].clone(), "\r\n")
+    let words = parts_of(lines[0], " ")
+    if words.len() != 3 || !words[1].starts_with("/") || !words[2].starts_with("HTTP/1.") { return .Refused { status: 400 } }
+    let headers: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let at = lines[i].find(":") ?? 0
+        if at == 0 { return .Refused { status: 400 } }
+        headers.push((std.text.ascii_lower_str(lines[i][0..at].clone()), lines[i][at + 1..lines[i].len()].trim().clone()))
+    }
+    if !value_for(headers, "transfer-encoding").is_empty() { return .Refused { status: 411 } }
+    let length = value_for(headers, "content-length")
+    let size: u64 = if length.is_empty() { 0 } else { std.num.parse_u64(length) ?? return .Refused { status: 400 } }
+    if size > MAX_BODY_BYTES { return .Refused { status: 413 } }
+    // The place in the text is that in the bytes only when all of the head is text.
+    let head = end + 4
+    if head > bytes.len() || !is_text(bytes[0..head]) { return .Refused { status: 400 } }
+    if bytes.len() < head + size { return .More }
+    let target = words[1].clone()
+    let mark = target.find("?") ?? target.len()
+    let path = ""
+    let query: Vec<(str, str)> = []
+    let body = ""
+    try {
+        std.enc.push_percent_decode(mut path, target[0..mark])?
+        if mark < target.len() {
+            for part in parts_of(target[mark + 1..target.len()].clone(), "&") {
+                let at = part.find("=") ?? part.len()
+                let (name, value) = ("", "")
+                std.enc.push_percent_decode_form(mut name, part[0..at])?
+                if at < part.len() { std.enc.push_percent_decode_form(mut value, part[at + 1..part.len()])? }
+                query.push((name, value))
+            }
+        }
+        body = std.text.from_utf8_slice(bytes[head..head + size])?
+    } catch { std.Malformed { .. } => return .Refused { status: 400 } }
+    .Whole { request: Request { method: words[0].clone(), path, query, headers, body } }
+}
+
+priv fn open_site(host: str, port: u16) -> Site needs { std.sys.Net } fails { Trouble } {
+    let address = local_address(host, port)?
+    let listener = try { std.sys.Net.listen(address, std.sys.ListenOptions {})? } catch { e => fail Trouble { message: "cannot listen on $host, port $port: ${e.kind.message()}" } }
+    let mine = std.sys.Net.local_port(listener) ?? port
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    Site { listener: move listener, host: if host == "::1" { "[::1]" } else { host.clone() }, port: mine, peers: std.Vec.new_linear() }
+}
+
+priv fn close_site(move site: Site) needs { std.sys.Net } {
+    let Site { listener, peers, .. } = move site
+    std.sys.Net.close_quiet(move listener)
+    std.Vec.drain_with(move peers) { move peer => close_peer(move peer) }
+}
+
+priv fn close_peer(move peer: Peer) needs { std.sys.Net } {
+    let Peer { fd, .. } = move peer
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn site_address(s: Site) -> str { "http://${s.host}:${s.port}" }
+
+/// Whether the request was meant for this server. A page elsewhere can make the browser come here
+/// under a name of its own, and then `Host` has that name.
+priv fn is_meant(s: Site, request: Request) -> bool {
+    let host = value_for(request.headers, "host")
+    host == "127.0.0.1:${s.port}" || host == "localhost:${s.port}" || host == "[::1]:${s.port}"
+}
+
+/// Whether a page of another site has sent the request. The browser says so.
+priv fn is_foreign(s: Site, request: Request) -> bool {
+    let origin = value_for(request.headers, "origin")
+    if !origin.is_empty() && origin != "http://${value_for(request.headers, "host")}" { return true }
+    let from = value_for(request.headers, "sec-fetch-site")
+    !(from.is_empty() || from == "none" || from == "same-origin") || !is_meant(s, request)
+}
+
+/// Takes new connections, reads what has come and sends what can be sent, without waiting. Returns
+/// whether anything has moved.
+priv fn pump(mut site: Site) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let moved = false
+    while std.Vec.len_linear(site.peers) < MAX_PEERS {
+        match try std.sys.Net.accept_nonblocking(site.listener) {
+            .Ok(fd) => {
+                moved = true
+                std.Vec.push_linear(mut site.peers, Peer { fd: move fd, heard: std.bytes.Bytes.new(), request: .None, reply: std.bytes.Bytes.new(), sent: 0, since: std.sys.Clock.now(), over: false })
+            },
+            .Err(_) => break,
+        }
+    }
+    let i: u64 = 0
+    while i < std.Vec.len_linear(site.peers) {
+        moved = move_peer(mut site.peers[i]) || moved
+        if !site.peers[i].over { i += 1; continue }
+        match try std.Vec.swap_remove(mut site.peers, i) {
+            .Ok(gone) => close_peer(move gone),
+            .Err(_) => i += 1,
+        }
+    }
+    moved
+}
+
+priv fn move_peer(mut p: Peer) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if !p.reply.is_empty() {
+        match try std.sys.Net.send_from(p.fd, p.reply, p.sent) {
+            .Ok(n) => {
+                p.sent += n
+                p.since = std.sys.Clock.now()
+                if p.sent >= p.reply.len() { p.over = true }
+                return true
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if std.sys.Clock.now() > p.since + PEER_NS { p.over = true }
+                return false
+            },
+            .Err(_) => { p.over = true; return true },
+        }
+    }
+    // One that waits for its answer is still read, to see when it goes away.
+    match try std.sys.Net.recv_upto(p.fd, mut p.heard, 65_536) {
+        .Ok(0) => { p.over = true; return true },
+        .Ok(_) => {},
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+            if p.request.is_none() && std.sys.Clock.now() > p.since + PEER_NS { p.over = true }
+            return false
+        },
+        .Err(_) => { p.over = true; return true },
+    }
+    if p.request.is_some() { p.over = p.heard.len() > MAX_HEAD_BYTES + MAX_BODY_BYTES; return true }
+    match parse_request(p.heard.view_of()) {
+        .More => {},
+        .Refused { status } => give(mut p, Reply { status, body: std.bytes.of_str("The request cannot be read.\n") }, false),
+        .Whole { request } => { p.request = .Some(request.clone()); p.since = std.sys.Clock.now() },
+    }
+    true
+}
+
+/// Puts the answer on its way.
+priv fn give(mut p: Peer, reply: Reply, without_body: bool) {
+    p.reply = write_reply(reply, without_body)
+    p.sent = 0
+    p.request = .None
+}
+
+priv fn status_word(status: u64) -> str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        206 => "Partial Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        416 => "Range Not Satisfiable",
+        _ => "Refused",
+    }
+}
+
+priv fn write_reply(r: Reply, without_body: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${r.status} ${status_word(r.status)}\r\nContent-Type: ${r.kind}\r\nContent-Length: ${r.body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n")
+    for (name, value) in r.headers { out.push_str("$name: $value\r\n") }
+    out.push_str("\r\n")
+    if !without_body { out.push_bytes(r.body.view_of()) }
+    out
+}
+
+priv fn refusal(status: u64, why: str) -> Reply { Reply { status, body: std.bytes.of_str("$why\n") } }
+
+/// The type of a file by its ending, as far as reports have such files.
+priv fn kind_of_file(path: str) -> str {
+    let name = std.text.ascii_lower_str(path)
+    for (ending, kind) in FILE_KINDS { if name.ends_with(ending) { return kind.clone() } }
+    "application/octet-stream"
+}
+
+priv const FILE_KINDS: Vec<(str, str)> = [
+    (".html", "text/html; charset=utf-8"), (".js", "text/javascript; charset=utf-8"), (".json", "application/json"), (".txt", "text/plain; charset=utf-8"),
+    (".yml", "text/plain; charset=utf-8"), (".md", "text/plain; charset=utf-8"), (".png", "image/png"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"),
+    (".webp", "image/webp"), (".webm", "video/webm"), (".mp4", "video/mp4"), (".mov", "video/quicktime"), (".zip", "application/zip"),
+]
+
+/// The part of a file that `Range: bytes=FROM-TO` asks for, as first byte and byte after the last.
+/// `.None` for a file as a whole.
+priv fn wanted_range(header: str, size: u64) -> Option<(u64, u64)> {
+    if !header.starts_with("bytes=") || header.contains(",") { return .None }
+    let parts = parts_of(header[6..header.len()].clone(), "-")
+    if parts.len() != 2 { return .None }
+    if parts[0].is_empty() {
+        let last: u64 = std.num.parse_u64(parts[1]) ?? return .None
+        return .Some((size - std.num.min(last, size), size))
+    }
+    let from: u64 = std.num.parse_u64(parts[0]) ?? return .None
+    let to: u64 = if parts[1].is_empty() { size } else { std.num.parse_u64(parts[1]) ?? return .None }
+    if !parts[1].is_empty() && to < size { to += 1 }
+    .Some((from, std.num.min(to, size)))
+}
+
+/// A file as an answer. What could run scripts gets no right to do so.
+priv fn file_reply(path: str, kind: str, request: Request) -> Reply needs { std.sys.Fs } {
+    let gone = refusal(404, "The file is not there any more.")
+    let fd = std.sys.Fs.open(path, .Read) ?? return gone
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? return gone
+    if !(stat.kind is .File) { return gone }
+    let headers: Vec<(str, str)> = [("Accept-Ranges", "bytes"), ("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'")]
+    let (from, to, status): (u64, u64, u64) = (0, stat.len, 200)
+    if wanted_range(value_for(request.headers, "range"), stat.len) is .Some((a, b)) {
+        if a >= b { return Reply { status: 416, headers: [("Content-Range", "bytes */${stat.len}")] } }
+        from = a
+        to = b
+        status = 206
+        headers.push(("Content-Range", "bytes $a-${b - 1}/${stat.len}"))
+    }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < to - from {
+        let n = std.sys.Fs.read_at(fd, from + bytes.len(), to - from - bytes.len(), mut bytes) ?? return gone
+        if n == 0 { break }
+    }
+    Reply { status, kind: kind.clone(), headers, body: std.bytes.Bytes.into_vec(move bytes) }
+}
+
+/// 32 letters that nobody can guess.
+priv fn random_token() -> str needs { std.sys.Fs } fails { Trouble } {
+    let bytes = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open("/dev/urandom", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        while bytes.len() < 16 { if std.sys.Fs.read_some_max(fd, mut bytes, 16 - bytes.len())? == 0 { break } }
+    } catch { e => fail io_trouble("cannot get random bytes for the address of the page", e) }
+    if bytes.len() < 16 { fail Trouble { message: "cannot get random bytes for the address of the page" } }
+    std.enc.hex_str(bytes.view_of())
+}
+
+/// The command that shows an address in the default browser.
+priv fn opener(os: std.os.Os, address: str) -> Vec<str> { [if os is .MacOs { "open" } else { "xdg-open" }, address.clone()] }
+
+/// Whether the browser may be opened: not when the command line or `BLOODWRIGHT_NO_OPEN` says no,
+/// and not in CI.
+priv fn may_open(args: Args) -> bool needs { std.sys.Env } { !args.no_open && env_text("BLOODWRIGHT_NO_OPEN").is_empty() && !in_ci() }
+
+priv fn open_browser(address: str) needs { std.sys.Process, std.sys.Stdio } {
+    let words = opener(std.os.target(), address)
+    let cmd = std.sys.command(words[0])
+    cmd.args = [words[1].clone()]
+    cmd.timeout_ns = 10_000_000_000
+    let done = match try std.sys.Process.run_status(cmd) { .Ok(out) => out.status == (std.sys.Exit.Code { code: 0 }), .Err(_) => false }
+    if !done { std.sys.Stdio.eprintln("The browser could not be opened. Open the address by hand.") }
+}

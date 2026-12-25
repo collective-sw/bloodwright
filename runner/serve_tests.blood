@@ -1,0 +1,149 @@
+namespace runner
+
+fn request_of(text: str) -> Option<Request> {
+    match parse_request(std.bytes.of_str(text).view_of()) { .Whole { request } => .Some(request), _ => .None }
+}
+
+const NO_REQUEST: Request = Request { method: "", path: "", query: [], headers: [], body: "" }
+
+fn refused_with(text: str) -> u64 {
+    match parse_request(std.bytes.of_str(text).view_of()) { .Refused { status } => status, _ => 0 }
+}
+
+test "a request is read once all of it is here" {
+    let whole = "POST /a%20b?x=1&y=a%2Bb+c&z HTTP/1.1\r\nHost: 127.0.0.1:9\r\nContent-Length: 3\r\n\r\nabc"
+    let r = request_of(whole) ?? NO_REQUEST
+    assert r.method == "POST" && r.path == "/a b" && r.body == "abc"
+    assert r.query == [("x", "1"), ("y", "a+b c"), ("z", "")]
+    assert value_for(r.headers, "host") == "127.0.0.1:9"
+    for n in 0..whole.len() { assert parse_request(std.bytes.of_str(whole[0..n].clone()).view_of()) is .More }
+}
+
+test "a request that is not one is refused" {
+    assert refused_with("hello\r\n\r\n") == 400
+    assert refused_with("GET http://other/ HTTP/1.1\r\n\r\n") == 400
+    assert refused_with("GET /%zz HTTP/1.1\r\n\r\n") == 400
+    assert refused_with("GET / HTTP/1.1\r\nnothing\r\n\r\n") == 400
+    assert refused_with("POST / HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n") == 413
+    assert refused_with("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n") == 400
+    assert refused_with("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") == 411
+    let long = "GET / HTTP/1.1\r\nx: "
+    while long.len() < 17_000 { long.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") }
+    assert refused_with(long) == 431
+}
+
+test "ranges of a file" {
+    assert wanted_range("bytes=0-", 10) == .Some((0, 10))
+    assert wanted_range("bytes=2-4", 10) == .Some((2, 5))
+    assert wanted_range("bytes=2-99", 10) == .Some((2, 10))
+    assert wanted_range("bytes=-3", 10) == .Some((7, 10))
+    assert wanted_range("bytes=-30", 10) == .Some((0, 10))
+    assert wanted_range("bytes=12-", 10) == .Some((12, 10))
+    for h in ["", "bytes=", "bytes=a-b", "bytes=1-2,4-5", "lines=1-2"] { assert wanted_range(h, 10).is_none() }
+}
+
+test "pages are served on this machine only" {
+    for h in ["127.0.0.1", "localhost", "::1"] { assert (try local_address(h, 1)).is_ok() }
+    for h in ["0.0.0.0", "::", "192.168.1.4", "example.com", "", "127.0.0.1.example.com"] { assert (try local_address(h, 1)).is_err() }
+    assert port_number("0", "--port")? == 0 && port_number("65535", "--port")? == 65535
+    for t in ["65536", "x", "", "-1"] { assert (try port_number(t, "--port")).is_err() }
+}
+
+test "the browser is opened only for somebody at a terminal" {
+    assert opener(.MacOs, "http://127.0.0.1:1") == ["open", "http://127.0.0.1:1"]
+    assert opener(.Linux, "http://127.0.0.1:1") == ["xdg-open", "http://127.0.0.1:1"]
+    assert shows_after("always", true, false, true)? && !shows_after("always", true, true, true)? && !shows_after("always", true, false, false)?
+    assert shows_after("on-failure", false, false, true)? && !shows_after("on-failure", true, false, true)?
+    assert !shows_after("", false, false, true)? && !shows_after("never", false, false, true)?
+    assert (try shows_after("maybe", false, false, true)).is_err()
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } { assert may_open(parse_args(["show-report"])?) && !may_open(parse_args(["show-report", "--no-open"])?) }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODWRIGHT_NO_OPEN", "1")])?) } { assert !may_open(parse_args(["show-report"])?) }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("CI", "1")])?) } { assert !may_open(parse_args(["show-report"])?) }
+}
+
+fn got_from(root: str, line: str) -> Reply needs { std.sys.Fs } { report_reply("$root/report", request_of("GET $line\r\n\r\n") ?? NO_REQUEST) }
+
+test "a file of a report is served, and nothing beside it" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        std.sys.Fs.make_dir_all("$root/report/data")?
+        std.sys.write_text("$root/secret.txt", "secret")?
+        std.sys.write_text("$root/report/index.html", "<p>page</p>")?
+        std.sys.write_text("$root/report/data/a.html", "<script>1</script>")?
+        std.sys.write_text("$root/report/data/v.webm", "0123456789")?
+        std.sys.write_text("$root/report/.bloodwright", "")?
+        std.sys.Fs.symlink("$root/secret.txt", "$root/report/data/link.txt")?
+        let page = got_from(root, "/ HTTP/1.1")
+        assert page.status == 200 && page.kind == "text/html; charset=utf-8" && value_for(page.headers, "Content-Security-Policy").is_empty()
+        // What a test has left may be a page with scripts. It gets no right to run them.
+        assert value_for(got_from(root, "/data/a.html HTTP/1.1").headers, "Content-Security-Policy").starts_with("sandbox;")
+        let part = got_from(root, "/data/v.webm HTTP/1.1\r\nRange: bytes=2-4")
+        assert part.status == 206 && part.body == std.bytes.of_str("234") && value_for(part.headers, "Content-Range") == "bytes 2-4/10"
+        assert got_from(root, "/data/v.webm HTTP/1.1\r\nRange: bytes=10-").status == 416
+        for path in ["/../secret.txt", "/%2e%2e/secret.txt", "/data/..%2f..%2fsecret.txt", "/data/link.txt", "/.bloodwright", "//etc/passwd", "/data", "/data/", "/none", "/a%00b"] {
+            assert got_from(root, "$path HTTP/1.1").status == 404
+        }
+        assert report_reply("$root/report", request_of("POST / HTTP/1.1\r\n\r\n") ?? NO_REQUEST).status == 405
+    }
+}
+
+/// Sends `text` to the site and returns all that it answers.
+fn ask(mut site: Site, text: str, answer: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(site.port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(text))?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let got = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < until {
+        let _ = pump(mut site)
+        for i in 0..std.Vec.len_linear(site.peers) {
+            let .Some(request) = site.peers[i].request.clone() else { continue }
+            let reply = if is_foreign(site, request) { refusal(403, "no") } else { Reply { status: 200, body: std.bytes.of_str(answer) } }
+            give(mut site.peers[i], reply, false)
+        }
+        match try std.sys.Net.recv_upto(fd, mut got, 65_536) { .Ok(0) => break, .Ok(_) => {}, .Err(_) => {} }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+test "the server answers this machine and refuses pages of other sites" {
+    provide { std.sys.Host } {
+        let site = open_site("127.0.0.1", 0)?
+        defer close_site(move site)
+        let host = "Host: 127.0.0.1:${site.port}"
+        // A connection that says nothing does not hold up the others.
+        let idle = std.sys.Net.connect(std.sys.SocketAddr.localhost(site.port), .None)?
+        defer std.sys.Net.close_quiet(move idle)
+        let good = ask(mut site, "GET / HTTP/1.1\r\n$host\r\n\r\n", "hello")?
+        assert good.starts_with("HTTP/1.1 200 OK\r\n") && good.ends_with("\r\n\r\nhello")
+        assert good.contains("X-Content-Type-Options: nosniff") && good.contains("X-Frame-Options: DENY")
+        for bad in [
+            "Host: evil.test", "Host: 127.0.0.1:1", "x: y", "$host\r\nOrigin: http://evil.test", "$host\r\nOrigin: null",
+            "$host\r\nSec-Fetch-Site: cross-site", "$host\r\nSec-Fetch-Site: same-site",
+        ] { assert ask(mut site, "GET / HTTP/1.1\r\n$bad\r\n\r\n", "hello")?.starts_with("HTTP/1.1 403 ") }
+        for fine in ["$host\r\nOrigin: http://127.0.0.1:${site.port}", "$host\r\nSec-Fetch-Site: same-origin", "$host\r\nSec-Fetch-Site: none", "Host: localhost:${site.port}"] {
+            assert ask(mut site, "GET / HTTP/1.1\r\n$fine\r\n\r\n", "hello")?.starts_with("HTTP/1.1 200 ")
+        }
+        let long = ""
+        for i in 0..200_000 { long.push("${i % 10}123456789") }
+        assert ask(mut site, "GET / HTTP/1.1\r\n$host\r\n\r\n", long)?.ends_with(long)
+    }
+}
+
+test "a token is 32 letters and never the same" {
+    provide { std.sys.Host } {
+        let token = random_token()?
+        assert token.len() == 32 && token != random_token()?
+    }
+}
+
+test "the words for show-report and UI mode" {
+    let a = parse_args(["show-report", "out", "--host", "localhost", "--port=0", "--no-open"])?
+    assert a.command is .ShowReport && a.filters == ["out"] && a.host == .Some("localhost") && a.port == .Some("0") && a.no_open
+    let b = parse_args(["--ui-port", "0"])?
+    assert b.ui && b.ui_port == .Some("0") && b.command is .Test
+    assert (try parse_args(["--port", "1"])).is_err()
+}
