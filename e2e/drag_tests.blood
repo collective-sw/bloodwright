@@ -1,0 +1,221 @@
+namespace e2e
+
+// Files, drags, taps and pictures of one element.
+
+const UPLOAD: str = "<input id=one type=file hidden><label id=lab>Many <input id=many type=file multiple></label><input id=text>
+    <script>window.log = []; for (const kind of ['input', 'change']) addEventListener(kind, e => log.push(kind + ' ' + e.target.id + ' ' + e.target.files.length), true)</script>"
+
+/// The path of a file in `e2e/pages/`, from the folder the tests run in.
+fn upload(name: str) -> str { "e2e/pages/$name" }
+
+@tag("chrome")
+test "set_input_files chooses one file, several or none" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(UPLOAD)?
+        page.locator("#one").set_input_files([upload("plain.html")])?
+        assert page.eval<str>("one.files[0].name")? == "plain.html"
+        assert page.eval<bool>("one.files[0].text().then(text => text.includes('<'))")?
+        assert page.eval<Vec<str>>("log")? == ["input one 1", "change one 1"]
+        // By the label, and by a whole path.
+        let whole = page_file("link.html")?.strip_prefix("file://") ?? ""
+        page.by_label("Many").set_input_files([upload("plain.html"), whole.clone()])?
+        assert page.eval<Vec<str>>("[...many.files].map(file => file.name)")? == ["plain.html", "link.html"]
+        page.locator("#lab").set_input_files([whole])?
+        assert page.eval<Vec<str>>("[...many.files].map(file => file.name)")? == ["link.html"]
+        page.run("log.length = 0")?
+        page.locator("#one").set_input_files([])?
+        assert page.eval<u64>("one.files.length")? == 0
+        assert page.eval<Vec<str>>("log")? == ["input one 0", "change one 0"]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "what cannot be chosen fails before the page hears of it" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(UPLOAD)?
+        let one = page.locator("#one")
+        assert message(try page.locator("#text").set_input_files([upload("plain.html")])) == "locator(\"#text\"): <input#text> is not an <input type=\"file\">"
+        assert message(try one.set_input_files([upload("plain.html"), upload("link.html")])) == "locator(\"#one\"): <input#one> takes only one file, not 2, because it is not multiple"
+        assert message(try one.set_input_files(["e2e/pages/no such file"])).starts_with("locator(\"#one\"): cannot choose e2e/pages/no such file: ")
+        assert message(try one.set_input_files(["e2e/pages"])) == "locator(\"#one\"): cannot choose e2e/pages: it is a folder"
+        assert before_count(message(try page.locator("#none").with_timeout(60).set_input_files([]))) == "set_input_files locator(\"#none\"): timed out after 60ms; element was missing"
+        assert page.eval<u64>("log.length")? == 0
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "files can be made of bytes" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(UPLOAD)?
+        page.locator("#many").set_input_file_data([
+            bloodwright.FileData { name: "guests \"1\".csv", mime_type: "text/csv", bytes: [65, 44, 66, 10] },
+            bloodwright.FileData { name: "raw", bytes: [0, 255, 128] },
+        ])?
+        assert page.eval<Vec<str>>("[...many.files].map(file => file.name + '|' + file.type)")? == ["guests \"1\".csv|text/csv", "raw|application/octet-stream"]
+        assert page.eval<str>("many.files[0].text()")? == "A,B\n"
+        assert page.eval<Vec<u64>>("many.files[1].arrayBuffer().then(all => [...new Uint8Array(all)])")? == [0, 255, 128]
+        assert page.eval<Vec<str>>("log")? == ["input many 2", "change many 2"]
+        assert message(try page.locator("#text").set_input_file_data([])) == "locator(\"#text\"): <input#text> is not an <input type=\"file\">"
+        context.close()?
+    }
+}
+
+const BOARD: str = r##"<style>body { margin: 0 } div { position: absolute; width: 80px; height: 40px } #far { top: 3000px }</style>
+    <div id=card draggable=true style="left: 10px; top: 10px">card</div><div id=ball style="left: 10px; top: 100px">ball</div><div id=stuck draggable=true style="left: 10px; top: 200px">stuck</div>
+    <div id=box style="left: 300px; top: 10px">box</div><div id=hole style="left: 300px; top: 100px">hole</div><button id=go style="position: absolute; left: 10px; top: 300px">Go</button>
+    <div id=lid style="left: 300px; top: 300px">under</div><div id=cover style="left: 300px; top: 300px">over</div><div id=far>far</div>
+    <script>
+      window.log = [];
+      const note = e => log.push(e.type + " " + e.target.id);
+      card.ondragstart = e => { note(e); e.dataTransfer.setData("text/plain", "the card"); };
+      box.ondragenter = note; box.ondragover = e => { e.preventDefault(); if (log.at(-1) !== "dragover box") note(e); };
+      for (const place of [box, far]) place.ondrop = e => { e.preventDefault(); note(e); window.got = e.dataTransfer.getData("text/plain"); };
+      far.ondragover = e => e.preventDefault();
+      card.ondragend = note;
+      stuck.ondragstart = e => { note(e); e.preventDefault(); };
+      window.path = [];
+      for (const thing of [ball, stuck]) thing.onpointerdown = e => { thing.setPointerCapture(e.pointerId); thing.onpointermove = e => path.push([e.clientX, e.clientY, e.buttons]); };
+      for (const thing of [ball, stuck]) thing.onpointerup = e => { thing.onpointermove = null; window.landed = document.elementsFromPoint(e.clientX, e.clientY).some(el => el === hole); };
+      go.onclick = () => { window.clicked = true; };
+    </script>"##
+
+@tag("chrome")
+test "an HTML drag carries its data to the target, and the mouse works after it" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(BOARD)?
+        page.locator("#card").drag_to(page.locator("#box"))?
+        assert page.eval<str>("got")? == "the card"
+        assert page.eval<Vec<str>>("log")? == ["dragstart card", "dragenter box", "dragover box", "drop box", "dragend card"]
+        page.locator("#go").click()?
+        assert page.eval<bool>("clicked")?
+        // Again, in one move, and to a place that must be scrolled to.
+        page.run("got = ''")?
+        page.locator("#card").drag_to(page.locator("#box"), bloodwright.DragOptions { steps: 1 })?
+        assert page.eval<str>("got")? == "the card"
+        page.run("got = ''")?
+        page.locator("#card").drag_to(page.locator("#far"))?
+        assert page.eval<str>("got")? == "the card"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a page that follows the pointer sees every move with the button down" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(BOARD)?
+        let hole = page.locator("#hole")
+        page.locator("#ball").drag_to(hole)?
+        assert page.eval<bool>("landed")?
+        // From the middle of one, 50 and 120, to that of the other.
+        assert page.eval<Vec<Vec<f64>>>("path")? == [[108.0, 120.0, 1.0], [166.0, 120.0, 1.0], [224.0, 120.0, 1.0], [282.0, 120.0, 1.0], [340.0, 120.0, 1.0]]
+        page.run("path = []; landed = false")?
+        page.locator("#ball").drag_to(hole, bloodwright.DragOptions { source_position: .Some(bloodwright.Point { x: 4.0, y: 5.0 }), target_position: .Some(bloodwright.Point { x: 6.0, y: 5.0 }), steps: 2 })?
+        assert page.eval<Vec<Vec<f64>>>("path")? == [[160.0, 105.0, 1.0], [306.0, 105.0, 1.0]]
+        // One that is draggable, but does it on its own.
+        page.run("path = []; landed = false")?
+        page.locator("#stuck").drag_to(hole)?
+        assert page.eval<bool>("landed")?
+        assert page.eval<u64>("path.length")? == 5
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a drag that cannot end names the target and lets go of the button" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(BOARD)?
+        let ball = page.locator("#ball").with_timeout(60)
+        assert before_count(message(try ball.drag_to(page.locator("#none")))) == "drag_to, dropping on locator(\"#none\"): timed out after 60ms; element was missing"
+        assert before_count(message(try ball.drag_to(page.locator("#lid")))) == "drag_to, dropping on locator(\"#lid\"): timed out after 60ms; element was covered by <div#cover>"
+        page.run("window.held = -1; onmousemove = e => { held = e.buttons }")?
+        page.locator("#go").hover()?
+        assert page.eval<i64>("held")? == 0
+        assert before_count(message(try page.locator("#none").with_timeout(60).drag_to(ball))) == "drag_to locator(\"#none\"): timed out after 60ms; element was missing"
+        page.run("path = []; log = []")?
+        ball.drag_to(page.locator("#hole"), bloodwright.DragOptions { trial: true })?
+        assert page.eval<u64>("path.length + log.length")? == 0
+        ball.drag_to(page.locator("#lid"), bloodwright.DragOptions { force: true })?
+        assert page.eval<u64>("path.length")? == 5
+        let other = context.new_page()?
+        assert message(try ball.drag_to(other.locator("#x"))) == "locator(\"#ball\"): the locator given to drag_to() belongs to another page"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a tap is a touch and a click, and needs a touch screen" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<body style='margin: 0'><button id=b style='width: 100px; height: 50px'>b</button><script>window.log = []; for (const kind of ['touchstart', 'touchend', 'pointerdown', 'click']) addEventListener(kind, e => log.push([kind, e.pointerType ?? '', e.shiftKey, Math.round((e.touches?.[0] ?? e.changedTouches?.[0] ?? e).clientX)].join(' ')), true)</script>")?
+        let b = page.locator("#b")
+        assert message(try b.tap()) == "locator(\"#b\"): the page has no touch screen; call set_touch(true) on it first"
+        assert message(try page.touch_tap(1.0, 1.0)) == "touch_tap: the page has no touch screen; call set_touch(true) on it first"
+        assert page.eval<u64>("log.length")? == 0
+        page.set_touch(true)?
+        b.tap()?
+        page.wait_for_function("log.length >= 4")?
+        assert page.eval<Vec<str>>("log")? == ["pointerdown touch false 50", "touchstart  false 50", "touchend  false 50", "click touch false 50"]
+        page.run("log.length = 0")?
+        b.tap(bloodwright.TapOptions { position: .Some(bloodwright.Point { x: 5.0, y: 5.0 }), modifiers: [.Shift] })?
+        page.wait_for_function("log.length >= 4")?
+        // The border of a button is 2 wide.
+        assert page.eval<str>("log[1]")? == "touchstart  true 7"
+        page.run("log.length = 0")?
+        page.touch_tap(30.0, 10.0)?
+        page.wait_for_function("log.length >= 4")?
+        assert page.eval<str>("log[1]")? == "touchstart  false 30"
+        page.run("log.length = 0; b.disabled = true")?
+        assert before_count(message(try b.clone().with_timeout(60).tap())) == "tap locator(\"#b\"): timed out after 60ms; element was disabled"
+        page.run("b.disabled = false")?
+        b.tap(bloodwright.TapOptions { trial: true })?
+        assert page.eval<u64>("log.length")? == 0
+        page.set_touch(false)?
+        assert (try b.tap()).is_err()
+        context.close()?
+    }
+}
+
+const PICTURES: str = "<body style='margin: 0; background: white'><div style='height: 700px'></div>
+    <div id=a style='width: 20px; height: 10px; background: rgb(255, 0, 0); margin-left: 7px'><div id=in style='width: 5px; height: 10px; background: rgb(0, 0, 255)'></div></div>
+    <div id=big style='width: 30px; height: 2000px; background: linear-gradient(rgb(0, 255, 0) 50%, rgb(0, 0, 255) 50%)'></div><div id=no hidden></div>"
+
+fn color_at(image: bloodwright.Image, x: u64, y: u64) -> Vec<u8> {
+    let start = (y * image.width() + x) * 4
+    [image.rgba()[start + i] for i in 0..3u64]
+}
+
+@tag("chrome")
+test "a picture of an element is as large as the element, wherever it is" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(PICTURES)?
+        let a = page.locator("#a").screenshot()?.decode()?
+        assert a.width() == 20 && a.height() == 10
+        assert color_at(a, 0, 0) == [0, 0, 255] && color_at(a, 19, 9) == [255, 0, 0]
+        let big = page.locator("#big").screenshot()?.decode()?
+        assert big.width() == 30 && big.height() == 2000
+        assert color_at(big, 3, 3) == [0, 255, 0] && color_at(big, 29, 1999) == [0, 0, 255]
+        let masked = page.locator("#a").screenshot(bloodwright.ShotOptions { mask: [page.locator("#in")], hold_still: true })?.decode()?
+        assert color_at(masked, 0, 0) == [255, 0, 255] && color_at(masked, 6, 0) == [255, 0, 0]
+        // The boxes are gone again.
+        assert page.eval<u64>("document.documentElement.children.length")? == 2
+        assert before_count(message(try page.locator("#no").with_timeout(60).screenshot())) == "screenshot locator(\"#no\"): timed out after 60ms; element was hidden: <div#no> is not displayed"
+        context.close()?
+    }
+}
