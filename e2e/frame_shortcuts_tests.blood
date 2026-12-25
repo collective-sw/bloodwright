@@ -1,0 +1,123 @@
+// The calls of a locator on a frame. The site below is for all tests of frames of 0.4: as `Stage`, it is one
+// site here, and two for the browser, `127.0.0.1` and `localhost`.
+
+namespace e2e
+
+/// A page with one of everything.
+const NEST_FORM: str = r#"<!DOCTYPE html><title>Form</title><body style="margin:0"><div style="height:700px">tall</div>
+<button id=b title=Tip>Go <i hidden>x</i></button><button id=b2 title="Tip two">Stop</button><input id=t placeholder="Your name"><input id=c type=checkbox><select id=s multiple><option>one<option>two</select>
+<input id=f type=file><p id=p hidden>no</p><input id=off disabled><img id=i alt="A cat" width=20 height=20><label>City <input id=city></label>
+<div id=from style="width:20px; height:20px">f</div><div id=to style="width:20px; height:20px">t</div>
+<script>window.got = []; for (const kind of ['click', 'dblclick', 'mouseover', 'touchstart', 'party', 'mouseup']) addEventListener(kind, e => got.push(kind + ' ' + e.target.id), true)
+window.had = what => { const yes = got.includes(what); got.length = 0; return yes }</script>"#
+
+layer Nest: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/blank", 0)?
+        b.add(.Get, "/form", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id() {
+            1 => html(200, NEST_FORM),
+            _ => html(200, "<!DOCTYPE html><title>Blank</title>"),
+        }
+    }
+}
+
+/// An open page of `127.0.0.1` with this body. `NEAR` in it is that site, and `FAR` the other one.
+fn nest_page(port: u16, body: str) -> bloodwright.Page needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = bloodwright.new_context()?.new_page()?
+    page.goto("http://127.0.0.1:$port/blank")?
+    page.set_content(body.replace("NEAR", "http://127.0.0.1:$port").replace("FAR", "http://localhost:$port"))?
+    page
+}
+
+const NEST_ONE: str = "<body style='margin:0'><div style='height:900px'>tall</div><iframe name=kid src='FAR/form' style='margin-left:40px; border:7px solid; width:400px; height:200px'></iframe>"
+
+fn use_frame_shortcuts(port: u16) needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    let page = nest_page(port, NEST_ONE)?
+    let frame = frame_of(page, "kid")?
+    // The first match, or with `strict` an error.
+    frame.click("button")?
+    assert frame.eval<bool>("had('click b')")?
+    assert refusal(try frame.click("button", strict: true)) == "locator(\"button\"): matched 2 elements; add .nth(i) or a narrower selector"
+    assert refusal(try frame.inner_html("button", strict: true)).contains("matched 2 elements")
+    assert refusal(try frame.drag_and_drop("button", "#to", strict: true)).contains("matched 2 elements")
+    frame.dblclick("text=Go")?
+    assert frame.eval<bool>("had('dblclick b')")?
+    frame.hover("#t")?
+    assert frame.eval<bool>("had('mouseover t')")?
+    frame.dispatch_event("#b", "party")?
+    assert frame.eval<bool>("had('party b')")?
+    frame.drag_and_drop("#from", "#to")?
+    assert frame.eval<bool>("had('mouseup to')")?
+    frame.fill("#t", "abc")?
+    assert frame.value("#t")? == "abc"
+    frame.press_on("#t", "Backspace")?
+    assert frame.value("#t")? == "ab"
+    frame.clear("#t")?
+    assert frame.value("#t")?.is_empty()
+    frame.focus("#t")?
+    frame.locator("#t").expect(.Focused)?
+    frame.check("#c")?
+    assert frame.is_checked("#c")?
+    frame.uncheck("#c")?
+    assert !frame.is_checked("#c")?
+    frame.set_checked("#c", true)?
+    assert frame.is_checked("#c")?
+    frame.select_option("#s", "two")?
+    assert frame.value("#s")? == "two"
+    assert frame.select_options("#s", [.Index(0), .Label("two")])? == ["one", "two"]
+    frame.set_input_files("#f", ["e2e/pages/plain.html"])?
+    assert frame.eval<str>("f.files[0].name")? == "plain.html"
+    assert frame.text("#b")? == "Go" && frame.text_content("#b")? == "Go x" && frame.inner_html("#b")? == "Go <i hidden=\"\">x</i>"
+    assert frame.attr("#b", "title")? == .Some("Tip") && frame.count("button")? == 2
+    assert frame.is_visible("#b")? && !frame.is_visible("#p")? && frame.is_hidden("#p")? && !frame.is_hidden("#b")?
+    assert frame.is_enabled("#t")? && !frame.is_enabled("#off")? && frame.is_disabled("#off")? && !frame.is_disabled("#t")?
+    assert frame.is_editable("#t")? && !frame.is_editable("#off")?
+
+    // The ways to find.
+    assert frame.by_alt_text("cat").attr("id")? == .Some("i") && frame.by_alt_text_exact("cat").count()? == 0 && frame.by_alt_text_matching("^A").count()? == 1
+    assert frame.by_placeholder("name").attr("id")? == .Some("t") && frame.by_placeholder_exact("name").count()? == 0 && frame.by_placeholder_matching("^Your").count()? == 1
+    assert frame.by_title("tip").count()? == 2 && frame.by_title_exact("Tip").attr("id")? == .Some("b") && frame.by_title_matching("two$").attr("id")? == .Some("b2")
+    assert frame.by_text_exact("Stop").count()? == 1 && frame.by_text_matching("^St").count()? == 1
+    assert frame.by_label_exact("City").count()? == 1 && frame.by_label_matching("^C").count()? == 1
+    assert frame.by_role_or_hidden("paragraph").count()? == 1 && frame.by_role("paragraph").count()? == 0
+    assert frame.locator_xpath("//button").count()? == 2
+    frame.wait_for_url_matching("/form$")?
+    // Nothing of it was for the page.
+    assert page.count("button")? == 0
+
+    assert before_count(refusal(try frame.with_timeout(0).is_checked("#none"))) == "is_checked locator(\"#none\").nth(0): timed out after 0ms; element was missing"
+}
+
+@tag("chrome")
+test "the calls of a locator are there on a frame, with a selector" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try use_frame_shortcuts(port))? }?
+    }
+}
+
+@tag("chrome")
+test "the calls of a locator are there on a frame in a process of its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try use_frame_shortcuts(port))? }?
+    }
+}
+
+@tag("chrome")
+test "a frame is tapped on a page with a touch screen" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port =>
+            let page = bloodwright.new_context_with(bloodwright.ContextOptions { has_touch: true })?.new_page()?
+            page.goto("http://127.0.0.1:$port/blank")?
+            page.set_content(NEST_ONE.replace("FAR", "http://localhost:$port"))?
+            let frame = frame_of(page, "kid")?
+            bloodwright.expect_ok(try frame.tap("button"))?
+            assert frame.eval<bool>("had('touchstart b')")?
+            assert refusal(try frame.tap("button", strict: true)).contains("matched 2 elements")
+        }?
+    }
+}
