@@ -31,6 +31,10 @@ test "a registered selector engine finds like any selector" {
         later.set_content("<button>Later</button>")?
         assert later.locator("tag=button").text()? == "Later"
 
+        // In every match of the step before, and each element once.
+        page.set_content("<section><p><b>1</b></p><section><b>2</b></section></section><p><b>3</b></p>")?
+        assert page.locator("section, p").locator("tag=b").all_texts()? == ["1", "2", "3"]
+
         // As a function, and with `query` alone.
         bloodwright.register_selector("first", "() => ({ query: (root, name) => root.querySelector(name) })")?
         page.set_content("<i>1</i><i>2</i>")?

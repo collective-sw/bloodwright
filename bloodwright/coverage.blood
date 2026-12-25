@@ -150,10 +150,15 @@ priv fn stop_coverage(p: Page, css: bool) -> CoverageRun needs { Browser } fails
 /// Every script that the session has met, with its counts of all times and its source.
 priv fn followed_scripts(session: str) -> Vec<(ScriptRow, str)> needs { Browser } fails { Error } {
     let last = cdp_take_counts(session)?
+    scripts_of(Browser.take_events(session), last)
+}
+
+/// Puts the replies that were kept together, and the `last` look.
+priv fn scripts_of(frames: Vec<str>, last: Vec<ScriptRow>) -> Vec<(ScriptRow, str)> {
     let all: Vec<(ScriptRow, str)> = []
     // A look that was asked for just before a script came has the script already, and its source comes later.
     let early: Vec<ScriptRow> = []
-    for frame in Browser.take_events(session) {
+    for frame in frames {
         // A page that goes to another process has the same numbers for other scripts. So the last one of a
         // number is meant.
         if cdp_kept_source(frame) is .Some((script, source)) {
