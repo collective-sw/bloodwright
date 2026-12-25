@@ -1,0 +1,215 @@
+// The json reporter: the shape of Playwright's JSON report, so tools that read one read this.
+
+namespace runner
+
+/// Milliseconds since 1970 as "2026-01-31T12:00:00.000Z".
+priv fn iso_time(ms: i64) -> str {
+    let t = std.time.utc(std.time.Timestamp { ns: ms * 1_000_000 })
+    let rest = std.num.max(ms % 1000, 0)
+    "${std.time.format_civil(t, "%Y-%m-%dT%H:%M:%S")}.${rest / 100}${rest / 10 % 10}${rest % 10}Z"
+}
+
+priv fn json_status(c: Case) -> str {
+    match c.outcome() {
+        .Expected => "expected",
+        .Unexpected => "unexpected",
+        .Flaky => "flaky",
+        .Skipped | .NotRun => "skipped",
+    }
+}
+
+/// Where an error happened: "(shop_tests.blood:12)" or "at shop_tests.blood:12:" in the text of
+/// `blood test`. `.None` when the text names no place.
+priv fn error_place(error: str, c: Case) -> Option<(str, u64)> {
+    for line in error.lines() {
+        for word in line.split(" ") {
+            let at = word.find(".blood:") ?? std.u64.MAX
+            if at == std.u64.MAX { continue }
+            let start: u64 = if word.starts_with("(") { 1 } else { 0 }
+            let end = at + 7
+            while end < word.len() && word.byte(end) >= '0' && word.byte(end) <= '9' { end += 1 }
+            let number: u64 = std.num.parse_u64(word[at + 7..end]) ?? 0
+            let named = word[start..at + 6].clone()
+            // `blood test` names the file as its package sees it.
+            let file = if c.file.ends_with(named) { c.file.clone() } else { named }
+            if number > 0 { return .Some((file, number)) }
+        }
+    }
+    .None
+}
+
+priv fn put_location(mut w: std.json.Writer, key: str, file: str, line: u64) {
+    w.field_object(key) { mut w =>
+        w.field_str("file", file)
+        w.field_u64("column", 0)
+        w.field_u64("line", line)
+    }
+}
+
+priv fn put_steps(mut w: std.json.Writer, steps: Vec<Step>) {
+    w.field_array("steps") { mut w =>
+        for s in steps {
+            w.object() { mut w =>
+                w.field_str("title", s.title)
+                w.field_u64("duration", s.duration_ms)
+                if !s.error.is_empty() { w.field_object("error") { mut w => w.field_str("message", s.error) } }
+                if !s.steps.is_empty() { put_steps(mut w, s.steps) }
+            }
+        }
+    }
+}
+
+priv fn put_annotations(mut w: std.json.Writer, list: Vec<Annotation>) {
+    w.field_array("annotations") { mut w =>
+        for a in list {
+            w.object() { mut w =>
+                w.field_str("type", a.kind)
+                if !a.description.is_empty() { w.field_str("description", a.description) }
+            }
+        }
+    }
+}
+
+priv fn put_texts(mut w: std.json.Writer, key: str, text: str) {
+    w.field_array(key) { mut w => if !text.is_empty() { w.object() { mut w => w.field_str("text", text) } } }
+}
+
+priv fn put_attempt(mut w: std.json.Writer, report: Report, c: Case, a: Attempt) {
+    w.object() { mut w =>
+        // `blood test` does not say which worker ran a test.
+        w.field_i64("workerIndex", -1)
+        w.field_i64("parallelIndex", -1)
+        if report.shard is .Some(s) { w.field_u64("shardIndex", s.current) }
+        w.field_str("status", a.status.word())
+        w.field_u64("duration", a.duration_ms)
+        if !a.errors.is_empty() { w.field_object("error") { mut w => w.field_str("message", a.errors[0]) } }
+        w.field_array("errors") { mut w =>
+            for e in a.errors {
+                w.object() { mut w =>
+                    w.field_str("message", e)
+                    if error_place(e, c) is .Some(place) { put_location(mut w, "location", "${report.root}/${place.0}", place.1) }
+                }
+            }
+        }
+        put_texts(mut w, "stdout", a.stdout)
+        put_texts(mut w, "stderr", a.stderr)
+        w.field_u64("retry", a.retry)
+        if !a.steps.is_empty() { put_steps(mut w, a.steps) }
+        w.field_str("startTime", iso_time(a.started_ms))
+        put_annotations(mut w, a.annotations)
+        w.field_array("attachments") { mut w =>
+            for x in a.attachments {
+                w.object() { mut w =>
+                    w.field_str("name", x.name)
+                    w.field_str("contentType", x.content_type)
+                    w.field_str("path", x.path)
+                }
+            }
+        }
+        if !a.errors.is_empty() { if error_place(a.errors[0], c) is .Some(place) { put_location(mut w, "errorLocation", "${report.root}/${place.0}", place.1) } }
+    }
+}
+
+priv fn put_test(mut w: std.json.Writer, report: Report, c: Case) {
+    w.object() { mut w =>
+        w.field_u64("timeout", c.timeout_ms)
+        let notes: Vec<Annotation> = if c.attempts.is_empty() { [] } else { c.attempts[c.attempts.len() - 1].annotations.clone() }
+        if !c.skip_reason.is_empty() { notes.push(Annotation { kind: "skip", description: c.skip_reason.clone() }) }
+        put_annotations(mut w, notes)
+        w.field_str("expectedStatus", if c.outcome() is .Skipped { "skipped" } else { "passed" })
+        w.field_str("projectId", c.project)
+        w.field_str("projectName", c.project)
+        w.field_array("results") { mut w => for a in c.attempts { put_attempt(mut w, report, c, a) } }
+        w.field_str("status", json_status(c))
+    }
+}
+
+/// The files that have tests, in the order of the run, without repeats.
+priv fn files_of(report: Report) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for c in report.cases { if seen.insert(c.file.clone()) { out.push(c.file.clone()) } }
+    out
+}
+
+/// Any JSON that a config held, or `{}`.
+priv fn put_raw(mut w: std.json.Writer, key: str, json: str) {
+    let v = (try std.json.Value.parse(json)).ok() ?? std.json.Value.Null
+    w.field(key, if v.is_null() { std.json.ObjectBuilder.finish(std.json.object()) } else { v })
+}
+
+priv fn json_report(report: Report) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_object("config") { mut w =>
+            w.field_str("rootDir", report.root)
+            w.field_str("version", VERSION)
+            w.field_u64("workers", report.workers)
+            put_raw(mut w, "metadata", report.metadata)
+            if report.shard is .Some(s) {
+                w.field_object("shard") { mut w =>
+                    w.field_u64("total", s.total)
+                    w.field_u64("current", s.current)
+                }
+            }
+            w.field_array("projects") { mut w =>
+                for p in report.projects {
+                    w.object() { mut w =>
+                        w.field_str("outputDir", p.output)
+                        w.field_u64("repeatEach", p.repeat_each)
+                        w.field_u64("retries", p.retries)
+                        put_raw(mut w, "metadata", p.metadata)
+                        w.field_str("id", p.name)
+                        w.field_str("name", p.name)
+                        w.field_u64("timeout", p.timeout_ms)
+                    }
+                }
+            }
+        }
+        w.field_array("suites") { mut w => for file in files_of(report) { put_file(mut w, report, file) } }
+        w.field_array("errors") { mut w => for e in report.errors { w.object() { mut w => w.field_str("message", e) } } }
+        let t = report.totals()
+        w.field_object("stats") { mut w =>
+            w.field_str("startTime", iso_time(report.started_ms))
+            w.field_u64("duration", report.duration_ms)
+            w.field_u64("expected", t.expected)
+            w.field_u64("skipped", t.skipped + t.not_run)
+            w.field_u64("unexpected", t.unexpected)
+            w.field_u64("flaky", t.flaky)
+        }
+    }
+    let text = std.json.Writer.finish(move w)
+    "${std.json.format_pretty(text) ?? text}\n"
+}
+
+/// A file is a suite. A test is a spec in it, with one entry for each project and repeat.
+priv fn put_file(mut w: std.json.Writer, report: Report, file: str) {
+    w.object() { mut w =>
+        w.field_str("title", file)
+        w.field_str("file", file)
+        w.field_u64("column", 0)
+        w.field_u64("line", 0)
+        w.field_array("specs") { mut w =>
+            let done: Set<str> = Set.new()
+            for c in report.cases {
+                if c.file != file || !done.insert(c.name.clone()) { continue }
+                put_spec(mut w, report, c)
+            }
+        }
+    }
+}
+
+priv fn put_spec(mut w: std.json.Writer, report: Report, first: Case) {
+    let ok = true
+    for c in report.cases { if c.name == first.name && c.outcome() is .Unexpected { ok = false } }
+    w.object() { mut w =>
+        w.field_str("title", first.title)
+        w.field_bool("ok", ok)
+        w.field_array("tags") { mut w => for tag in first.tags { w.str(tag) } }
+        w.field_array("tests") { mut w => for c in report.cases { if c.name == first.name { put_test(mut w, report, c) } } }
+        w.field_str("id", first.id)
+        w.field_str("file", first.file)
+        w.field_u64("line", first.line)
+        w.field_u64("column", 0)
+    }
+}

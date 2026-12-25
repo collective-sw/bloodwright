@@ -1,0 +1,51 @@
+// These tests write what the test helpers of Bloodwright write, by hand.
+
+namespace shop.report
+
+fn note(name: str, text: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("${std.sys.Env.var("SHOP_STATE") ?? "."}/$name", text)?
+}
+
+fn write_result(slug: str, json: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let folder = "${std.sys.Env.var("BLOODWRIGHT_OUTPUT") ?? "."}/$slug"
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text("$folder/result.json", json)?
+    folder
+}
+
+test "writes a failed result" {
+    provide { std.sys.Host } {
+        let folder = write_result("writes-a-failed-result", r#"{"name": "writes a failed result", "status": "failed", "duration_ms": 1234,
+            "error": "expected the total <5> & got \"4\"", "soft_failures": ["the title is wrong"],
+            "steps": [{"name": "open the shop", "duration_ms": 20, "error": null, "steps": [{"name": "log in", "duration_ms": 5}]}, {"name": "pay", "duration_ms": 9, "error": "no money"}],
+            "attachments": [{"name": "screenshot", "path": "page.png", "content_type": "image/png"}, {"name": "trace", "path": "trace.zip", "content_type": "application/zip"}, {"name": "gone", "path": "gone.txt", "content_type": "text/plain"}],
+            "annotations": [{"type": "issue", "description": "SHOP 12"}], "project": "", "retry": 0}"#)?
+        std.sys.Fs.write("$folder/page.png", [137, 80, 78, 71, 13, 10, 26, 10])?
+        std.sys.write_text("$folder/trace.zip", "not really a zip")?
+        assert false
+    }
+}
+
+test "writes a skipped result" {
+    provide { std.sys.Host } {
+        let _ = write_result("writes-a-skipped-result", r#"{"name": "shop.report.writes a skipped result", "status": "skipped", "duration_ms": 1, "annotations": [{"type": "skip", "description": "not today"}]}"#)?
+    }
+}
+
+test "sees its project" {
+    provide { std.sys.Host } {
+        let all = ""
+        for name in ["BLOODWRIGHT_PROJECT", "BLOODWRIGHT_PROJECT_OPTIONS", "BLOODWRIGHT_RETRY", "BLOODWRIGHT_REPEAT", "BLOODWRIGHT_UPDATE_SNAPSHOTS", "BLOODWRIGHT_SNAPSHOT_DIR", "BLOODWRIGHT_OUTPUT", "BLOODWRIGHT_ENDPOINT", "BLOOD_JOBS", "BLOOD_TEST_TIMEOUT_MS", "SHOP_TOKEN"] {
+            all.push("$name=${std.sys.Env.var(name) ?? "(none)"}\n")
+        }
+        note("env-${std.sys.Env.var("BLOODWRIGHT_PROJECT") ?? ""}", all)?
+    }
+}
+
+@tag("long")
+test "runs for long" {
+    provide { std.sys.Host } {
+        note("long.pid", "${std.sys.Process.pid()}")?
+        std.sys.Clock.sleep(std.time.millis(25_000))
+    }
+}

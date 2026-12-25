@@ -1,0 +1,130 @@
+// The reporters for a terminal and a log: list, line and dot, and the summary under all three.
+
+namespace runner
+
+/// How this terminal is written to.
+@derive(Copy)
+priv struct Look { color: bool, tty: bool }
+
+priv fn Look.paint(look: Look, code: str, text: str) -> str {
+    if look.color { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() }
+}
+priv fn Look.red(look: Look, text: str) -> str { look.paint("31", text) }
+priv fn Look.green(look: Look, text: str) -> str { look.paint("32", text) }
+priv fn Look.yellow(look: Look, text: str) -> str { look.paint("33", text) }
+priv fn Look.dim(look: Look, text: str) -> str { look.paint("2", text) }
+
+/// "850ms", "2.4s", "1.5m".
+priv fn show_ms(ms: u64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    let tenths = (ms + 50) / 100
+    if tenths < 600 { return "${tenths / 10}.${tenths % 10}s" }
+    let of_minutes = (ms + 3000) / 6000
+    "${of_minutes / 10}.${of_minutes % 10}m"
+}
+
+priv fn count_of(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// The line of the list reporter for an attempt that has ended.
+priv fn list_line(look: Look, number: u64, c: Case, a: Attempt) -> str {
+    let mark = match a.status {
+        .Passed => look.green("  ok"),
+        .Skipped => look.yellow("skip"),
+        .Failed | .TimedOut => look.red("FAIL"),
+        .Interrupted => look.yellow("stop"),
+    }
+    let line = "$mark $number ${c.label()}"
+    if a.retry > 0 { line.push(look.yellow(" (retry #${a.retry})")) }
+    if !(a.status is .Skipped) { line.push(look.dim(" (${show_ms(a.duration_ms)})")) }
+    line
+}
+
+/// The letter of the dot reporter: as Playwright, ` ` in place of nothing.
+priv fn dot_mark(look: Look, a: Attempt, will_retry: bool) -> str {
+    match a.status {
+        .Passed => if a.retry > 0 { look.yellow("±") } else { look.green("·") },
+        .Skipped => look.yellow("°"),
+        .TimedOut => if will_retry { look.yellow("×") } else { look.red("T") },
+        .Failed => if will_retry { look.yellow("×") } else { look.red("F") },
+        .Interrupted => look.yellow("I"),
+    }
+}
+
+/// One failed or flaky test with all that is known about its attempts.
+priv fn failure_text_of(look: Look, number: u64, c: Case, root: str, quiet: bool) -> str {
+    let out = "\n  ${look.red("$number) ${c.label()}")}\n"
+    for a in c.attempts {
+        if !a.status.is_bad() { continue }
+        if a.retry > 0 { out.push("\n    ${look.dim("Retry #${a.retry}")}\n") }
+        for e in a.errors { out.push("\n${indented(e, "    ")}\n") }
+        if !quiet {
+            out.push(printed(look, "stdout", a.stdout))
+            out.push(printed(look, "stderr", a.stderr))
+        }
+        for x in a.attachments { out.push("\n    ${look.dim("attachment")} ${x.name} (${x.content_type}): ${std.path.relative(root, x.path)}\n") }
+    }
+    out
+}
+
+priv fn printed(look: Look, name: str, text: str) -> str {
+    if text.trim().is_empty() { "" } else { "\n    ${look.dim("$name:")}\n${indented(text.trim(), "      ")}\n" }
+}
+
+priv fn indented(text: str, by: str) -> str { std.text.join(["$by$line" for line in text.lines()], "\n") }
+
+/// What stands at the end of every run: the failures, then the counts.
+priv fn summary(look: Look, report: Report, quiet: bool, with_failures: bool, slow: Option<SlowTests>) -> str {
+    let out = ""
+    let number: u64 = 0
+    if with_failures {
+        for wanted in [Outcome.Unexpected, Outcome.Flaky] {
+            for c in report.cases {
+                if c.outcome() == wanted { number += 1; out.push(failure_text_of(look, number, c, report.root, quiet)) }
+            }
+        }
+    }
+    for e in report.errors { out.push("\n  ${look.red("Error:")} $e\n") }
+    if slow is .Some(s) { out.push(slow_tests(look, report, s)) }
+    out.push("\n")
+    let t = report.totals()
+    if t.unexpected > 0 {
+        out.push("  ${look.red("${t.unexpected} failed")}\n")
+        for c in report.cases { if c.outcome() is .Unexpected { out.push("    ${c.label()}\n") } }
+    }
+    if t.flaky > 0 {
+        out.push("  ${look.yellow("${t.flaky} flaky")}\n")
+        for c in report.cases { if c.outcome() is .Flaky { out.push("    ${c.label()}\n") } }
+    }
+    if t.skipped > 0 { out.push("  ${look.yellow("${t.skipped} skipped")}\n") }
+    if t.not_run > 0 { out.push("  ${look.yellow("${t.not_run} did not run")}\n") }
+    if !report.errors.is_empty() { out.push("  ${look.red(count_of(report.errors.len(), "error was not a part of any test", "errors were not a part of any test"))}\n") }
+    if t.expected > 0 { out.push("  ${look.green("${t.expected} passed")} ${look.dim("(${show_ms(report.duration_ms)})")}\n") }
+    if report.interrupted { out.push("  ${look.yellow("the run was stopped before its end")}\n") }
+    out
+}
+
+/// The slowest tests that passed the threshold.
+priv fn slow_tests(look: Look, report: Report, slow: SlowTests) -> str {
+    let found: Vec<(u64, str)> = []
+    for c in report.cases { if c.duration_ms() >= slow.threshold_ms { found.push((c.duration_ms(), c.label())) } }
+    found.sort_by({ (a: (u64, str), b: (u64, str)) -> std.Ordering => b.0.cmp(a.0) })
+    let out = ""
+    for i in 0..found.len() {
+        if slow.max > 0 && i >= slow.max { break }
+        out.push("\n  ${look.yellow("Slow test:")} ${found[i].1} (${show_ms(found[i].0)})")
+    }
+    if !out.is_empty() { out.push("\n") }
+    out
+}
+
+/// What --list prints.
+priv fn list_text(report: Report) -> str {
+    let out = "Listing tests:\n"
+    let files: Set<str> = Set.new()
+    for c in report.cases {
+        out.push("  ${c.label()}\n")
+        if !c.file.is_empty() { files.insert(c.file.clone()) }
+    }
+    out.push("Total: ${count_of(report.cases.len(), "test", "tests")} in ${count_of(files.len(), "file", "files")}\n")
+    out
+}

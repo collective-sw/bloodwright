@@ -1,0 +1,287 @@
+// The command line and the config joined: what to run, and how.
+
+namespace runner
+
+pub struct Plan {
+    /// The folder of the config, or the one the program was started in. Absolute.
+    pub root: str,
+    pub title: str,
+    /// Absolute. Each project writes to a folder below its own.
+    pub output: str,
+    /// Dependencies come before those that need them, teardown projects after.
+    pub projects: Vec<Project>,
+    pub reporters: Vec<ReporterSpec>,
+    pub filters: Vec<str>,
+    pub grep: Option<Pattern>,
+    pub grep_invert: Option<Pattern>,
+    pub shard: Option<Shard>,
+    pub last_failed: bool,
+    pub only_changed: Option<str>,
+    pub test_list: Option<str>,
+    pub test_list_invert: Option<str>,
+    /// 0: no limit.
+    pub max_failures: u64,
+    pub global_timeout_ms: u64,
+    pub forbid_only: bool,
+    pub fail_on_flaky: bool,
+    pub pass_with_no_tests: bool,
+    pub list: bool,
+    pub quiet: bool,
+    pub preserve_output: str,
+    /// The value for BLOODWRIGHT_UPDATE_SNAPSHOTS. `.None` leaves the environment as it is.
+    pub update_snapshots: Option<str>,
+    pub slow: Option<SlowTests>,
+    pub tags: Vec<str>,
+    pub metadata: std.json.Value,
+    pub servers: Vec<ServerConfig>,
+    pub global_setup: Vec<str>,
+    pub global_teardown: Vec<str>,
+    pub shared_browser: bool,
+    pub browser_script: str,
+}
+
+pub struct Project {
+    pub name: str,
+    /// Its part of the names of output folders.
+    pub slug: str,
+    /// Absolute.
+    pub output: str,
+    pub retries: u64,
+    pub repeat_each: u64,
+    /// `.None`: the default of `blood test`, 30 seconds.
+    pub timeout_ms: Option<u64>,
+    /// 0: the default of `blood test`.
+    pub workers: u64,
+    pub options: std.json.Value,
+    pub metadata: std.json.Value,
+    pub grep: Vec<Pattern>,
+    pub grep_invert: Vec<Pattern>,
+    pub test_dir: str,
+    pub test_match: Vec<Pattern>,
+    pub test_ignore: Vec<Pattern>,
+    pub snapshot_dir: str,
+    pub dependencies: Vec<str>,
+    pub teardown: str,
+    /// Asked for itself. The others run only because a project needs them, and in full: the
+    /// filters of the command line and the shard are not for them.
+    pub chosen: bool,
+}
+
+/// The time that `blood test` gives a test when nobody says otherwise.
+priv const DEFAULT_TIMEOUT_MS: u64 = 30_000
+/// For a timeout of 0, which stands for no limit: a day.
+priv const NO_LIMIT_MS: u64 = 86_400_000
+
+/// `root` is the folder of the config. `cores` is for workers in percent.
+priv fn make_plan(args: Args, config: Config, root: str, cores: u64, in_ci: bool, is_tty: bool) -> Plan fails { Trouble } {
+    let common = config.common
+    let output = below(root, text_of(args.output, common.output_dir, "test-results"))
+    let listed: Vec<ProjectConfig> = []
+    for p in config.projects { listed.push(ProjectConfig { name: p.name.clone(), dependencies: p.dependencies.clone(), teardown: p.teardown.clone(), own: p.own.clone() }) }
+    if listed.is_empty() { listed.push(ProjectConfig { name: "" }) }
+    let order = project_order(listed, args.projects, args.no_deps)?
+    let projects: Vec<Project> = []
+    let slugs: Vec<str> = []
+    for (index, chosen) in order {
+        let p = listed[index]
+        let name_slug = slug(if p.name.is_empty() { "tests" } else { p.name })
+        if slugs.contains(name_slug) { name_slug = "$name_slug-$index" }
+        slugs.push(name_slug.clone())
+        let own = p.own
+        let options = merge_objects(common.options, own.options)
+        if args.trace is .Some(mode) { options = with_member(options, "trace", .Str { value: mode.clone() }) }
+        if args.headed { options = with_member(options, "headless", .Bool { value: false }) }
+        let greps = either(own.grep, common.grep)
+        let inverts = either(own.grep_invert, common.grep_invert)
+        let matches = either(own.test_match, common.test_match)
+        let ignores = either(own.test_ignore, common.test_ignore)
+        projects.push(Project {
+            name: p.name.clone(),
+            slug: name_slug,
+            output: if args.output.is_none() && own.output_dir is .Some(dir) { below(root, dir) } else { output.clone() },
+            retries: args.retries ?? (own.retries ?? (common.retries ?? 0)),
+            repeat_each: args.repeat_each ?? (own.repeat_each ?? (common.repeat_each ?? 1)),
+            timeout_ms: first_of(args.timeout, first_of(own.timeout, common.timeout)),
+            workers: fewer(parse_workers(text_of(args.workers, common.workers, "0"), cores)?, parse_workers(text_of(own.workers, .None, "0"), cores)?),
+            options,
+            metadata: own.metadata.clone(),
+            grep: patterns(greps)?,
+            grep_invert: patterns(inverts)?,
+            test_dir: below(root, text_of(own.test_dir, common.test_dir, ".")),
+            test_match: [Pattern.glob(g)? for g in matches],
+            test_ignore: [Pattern.glob(g)? for g in ignores],
+            snapshot_dir: match text_of(own.snapshot_dir, common.snapshot_dir, "") { "" => "", dir => below(root, dir) },
+            dependencies: p.dependencies.clone(),
+            teardown: p.teardown.clone(),
+            chosen,
+        })
+    }
+    Plan {
+        root: root.clone(),
+        title: text_of(config.name, .None, ""),
+        output,
+        projects,
+        reporters: pick_reporters(args.reporters, config.reporters, in_ci, is_tty)?,
+        filters: args.filters.clone(),
+        grep: match args.grep { .Some(text) => .Some(Pattern.parse(text)?), .None => .None },
+        grep_invert: match args.grep_invert { .Some(text) => .Some(Pattern.parse(text)?), .None => .None },
+        shard: match args.shard { .Some(s) => .Some(s), .None => config.shard },
+        last_failed: args.last_failed,
+        only_changed: args.only_changed.clone(),
+        test_list: args.test_list.clone(),
+        test_list_invert: args.test_list_invert.clone(),
+        max_failures: args.max_failures ?? (config.max_failures ?? 0),
+        global_timeout_ms: args.global_timeout ?? (config.global_timeout ?? 0),
+        forbid_only: args.forbid_only || config.forbid_only,
+        fail_on_flaky: args.fail_on_flaky || config.fail_on_flaky,
+        pass_with_no_tests: args.pass_with_no_tests || config.pass_with_no_tests,
+        list: args.list,
+        quiet: args.quiet || config.quiet,
+        preserve_output: text_of(config.preserve_output, .None, "always"),
+        update_snapshots: match text_of(args.update_snapshots, config.update_snapshots, "") { "" => .None, "none" => .Some("0"), _ => .Some("1") },
+        slow: config.slow,
+        tags: config.tags.clone(),
+        metadata: config.common.metadata.clone(),
+        servers: config.servers.clone(),
+        global_setup: config.global_setup.clone(),
+        global_teardown: config.global_teardown.clone(),
+        shared_browser: args.shared_browser || config.shared_browser,
+        browser_script: config.browser_script.clone(),
+    }
+}
+
+/// The first of two texts that is there.
+priv fn text_of(a: Option<str>, b: Option<str>, otherwise: str) -> str {
+    if a is .Some(text) { return text.clone() }
+    if b is .Some(text) { return text.clone() }
+    otherwise.clone()
+}
+
+priv fn first_of(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a.is_some() { a } else { b } }
+
+/// The list of a project, or that of the config when it has none.
+priv fn either(own: Vec<str>, common: Vec<str>) -> Vec<str> { if own.is_empty() { common.clone() } else { own.clone() } }
+
+/// The smaller of two numbers of workers, where 0 stands for no wish.
+priv fn fewer(a: u64, b: u64) -> u64 {
+    if a == 0 { b } else if b == 0 || a < b { a } else { b }
+}
+
+priv fn patterns(texts: Vec<str>) -> Vec<Pattern> fails { Trouble } { [Pattern.parse(t)? for t in texts] }
+
+priv fn with_member(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let one = std.json.object()
+    one.push(key, value)
+    merge_objects(object, std.json.ObjectBuilder.finish(move one))
+}
+
+/// "4" or "50%" of the cores, at least one.
+priv fn parse_workers(text: str, cores: u64) -> u64 fails { Trouble } {
+    if text == "0" { return 0 }
+    let percent = text.ends_with("%")
+    let digits = if percent { text[0..text.len() - 1].clone() } else { text.clone() }
+    let n: u64 = std.num.parse_u64(digits) ?? 0
+    if n == 0 { fail Trouble { message: "workers must be a number of 1 or more, or a part of the cores such as 50%, not \"$text\"" } }
+    if percent { std.num.max(cores * n / 100, 1) } else { n }
+}
+
+/// Which projects run, by their place in `all`, and whether each was asked for itself.
+/// A project comes after all it depends on. A teardown project comes after all that need the
+/// project it cleans up for.
+priv fn project_order(all: Vec<ProjectConfig>, wanted: Vec<str>, no_deps: bool) -> Vec<(u64, bool)> fails { Trouble } {
+    let index_of: Map<str, u64> = Map.new()
+    for i in 0..all.len() { index_of.insert(all[i].name.clone(), i) }
+    for p in all {
+        for d in p.dependencies { if !index_of.contains(d) { fail Trouble { message: "project \"${p.name}\" depends on \"$d\", which is not a project" } } }
+        if !p.teardown.is_empty() && !index_of.contains(p.teardown) { fail Trouble { message: "project \"${p.name}\" has the teardown \"${p.teardown}\", which is not a project" } }
+    }
+    let chosen: Vec<bool> = [wanted.is_empty() for _ in 0..all.len()]
+    for name in wanted {
+        let found = false
+        for i in 0..all.len() { if wildcard_fits(name, all[i].name) { chosen[i] = true; found = true } }
+        if !found {
+            let names: Vec<str> = ["\"${p.name}\"" for p in all if !p.name.is_empty()]
+            fail Trouble { message: if names.is_empty() { "no project fits \"$name\", because the config has no projects" } else { "no project fits \"$name\"; there are ${std.text.join(names, ", ")}" } }
+        }
+    }
+    let out: Vec<(u64, bool)> = []
+    let state: Vec<u64> = [0 for _ in 0..all.len()]
+    let teardowns: Vec<str> = [p.teardown.clone() for p in all if !p.teardown.is_empty()]
+    for i in 0..all.len() {
+        if chosen[i] && !teardowns.contains(all[i].name) { visit(all, index_of, chosen, no_deps, i, mut state, mut out)? }
+    }
+    // What cleans up comes last: the first set up is the last cleaned up.
+    let i = if no_deps { 0 } else { out.len() }
+    while i > 0 {
+        i -= 1
+        let name = all[out[i].0].teardown.clone()
+        if name.is_empty() { continue }
+        let at = index_of.get(name) ?? 0
+        if state[at] == 0 { state[at] = 2; out.push((at, false)) }
+    }
+    // Asked for by its name, without the project that it cleans up for.
+    for i in 0..all.len() { if chosen[i] && !wanted.is_empty() { visit(all, index_of, chosen, no_deps, i, mut state, mut out)? } }
+    if no_deps { return out }
+    // Needed by another project of this run: then it runs in full, whatever the filters say.
+    let result: Vec<(u64, bool)> = []
+    for (index, asked) in out {
+        let needed = false
+        for (other, _) in out { if all[other].dependencies.contains(all[index].name) { needed = true } }
+        result.push((index, asked && !needed))
+    }
+    result
+}
+
+priv fn visit(all: Vec<ProjectConfig>, index_of: Map<str, u64>, chosen: Vec<bool>, no_deps: bool, i: u64, mut state: Vec<u64>, mut out: Vec<(u64, bool)>) fails { Trouble } {
+    if state[i] == 2 { return }
+    if state[i] == 1 { fail Trouble { message: "project \"${all[i].name}\" depends on itself" } }
+    state[i] = 1
+    if !no_deps { for d in all[i].dependencies { visit(all, index_of, chosen, no_deps, index_of.get(d) ?? i, mut state, mut out)? } }
+    state[i] = 2
+    out.push((i, chosen[i]))
+}
+
+/// Whether `text` fits a name in which `*` stands for any text.
+priv fn wildcard_fits(name: str, text: str) -> bool {
+    let parts = name.split("*")
+    if parts.len() == 1 { return name == text }
+    let first = parts[0]
+    let last = parts[parts.len() - 1]
+    if text.len() < first.len() + last.len() || !text.starts_with(first) || !text.ends_with(last) { return false }
+    let at = first.len()
+    let end = text.len() - last.len()
+    for i in 1..parts.len() - 1 {
+        let found = text.find_from(parts[i], at) ?? std.u64.MAX
+        if found > end || found + parts[i].len() > end { return false }
+        at = found + parts[i].len()
+    }
+    true
+}
+
+/// `path`, which may be relative to `root`, as an absolute path.
+priv fn below(root: str, path: str) -> str { std.path.normalize(std.path.join(root, path)) }
+
+pub const REPORTERS: Vec<str> = ["list", "line", "dot", "json", "junit", "github", "html", "blob", "null"]
+
+/// The reporters of the command line, else those of the config, else one for a terminal.
+/// As with Playwright, naming one on the command line leaves out its options in the config.
+priv fn pick_reporters(named: Vec<str>, configured: Vec<ReporterSpec>, in_ci: bool, is_tty: bool) -> Vec<ReporterSpec> fails { Trouble } {
+    let out: Vec<ReporterSpec> = []
+    for name in named { out.push(ReporterSpec { name: name.clone() }) }
+    if named.is_empty() { out = configured.clone() }
+    if out.is_empty() { out.push(ReporterSpec { name: if in_ci { "dot" } else { "list" } }) }
+    let speaks = false
+    for r in out {
+        if !REPORTERS.contains(r.name) { fail Trouble { message: "there is no reporter \"${r.name}\"; there are ${std.text.join(REPORTERS, ", ")}" } }
+        if r.name == "list" || r.name == "line" || r.name == "dot" || r.name == "null" { speaks = true }
+        if (r.name == "json" || r.name == "junit") && report_file(r, "outputFile").is_empty() { speaks = true }
+    }
+    // Something must tell the reader how it went.
+    if !speaks { out.push(ReporterSpec { name: if is_tty && !in_ci { "line" } else { "dot" } }) }
+    out
+}
+
+/// A text option of a reporter, or "".
+priv fn report_file(r: ReporterSpec, key: str) -> str {
+    match r.options.get_view(key) { .Some(v) => v.as_str() ?? "", .None => "" }
+}

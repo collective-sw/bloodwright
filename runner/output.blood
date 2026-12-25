@@ -1,0 +1,132 @@
+// The files that tests write: `<folder>/<slug>/result.json` and what lies beside it. The test
+// helpers of Bloodwright write them. Tests without the helpers write nothing, and that is fine.
+
+namespace runner
+
+/// What one `result.json` says.
+@derive(std.Eq, std.Show)
+priv struct TestFile {
+    folder: str,
+    name: str,
+    status: str,
+    duration_ms: Option<u64>,
+    error: str,
+    soft_failures: Vec<str>,
+    steps: Vec<Step>,
+    attachments: Vec<Attachment>,
+    annotations: Vec<Annotation>,
+}
+
+/// Marks a folder as ours, so that the next run may delete it.
+priv const RUN_MARK: str = ".bloodwright-run"
+
+/// The first text among `keys`. An object with a `message` counts as that text.
+priv fn said(v: std.json.Value, keys: Vec<str>) -> str {
+    for key in keys {
+        if v.get_view(key) is .Some(found) {
+            if found.as_str() is .Some(text) { return text }
+            if found.get_view("message") is .Some(inner) { if inner.as_str() is .Some(text) { return text } }
+        }
+    }
+    ""
+}
+
+/// The items of the list at `key`.
+priv fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(item) { out.push(item.to_owned()) } } }
+    out
+}
+
+priv fn whole_ms(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(n) { if n.as_f64() is .Some(ms) { return .Some(ms.to_u64()) } }
+    .None
+}
+
+priv fn read_steps(v: std.json.Value) -> Vec<Step> {
+    [Step { title: said(s, ["name", "title"]), duration_ms: whole_ms(s, "duration_ms") ?? 0, error: said(s, ["error"]), steps: read_steps(s) } for s in items(v, "steps")]
+}
+
+/// Reads the text of a `result.json` in `folder`. `.None` when it is not one.
+priv fn read_result(folder: str, text: str) -> Option<TestFile> {
+    let v = (try std.json.Value.parse(text)).ok() ?? std.json.Value.Null
+    let name = said(v, ["name"])
+    if name.is_empty() { return .None }
+    let attachments: Vec<Attachment> = []
+    for a in items(v, "attachments") {
+        let path = said(a, ["path"])
+        if path.is_empty() { continue }
+        attachments.push(Attachment { name: said(a, ["name"]), content_type: said(a, ["content_type", "contentType"]), path: std.path.join(folder, path) })
+    }
+    .Some(TestFile {
+        folder: folder.clone(),
+        name,
+        status: said(v, ["status"]),
+        duration_ms: whole_ms(v, "duration_ms"),
+        error: said(v, ["error"]),
+        soft_failures: [failure_text(f) for f in items(v, "soft_failures")],
+        steps: read_steps(v),
+        attachments,
+        annotations: [Annotation { kind: said(a, ["type", "kind"]), description: said(a, ["description"]) } for a in items(v, "annotations")],
+    })
+}
+
+priv fn failure_text(v: std.json.Value) -> str {
+    if v.as_str() is .Some(text) { return text }
+    said(v, ["message", "error"])
+}
+
+/// The results below `folder` that are not in `seen` yet. Adds them to it.
+priv fn new_results(folder: str, mut seen: Set<str>) -> Vec<TestFile> needs { std.sys.Fs } {
+    let out: Vec<TestFile> = []
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        let place = "$folder/${entry.name}"
+        if !(entry.kind is .Dir) || seen.contains(place) { continue }
+        let text = std.sys.Fs.read_text("$place/result.json") ?? ""
+        if text.is_empty() { continue }
+        seen.insert(place.clone())
+        if read_result(place, text) is .Some(found) { out.push(found.clone()) }
+    }
+    out
+}
+
+/// Makes the folder that the tests of one round write to.
+priv fn open_run_folder(folder: str) needs { std.sys.Fs } fails { Trouble } {
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder/$RUN_MARK", "Made by bloodwright-test. The next run deletes this folder.\n")?
+    } catch { e => fail io_trouble("cannot make the output folder $folder", e) }
+}
+
+/// Deletes the folders of earlier runs in `output`: those with our mark, and nothing else.
+priv fn clear_output(output: str) needs { std.sys.Fs } fails { Trouble } {
+    for entry in std.sys.Fs.list(output) ?? [] {
+        let folder = "$output/${entry.name}"
+        if !(entry.kind is .Dir) || !(std.sys.Fs.exists("$folder/$RUN_MARK") ?? false) { continue }
+        try { std.sys.Fs.remove_tree(folder)? } catch { e => fail io_trouble("cannot delete the output of the last run", e) }
+    }
+}
+
+/// What the last run left for --last-failed.
+priv const LAST_RUN: str = ".last-run.json"
+
+priv fn write_last_run(output: str, report: Report) needs { std.sys.Fs } fails { Trouble } {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("status", if report.ok() { "passed" } else if report.interrupted { "interrupted" } else { "failed" })
+        w.field_array("failedTests") { mut w =>
+            for c in report.cases { if c.outcome() is .Unexpected { w.str(c.id) } }
+        }
+    }
+    try {
+        std.sys.Fs.make_dir_all(output)?
+        std.sys.write_text("$output/$LAST_RUN", std.json.Writer.finish(move w))?
+    } catch { e => fail io_trouble("cannot write $output/$LAST_RUN", e) }
+}
+
+/// The ids of the tests that failed in the last run. Empty when there was none.
+priv fn read_last_failed(output: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$output/$LAST_RUN") ?? "{}"
+    let v = (try std.json.Value.parse(text)).ok() ?? std.json.Value.Null
+    [id.as_str() ?? "" for id in items(v, "failedTests")]
+}

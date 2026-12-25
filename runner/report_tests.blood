@@ -1,0 +1,85 @@
+namespace runner
+
+fn attempt(status: Status, retry: u64) -> Attempt { Attempt { retry, status, started_ms: 0, duration_ms: 1500 } }
+
+fn a_case(name: str, attempts: Vec<Attempt>) -> Case {
+    Case { id: case_id("p", name, 0), project: "p", name: "shop.$name", title: name.clone(), file: "shop_tests.blood", line: 3, attempts: attempts.clone() }
+}
+
+fn a_report() -> Report {
+    let bad = attempt(.Failed, 0)
+    bad.errors = ["blood failure: assert failed in shop:shop.x#1 (shop_tests.blood:12)\n<b>1 != 2</b> & 100%, \"q\" \u{1}"]
+    bad.steps = [Step { title: "open <a>", duration_ms: 5, steps: [Step { title: "inner", error: "no" }] }]
+    bad.attachments = [Attachment { name: "shot", content_type: "image/png", path: "/w/none.png" }]
+    let again = bad.clone()
+    again.retry = 1
+    Report {
+        root: "/w",
+        started_ms: 1_700_000_000_123,
+        duration_ms: 61_000,
+        projects: [ProjectInfo { name: "p", output: "/w/o", retries: 1, repeat_each: 1, timeout_ms: 30_000, options: "{}" }],
+        cases: [a_case("good", [attempt(.Passed, 0)]), a_case("bad <x>", [bad.clone(), again]), a_case("shaky", [bad, attempt(.Passed, 1)]), a_case("late", []), a_case("off", [attempt(.Skipped, 0)])],
+    }
+}
+
+fn json_of(text: str) -> std.json.Value { (try std.json.Value.parse(text)).ok() ?? std.json.Value.Null }
+
+test "a case comes out by its last attempt" {
+    let r = a_report()
+    assert r.totals() == Totals { expected: 1, unexpected: 1, flaky: 1, skipped: 1, not_run: 1 }
+    assert !r.ok()
+    let flaky = Report { root: "/", started_ms: 0, cases: [r.cases[2].clone()] }
+    assert flaky.ok()
+    flaky.fail_on_flaky = true
+    assert !flaky.ok()
+    let broken = Report { root: "/", started_ms: 0, errors: ["x"] }
+    assert !broken.ok()
+}
+
+test "the json report has the counts, the attempts and the place of an error" {
+    let v = json_of(json_report(a_report()))
+    let stats = (v.get("stats") ?? std.json.Value.Null).encode()
+    assert stats == r#"{"startTime":"2023-11-14T22:13:20.123Z","duration":61000,"expected":1,"skipped":2,"unexpected":1,"flaky":1}"#
+    let specs = items(items(v, "suites")[0], "specs")
+    assert specs.len() == 5
+    let test1 = items(specs[1], "tests")[0]
+    assert said(test1, ["status"]) == "unexpected"
+    let results = items(test1, "results")
+    assert results.len() == 2
+    assert (results[0].get("errorLocation") ?? std.json.Value.Null).encode() == r#"{"file":"/w/shop_tests.blood","column":0,"line":12}"#
+    assert (specs[0].get("ok") ?? std.json.Value.Null).as_bool() == .Some(true)
+    assert (specs[1].get("ok") ?? std.json.Value.Null).as_bool() == .Some(false)
+}
+
+test "the junit report is XML whatever the texts hold" {
+    let text = junit_report(a_report())
+    assert text.contains("<testsuites id=\"\" name=\"\" tests=\"5\" failures=\"1\" skipped=\"2\" errors=\"0\" time=\"61.000\">")
+    assert text.contains("<testcase name=\"shop.bad &lt;x&gt;\" classname=\"shop_tests.blood\" time=\"3.000\">")
+    assert text.contains("&lt;b&gt;1 != 2&lt;/b&gt; &amp; 100%, &quot;q&quot; ")
+    assert !text.contains("\u{1}")
+    assert text.contains("[[ATTACHMENT|none.png]]")
+}
+
+test "github annotations have the line of the error, and escape what would end them" {
+    let text = github_report(a_report())
+    assert text.contains("::error file=shop_tests.blood,title=[p] shop_tests.blood%3A3 shop.bad <x>,line=12::blood failure: assert failed in shop:shop.x#1 (shop_tests.blood:12)%0A<b>1 != 2</b> & 100%25, \"q\"")
+    assert text.contains("::warning file=shop_tests.blood,title=[p] shop_tests.blood%3A3 shop.shaky,line=12::")
+    assert text.contains("::notice title=Test run summary::")
+    assert text.contains(" (retry #1),line=12")
+}
+
+test "the html report escapes all text, opens what failed and has no dashes as pauses" {
+    let shown: Map<str, Shown> = Map.new()
+    shown.insert("/w/none.png", .Missing)
+    let page = html_page(a_report(), "A & B", shown)
+    assert page.contains("<title>A &amp; B</title>")
+    assert !page.contains("<b>1 != 2</b>")
+    assert page.contains("&lt;b&gt;1 != 2&lt;/b&gt;")
+    assert page.contains("<li>open &lt;a&gt; <span class=\"time\">5ms</span><ol class=\"steps\">")
+    assert page.contains("<li class=\"bad\">inner")
+    assert page.contains("<details class=\"test failed\" data-outcome=\"failed\" open>")
+    assert page.contains("<details class=\"test flaky\" data-outcome=\"flaky\">")
+    assert page.contains("shot: the file is not there any more (/w/none.png)")
+    assert page.contains("Retry #1: failed, 1.5s")
+    assert !page.contains("—") && !page.contains("–")
+}

@@ -1,0 +1,615 @@
+// The run itself: what comes before the tests, the tests of each project with their retries, and
+// what comes after them.
+
+namespace runner
+
+/// The exit codes of `npx playwright test`: 0 when all went well, 1 when not.
+priv const FAILED: u8 = 1
+
+/// Reads the command line and does what it says. Returns the exit code.
+pub fn run(words: Vec<str>) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Signals }
+{
+    try {
+        let args = parse_args(words)?
+        match args.command {
+            .Help => { say(HELP); 0 },
+            .Version => { say("$VERSION\n"); 0 },
+            .MergeReports => merge(args)?,
+            .Test => run_tests(args)?,
+        }
+    } catch {
+        Trouble { message } => { std.sys.Stdio.eprintln("Error: $message"); FAILED },
+    }
+}
+
+/// Prints. A reader that went away is no reason to stop the tests.
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(text) ?? () }
+
+priv fn read_look() -> Look needs { std.sys.Env, std.sys.Stdio } {
+    let tty = std.sys.Stdio.is_tty(1)
+    Look { tty, color: (tty || std.sys.Env.var_non_empty("FORCE_COLOR").is_some()) && std.sys.Env.var_non_empty("NO_COLOR").is_none() }
+}
+
+priv fn in_ci() -> bool needs { std.sys.Env } { std.sys.Env.var_non_empty("CI").is_some() }
+
+priv fn here() -> str needs { std.sys.Fs } fails { Trouble } {
+    try { std.sys.Fs.resolve(".")? } catch { e => fail io_trouble("cannot read the current folder", e) }
+}
+
+/// The config that `args` names, or the one in this folder, and the folder it is in.
+priv fn load_config(args: Args) -> (Config, str) needs { std.sys.Fs } fails { Trouble } {
+    let cwd = here()?
+    let path = "$cwd/$CONFIG_NAME"
+    if args.config is .Some(named) {
+        path = below(cwd, named)
+        if (try std.sys.Fs.stat(path)) is .Ok(stat) { if stat.kind is .Dir { path = "$path/$CONFIG_NAME" } }
+    } else if !(std.sys.Fs.exists(path) ?? false) {
+        return (Config {}, cwd)
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Trouble { message: "cannot read the config $path: ${kind.message()}" },
+        std.Malformed { .. } => fail Trouble { message: "the config $path is not text" },
+    }
+    (parse_config(text, std.path.relative(cwd, path))?, path[0..path_start(path) - 1].clone())
+}
+
+/// What changes while the tests run.
+priv struct Progress {
+    report: Report,
+    reporters: Vec<ReporterSpec>,
+    look: Look,
+    /// Variables for every test, such as the address of the shared browser.
+    env: Vec<(str, str)>,
+    /// Folders of tests that were read already.
+    read: Set<str>,
+    /// Attempts told so far.
+    told: u64,
+    failures: u64,
+    halt: Option<Halt>,
+}
+
+priv fn run_tests(args: Args) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Signals } fails { Trouble }
+{
+    let (config, root) = load_config(args)?
+    let look = read_look()
+    let plan = make_plan(args, config, root, if speaks_of_percent(args, config) { count_cores()? } else { 1 }, in_ci(), look.tty)?
+    let signals = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch { e => fail io_trouble("cannot watch for signals", e) }
+    let deadline: u64 = if plan.global_timeout_ms == 0 { 0 } else { std.sys.Clock.now() + plan.global_timeout_ms * 1_000_000 }
+    let watch = Watch { signals: move signals, deadline }
+    let result = try run_watched(plan, look, watch)
+    let Watch { signals, .. } = move watch
+    std.sys.Signals.close(move signals) ?? ()
+    match move result {
+        .Ok(code) => code,
+        .Err(trouble) => fail trouble,
+    }
+}
+
+/// Whether a number of workers is given as a part of the cores.
+priv fn speaks_of_percent(args: Args, config: Config) -> bool {
+    let texts: Vec<str> = [text_of(args.workers, config.common.workers, "")]
+    for p in config.projects { texts.push(text_of(p.own.workers, .None, "")) }
+    for t in texts { if t.ends_with("%") { return true } }
+    false
+}
+
+/// How many cores this machine has. macOS and Linux both have this command.
+priv fn count_cores() -> u64 needs { std.sys.Process } fails { Trouble } {
+    let cmd = std.sys.command("getconf")
+    cmd.args = ["_NPROCESSORS_ONLN"]
+    let out = try { std.sys.Process.run_status(cmd)?.stdout } catch { e => fail io_trouble("cannot count the cores of this machine", e) }
+    let n: u64 = std.num.parse_u64(out.trim()) ?? 0
+    if n == 0 { fail Trouble { message: "cannot count the cores of this machine; give workers as a number" } }
+    n
+}
+
+priv fn run_watched(plan: Plan, look: Look, watch: Watch) -> u8
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Signals } fails { Trouble }
+{
+    let started = std.sys.Clock.now()
+    let report = empty_report(plan)
+    let verdict = match ask_blood(plan.root, ["--list"], [], watch)? {
+        .Done { verdict } => verdict,
+        .Stopped { why } => { std.sys.Stdio.eprintln("Error: ${halt_text(why, plan)}"); return halt_code(why) },
+    }
+    // A file that does not compile takes all tests with it.
+    let refused: Vec<str> = [r.why.clone() for r in verdict.refusals if !r.why.contains("no matching tests")]
+    if !refused.is_empty() { fail Trouble { message: "the tests cannot be listed:\n${std.text.join(refused, "\n")}" } }
+    report.cases = pick_cases(plan, listed_tests(verdict), find_places(plan.root, [plan.output.clone()])?, narrowing(plan)?)?
+    if report.cases.is_empty() && !plan.pass_with_no_tests { fail Trouble { message: "no tests found" } }
+    if plan.list {
+        say(list_text(report))
+        return 0
+    }
+    clear_output(plan.output)?
+    for p in plan.projects { clear_output(p.output)? }
+    let progress = Progress { report, reporters: plan.reporters.clone(), look, env: [], read: Set.new(), told: 0, failures: 0, halt: .None }
+    if !progress.report.cases.is_empty() {
+        tell_start(plan, progress)
+        with_surroundings(plan, mut progress, watch)
+    }
+    if progress.halt is .Some(why) {
+        progress.report.interrupted = true
+        progress.report.errors.push(halt_text(why, plan))
+    }
+    progress.report.duration_ms = (std.sys.Clock.now() - started) / 1_000_000
+    write_last_run(plan.output, progress.report)?
+    tell_end(plan, mut progress)
+    drop_output(plan, progress.report)
+    if progress.halt is .Some(why) { return halt_code(why) }
+    if progress.report.ok() { 0 } else { FAILED }
+}
+
+priv fn halt_text(why: Halt, plan: Plan) -> str {
+    match why {
+        .OutOfTime => "the run took longer than its ${plan.global_timeout_ms}ms and was stopped",
+        .Signal { number } => "stopped by signal $number",
+    }
+}
+
+/// As a shell has it: 130 for Ctrl+C.
+priv fn halt_code(why: Halt) -> u8 {
+    match why {
+        .OutOfTime => FAILED,
+        .Signal { number } => 128 + number,
+    }
+}
+
+priv fn empty_report(plan: Plan) -> Report needs { std.sys.Clock } {
+    let workers: u64 = 0
+    for p in plan.projects { workers = std.num.max(workers, p.workers) }
+    Report {
+        title: plan.title.clone(),
+        root: plan.root.clone(),
+        metadata: if plan.metadata.is_null() { "{}" } else { plan.metadata.encode() },
+        tags: plan.tags.clone(),
+        started_ms: std.sys.Clock.wall().ns / 1_000_000,
+        // What `blood test` takes when it is told nothing.
+        workers: if workers == 0 { 8 } else { workers },
+        shard: plan.shard,
+        fail_on_flaky: plan.fail_on_flaky,
+        projects: [ProjectInfo {
+            name: p.name.clone(),
+            output: p.output.clone(),
+            retries: p.retries,
+            repeat_each: p.repeat_each,
+            timeout_ms: p.timeout_ms ?? DEFAULT_TIMEOUT_MS,
+            options: p.options.encode(),
+            metadata: if p.metadata.is_null() { "{}" } else { p.metadata.encode() },
+        } for p in plan.projects],
+    }
+}
+
+/// Reads what the filters need from the disk and from git.
+priv fn narrowing(plan: Plan) -> Narrowing needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let n = Narrowing {}
+    if plan.last_failed { n.failed_ids = .Some(read_last_failed(plan.output)) }
+    if plan.only_changed is .Some(since) { n.changed = .Some(changed_files(plan.root, since)?) }
+    if plan.test_list is .Some(path) { n.names = .Some(read_test_list(below(plan.root, path))?) }
+    if plan.test_list_invert is .Some(path) { n.left_out = read_test_list(below(plan.root, path))? }
+    n
+}
+
+/// Starts the servers and the browser, runs the set-up, the tests and the tear-down, and stops
+/// what it started. What goes wrong becomes an error of the report, so the rest still happens.
+priv fn with_surroundings(plan: Plan, mut p: Progress, watch: Watch)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Signals }
+{
+    let guards: Vec<Guard> = std.Vec.new_linear()
+    let ready = true
+    for s in plan.servers {
+        match try start_server(s, plan.root, [], watch) {
+            .Ok(.Running { guard }) => std.Vec.push_linear(mut guards, move guard),
+            .Ok(.Reused) => {},
+            .Ok(.Stopped { why }) => { p.halt = .Some(why); ready = false },
+            .Err(e) => { p.report.errors.push(e.message.clone()); ready = false },
+        }
+        if !ready { break }
+    }
+    let set_up = false
+    if ready {
+        set_up = true
+        ready = run_setup(plan, mut p, watch)
+    }
+    if ready && plan.shared_browser {
+        match try start_browser(plan, mut p, watch) {
+            .Ok(guard) => {
+                std.Vec.push_linear(mut guards, move guard)
+                if p.halt.is_some() { ready = false }
+            },
+            .Err(e) => { p.report.errors.push(e.message.clone()); ready = false },
+        }
+    }
+    if ready { run_projects(plan, mut p, watch) }
+    if set_up {
+        for command in plan.global_teardown {
+            // Also after a signal and after the time is over: this is what cleans up.
+            match try run_teardown(command, plan.root, p.env) {
+                .Ok(_) => {},
+                .Err(e) => p.report.errors.push("globalTeardown: ${e.message}"),
+            }
+        }
+    }
+    // The last one started is the first one stopped.
+    guards.reverse()
+    std.Vec.drain_with(move guards) { move guard => stop_guard(move guard) }
+}
+
+priv fn run_teardown(command: str, root: str, env: Vec<(str, str)>) needs { std.sys.Process, std.sys.Env } fails { Trouble } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", command.clone()]
+    cmd.cwd = root.clone()
+    cmd.env = .Some(child_env(env))
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_trouble("cannot start \"$command\"", e) }
+    if out.status != (std.sys.Exit.Code { code: 0 }) { fail Trouble { message: "\"$command\" did not end well" } }
+}
+
+/// Runs the set-up commands. A command can hand variables to the tests: it writes lines of
+/// NAME=VALUE to the file that BLOODWRIGHT_ENV_FILE names.
+priv fn run_setup(plan: Plan, mut p: Progress, watch: Watch) -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals }
+{
+    if plan.global_setup.is_empty() { return true }
+    let folder = "${plan.output}/setup"
+    let file = "$folder/env"
+    if (try open_run_folder(folder)) is .Err(e) { p.report.errors.push(e.message.clone()); return false }
+    if (try std.sys.write_text(file, "")) is .Err(e) { p.report.errors.push(io_trouble("cannot write $file", e).message.clone()); return false }
+    p.env.push(("BLOODWRIGHT_ENV_FILE", file.clone()))
+    for command in plan.global_setup {
+        match try run_hook(command, plan.root, p.env, watch) {
+            .Ok(.None) => {},
+            .Ok(.Some(why)) => { p.halt = .Some(why); return false },
+            .Err(e) => { p.report.errors.push("globalSetup: ${e.message}"); return false },
+        }
+        for line in (std.sys.Fs.read_text(file) ?? "").lines() {
+            let at = line.find("=") ?? 0
+            if at > 0 { p.env.push((line[0..at].clone(), line[at + 1..line.len()].clone())) }
+        }
+    }
+    true
+}
+
+/// Starts one headless browser for all tests with tools/start-browser.sh.
+priv fn start_browser(plan: Plan, mut p: Progress, watch: Watch) -> Guard
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals } fails { Trouble }
+{
+    let start = find_browser_script(plan)?
+    let stop = "${start[0..path_start(start)]}stop-browser.sh"
+    // The script gives Chrome 15 seconds, and stopping it takes up to 5.
+    let guard = start_guard("the shared browser", BROWSER_GUARD, [start, stop], plan.root, p.env, 10_000)?
+    let heard = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    let ended = false
+    loop {
+        for line in guard_said(mut guard, mut heard) {
+            if line.starts_with("ws://") && std.text.from_utf8_lossy(heard.view_of()).ends_with("\n") {
+                p.env.push(("BLOODWRIGHT_ENDPOINT", line.trim()))
+                return move guard
+            }
+        }
+        if look_out(watch) is .Some(why) { p.halt = .Some(why); return move guard }
+        if ended || std.sys.Clock.now() >= deadline { break }
+        // One more look after the end, for what it said last.
+        ended = (guard.child.try_wait() ?? .None).is_some()
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    stop_guard(move guard)
+    fail Trouble { message: "the shared browser did not start" }
+}
+
+/// The script of the config, or tools/start-browser.sh in the root of the run, a folder above it,
+/// or beside this program.
+priv fn find_browser_script(plan: Plan) -> str needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if !plan.browser_script.is_empty() {
+        let path = below(plan.root, plan.browser_script)
+        if std.sys.Fs.exists(path) ?? false { return path }
+        fail Trouble { message: "there is no script $path to start the shared browser" }
+    }
+    let folders: Vec<str> = [plan.root.clone()]
+    if (try std.sys.Process.self_path()) is .Ok(own) { folders.push(own) }
+    for start in folders {
+        let folder = start.clone()
+        loop {
+            let path = "$folder/tools/start-browser.sh"
+            if std.sys.Fs.exists(path) ?? false { return path }
+            let end = path_start(folder)
+            if end <= 1 { break }
+            folder = folder[0..end - 1].clone()
+        }
+    }
+    fail Trouble { message: "cannot find tools/start-browser.sh of Bloodwright; name it in the config, as in \"sharedBrowser\": \"path/to/start-browser.sh\"" }
+}
+
+/// Runs the projects one after the other. A project does not run when one it depends on failed.
+priv fn run_projects(plan: Plan, mut p: Progress, watch: Watch)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+{
+    let broken: Set<str> = Set.new()
+    let teardowns: Vec<str> = [q.teardown.clone() for q in plan.projects if !q.teardown.is_empty()]
+    for project in plan.projects {
+        // Cleaning up goes on after failures, but not after a signal.
+        if p.halt.is_some() || (is_over(plan, p) && !teardowns.contains(project.name)) { broken.insert(project.name.clone()); continue }
+        let blocked = false
+        for d in project.dependencies { if broken.contains(d) { blocked = true } }
+        if blocked { broken.insert(project.name.clone()); continue }
+        for repeat in 0..project.repeat_each {
+            let cases: Vec<u64> = []
+            for i in 0..p.report.cases.len() {
+                if p.report.cases[i].project == project.name && p.report.cases[i].repeat == repeat { cases.push(i) }
+            }
+            run_group(plan, project, repeat, cases, mut p, watch)
+        }
+        for c in p.report.cases { if c.project == project.name && c.outcome() is .Unexpected | .NotRun { broken.insert(project.name.clone()) } }
+    }
+}
+
+/// Whether enough tests have failed to stop.
+priv fn is_over(plan: Plan, p: Progress) -> bool { plan.max_failures > 0 && p.failures >= plan.max_failures }
+
+/// Runs `cases` of one project, and the failed ones again.
+priv fn run_group(plan: Plan, project: Project, repeat: u64, cases: Vec<u64>, mut p: Progress, watch: Watch)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+{
+    let pending: Vec<u64> = []
+    for i in cases {
+        if p.report.cases[i].skip_reason.is_empty() { pending.push(i); continue }
+        // `blood test` leaves these out by itself.
+        record(mut p, i, Attempt { retry: 0, status: .Skipped, started_ms: std.sys.Clock.wall().ns / 1_000_000, duration_ms: 0 }, false)
+    }
+    let may_stop = plan.max_failures > 0 && !is_teardown(plan, project)
+    while !pending.is_empty() && p.halt.is_none() && !(may_stop && is_over(plan, p)) {
+        let before = pending.len()
+        run_round(plan, project, repeat, 0, pending, may_stop, mut p, watch)
+        for retry in 1..=project.retries {
+            let failed: Vec<u64> = [i for i in pending if is_bad_now(p, i)]
+            if failed.is_empty() || p.halt.is_some() { break }
+            run_round(plan, project, repeat, retry, failed, false, mut p, watch)
+        }
+        for i in pending { if is_bad_now(p, i) { p.failures += 1 } }
+        // With a limit, `blood test` stops at the first failure and leaves the rest for the next turn.
+        pending.retain({ i => p.report.cases[i].attempts.is_empty() })
+        if pending.len() == before { break }
+    }
+}
+
+priv fn is_teardown(plan: Plan, project: Project) -> bool {
+    for q in plan.projects { if !q.teardown.is_empty() && q.teardown == project.name { return true } }
+    false
+}
+
+priv fn is_bad_now(p: Progress, i: u64) -> bool {
+    let n = p.report.cases[i].attempts.len()
+    n > 0 && p.report.cases[i].attempts[n - 1].status.is_bad()
+}
+
+/// One call of `blood test` for `cases`, and one more attempt for each of them that ran.
+priv fn run_round(plan: Plan, project: Project, repeat: u64, retry: u64, cases: Vec<u64>, fail_fast: bool, mut p: Progress, watch: Watch)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+{
+    let folder = "${project.output}/${project.slug}"
+    if repeat > 0 { folder.push("-repeat$repeat") }
+    if retry > 0 { folder.push("-retry$retry") }
+    if (try open_run_folder(folder)) is .Err(e) { p.report.errors.push(e.message.clone()); return }
+    // `--slowest` is where `blood test` says how long each test took.
+    let words: Vec<str> = ["--show-output", "--slowest", "${cases.len() + 1}"]
+    if fail_fast { words.push("-x") }
+    let index_of: Map<str, u64> = Map.new()
+    for i in cases {
+        words.push(p.report.cases[i].name.clone())
+        index_of.insert(p.report.cases[i].name.clone(), i)
+    }
+    let started_ms = std.sys.Clock.wall().ns / 1_000_000
+    let verdict = match try ask_blood(plan.root, words, round_env(plan, project, folder, repeat, retry, p.env), watch) {
+        .Ok(.Done { verdict }) => verdict,
+        .Ok(.Stopped { why }) => {
+            p.halt = .Some(why)
+            for i in cases { record(mut p, i, Attempt { retry, status: .Interrupted, started_ms, duration_ms: 0 }, false) }
+            return
+        },
+        .Err(e) => { p.report.errors.push(e.message.clone()); return },
+    }
+    for r in verdict.refusals { p.report.errors.push("blood test: ${r.name}: ${r.why}") }
+    let results = new_results(folder, mut p.read)
+    let took: Map<str, u64> = Map.new()
+    for s in verdict.slowest { took.insert(s.name.clone(), s.elapsed_ms) }
+    for choice in verdict.choices {
+        let .Some(i) = index_of.lookup(choice.name) else { continue }
+        if choice.observation.is_none() && choice.refusal.is_empty() { continue }
+        let attempt = read_attempt(choice, result_for(results, p.report.cases[i], index_of), took.lookup(choice.name) ?? 0)
+        attempt.retry = retry
+        attempt.started_ms = started_ms
+        record(mut p, i, move attempt, retry < project.retries)
+    }
+}
+
+/// The variables of the contract with the test helpers, and those of `blood test`.
+priv fn round_env(plan: Plan, project: Project, folder: str, repeat: u64, retry: u64, more: Vec<(str, str)>) -> Vec<(str, str)> {
+    let env = more.clone()
+    env.push(("BLOODWRIGHT_OUTPUT", folder.clone()))
+    env.push(("BLOODWRIGHT_PROJECT", project.name.clone()))
+    env.push(("BLOODWRIGHT_PROJECT_OPTIONS", project.options.encode()))
+    env.push(("BLOODWRIGHT_RETRY", "$retry"))
+    env.push(("BLOODWRIGHT_REPEAT", "$repeat"))
+    if plan.update_snapshots is .Some(value) { env.push(("BLOODWRIGHT_UPDATE_SNAPSHOTS", value.clone())) }
+    if !project.snapshot_dir.is_empty() { env.push(("BLOODWRIGHT_SNAPSHOT_DIR", project.snapshot_dir.clone())) }
+    // An earlier verdict is no run, and a retry or a repeat must be one.
+    env.push(("BLOOD_NO_VERDICT_CACHE", "1"))
+    if project.timeout_ms is .Some(ms) { env.push(("BLOOD_TEST_TIMEOUT_MS", if ms == 0 { "$NO_LIMIT_MS" } else { "$ms" })) }
+    if project.workers > 0 { env.push(("BLOOD_JOBS", "${project.workers}")) }
+    env
+}
+
+/// The `result.json` of a test: by its whole name, or by its title when only one test of the
+/// round has that title.
+priv fn result_for(results: Vec<TestFile>, c: Case, names: Map<str, u64>) -> Option<TestFile> {
+    for r in results { if r.name == c.name { return .Some(r.clone()) } }
+    for r in results {
+        if !c.name.ends_with(".${r.name}") { continue }
+        let same: u64 = 0
+        for name in names.keys_view() { if name.ends_with(".${r.name}") { same += 1 } }
+        if same == 1 { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// What `blood test` said about a test, joined with what the test wrote itself.
+priv fn read_attempt(choice: Choice, file: Option<TestFile>, elapsed_ms: u64) -> Attempt {
+    let a = Attempt { retry: 0, status: .Failed, started_ms: 0, duration_ms: elapsed_ms }
+    let (stop, detail) = ("", choice.refusal.clone())
+    if choice.observation is .Some(o) {
+        stop = o.stop.clone()
+        detail = o.detail.clone()
+        a.stdout = without_unit(o.stdout)
+        a.stderr = before_verdict(o.stderr)
+    }
+    match stop {
+        "Complete" => a.status = .Passed,
+        "Timeout" => { a.status = .TimedOut; a.errors.push("Test timeout of ${choice.limit_ms}ms exceeded.") },
+        _ => {},
+    }
+    if file is .Some(f) {
+        a.folder = f.folder.clone()
+        a.steps = f.steps.clone()
+        a.attachments = f.attachments.clone()
+        a.annotations = f.annotations.clone()
+        if f.duration_ms is .Some(ms) { a.duration_ms = ms }
+        if !f.error.is_empty() { a.errors.push(f.error.clone()) }
+        for soft in f.soft_failures { if !soft.is_empty() && !a.errors.contains(soft) { a.errors.push(soft.clone()) } }
+        if a.status is .Passed {
+            if f.status == "skipped" { a.status = .Skipped }
+            if f.status == "failed" { a.status = .Failed }
+        }
+    }
+    if a.status is .Failed && a.errors.is_empty() { a.errors.push(verdict_text(detail)) }
+    a
+}
+
+/// The part of `blood test`'s text that says why a test failed, without the machine addresses.
+priv fn verdict_text(detail: str) -> str {
+    let kept: Vec<str> = []
+    let from = verdict_start(detail)
+    for line in detail[from..detail.len()].lines() {
+        if line.starts_with("backtrace:") { break }
+        kept.push(line.clone())
+    }
+    let text = std.text.join(kept, "\n").trim()
+    if text.is_empty() { "the test failed without a message" } else { text }
+}
+
+priv fn verdict_start(text: str) -> u64 {
+    std.num.min(text.find("blood failure: ") ?? text.len(), text.find("blood trap: ") ?? text.len()) % std.num.max(text.len(), 1)
+}
+
+/// What the test itself printed to standard error, without the verdict after it.
+priv fn before_verdict(text: str) -> str {
+    let at = std.num.min(text.find("blood failure: ") ?? text.len(), text.find("blood trap: ") ?? text.len())
+    text[0..at].clone()
+}
+
+/// `blood test` prints the value of a test, `()`, after its output.
+priv fn without_unit(text: str) -> str { if text.ends_with("()\n") { text[0..text.len() - 3].clone() } else { text.clone() } }
+
+/// Adds the attempt to its case and tells the live reporters.
+priv fn record(mut p: Progress, i: u64, move attempt: Attempt, will_retry: bool) needs { std.sys.Stdio } {
+    p.told += 1
+    let will = will_retry && attempt.status.is_bad()
+    for r in p.reporters {
+        match r.name {
+            "list" => say("${list_line(p.look, p.told, p.report.cases[i], attempt)}\n"),
+            "dot" => say("${dot_mark(p.look, attempt, will)}${if p.told % 80 == 0 { "\n" } else { "" }}"),
+            "line" => {
+                let line = "[${p.told}/${p.report.cases.len()}] ${p.report.cases[i].label()}${if attempt.retry > 0 { " (retry #${attempt.retry})" } else { "" }}"
+                // On a terminal the line takes the place of the one before it.
+                say(if p.look.tty { "\r\u{1b}[2K$line" } else { "$line\n" })
+            },
+            _ => {},
+        }
+    }
+    p.report.cases[i].attempts.push(move attempt)
+}
+
+priv fn tell_start(plan: Plan, p: Progress) needs { std.sys.Stdio } {
+    for r in p.reporters {
+        if r.name == "list" || r.name == "line" || r.name == "dot" {
+            say("Running ${count_of(p.report.cases.len(), "test", "tests")} using ${count_of(p.report.workers, "worker", "workers")}${if plan.shard is .Some(s) { ", shard ${s.current} of ${s.total}" } else { "" }}\n")
+        }
+    }
+}
+
+/// Writes all reports. One that cannot be written does not keep the others from it.
+priv fn tell_end(plan: Plan, mut p: Progress) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    if p.look.tty { for r in p.reporters { if r.name == "line" { say("\r\u{1b}[2K") } } }
+    for r in p.reporters { if r.name == "dot" { say("\n") } }
+    if is_over(plan, p) { say("Testing stopped early after ${count_of(plan.max_failures, "failure", "failures")}, which is the limit.\n") }
+    // Those that write files come first, so that the summary can show what went wrong with them.
+    write_reports(p.reporters, plan.root, plan.slow, plan.quiet, p.look, mut p.report)
+}
+
+priv fn write_reports(reporters: Vec<ReporterSpec>, root: str, slow: Option<SlowTests>, quiet: bool, look: Look, mut report: Report)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
+{
+    let notes: Vec<str> = []
+    for r in reporters {
+        let written = match r.name {
+            "json" => try write_or_say(json_report(report), report_target(r, "outputFile", "BLOODWRIGHT_JSON_OUTPUT_FILE"), root),
+            "junit" => try write_or_say(junit_report(report), report_target(r, "outputFile", "BLOODWRIGHT_JUNIT_OUTPUT_FILE"), root),
+            "html" => {
+                let folder = below(root, or_else(report_target(r, "outputFolder", "BLOODWRIGHT_HTML_OUTPUT_DIR"), "bloodwright-report"))
+                notes.push("HTML report: ${std.path.relative(root, folder)}/index.html")
+                try write_html(report, folder, report_file(r, "title"))
+            },
+            "blob" => try write_blob(report, below(root, or_else(report_target(r, "outputDir", "BLOODWRIGHT_BLOB_OUTPUT_DIR"), "blob-report"))),
+            _ => std.Result<(), Trouble>.Ok(()),
+        }
+        if written is .Err(e) { report.errors.push(e.message.clone()) }
+    }
+    let summed = false
+    for r in reporters {
+        match r.name {
+            "list" | "line" | "dot" => if !summed { say(summary(look, report, quiet, true, slow)); summed = true },
+            "github" => say(github_report(report)),
+            _ => {},
+        }
+    }
+    if summed { for n in notes { say("\n  $n\n") } }
+}
+
+priv fn or_else(text: str, otherwise: str) -> str { if text.is_empty() { otherwise.clone() } else { text.clone() } }
+
+/// Where a reporter writes: the variable, else the option of the config, else nowhere.
+priv fn report_target(r: ReporterSpec, key: str, variable: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(variable) ?? report_file(r, key)
+}
+
+priv fn write_or_say(text: str, file: str, root: str) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    if file.is_empty() { say(text); return }
+    let path = below(root, file)
+    try {
+        std.sys.Fs.make_dir_all(path[0..path_start(path)])?
+        std.sys.write_text(path, text)?
+    } catch { e => fail io_trouble("cannot write the report $path", e) }
+}
+
+/// Deletes the files of tests that the config does not want to keep.
+priv fn drop_output(plan: Plan, report: Report) needs { std.sys.Fs } {
+    if plan.preserve_output == "always" { return }
+    for c in report.cases {
+        if plan.preserve_output == "failures-only" && c.outcome() is .Unexpected | .Flaky { continue }
+        for a in c.attempts { if !a.folder.is_empty() { std.sys.Fs.remove_tree(a.folder) ?? () } }
+    }
+}
+
+/// merge-reports: reads the blobs in a folder and writes the reports.
+priv fn merge(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Trouble } {
+    let (config, root) = load_config(args)?
+    let folder = if args.filters.is_empty() { "blob-report" } else { args.filters[0].clone() }
+    let look = read_look()
+    let reporters = pick_reporters(args.reporters, config.reporters, in_ci(), look.tty)?
+    let report = read_blobs(below(here()?, folder))?
+    write_reports(reporters, root, config.slow, args.quiet, look, mut report)
+    0
+}

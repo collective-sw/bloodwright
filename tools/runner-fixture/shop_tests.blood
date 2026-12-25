@@ -1,0 +1,41 @@
+// $SHOP_STATE names a folder where the tests leave notes for tools/runner-check.sh.
+
+namespace shop
+
+test "adds" { assert add(1, 2) == 3 }
+
+test "adds wrong" { assert add(1, 2) == 4 }
+
+@tag("flaky", "money")
+test "works the second time" {
+    provide { std.sys.Host } {
+        // Every run adds one letter. The first run of each project and repeat fails.
+        let file = "${std.sys.Env.var("SHOP_STATE") ?? "."}/count-${std.sys.Env.var("BLOODWRIGHT_PROJECT") ?? ""}-${std.sys.Env.var("BLOODWRIGHT_REPEAT") ?? ""}"
+        let seen = std.sys.Fs.read_text(file) ?? ""
+        std.sys.write_text(file, "${seen}x")?
+        assert !seen.is_empty()
+    }
+}
+
+@tag("slow")
+test "takes a while" {
+    provide { std.sys.Host } { std.sys.Clock.sleep(std.time.millis(1_200)) }
+}
+
+@skip("the shop is closed")
+test "is left out" { assert false }
+
+@timeout(ms: 300)
+test "never comes back" {
+    provide { std.sys.Host } { std.sys.Clock.sleep(std.time.millis(20_000)) }
+}
+
+test "says something and fails" {
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("printed to out\n")?
+        std.sys.Stdio.eprintln("printed to err")
+        assert add(2, 2) == 5
+    }
+}
+
+test "has a \"name\" with <odd> & 'signs' $$5" { assert add(0, 0) == 0 }

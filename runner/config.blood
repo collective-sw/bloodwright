@@ -1,0 +1,350 @@
+// The config file, bloodwright.config.json. Its names are those of Playwright's config.
+
+namespace runner
+
+pub const CONFIG_NAME: str = "bloodwright.config.json"
+
+/// The file, read and checked. `.None` is a key that is not there.
+pub struct Config {
+    pub name: Option<str> = .None,
+    pub common: Selection = Selection {},
+    pub preserve_output: Option<str> = .None,
+    pub global_timeout: Option<u64> = .None,
+    pub max_failures: Option<u64> = .None,
+    pub forbid_only: bool = false,
+    pub fail_on_flaky: bool = false,
+    pub pass_with_no_tests: bool = false,
+    pub quiet: bool = false,
+    pub reporters: Vec<ReporterSpec> = [],
+    /// How many slow tests to name, and from which time on. `.None` leaves them out.
+    pub slow: Option<SlowTests> = .Some(SlowTests {}),
+    pub shard: Option<Shard> = .None,
+    pub update_snapshots: Option<str> = .None,
+    pub tags: Vec<str> = [],
+    pub projects: Vec<ProjectConfig> = [],
+    pub servers: Vec<ServerConfig> = [],
+    pub global_setup: Vec<str> = [],
+    pub global_teardown: Vec<str> = [],
+    pub shared_browser: bool = false,
+    /// The script that starts it. Empty: look for tools/start-browser.sh.
+    pub browser_script: str = "",
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SlowTests { pub max: u64 = 5, pub threshold_ms: u64 = 300_000 }
+
+/// What a config and each of its projects can both say.
+pub struct Selection {
+    pub test_dir: Option<str> = .None,
+    pub test_match: Vec<str> = [],
+    pub test_ignore: Vec<str> = [],
+    pub output_dir: Option<str> = .None,
+    pub grep: Vec<str> = [],
+    pub grep_invert: Vec<str> = [],
+    pub retries: Option<u64> = .None,
+    pub repeat_each: Option<u64> = .None,
+    pub timeout: Option<u64> = .None,
+    pub workers: Option<str> = .None,
+    pub snapshot_dir: Option<str> = .None,
+    pub options: std.json.Value = std.json.Value.Null,
+    pub metadata: std.json.Value = std.json.Value.Null,
+}
+
+pub struct ProjectConfig {
+    pub name: str,
+    pub dependencies: Vec<str> = [],
+    pub teardown: str = "",
+    pub own: Selection = Selection {},
+}
+
+pub struct ReporterSpec {
+    pub name: str,
+    pub options: std.json.Value = std.json.Value.Null,
+}
+
+/// A server that the tests need.
+pub struct ServerConfig {
+    pub command: str,
+    /// Relative to the config file. Empty: its folder.
+    pub cwd: str = "",
+    pub env: Vec<(str, str)> = [],
+    /// What to wait for: an address that answers, or a port that is open. Empty and 0: neither.
+    pub url: str = "",
+    pub port: u64 = 0,
+    pub name: str = "WebServer",
+    pub reuse_existing: bool = false,
+    pub timeout_ms: u64 = 60_000,
+    pub show_stdout: bool = false,
+    pub show_stderr: bool = true,
+    pub stop_signal: str = "TERM",
+    pub stop_timeout_ms: u64 = 5_000,
+}
+
+/// The members of one object in the file, and where it is.
+priv struct Fields { value: std.json.Value, place: str }
+
+priv const SELECTION_KEYS: Vec<str> = [
+    "name", "testDir", "testMatch", "testIgnore", "outputDir", "grep", "grepInvert", "retries", "repeatEach", "timeout",
+    "workers", "snapshotDir", "use", "metadata",
+]
+priv const TOP_KEYS: Vec<str> = [
+    "$$schema", "preserveOutput", "globalTimeout", "maxFailures", "forbidOnly", "failOnFlakyTests", "passWithNoTests", "fullyParallel",
+    "quiet", "reporter", "reportSlowTests", "shard", "updateSnapshots", "tag", "projects", "webServer", "globalSetup",
+    "globalTeardown", "sharedBrowser",
+]
+priv const PROJECT_KEYS: Vec<str> = ["dependencies", "teardown", "fullyParallel"]
+priv const SERVER_KEYS: Vec<str> = [
+    "command", "cwd", "env", "url", "port", "name", "reuseExistingServer", "timeout", "stdout", "stderr", "gracefulShutdown",
+]
+/// In Playwright's config, but without a meaning here or not built.
+priv const FOREIGN_KEYS: Vec<str> = [
+    "build", "captureGitInfo", "expect", "ignoreSnapshots", "respectGitIgnore", "snapshotPathTemplate", "tsconfig",
+    "updateSourceMethod", "ignoreHTTPSErrors", "wait",
+]
+
+/// Reads the text of a config file. `shown` is its name for messages.
+pub fn parse_config(text: str, shown: str) -> Config fails { Trouble } {
+    let value = try { std.json.Value.parse(text)? } catch {
+        e => {
+            let at = e.location(text)
+            fail Trouble { message: "$shown is not JSON: line ${at.line}, column ${at.column}: ${e.format()}" }
+        },
+    }
+    if !value.is_object() { fail Trouble { message: "$shown must hold one JSON object" } }
+    let top = Fields { value, place: "$shown: " }
+    top.only([SELECTION_KEYS, TOP_KEYS])?
+    let config = Config {
+        name: top.text("name")?,
+        common: top.selection()?,
+        preserve_output: top.text("preserveOutput")?,
+        global_timeout: top.number("globalTimeout")?,
+        max_failures: top.number("maxFailures")?,
+        forbid_only: top.flag("forbidOnly")? ?? false,
+        fail_on_flaky: top.flag("failOnFlakyTests")? ?? false,
+        pass_with_no_tests: top.flag("passWithNoTests")? ?? false,
+        quiet: top.flag("quiet")? ?? false,
+        reporters: top.reporters()?,
+        slow: top.slow_tests()?,
+        tags: top.texts("tag")?,
+        global_setup: top.texts("globalSetup")?,
+        global_teardown: top.texts("globalTeardown")?,
+    }
+    top.check_parallel()?
+    if config.preserve_output is .Some(mode) {
+        if mode != "always" && mode != "never" && mode != "failures-only" { fail top.wrong("preserveOutput", "\"always\", \"never\" or \"failures-only\"") }
+    }
+    if top.text("updateSnapshots")? is .Some(mode) { config.update_snapshots = .Some(snapshot_mode(mode)?) }
+    if top.get("shard") is .Some(v) {
+        let f = Fields { value: v, place: "${top.place}shard." }
+        f.only([["current", "total"]])?
+        let shard = Shard { current: f.number("current")? ?? 0, total: f.number("total")? ?? 0 }
+        config.shard = .Some(check_shard(shard, "${shard.current}/${shard.total}")?)
+    }
+    if top.get("sharedBrowser") is .Some(v) {
+        if v.as_str() is .Some(script) {
+            config.shared_browser = true
+            config.browser_script = script
+        } else {
+            config.shared_browser = top.flag("sharedBrowser")? ?? false
+        }
+    }
+    let i: u64 = 0
+    for f in top.objects("projects", false)? {
+        config.projects.push(f.project()?)
+        for earlier in 0..i {
+            if config.projects[earlier].name == config.projects[i].name { fail Trouble { message: "${top.place}two projects have the name \"${config.projects[i].name}\"" } }
+        }
+        i += 1
+    }
+    for f in top.objects("webServer", true)? { config.servers.push(f.server()?) }
+    config
+}
+
+/// The members of an object in their order. Nothing for any other value.
+priv fn members(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) }
+    }
+    out
+}
+
+priv fn Fields.get(f: Fields, key: str) -> Option<std.json.Value> {
+    match f.value.get_view(key) {
+        .Some(v) => if v.is_null() { .None } else { .Some(v.to_owned()) },
+        .None => .None,
+    }
+}
+
+priv fn Fields.wrong(f: Fields, key: str, wanted: str) -> Trouble { Trouble { message: "${f.place}$key must be $wanted" } }
+
+/// Refuses a key that is not in one of the lists, so that a typing mistake is seen.
+priv fn Fields.only(f: Fields, lists: Vec<Vec<str>>) fails { Trouble } {
+    for (key, _) in members(f.value) {
+        let known = false
+        for list in lists { if list.contains(key) { known = true } }
+        if known { continue }
+        if FOREIGN_KEYS.contains(key) { fail Trouble { message: "${f.place}$key is an option of Playwright that this runner does not have" } }
+        fail Trouble { message: "${f.place}$key is not an option" }
+    }
+}
+
+priv fn Fields.text(f: Fields, key: str) -> Option<str> fails { Trouble } {
+    let .Some(v) = f.get(key) else { return .None }
+    if v.as_str() is .Some(s) { return .Some(s) }
+    fail f.wrong(key, "a text")
+}
+
+priv fn Fields.number(f: Fields, key: str) -> Option<u64> fails { Trouble } {
+    let .Some(v) = f.get(key) else { return .None }
+    if v.as_u64() is .Some(n) { return .Some(n) }
+    fail f.wrong(key, "a whole number")
+}
+
+priv fn Fields.flag(f: Fields, key: str) -> Option<bool> fails { Trouble } {
+    let .Some(v) = f.get(key) else { return .None }
+    if v.as_bool() is .Some(b) { return .Some(b) }
+    fail f.wrong(key, "true or false")
+}
+
+/// One text, or a list of them.
+priv fn Fields.texts(f: Fields, key: str) -> Vec<str> fails { Trouble } {
+    let .Some(v) = f.get(key) else { return [] }
+    if v.as_str() is .Some(s) { return [s] }
+    let out: Vec<str> = []
+    if !v.is_array() { fail f.wrong(key, "a text or a list of texts") }
+    for i in 0..v.len() {
+        let item = (v.at(i) ?? std.json.Value.Null).as_str()
+        if item is .Some(s) { out.push(s) } else { fail f.wrong(key, "a text or a list of texts") }
+    }
+    out
+}
+
+/// The objects of a list. With `one`, a single object stands for a list of one.
+priv fn Fields.objects(f: Fields, key: str, one: bool) -> Vec<Fields> fails { Trouble } {
+    let .Some(v) = f.get(key) else { return [] }
+    if one && v.is_object() { return [Fields { value: v, place: "${f.place}$key." }] }
+    if !v.is_array() { fail f.wrong(key, if one { "an object or a list of objects" } else { "a list of objects" }) }
+    let out: Vec<Fields> = []
+    for i in 0..v.len() {
+        let item = v.at(i) ?? std.json.Value.Null
+        if !item.is_object() { fail f.wrong("$key[$i]", "an object") }
+        out.push(Fields { value: item, place: "${f.place}$key[$i]." })
+    }
+    out
+}
+
+/// An object to pass on as it is.
+priv fn Fields.object(f: Fields, key: str) -> std.json.Value fails { Trouble } {
+    let .Some(v) = f.get(key) else { return std.json.Value.Null }
+    if !v.is_object() { fail f.wrong(key, "an object") }
+    v
+}
+
+/// `blood test` runs tests at the same time and has no groups that must not.
+priv fn Fields.check_parallel(f: Fields) fails { Trouble } {
+    if (f.flag("fullyParallel")? ?? true) == false { fail Trouble { message: "${f.place}fullyParallel cannot be false, because Blood has no order between tests; set workers to 1 instead" } }
+}
+
+priv fn Fields.selection(f: Fields) -> Selection fails { Trouble } {
+    let workers: Option<str> = .None
+    if f.get("workers") is .Some(v) {
+        if v.as_u64() is .Some(n) { workers = .Some("$n") } else if v.as_str() is .Some(s) { workers = .Some(s) } else { fail f.wrong("workers", "a number or a text such as \"50%\"") }
+    }
+    if f.number("repeatEach")? is .Some(n) { if n == 0 { fail f.wrong("repeatEach", "1 or more") } }
+    Selection {
+        test_dir: f.text("testDir")?,
+        test_match: f.texts("testMatch")?,
+        test_ignore: f.texts("testIgnore")?,
+        output_dir: f.text("outputDir")?,
+        grep: f.texts("grep")?,
+        grep_invert: f.texts("grepInvert")?,
+        retries: f.number("retries")?,
+        repeat_each: f.number("repeatEach")?,
+        timeout: f.number("timeout")?,
+        workers,
+        snapshot_dir: f.text("snapshotDir")?,
+        options: f.object("use")?,
+        metadata: f.object("metadata")?,
+    }
+}
+
+priv fn Fields.project(f: Fields) -> ProjectConfig fails { Trouble } {
+    f.only([SELECTION_KEYS, PROJECT_KEYS])?
+    f.check_parallel()?
+    let .Some(name) = f.text("name")? else { fail f.wrong("name", "there") }
+    ProjectConfig { name, dependencies: f.texts("dependencies")?, teardown: f.text("teardown")? ?? "", own: f.selection()? }
+}
+
+priv fn Fields.server(f: Fields) -> ServerConfig fails { Trouble } {
+    f.only([SERVER_KEYS])?
+    let .Some(command) = f.text("command")? else { fail f.wrong("command", "there") }
+    let s = ServerConfig {
+        command,
+        cwd: f.text("cwd")? ?? "",
+        url: f.text("url")? ?? "",
+        port: f.number("port")? ?? 0,
+        name: f.text("name")? ?? "WebServer",
+        reuse_existing: f.flag("reuseExistingServer")? ?? false,
+        timeout_ms: f.number("timeout")? ?? 60_000,
+        show_stdout: f.piped("stdout", false)?,
+        show_stderr: f.piped("stderr", true)?,
+    }
+    if s.port > 65_535 { fail f.wrong("port", "a port number") }
+    if s.port > 0 && !s.url.is_empty() { fail Trouble { message: "${f.place}url and port cannot both be there" } }
+    if !s.url.is_empty() { let _ = parse_url(s.url)? }
+    for (key, value) in members(f.object("env")?) {
+        if value.as_str() is .Some(text) { s.env.push((key.clone(), text)) } else { fail f.wrong("env.$key", "a text") }
+    }
+    if f.get("gracefulShutdown") is .Some(v) {
+        let g = Fields { value: v, place: "${f.place}gracefulShutdown." }
+        g.only([["signal", "timeout"]])?
+        let signal = g.text("signal")? ?? "SIGTERM"
+        if signal != "SIGTERM" && signal != "SIGINT" { fail g.wrong("signal", "\"SIGTERM\" or \"SIGINT\"") }
+        s.stop_signal = signal[3..signal.len()].clone()
+        s.stop_timeout_ms = g.number("timeout")? ?? 5_000
+    }
+    s
+}
+
+priv fn Fields.piped(f: Fields, key: str, otherwise: bool) -> bool fails { Trouble } {
+    let .Some(mode) = f.text(key)? else { return otherwise }
+    if mode == "pipe" { return true }
+    if mode == "ignore" { return false }
+    fail f.wrong(key, "\"pipe\" or \"ignore\"")
+}
+
+priv fn Fields.slow_tests(f: Fields) -> Option<SlowTests> fails { Trouble } {
+    if f.value.get_view("reportSlowTests") is .Some(v) { if v.is_null() { return .None } }
+    let v = f.object("reportSlowTests")?
+    if v.is_null() { return .Some(SlowTests {}) }
+    let g = Fields { value: v, place: "${f.place}reportSlowTests." }
+    g.only([["max", "threshold"]])?
+    .Some(SlowTests { max: g.number("max")? ?? 5, threshold_ms: g.number("threshold")? ?? 300_000 })
+}
+
+/// "html", ["list", "html"] or [["list"], ["html", {"outputFolder": "report"}]].
+priv fn Fields.reporters(f: Fields) -> Vec<ReporterSpec> fails { Trouble } {
+    let .Some(v) = f.get("reporter") else { return [] }
+    if v.as_str() is .Some(names) { return [ReporterSpec { name: name.trim() } for name in names.split(",")] }
+    let wanted = "a name, a list of names, or a list of [name, options]"
+    if !v.is_array() { fail f.wrong("reporter", wanted) }
+    let out: Vec<ReporterSpec> = []
+    for i in 0..v.len() {
+        let item = v.at(i) ?? std.json.Value.Null
+        if item.as_str() is .Some(name) { out.push(ReporterSpec { name }); continue }
+        let .Some(name) = (item.at(0) ?? std.json.Value.Null).as_str() else { fail f.wrong("reporter", wanted) }
+        let options = item.at(1) ?? std.json.Value.Null
+        if item.len() > 2 || !(options.is_object() || options.is_null()) { fail f.wrong("reporter", wanted) }
+        out.push(ReporterSpec { name, options })
+    }
+    out
+}
+
+/// `base` with the members of `over` in place of its own, as Playwright joins `use`.
+priv fn merge_objects(base: std.json.Value, over: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for (key, value) in members(base) { if over.get_view(key).is_none() { out.push(key, value) } }
+    for (key, value) in members(over) { out.push(key, value) }
+    std.json.ObjectBuilder.finish(move out)
+}

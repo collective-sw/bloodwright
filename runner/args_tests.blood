@@ -1,0 +1,87 @@
+namespace runner
+
+fn parsed(words: str) -> Args fails { Trouble } { parse_args([w.clone() for w in words.split(" ") if !w.is_empty()])? }
+
+fn args_error(words: str) -> str {
+    match try parsed(words) { .Ok(_) => "no error", .Err(e) => e.message.clone() }
+}
+
+test "options have a value after a space, after = or right behind a short name" {
+    for line in ["-g pay --retries 2 -j 50%", "--grep=pay --retries=2 --workers=50%", "-gpay --retries 2 -j=50%"] {
+        let a = parsed(line)?
+        assert a.grep == .Some("pay")
+        assert a.retries == .Some(2)
+        assert a.workers == .Some("50%")
+    }
+}
+
+test "what is not an option is a filter" {
+    let a = parsed("test shop_tests.blood --list pay -- --odd")?
+    assert a.filters == ["shop_tests.blood", "pay", "--odd"]
+    assert a.list
+    assert a.command is .Test
+}
+
+test "a project option takes the names after it" {
+    let a = parsed("--project phone desk --quiet pay")?
+    assert a.projects == ["phone", "desk"]
+    assert a.filters == ["pay"]
+    let b = parsed("--project=phone pay --project desk")?
+    assert b.projects == ["phone", "desk"]
+    assert b.filters == ["pay"]
+}
+
+test "reporters are split at commas" {
+    assert parsed("--reporter list,html --reporter=junit")?.reporters == ["list", "html", "junit"]
+}
+
+test "-x is one failure" {
+    assert parsed("-x")?.max_failures == .Some(1)
+    assert parsed("--max-failures 3")?.max_failures == .Some(3)
+}
+
+test "a shard is a part of a whole" {
+    assert parsed("--shard=2/5")?.shard == .Some(Shard { current: 2, total: 5 })
+    for bad in ["0/5", "6/5", "2", "a/b", "1/2/3", "/", "0/0"] {
+        assert args_error("--shard $bad") == "a shard is written N/TOTAL with N from 1 to TOTAL, such as 2/5, not \"$bad\""
+    }
+}
+
+test "update-snapshots has a mode or none" {
+    assert parsed("-u")?.update_snapshots == .Some("all")
+    let a = parsed("-u none pay")?
+    assert a.update_snapshots == .Some("none")
+    assert a.filters == ["pay"]
+    let b = parsed("-u pay")?
+    assert b.update_snapshots == .Some("all")
+    assert b.filters == ["pay"]
+    assert args_error("-u missing") == "writing only missing snapshots is not supported; use all, changed or none"
+}
+
+test "only-changed has a revision or none" {
+    assert parsed("--only-changed")?.only_changed == .Some("")
+    assert parsed("--only-changed main")?.only_changed == .Some("main")
+    assert parsed("--only-changed --list")?.only_changed == .Some("")
+}
+
+test "merge-reports is a command of its own" {
+    let a = parsed("merge-reports --reporter html parts")?
+    assert a.command is .MergeReports
+    assert a.filters == ["parts"]
+}
+
+test "the errors of a command line say what is wrong" {
+    assert args_error("--nope") == "--nope is not an option; --help lists them"
+    assert args_error("--ui") == "--ui is not an option; --help lists them"
+    assert args_error("--retries") == "--retries needs a value"
+    assert args_error("--retries two") == "--retries needs a whole number, not \"two\""
+    assert args_error("--repeat-each 0") == "--repeat-each must be 1 or more"
+    assert args_error("--list=yes") == "--list takes no value"
+}
+
+test "the help names every option that the reader knows, and has no dashes as pauses" {
+    for name in ["--grep", "--grep-invert", "--project", "--no-deps", "--shard", "--last-failed", "--only-changed", "--test-list", "--test-list-invert", "--list", "--retries", "--repeat-each", "--workers", "--timeout", "--global-timeout", "-x", "--max-failures", "--forbid-only", "--fail-on-flaky-tests", "--pass-with-no-tests", "--update-snapshots", "--trace", "--headed", "--shared-browser", "--reporter", "--output", "--quiet", "--config", "--help", "--version"] {
+        assert HELP.contains(name)
+    }
+    assert !HELP.contains("—") && !HELP.contains("–") && !HELP.contains(" - ")
+}

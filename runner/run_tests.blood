@@ -1,0 +1,96 @@
+namespace runner
+
+fn choice(stop: str, detail: str) -> Choice {
+    Choice { name: "shop.a", limit_ms: 300, refusal: "", observation: .Some(Observation { stop: stop.clone(), detail: detail.clone(), stdout: "hello\n()\n", stderr: "oh\nblood failure: x" }) }
+}
+
+fn file(status: str) -> TestFile {
+    TestFile { folder: "/o/a", name: "a", status: status.clone(), duration_ms: .Some(7), error: "", soft_failures: [], steps: [], attachments: [], annotations: [] }
+}
+
+fn url_error(url: str) -> str { match try parse_url(url) { .Ok(_) => "no error", .Err(e) => e.message.clone() } }
+
+test "a test passes only when blood test and the test itself say so" {
+    assert read_attempt(choice("Complete", ""), .None, 5).status is .Passed
+    assert read_attempt(choice("Complete", ""), .Some(file("passed")), 5).status is .Passed
+    assert read_attempt(choice("Complete", ""), .Some(file("failed")), 5).status is .Failed
+    assert read_attempt(choice("Complete", ""), .Some(file("skipped")), 5).status is .Skipped
+    assert read_attempt(choice("Failed", "x"), .Some(file("passed")), 5).status is .Failed
+    assert read_attempt(choice("Timeout", ""), .Some(file("passed")), 5).status is .TimedOut
+    assert read_attempt(choice("Killed", ""), .None, 5).status is .Failed
+}
+
+test "an attempt has the output and the error without what blood test adds" {
+    let a = read_attempt(choice("Failed", "oh\nblood failure: assert failed in shop:shop.a (a.blood:3)\n1 != 2\nbacktrace:\n  0x1"), .None, 5)
+    assert a.errors == ["blood failure: assert failed in shop:shop.a (a.blood:3)\n1 != 2"]
+    assert a.stdout == "hello\n"
+    assert a.stderr == "oh\n"
+    assert a.duration_ms == 5
+    assert read_attempt(choice("Timeout", ""), .None, 5).errors == ["Test timeout of 300ms exceeded."]
+    assert read_attempt(choice("Failed", ""), .None, 5).errors == ["the test failed without a message"]
+}
+
+test "what the test wrote about itself comes first" {
+    let f = file("failed")
+    f.error = "expected 1"
+    f.soft_failures = ["soft", "expected 1", ""]
+    let a = read_attempt(choice("Failed", "blood failure: y"), .Some(f), 5)
+    assert a.errors == ["expected 1", "soft"]
+    assert a.duration_ms == 7
+    assert a.folder == "/o/a"
+}
+
+test "a result belongs to the test with its name, or the only one with its title" {
+    let c = Case { id: "", project: "", name: "shop.a", title: "a" }
+    let one: Map<str, u64> = Map.new()
+    one.insert("shop.a", 0)
+    assert result_for([file("passed")], c, one).is_some()
+    one.insert("till.a", 1)
+    assert result_for([file("passed")], c, one).is_none()
+    let whole = file("passed")
+    whole.name = "shop.a"
+    assert result_for([whole], c, one).is_some()
+}
+
+test "the environment of a round is the contract" {
+    let plan = make_plan(Args { update_snapshots: .Some("none") }, parse_config(r#"{"timeout": 0, "workers": 2, "snapshotDir": "s", "projects": [{"name": "p", "use": {"a": 1}}]}"#, "c")?, "/w", 8, false, false)?
+    let env = round_env(plan, plan.projects[0], "/w/o/p", 2, 1, [("TOKEN", "t")])
+    for wanted in ["TOKEN=t", "BLOODWRIGHT_OUTPUT=/w/o/p", "BLOODWRIGHT_PROJECT=p", "BLOODWRIGHT_PROJECT_OPTIONS={\"a\":1}", "BLOODWRIGHT_RETRY=1", "BLOODWRIGHT_REPEAT=2", "BLOODWRIGHT_UPDATE_SNAPSHOTS=0", "BLOODWRIGHT_SNAPSHOT_DIR=/w/s", "BLOOD_NO_VERDICT_CACHE=1", "BLOOD_TEST_TIMEOUT_MS=86400000", "BLOOD_JOBS=2"] {
+        assert ["$key=$value" for (key, value) in env].contains(wanted)
+    }
+}
+
+test "a stopped run has the exit code of a shell" {
+    assert halt_code(.Signal { number: 2 }) == 130
+    assert halt_code(.Signal { number: 15 }) == 143
+    assert halt_code(.OutOfTime) == 1
+}
+
+test "a web server is on this machine" {
+    assert parse_url("http://localhost:3000")? == Address { host: "localhost", port: 3000, path: "/" }
+    assert parse_url("http://127.0.0.1/a?b=1")? == Address { host: "127.0.0.1", port: 80, path: "/a?b=1" }
+    assert parse_url("http://[::1]:81?x")? == Address { host: "[::1]", port: 81, path: "/?x" }
+    assert url_error("https://localhost") == "webServer: \"https://localhost\" is https, which the runner cannot ask; wait for its port instead"
+    assert url_error("localhost:3000") == "webServer: \"localhost:3000\" must start with http://"
+    for bad in ["http://example.com/", "http://localhost.example.com/", "http://localhost:0/", "http://localhost:70000/", "http://localhost@example.com/", "http://127.0.0.10:80/"] {
+        assert url_error(bad) == "webServer: \"$bad\" must be on this machine, as in http://localhost:3000/ or http://127.0.0.1:3000/"
+    }
+}
+
+test "a status is read from the first line" {
+    assert status_of("HTTP/1.1 204 No Content\r\n") == 204
+    assert status_of("HTTP/1.0 200") == 200
+    assert status_of("SSH-2.0-x y z") == 0
+    assert status_of("HTTP/1.1 ") == 0
+}
+
+test "names of folders are plain" {
+    assert slug("Mobile Safari / 13") == "Mobile-Safari-13"
+    assert slug("../..") == "project"
+    assert safe_name("a b\"/é.png") == "a_b____.png"
+}
+
+test "times are short to read" {
+    assert [show_ms(ms) for ms in [0u64, 999, 1000, 59_900, 60_000, 90_000]] == ["0ms", "999ms", "1.0s", "59.9s", "1.0m", "1.5m"]
+    assert seconds_text(61_007) == "61.007"
+}

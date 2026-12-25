@@ -1,0 +1,137 @@
+// `blood test` as a child: what it is asked, and what it answers.
+
+namespace runner
+
+/// The JSON of `blood --json test`, as far as it is needed here.
+@derive(std.Json)
+priv struct Verdict {
+    @std.Json(default: true) choices: Vec<Choice>,
+    /// Tests that `@skip` or `@target` leaves out.
+    @std.Json(default: true) exclusions: Vec<LeftOut>,
+    /// Why nothing could run, such as a file that does not compile.
+    @std.Json(default: true) refusals: Vec<LeftOut>,
+    @std.Json(default: true) slowest: Vec<Elapsed>,
+    /// Set instead of all the above when the command itself was refused.
+    @std.Json(default: true) message: str,
+}
+
+@derive(std.Json)
+priv struct Choice {
+    name: str,
+    @std.Json(default: true) limit_ms: u64,
+    @std.Json(default: true) refusal: str,
+    observation: Option<Observation>,
+}
+
+@derive(std.Json)
+priv struct Observation {
+    /// Complete, Failed, Timeout and others.
+    stop: str,
+    @std.Json(default: true) detail: str,
+    @std.Json(default: true) stdout: str,
+    @std.Json(default: true) stderr: str,
+}
+
+@derive(std.Json)
+priv struct LeftOut { name: str, @std.Json(default: true) why: str }
+
+@derive(std.Json)
+priv struct Elapsed { name: str, elapsed_ms: u64 }
+
+/// How a call of `blood test` ended.
+priv enum Answer {
+    Done { verdict: Verdict },
+    /// Stopped by us, because a signal came or the time for the whole run was over.
+    Stopped { why: Halt },
+}
+
+/// What ends a run early.
+@derive(Copy, std.Eq, std.Show)
+priv enum Halt { Signal { number: u8 }, OutOfTime }
+
+/// The program to run. `BLOOD` names another one.
+priv fn blood_program() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("BLOOD") ?? "blood" }
+
+/// Our own environment with `more` in place of what has the same name.
+priv fn child_env(more: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        let replaced = false
+        for (name, _) in more { if name == key { replaced = true } }
+        if !replaced { out.push("$key=$value") }
+    }
+    // Of two values for one name the later one counts.
+    for i in 0..more.len() {
+        let again = false
+        for j in i + 1..more.len() { if more[j].0 == more[i].0 { again = true } }
+        if !again { out.push("${more[i].0}=${more[i].1}") }
+    }
+    out
+}
+
+/// How long to wait between looks at the clock and at signals.
+priv const BEAT_NS: u64 = 50_000_000
+/// How long `blood test` has to stop its tests before it is stopped by force.
+priv const STOP_NS: u64 = 5_000_000_000
+
+/// Runs `blood --json test` with `words` in `root` and reads the answer.
+priv fn ask_blood(root: str, words: Vec<str>, env: Vec<(str, str)>, watch: Watch) -> Answer
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Trouble }
+{
+    let program = blood_program()
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", CALL_GUARD.clone(), "bloodwright-guard", program.clone(), "--json", "test"]
+    for w in words { cmd.args.push(w.clone()) }
+    cmd.cwd = root.clone()
+    cmd.env = .Some(child_env(env))
+    let streams = std.sys.SpawnOptions.piped()
+    let child = try { std.sys.spawn_io(cmd, streams)? } catch { e => fail io_trouble("cannot start $program", e) }
+    let halt: Option<Halt> = .None
+    let broken: Option<Trouble> = .None
+    loop {
+        match try child.wait_within(BEAT_NS) {
+            .Ok(.Some(_)) => break,
+            .Ok(.None) => {},
+            .Err(e) => { broken = .Some(io_trouble("lost $program", e)); break },
+        }
+        halt = look_out(watch)
+        if halt.is_some() { break }
+    }
+    if broken is .Some(trouble) {
+        std.sys.IoChild.abort(move child)
+        fail trouble.clone()
+    }
+    if halt is .Some(why) {
+        // It stops the tests it has started, which are in process groups of their own.
+        child.close_stdin()
+        let _ = child.wait_within(STOP_NS) ?? .None
+        std.sys.IoChild.abort(move child)
+        return .Stopped { why }
+    }
+    let output = try { std.sys.IoChild.close(move child)? } catch { e => fail io_trouble("cannot read the answer of blood test", e) }
+    if output.status == (std.sys.Exit.Code { code: 127 }) { fail Trouble { message: "cannot start $program; it must be in PATH, or BLOOD must name it" } }
+    let verdict = try { std.json.decode<Verdict>(output.stdout.trim())? } catch {
+        e => fail Trouble { message: "blood test did not answer with JSON (${e.format()}): ${first_lines(if output.stdout.is_empty() { output.stderr } else { output.stdout }, 20)}" },
+    }
+    if !verdict.message.is_empty() { fail Trouble { message: "blood test: ${verdict.message}" } }
+    .Done { verdict }
+}
+
+priv fn first_lines(text: str, count: u64) -> str {
+    let lines = text.trim().lines()
+    if lines.len() > count { lines.truncate(count) }
+    std.text.join(lines, "\n")
+}
+
+/// What can end the run from outside: a signal, or the time that the config gives it.
+priv struct Watch {
+    signals: std.sys.SignalWatcher,
+    /// On the clock of `std.sys.Clock.now`. 0: no limit.
+    deadline: u64,
+}
+
+priv fn look_out(w: Watch) -> Option<Halt> needs { std.sys.Clock, std.sys.Signals } {
+    if (std.sys.Signals.try_recv(w.signals) ?? .None) is .Some(s) { return .Some(.Signal { number: s.number().to_u8() }) }
+    if w.deadline > 0 && std.sys.Clock.now() >= w.deadline { return .Some(.OutOfTime) }
+    .None
+}
