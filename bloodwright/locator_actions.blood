@@ -40,6 +40,7 @@ pub fn Locator.clear(l: Locator, options: ForceOptions = ForceOptions {}) needs 
 
 priv fn fill_as(l: Locator, action: str, text: str, options: ForceOptions) needs { Browser } fails { Error } {
     let wait = locator_wait(l, action)
+    tape_param(action, text)
     if options.force { wait.heeds = false }
     let look = if options.force { "$FORCED_JS($LOOK_EDITABLE)" } else { LOOK_EDITABLE }
     let _ = wait_ready(mut wait, l.session, chain_js(l, .One, of_field(look), text))?
@@ -111,6 +112,7 @@ priv const LOOK_SELECT_TEXT: str = r#"(el, _, { hiddenWhy }) => {
 pub fn Locator.press(l: Locator, key: str, options: PressOptions = PressOptions {}) needs { Browser } fails { Error } {
     let known = find_chord(key)?
     let wait = watching_wait(l, "press")
+    tape_param("press", key)
     let _ = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_PRESS, ""))?
     let down = keys_down(l.session)
     if known.modifiers.is_empty() && options.modifiers.is_empty() && options.delay_ms == 0 && down == 0 { return press_key(wait, l.session, known.key)? }
@@ -196,6 +198,7 @@ priv fn edit_command(code: str, held: u64) -> str {
 /// Waits until the element takes the focus, and `delay_ms` after each key.
 pub fn Locator.press_sequentially(l: Locator, text: str, delay_ms: u64 = 0) needs { Browser } fails { Error } {
     let wait = locator_wait(l, "press_sequentially")
+    tape_param("press_sequentially", text)
     let _ = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_FOCUS, ""))?
     let at: u64 = 0
     while at < text.len() {
@@ -267,6 +270,7 @@ priv fn select_as(l: Locator, action: str, choices: Vec<OptionChoice>, options: 
         })
     }
     let wait = watching_wait(l, action)
+    tape_param(action, std.text.join([match choice { .Value(text) | .Label(text) | .Either(text) => text.clone(), .Index(index) => "$index" } for choice in choices], ", "))
     if options.force { wait.heeds = false }
     let arg = "{\"force\":${options.force},\"choices\":[${std.text.join(wanted, ",")}]}"
     wait_ready(mut wait, l.session, chain_js(l, .One, of_field(LOOK_SELECT), arg))?.texts

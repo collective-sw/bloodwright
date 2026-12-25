@@ -22,6 +22,8 @@ priv struct ProjectSettings {
     action_timeout_ms: Option<u64> = .None,
     screenshot: Option<ArtifactMode> = .None,
     page_files: Option<ArtifactMode> = .None,
+    trace: Option<RecordingMode> = .None,
+    video: Option<RecordingMode> = .None,
 }
 
 priv fn bad_project(why: str) -> Error { .Check { detail: "BLOODWRIGHT_PROJECT_OPTIONS: $why" } }
@@ -97,7 +99,9 @@ priv fn read_settings(json: str) -> ProjectSettings fails { Error, std.json.Bad 
             "screenshot" => { s.screenshot = .Some(mode_named(v.as_str()?)?) },
             "pagefiles" => { s.page_files = .Some(mode_named(v.as_str()?)?) },
             // For whom the runner is there, and not the test.
-            "trace" | "video" | "browsername" | "headless" | "channel" => {},
+            "trace" => { s.trace = .Some(recording_named(v.as_str()?)?) },
+            "video" => { s.video = .Some(recording_named(v.as_str()?)?) },
+            "browsername" | "headless" | "channel" => {},
             _ => fail bad_project("there is no setting ${json_string(quoted(key))}"),
         }
     }
@@ -110,6 +114,13 @@ priv fn mode_named(name: str) -> ArtifactMode fails { Error } {
     match name {
         "off" => .Off, "on" => .On, "only-on-failure" => .OnlyOnFailure, "on-first-failure" => .OnFirstFailure,
         _ => fail bad_project("${json_string(quoted(name))} is not off, on, only-on-failure or on-first-failure"),
+    }
+}
+
+priv fn recording_named(name: str) -> RecordingMode fails { Error } {
+    match name {
+        "off" => .Off, "on" => .On, "retain-on-failure" => .RetainOnFailure, "on-first-retry" => .OnFirstRetry,
+        _ => fail bad_project("${json_string(quoted(name))} is not off, on, retain-on-failure or on-first-retry"),
     }
 }
 
@@ -137,6 +148,8 @@ priv fn with_options(base: ProjectSettings, own: TestOptions) -> ProjectSettings
     if own.action_timeout_ms.is_some() { s.action_timeout_ms = own.action_timeout_ms }
     if own.screenshot.is_some() { s.screenshot = own.screenshot }
     if own.page_files.is_some() { s.page_files = own.page_files }
+    if own.trace.is_some() { s.trace = own.trace }
+    if own.video.is_some() { s.video = own.video }
     // A state of the test's own takes the place of the project's file.
     if own.context.storage_state.is_some() { s.state_file = "" }
     s

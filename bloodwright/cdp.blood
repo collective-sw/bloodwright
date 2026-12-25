@@ -1890,3 +1890,68 @@ priv fn cdp_frame_in(session: str, scope: u64) -> str needs { Browser } fails { 
     Browser.tell(session, "Runtime.releaseObject", "{\"objectId\":$id}")?
     (described?).node.frameId ?? fail cdp_context_lost()
 }
+
+// ---- Recordings for the trace viewer of Playwright (0.5) -----------------------------------------
+
+/// Playwright's name for the call that sends `method`, if that command is the whole call. Empty for all
+/// others, which are parts of a call that notes itself.
+priv fn cdp_step(method: str) -> str {
+    match method {
+        "Storage.setCookies" => "add_cookies",
+        "Storage.getCookies" => "cookies",
+        "Storage.clearCookies" => "clear_cookies",
+        "Browser.grantPermissions" => "grant_permissions",
+        "Browser.resetPermissions" => "clear_permissions",
+        "Emulation.setGeolocationOverride" => "set_geolocation",
+        "Emulation.setDeviceMetricsOverride" => "set_viewport",
+        "Emulation.setEmulatedMedia" => "emulate_media",
+        "Page.bringToFront" => "bring_to_front",
+        "Page.printToPDF" => "pdf",
+        "HeapProfiler.collectGarbage" => "request_gc",
+        _ => "",
+    }
+}
+
+/// The context that a command to the browser names. Empty when it names none.
+priv fn cdp_context_in(params: str) -> str { std.json.Cursor.new(params).str_or("browserContextId", "") ?? "" }
+
+/// Whether a command presses a button of the mouse or a finger on a place.
+priv fn cdp_presses(method: str, params: str) -> bool { method == "Input.dispatchMouseEvent" && params.contains("\"mousePressed\"") }
+
+/// Asks a page how it looks. The answer is a text.
+priv fn cdp_look_command(session: str, js: str) -> Command {
+    Command { session: session.clone(), method: "Runtime.evaluate", params: "{\"expression\":${json_string(js)},\"returnByValue\":true}" }
+}
+
+/// The text that a page has answered. Empty when it threw.
+priv fn cdp_look_text(reply: str) -> str {
+    let text = try { std.json.Cursor.new(reply).field("result")?.str_or("value", "")? }
+    if text is .Ok(found) { found } else { "" }
+}
+
+/// Asks a page for pictures of itself while it changes, as events. Each must be answered.
+priv fn cdp_film_command(session: str, plan: FilmPlan) -> Command {
+    Command { session: session.clone(), method: "Page.startScreencast", params: "{\"format\":\"jpeg\",\"quality\":${plan.quality},\"maxWidth\":${plan.width},\"maxHeight\":${plan.height}}" }
+}
+
+priv fn cdp_start_film(session: str, plan: FilmPlan) needs { Browser } fails { Error } {
+    let ask = cdp_film_command(session, plan)
+    Browser.tell(ask.session, ask.method, ask.params)?
+}
+
+priv fn cdp_stop_film(session: str) needs { Browser } fails { Error } { Browser.tell(session, "Page.stopScreencast", "{}")? }
+
+priv fn cdp_is_picture(method: str) -> bool { method == "Page.screencastFrame" }
+
+/// A picture of a page, still without the page, and the number under which Chrome waits for the answer.
+priv fn cdp_read_picture(event: str) -> Option<(FilmFrame, u64)> {
+    try {
+        let params = std.json.Cursor.new(event).field("params")?
+        let about = params.field("metadata")?
+        let at = about.f64_or("timestamp", 0.0)?
+        let (width, height) = (about.f64_or("deviceWidth", 0.0)?.to_u64(), about.f64_or("deviceHeight", 0.0)?.to_u64())
+        .Some((FilmFrame { target: "", at, width, height, data: params.field("data")?.as_str()? }, params.field("sessionId")?.as_u64()?))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cdp_seen_picture_command(session: str, number: u64) -> Command { Command { session: session.clone(), method: "Page.screencastFrameAck", params: "{\"sessionId\":$number}" } }

@@ -19,6 +19,7 @@ priv struct Wait { action: str, target: str, timeout_ms: u64, deadline: u64, pau
 /// Starts the clock. `target` is empty or reads like the call that made the locator.
 priv fn wait_start(action: str, target: str, timeout_ms: u64) -> Wait needs { Browser } {
     step_before(action, target)
+    tape_wait(action, target)
     Wait { action: action.clone(), target: target.clone(), timeout_ms, deadline: Browser.now_ms().saturating_add(timeout_ms), checks: 0, seen: "" }
 }
 
@@ -89,12 +90,14 @@ priv fn answer_time(w: Wait) -> u64 needs { Browser } { std.num.max(w.deadline.s
 
 /// The error `e` of one command, told as that of the whole action. `last` says what the page was
 /// doing if it did not answer in time.
-priv fn during(w: Wait, e: Error, last: str) -> Error {
-    match e {
+priv fn during(w: Wait, e: Error, last: str) -> Error needs { Browser } {
+    let told = match e {
         .Closed { .. } => .Closed { during: "${w.action} ${w.target}" },
         .Timeout { .. } => .Timeout { action: w.action.clone(), target: w.target.clone(), waited_ms: w.timeout_ms, last: last.clone() },
         _ => e.clone(),
     }
+    if Browser.is_taping() { Browser.tape(.Failed { why: told.message(), last: false }) }
+    told
 }
 
 /// Pauses before the next look. When the time is up it fails instead, and `last` tells what the
@@ -103,14 +106,14 @@ priv fn wait_retry(mut w: Wait, last: str) needs { Browser } fails { Error } {
     let now = Browser.now_ms()
     if now >= w.deadline {
         let times = if w.checks == 1 { "time" } else { "times" }
-        fail .Timeout { action: w.action.clone(), target: w.target.clone(), waited_ms: w.timeout_ms, last: "$last (checked ${w.checks} $times)" }
+        fail tape_failed(Error.Timeout { action: w.action.clone(), target: w.target.clone(), waited_ms: w.timeout_ms, last: "$last (checked ${w.checks} $times)" })
     }
     w.seen = last.clone()
     Browser.pause(std.num.min(if w.checks <= 2 && !w.steady { 20 } else { w.pause_ms }, w.deadline - now))?
 }
 
 /// Decodes a probe. The states that no waiting can mend are errors.
-priv fn read_probe(w: Wait, json: str) -> Probe fails { Error } {
+priv fn read_probe(w: Wait, json: str) -> Probe needs { Browser } fails { Error } {
     let probe = try { std.json.decode<Probe>(json)? } catch { bad => fail .Decode { detail: bad.format() } }
     let why = match probe.state {
         "invalid" if probe.detail.is_empty() => "not a valid CSS selector",
@@ -121,7 +124,7 @@ priv fn read_probe(w: Wait, json: str) -> Probe fails { Error } {
     }
     // A wait of the page has only its argument as target.
     let target = if w.target.is_empty() { w.action.clone() } else if w.target.starts_with("\"") { "${w.action}(${w.target})" } else { w.target.clone() }
-    fail .Selector { target, detail: why }
+    fail tape_failed(Error.Selector { target, detail: why })
 }
 
 /// The sentence for a probe that is not ready, as the `last` of a timeout.

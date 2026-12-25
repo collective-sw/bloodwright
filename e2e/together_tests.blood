@@ -168,3 +168,46 @@ test "in a wrapped test a pause steps on through handles and highlights until Re
         } }?
     }
 }
+
+/// The names and files that a test attached.
+fn attached(result: bloodwright.TestResult) -> str { std.text.join(["${one.name}=${one.path}" for one in result.attachments], " ") }
+
+@tag("chrome")
+test "a wrapped test keeps a trace and a video as its modes say, with the steps of locators and handles" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { bloodwright.ChromeTest, std.sys.Env.Overlay(kept_in(temp.path())?.set("BLOODWRIGHT_PROJECT_OPTIONS", "{\"trace\":\"retain-on-failure\"}")?) } {
+            // The test says more than its project.
+            let both = bloodwright.TestOptions { trace: .Some(.On), video: .Some(.On) }
+            let passed = bloodwright.attempt_page_test("recorded", both) { page => try {
+                page.set_content("<button onclick=\"this.textContent += '!'\">Go</button>")?
+                page.locator("button").click()?
+                let button = bloodwright.must("the button", page.query("button")?.ok_or("no button"))?
+                button.click()?
+                button.dispose()?
+            } }
+            std.r#test.assert_eq_str("how it went", "${std.text.show(passed.status)} ${passed.error}", "TestStatus.Passed ")
+            std.r#test.assert_eq_str("what a passed test attached", attached(passed), "trace=trace.zip video=video.mov")
+            assert std.sys.Fs.exists("${passed.folder}/video.mov")?
+            let calls = std.text.join([step.call.clone() for step in trace_steps(unzipped("${passed.folder}/trace.zip")?)?], " ")
+            // What a handle does is in the trace too, under the names that the viewer knows.
+            std.r#test.assert_eq_str("the steps of the trace", calls, "BrowserContext.newPage Frame.setContent Frame.click Bloodwright.query Frame.click")
+            assert bloodwright.contexts().is_empty()
+            // The project's mode keeps the trace of a failure only.
+            let fine = bloodwright.attempt_page_test("fine") { page => try { page.set_content("<p>x</p>")? } }
+            std.r#test.assert_eq_str("what a passed test of the project attached", attached(fine), "")
+            assert !std.sys.Fs.exists("${fine.folder}/trace.zip")?
+            let broken = bloodwright.attempt_page_test("broken") { page => try {
+                page.set_content("<p>x</p>")?
+                bloodwright.fail_check("no")?
+            } }
+            assert broken.status == .Failed
+            assert attached(broken).contains("trace=trace.zip")
+            assert std.sys.Fs.exists("${broken.folder}/trace.zip")?
+            // A test can say that it wants none.
+            let none = bloodwright.attempt_page_test("none", bloodwright.TestOptions { trace: .Some(.Off) }) { _ => try { bloodwright.fail_check("no")? } }
+            assert !attached(none).contains("trace")
+        }
+    }
+}

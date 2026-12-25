@@ -16,6 +16,7 @@ pub struct Downloading {
 /// Only for a page of a context with `accept_downloads`. It counts as told: `wait_for_download` gives
 /// the one after it.
 pub fn Page.wait_for_download_start(p: Page) -> Downloading needs { Browser } fails { Error } {
+    tape_step(p.session, "wait_for_download_start")
     let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         if first_of(Browser.page_state(p.session).downloads) is .Some(begun) {
@@ -23,7 +24,7 @@ pub fn Page.wait_for_download_start(p: Page) -> Downloading needs { Browser } fa
             return Downloading { page: p.clone(), id: begun.id.clone(), suggested_name: begun.name.clone(), url: begun.url.clone() }
         }
         if Browser.now_ms() >= deadline {
-            fail .Timeout { action: "wait_for_download_start", target: "", waited_ms: page_time(p), last: no_download(p) }
+            fail tape_failed(Error.Timeout { action: "wait_for_download_start", target: "", waited_ms: page_time(p), last: no_download(p) })
         }
         Browser.pause(EVENT_WAIT_MS)?
     }
@@ -52,6 +53,7 @@ pub fn Downloading.cancel(d: Downloading) needs { Browser } fails { Error } { cd
 
 /// Where the file is once the download is over, or `None` when it was broken off.
 priv fn download_end(d: Downloading, call: str) -> Option<str> needs { Browser } fails { Error } {
+    tape_step(d.page.session, "$call(name)", d.suggested_name)
     let p = d.page
     let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
@@ -59,7 +61,7 @@ priv fn download_end(d: Downloading, call: str) -> Option<str> needs { Browser }
             if known.id == d.id && known.end is .Some(end) { return end.clone() }
         }
         if Browser.now_ms() >= deadline {
-            fail .Timeout { action: call.clone(), target: "", waited_ms: page_time(p), last: "${json_string(quoted(d.suggested_name))} was still loading" }
+            fail tape_failed(Error.Timeout { action: call.clone(), target: "", waited_ms: page_time(p), last: "${json_string(quoted(d.suggested_name))} was still loading" })
         }
         Browser.pause(EVENT_WAIT_MS)?
     }

@@ -21,28 +21,6 @@ priv fn is_wanted(mode: ArtifactMode, failed: bool, retry: u64) -> bool {
     match mode { .Off => false, .On => true, .OnlyOnFailure => failed, .OnFirstFailure => failed && retry == 0 }
 }
 
-// ---- Recordings: the place for a trace and a video -------------------------------------------------
-
-/// When a trace or a video of a test is kept.
-@derive(Copy, Eq, Show)
-pub enum RecordingMode { Off }
-
-/// The recordings that run during a test.
-@derive(Copy)
-priv struct Recordings {}
-
-/// RECORDINGS START HERE. `page_test` and `run_test` call this before the test opens a context.
-/// It may need `Test`, `Browser` and `std.sys.Fs`, and may fail: its caller has them all.
-priv fn begin_recordings(options: TestOptions) -> Recordings {
-    match options.trace { .Off => {} }
-    match options.video { .Off => {} }
-    Recordings {}
-}
-
-/// RECORDINGS END HERE, after the context of `page_test` was closed. `failed` says whether to keep them.
-/// Use `Test.change(.Attach(..))` for a file that is kept. Returns what went wrong, if anything did.
-priv fn end_recordings(recordings: Recordings, failed: bool) -> Option<str> { .None }
-
 // ---- Names and folders -----------------------------------------------------------------------------
 
 /// The longest name of a folder that is made of the name of a test.

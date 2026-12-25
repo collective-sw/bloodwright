@@ -106,8 +106,50 @@ test "a file that is no HAR file is refused" {
             std.sys.Fs.write("/a.har", bytes)?
             assert message(try test_page().route_from_har("/a.har")) == "route_from_har failed: \"/a.har\": $why"
             assert message(try test_page().route_from_har("/b.har")).starts_with("route_from_har failed: \"/b.har\": cannot read it: ")
-            assert message(try test_page().route_from_har("/a.zip")) == "route_from_har failed: \"/a.zip\": a packed file cannot be read; unpack it and name the .har file in it"
+            assert message(try test_page().route_from_har("/a.zip")).starts_with("route_from_har failed: \"/a.zip\": cannot read it: ")
             assert Browser.page_state("S1").routes.is_empty()
+        }
+    }
+}
+
+/// A zip file with these files in it.
+fn zipped(files: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    for (name, bytes) in files { zip.Archive.put(mut archive, name, bytes, .Deflated)? }
+    zip.Archive.to_bytes(archive)
+}
+
+@tag("unit")
+test "a packed HAR file has its bodies in it, also below a folder" {
+    let entries: Vec<str> = [har_entry("GET", "http://h/a", 200, "", r#","content":{"_file":"body.bin"}"#)]
+    for folder in ["", "deep/"] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, Wire.Fake(after_routes(1, [deliver([paused("1", "GET", "http://h/a", "", "")])])), Browser.Live } {
+            std.sys.Fs.write("/a.zip", zipped([("${folder}body.bin", std.bytes.of_str("packed")), ("${folder}har.har", har_of(entries))])?)?
+            // What lies beside the zip file does not count.
+            std.sys.Fs.write("/body.bin", std.bytes.of_str("beside"))?
+            test_page().route_from_har("/a.zip")?
+            let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+            assert told_about()? == ["packed"]
+        }
+    }
+}
+
+@tag("unit")
+test "a zip file that is of no use is refused" {
+    let outside = har_of([har_entry("GET", "http://h/a", 200, "", r#","content":{"_file":"../b"}"#)])
+    let missing = har_of([har_entry("GET", "http://h/a", 200, "", r#","content":{"_file":"b"}"#)])
+    let cases: Vec<(Vec<u8>, str)> = [
+        (std.bytes.of_str("{}"), "it is not a zip file, or it is broken"),
+        (zipped([("a.txt", [1])])?, "there is no .har file in it"),
+        (zipped([("har.har", std.bytes.of_str("{}"))])?, "it is not a HAR file, with a log and its entries"),
+        (zipped([("har.har", outside)])?, "the body \"../b\" is not in the folder of the file"),
+        (zipped([("har.har", missing)])?, "cannot read \"b\" in the zip file"),
+    ]
+    for (bytes, why) in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+            std.sys.Fs.write("/a.zip", bytes)?
+            std.sys.Fs.write("/b", [1])?
+            assert message(try test_page().route_from_har("/a.zip")) == "route_from_har failed: \"/a.zip\": $why"
         }
     }
 }

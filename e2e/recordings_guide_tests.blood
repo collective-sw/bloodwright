@@ -1,0 +1,51 @@
+// The example of docs/0.5-recordings.md.
+
+namespace e2e
+
+const TILL: str = r#"<!DOCTYPE html><title>Till</title><style>#paid { color: green }</style>
+<label>Amount <input id="amount"></label> <button>Pay</button> <p id="paid"></p>
+<script>
+    document.querySelector("button").onclick = async () => {
+        const answer = await fetch("/pay", { method: "POST", body: amount.value })
+        paid.textContent = await answer.text()
+    }
+</script>"#
+
+@tag("chrome")
+test "a payment is recorded for the trace viewer, as a video and for later answers" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let har = "${folder.path()}/till.har.zip"
+
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { record_har: .Some(bloodwright.HarRecording { path: har.clone() }) })?
+        // What a wrapper around every test would do. The runner says in BLOODWRIGHT_RETRY which try it is.
+        let recordings = context.start_recordings(bloodwright.RecordingPlan { trace: .On, video: .RetainOnFailure, title: "a payment" })?
+
+        let page = context.new_page()?
+        page.route("https://till.test/", .Fulfill { status: 200, content_type: "text/html", body: TILL })?
+        page.route("https://till.test/pay", .Fulfill { status: 200, content_type: "text/plain", body: "Thank you" })?
+        page.goto("https://till.test/")?
+        context.tracing().group("pay 12 euros", .Some(bloodwright.SourcePlace { file: "e2e/recordings_guide_tests.blood", line: 32 }))?
+        page.by_label("Amount").fill("12")?
+        page.by_role("button").named("Pay").click()?
+        page.locator("#paid").expect(.Text("Thank you"))?
+        context.tracing().group_end()?
+
+        // The test has passed, so the trace is kept and the video is not.
+        let files = recordings.finish(.Passed { folder: folder.path().clone() })?
+        assert files.len() == 1 && files[0].path == "${folder.path()}/trace.zip"
+        // Writes the HAR file and closes.
+        context.close_and_save()?
+
+        // No server and no routes: the recording answers.
+        let second = bloodwright.new_context()?
+        second.route_from_har(har)?
+        let again = second.new_page()?
+        again.goto("https://till.test/")?
+        again.by_label("Amount").fill("12")?
+        again.by_role("button").named("Pay").click()?
+        again.locator("#paid").expect(.Text("Thank you"))?
+        second.close()?
+    }
+}

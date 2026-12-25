@@ -1,0 +1,136 @@
+// A film as a file: Motion JPEG in a QuickTime container (`.mov`).
+//
+// Nothing is encoded here. The pictures go into the file as Chrome has sent them, one after the other,
+// and a table says how long each is shown. That is a film to ffmpeg, VLC and QuickTime Player, but not
+// to a browser, which wants WebM or MP4 with a codec that no official package can write.
+
+namespace bloodwright
+
+/// One picture, as a JPEG, and for how many milliseconds it is shown.
+priv struct MoviePicture { jpeg: Vec<u8>, ms: u64 }
+
+/// How many units of the file's clock make a second.
+priv const MOVIE_CLOCK: u64 = 1_000
+
+/// A size of 1 stands for a size that did not fit, and follows in 64 bits.
+priv const LONG_BOX: u64 = 1
+
+/// The bytes of the file, or `None` when one of the pictures is no JPEG or there is none.
+priv fn movie_file(pictures: Vec<MoviePicture>) -> Option<Vec<u8>> {
+    if pictures.is_empty() { return .None }
+    let shapes: Vec<(u64, u64)> = []
+    for one in pictures {
+        let .Some(size) = jpeg_size(one.jpeg) else { return .None }
+        shapes.push(size)
+    }
+    // A page can get another size on its way. The lowest is the last, because ffmpeg takes a picture that
+    // is much lower than the last one for half of a picture.
+    let sizes: Vec<(u64, u64)> = []
+    for size in shapes {
+        if sizes.contains(size) { continue }
+        let sorted = [known for known in sizes if known.1 >= size.1]
+        sorted.push(size)
+        for known in sizes { if known.1 < size.1 { sorted.push(known) } }
+        sizes = sorted
+    }
+    // Which of `sizes` each picture has.
+    let kinds: Vec<u64> = []
+    for size in shapes { for i in 0..sizes.len() { if sizes[i] == size { kinds.push(i + 1) } } }
+    let out = movie_box("ftyp", [[0x71, 0x74, 0x20, 0x20], number_bytes(0x200, 4), [0x71, 0x74, 0x20, 0x20]])
+    let whole: u64 = 0
+    for one in pictures { whole += one.jpeg.len() }
+    out.append_copy(number_bytes(LONG_BOX, 4))
+    out.append_copy(std.bytes.of_str("mdat"))
+    out.append_copy(number_bytes(whole + 16, 8))
+    let places: Vec<u64> = []
+    for one in pictures {
+        places.push(out.len())
+        out.append_copy(one.jpeg)
+    }
+    out.append_copy(movie_index(pictures, sizes, kinds, places))
+    .Some(out)
+}
+
+/// The table of contents: how large the pictures are, how long each is shown, and where it is.
+priv fn movie_index(pictures: Vec<MoviePicture>, sizes: Vec<(u64, u64)>, kinds: Vec<u64>, places: Vec<u64>) -> Vec<u8> {
+    let length: u64 = 0
+    for one in pictures { length += one.ms }
+    let (width, height): (u64, u64) = (0, 0)
+    for (w, h) in sizes {
+        width = std.num.max(width, w)
+        height = std.num.max(height, h)
+    }
+    // Turns and moves nothing.
+    let straight: Vec<u8> = []
+    for n in [0x10000u64, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000] { straight.append_copy(number_bytes(n, 4)) }
+
+    let kinds_box: Vec<Vec<u8>> = [number_bytes(0, 4), number_bytes(sizes.len(), 4)]
+    for (w, h) in sizes {
+        kinds_box.push(movie_box("jpeg", [
+            number_bytes(1, 8), number_bytes(0, 12), number_bytes(0x200, 4), number_bytes(w, 2), number_bytes(h, 2),
+            // 72 dots in an inch, one picture in a sample, no name for the codec, 24 bits of color and no palette.
+            number_bytes(72 * 0x10000, 4), number_bytes(72 * 0x10000, 4), number_bytes(0, 4), number_bytes(1, 2), number_bytes(0, 32), number_bytes(24, 2), number_bytes(0xFFFF, 2),
+        ]))
+    }
+    let times: Vec<Vec<u8>> = [number_bytes(0, 4), number_bytes(pictures.len(), 4)]
+    let lengths: Vec<Vec<u8>> = [number_bytes(0, 8), number_bytes(pictures.len(), 4)]
+    for one in pictures {
+        times.push(number_bytes(1, 4))
+        times.push(number_bytes(one.ms, 4))
+        lengths.push(number_bytes(one.jpeg.len(), 4))
+    }
+    // Every picture is a chunk of its own. A row tells from which chunk on the pictures are of which kind.
+    let rows: Vec<Vec<u8>> = []
+    for i in 0..kinds.len() { if i == 0 || kinds[i] != kinds[i - 1] { rows.push(number_bytes(i + 1, 4)); rows.push(number_bytes(1, 4)); rows.push(number_bytes(kinds[i], 4)) } }
+    let chunks: Vec<Vec<u8>> = [number_bytes(0, 4), number_bytes(rows.len() / 3, 4)]
+    for row in rows { chunks.push(row.clone()) }
+    let offsets: Vec<Vec<u8>> = [number_bytes(0, 4), number_bytes(places.len(), 4)]
+    for place in places { offsets.push(number_bytes(place, 8)) }
+
+    let table = movie_box("stbl", [movie_box("stsd", kinds_box), movie_box("stts", times), movie_box("stsc", chunks), movie_box("stsz", lengths), movie_box("co64", offsets)])
+    let here = movie_box("dinf", [movie_box("dref", [number_bytes(0, 4), number_bytes(1, 4), movie_box("url ", [number_bytes(1, 4)])])])
+    let media = movie_box("mdia", [
+        movie_box("mdhd", [number_bytes(0, 12), number_bytes(MOVIE_CLOCK, 4), number_bytes(length, 4), number_bytes(0, 4)]),
+        movie_box("hdlr", [number_bytes(0, 4), std.bytes.of_str("mhlr"), std.bytes.of_str("vide"), number_bytes(0, 13)]),
+        movie_box("minf", [movie_box("vmhd", [number_bytes(1, 4), number_bytes(0, 8)]), here, table]),
+    ])
+    let track = movie_box("tkhd", [number_bytes(7, 4), number_bytes(0, 8), number_bytes(1, 4), number_bytes(0, 4), number_bytes(length, 4), number_bytes(0, 16), straight.clone(), number_bytes(width * 0x10000, 4), number_bytes(height * 0x10000, 4)])
+    let head = movie_box("mvhd", [number_bytes(0, 12), number_bytes(MOVIE_CLOCK, 4), number_bytes(length, 4), number_bytes(0x10000, 4), number_bytes(0x100, 2), number_bytes(0, 10), straight, number_bytes(0, 24), number_bytes(2, 4)])
+    movie_box("moov", [head, movie_box("trak", [track, media])])
+}
+
+/// A part of the file: its size, its name of four letters, and what is in it.
+priv fn movie_box(name: str, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let size: u64 = 8
+    for part in parts { size += part.len() }
+    let out = number_bytes(size, 4)
+    out.append_copy(std.bytes.of_str(name))
+    for part in parts { out.append_copy(part) }
+    out
+}
+
+/// `n` in `width` bytes, the highest first.
+priv fn number_bytes(n: u64, width: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..width {
+        let place = width - 1 - i
+        out.push(if place >= 8 { 0 } else { ((n >> (place * 8)) & 0xFF).to_u8() })
+    }
+    out
+}
+
+/// The width and the height that a JPEG says it has.
+priv fn jpeg_size(bytes: Vec<u8>) -> Option<(u64, u64)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 { return .None }
+    let at: u64 = 2
+    while at + 9 < bytes.len() {
+        if bytes[at] != 0xFF { return .None }
+        let mark = bytes[at + 1]
+        // The start of a frame, of any kind. Three numbers between them are tables.
+        if mark >= 0xC0 && mark <= 0xCF && mark != 0xC4 && mark != 0xC8 && mark != 0xCC {
+            return .Some((bytes[at + 7].to_u64() * 256 + bytes[at + 8].to_u64(), bytes[at + 5].to_u64() * 256 + bytes[at + 6].to_u64()))
+        }
+        at += 2 + bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64()
+    }
+    .None
+}

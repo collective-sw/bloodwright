@@ -89,3 +89,28 @@ test "a route gives a body to one request, and none with a redirect" {
     for status in [301u64, 302, 304] { assert given_by("S1", "R", given_with(status)).is_none() }
     assert given_by("S1", "", given_with(200)).is_none() && given_by("S1", "R", .Refuse(.Failed)).is_none()
 }
+
+@tag("unit")
+test "what Context.request has asked is in the log, each redirect as an entry" {
+    let recorder = Recorder { runs: [recording(.Embed, false)] }
+    let asked = HttpRequest { method: "POST", url: "http://h/a?n=1", headers: [("Content-Type", "text/plain"), ("Cookie", "a=1; b=2")], body: std.bytes.of_str("hé"), timeout_ms: 1 }
+    let next = HttpRequest { method: "GET", url: "http://h/b", headers: [], body: [], timeout_ms: 1 }
+    record_trips(mut recorder, [
+        ApiTrip { request: asked, answer: HttpAnswer { status: 302, headers: [("Location", "/b"), ("Set-Cookie", "c=3"), ("Set-Cookie", "d=4")] }, start_ms: 1_800_000_000_000, end_ms: 1_800_000_000_020, redirect: true },
+        ApiTrip { request: next.clone(), answer: HttpAnswer { status: 200, headers: [("Content-Type", "text/plain")], body: std.bytes.of_str("there") }, start_ms: 1_800_000_000_020, end_ms: 1_800_000_000_050 },
+    ])
+    let (text, files) = write_har(recording(.Embed, false), recorder.log.exchanges, [], recorder.bodies, "HeadlessChrome/159.0")
+    assert files.is_empty() && text.contains("\"pages\":[]") && !text.contains("pageref")
+    let entries = std.json.Cursor.new(text).field("log")?.field("entries")?
+    let first = entries.next_elem()? ?? return assert false
+    assert first.field("startedDateTime")?.as_str()? == "2027-01-15T08:00:00Z" && first.field("time")?.as_f64()? == 20.0 && first.field("_apiRequest")?.as_bool()?
+    assert first.field("request")?.field("postData")?.field("text")?.as_str()? == "hé" && text.contains("{\"name\":\"b\",\"value\":\"2\"}")
+    let answer = first.field("response")?
+    assert answer.field("status")?.as_u64()? == 302 && answer.field("statusText")?.as_str()? == "Found" && answer.field("redirectURL")?.as_str()? == "http://h/b" && text.contains("\"name\":\"d\"")
+    let second = entries.next_elem()? ?? return assert false
+    assert second.field("response")?.field("content")?.field("text")?.as_str()? == "there" && second.field("time")?.as_f64()? == 30.0
+    assert entries.next_elem()?.is_none()
+    // The next call is another one.
+    record_trips(mut recorder, [ApiTrip { request: next, answer: HttpAnswer { status: 200 }, start_ms: 1, end_ms: 2 }])
+    assert recorder.log.exchanges[2].id != recorder.log.exchanges[1].id && recorder.log.exchanges[2].request.record.number == 3
+}

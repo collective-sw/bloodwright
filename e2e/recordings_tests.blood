@@ -1,0 +1,107 @@
+// The recordings around a test.
+
+namespace e2e
+
+/// Does a test in a context of its own, with these recordings around it. Returns the names of the kept files.
+fn around(plan: bloodwright.RecordingPlan, end: bloodwright.RecordingEnd) -> str needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    let recordings = context.start_recordings(plan)?
+    let page = context.new_page()?
+    page.set_content(DANCE)?
+    let files = recordings.finish(end)?
+    // Nothing runs any more, so an ordinary close is enough.
+    assert_still(context)?
+    context.close()?
+    std.text.join(["${file.name}=${file.path}:${file.content_type}" for file in files], " ")
+}
+
+/// Both can be started again, so both were over.
+fn assert_still(context: bloodwright.Context) needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    let again = context.start_recordings(bloodwright.RecordingPlan { trace: .On, video: .On })?
+    let _ = again.finish(.Drop)?
+}
+
+@tag("chrome")
+test "each mode keeps what it says" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let out = "${folder.path()}/out"
+        let both = "trace=$out/trace.zip:application/zip video=$out/video.mov:video/quicktime"
+        let trace = "trace=$out/trace.zip:application/zip"
+        assert around(bloodwright.RecordingPlan { trace: .RetainOnFailure, video: .RetainOnFailure }, .Passed { folder: out.clone() })? == ""
+        assert around(bloodwright.RecordingPlan { trace: .On, video: .On }, .Drop)? == ""
+        assert !std.sys.Fs.exists(out)?
+        assert around(bloodwright.RecordingPlan { trace: .On, video: .RetainOnFailure }, .Passed { folder: out.clone() })? == trace
+        assert std.sys.Fs.list(out)?.len() == 1
+        assert around(bloodwright.RecordingPlan { trace: .RetainOnFailure, video: .RetainOnFailure }, .Failed { folder: out.clone() })? == both
+        assert around(bloodwright.RecordingPlan { trace: .OnFirstRetry, video: .OnFirstRetry }, .Failed { folder: out.clone() })? == ""
+        assert around(bloodwright.RecordingPlan { trace: .OnFirstRetry, video: .OnFirstRetry, retry: 1 }, .Passed { folder: out.clone() })? == both
+    }
+}
+
+@tag("chrome")
+test "what was kept is a trace with the title of the test and a video of each page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let context = bloodwright.new_context()?
+        // This page is open already.
+        let first = context.new_page()?
+        first.set_content(DANCE)?
+        let plan = bloodwright.RecordingPlan { trace: .On, video: .On, title: "the box moves", video_size: .Some(bloodwright.Viewport { width: 320, height: 180 }) }
+        let recordings = context.start_recordings(plan)?
+        assert refusal(try context.start_recordings(plan)) == "start_recordings failed: the context is recorded already; stop its tracing first"
+        assert refusal(try context.start_recordings(bloodwright.RecordingPlan { video: .On })) == "start_recordings failed: the context has videos already, from record_video"
+        first.run("box.className = 'run'")?
+        let second = context.new_page()?
+        second.set_content(DANCE)?
+        assert second.video().is_some() && (second.video() ?? return assert false).path() == ""
+        // This waits until Chrome has drawn it.
+        (second.video() ?? return assert false).save_as("${folder.path()}/early.mov")?
+        second.close()?
+        let files = recordings.finish(.Failed { folder: folder.path().clone() })?
+        assert [file.name.clone() for file in files] == ["trace", "video", "video-2"]
+
+        let lines = trace_lines(unzipped(files[0].path)?)?
+        assert lines[0].title == .Some("the box moves") && lines.any({ line => line.r#type == "screencast-frame" }) && lines.any({ line => line.r#type == "frame-snapshot" })
+        for file in [files[1].clone(), files[2].clone()] {
+            let movie = read_movie(file.path) ?? return assert false
+            assert movie.sizes.all({ size => size.0 <= 320 && size.1 <= 180 }) && !movie.times.is_empty()
+            assert std.sys.Fs.stat(file.path)?.mode % 512 == 384
+        }
+        assert first.video().is_none()
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "an end that cannot be written is an error, and the recordings are over" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let file = "${folder.path()}/file"
+        std.sys.Fs.write(file, [1])?
+        let plan = bloodwright.RecordingPlan { trace: .On, video: .On }
+        assert refusal(try around(plan, .Passed { folder: "" })) == "recordings.finish failed: the folder is empty; name one for the files"
+        assert refusal(try around(plan, .Passed { folder: file.clone() })).starts_with("tracing.stop failed: could not write $file/trace.zip: ")
+        assert refusal(try around(bloodwright.RecordingPlan { video: .On }, .Passed { folder: file.clone() })).starts_with("recordings.finish failed: could not write $file/video.mov: ")
+
+        let context = bloodwright.new_context()?
+        let recordings = context.start_recordings(plan)?
+        let page = context.new_page()?
+        assert refusal(try recordings.finish(.Failed { folder: "" })) == "recordings.finish failed: the folder is empty; name one for the files"
+        assert page.video().is_none()
+        assert_still(context)?
+        // A test that closes its context itself loses them, and is not told off for it.
+        for (end, wanted) in [(bloodwright.RecordingEnd.Failed { folder: folder.path().clone() }, "tracing.stop failed: the context is not recorded; call start first"), (.Drop, "")] {
+            let gone = bloodwright.new_context()?
+            let lost = gone.start_recordings(plan)?
+            let _ = gone.new_page()?
+            gone.close()?
+            let result = try lost.finish(end)
+            assert if move result is .Err(e) { e.message() } else { "" } == wanted
+        }
+        context.close()?
+    }
+}

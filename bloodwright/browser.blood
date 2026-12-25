@@ -53,6 +53,19 @@ pub service Browser {
     /// Whether an inspector is asked before each action, and which.
     fn is_stepping() -> bool { false }
     fn stepping() -> Option<Inspector> { .None }
+    /// Whether a context is recorded for the trace viewer of Playwright.
+    fn is_taping() -> bool
+    /// Notes something for the recordings that run.
+    fn tape(move note: TapeNote)
+    /// Takes out what was recorded of a context since the last time.
+    fn take_tape(context: str) -> Option<Tape>
+    /// The video of a page so far, in the context whose settings are under `owner`. None, or one. Without
+    /// `keep`, it is taken out.
+    fn reels(owner: str, target: str, keep: bool) -> Vec<Reel>
+    /// The pages of that context of which there is a video.
+    fn reel_names(owner: str) -> Vec<str>
+    /// Whether the first picture of such a page is still to come.
+    fn lacks_picture(owner: str, target: str) -> bool
 }
 
 priv fn shared_mux() -> std.sync.Shared<std.sync.Mutex<Mux>> { std.sync.Shared.new_mutex(mux_new()) }
@@ -131,6 +144,15 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     fn stepping() -> Option<Inspector> {
         std.sync.Shared.with_mutex(mux) { mut m => m.life.stepping.clone() }
     }
+    fn is_taping() -> bool { live_taping(mux) }
+    fn tape(move note: TapeNote) { live_tape(mux, move note) }
+    fn take_tape(context: str) -> Option<Tape> { std.sync.Shared.with_mutex(mux) { mut m => studio_take(mut m, context) } }
+    fn reels(owner: str, target: str, keep: bool) -> Vec<Reel> {
+        let now = exact_ms()
+        std.sync.Shared.with_mutex(mux) { mut m => reels_of(mut m.studio, owner, target, keep, now) }
+    }
+    fn reel_names(owner: str) -> Vec<str> { std.sync.Shared.with_mutex(mux) { mut m => reel_names(m.studio, owner) } }
+    fn lacks_picture(owner: str, target: str) -> bool { std.sync.Shared.with_mutex(mux) { mut m => lacks_picture(m.studio, owner, target) } }
 }
 
 /// As `closed_during`, and remembers that the connection is gone.
@@ -201,6 +223,8 @@ priv const FRAME_DETACHED: str = "the frame is detached"
 priv fn live_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, params: str, timeout_ms: u64, handler: Request -> Reply) -> str
     needs { Wire, std.sys.Clock } fails { Error }
 {
+    let taped = live_taping(mux)
+    if taped { tape_command(mux, session, method, params)? }
     send_along(mux, session, method, params)?
     let place = find_spot(mux, session)
     if !place.frame.is_empty() && !place.known { fail .Protocol { method: method.clone(), detail: FRAME_DETACHED } }
@@ -225,6 +249,7 @@ priv fn live_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, metho
         }
     }
     let reply = try page_call(mux, to, method, said, timeout_ms, true, { request => handler(request) })
+    if taped { tape_reply(mux, method, reply) }
     if framed { in_frame(move reply)? } else { reply? }
 }
 
@@ -402,6 +427,13 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
         if ended is .Some(end) { std.sync.Shared.with_mutex(mux) { mut m => mux_end_session(mut m, end) } }
         return ended
     }
+    if cdp_is_picture(method) {
+        let answer = std.sync.Shared.with_mutex(mux) { mut m => mux_films(mut m, session, frame, now.to_f64() / 1_000_000.0) }
+        if answer is .Some(one) {
+            send_told(mux, one.session, one.method, one.params)?
+            return .None
+        }
+    }
     let seen = cdp_seen(method, frame)
     let of_kid = std.sync.Shared.with_mutex(mux) { mut m => is_kid(m.life, session) || (seen is .SessionGone { session: gone } && is_kid(m.life, gone)) }
     // The log has the events of a page that `open_page` made, and of those that belong to it.
@@ -413,6 +445,7 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
     let now_ms = now / NS_PER_MS
     let answer = std.sync.Shared.with_mutex(mux) { mut m =>
         let page = owner_of(m.life, session)
+        if m.studio.on { studio_hears(mut m, session, seen, news, now.to_f64() / 1_000_000.0) }
         mux_hear(mut m, page, news.clone(), now_ms)
     }
     // The answer goes to the session that asked, which can be that of a frame of the page.
@@ -424,7 +457,10 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
     // looked for.
     let owner = if ended is .Some(end) { end.session.clone() } else { session.clone() }
     std.sync.Shared.with_mutex(mux) { mut m =>
-        if ended is .Some(end) { mux_end_session(mut m, end) }
+        if ended is .Some(end) {
+            mux_end_session(mut m, end)
+            end_reel(mut m.studio, end.session, now.to_f64() / 1_000_000.0)
+        }
         // Nobody looks for the events of a frame or a worker.
         if !of_kid { mux_keep_event(mut m, owner.clone(), frame.clone()) }
     }
@@ -440,7 +476,10 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
 @inline
 priv fn answer_due(mux: std.sync.Shared<std.sync.Mutex<Mux>>, now: u64, asking: bool, handler: Request -> Reply) -> u64 needs { Wire } fails { Error } {
     let now_ms = now / NS_PER_MS
-    let due = std.sync.Shared.with_mutex(mux) { mut m => mux_due(mut m, now_ms) }
+    let due = std.sync.Shared.with_mutex(mux) { mut m =>
+        if m.studio.on { studio_tick(mut m.studio, now.to_f64() / 1_000_000.0) }
+        mux_due(mut m, now_ms)
+    }
     for (session, first) in due.answers {
         let next: Option<Answer> = .Some(first.clone())
         if !asking && first is .Ask { .. } {
@@ -469,4 +508,44 @@ priv fn answer_due(mux: std.sync.Shared<std.sync.Mutex<Mux>>, now: u64, asking: 
 priv fn send_answer(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, answer: Answer) needs { Wire } fails { Error } {
     let reply = auto_reply(answer)
     let _ = send_command(mux, session, reply.method, reply.params)?
+}
+
+// ---- For the recordings of tape.blood ------------------------------------------------------------
+
+priv fn live_taping(mux: std.sync.Shared<std.sync.Mutex<Mux>>) -> bool { std.sync.Shared.with_mutex(mux) { mut m => m.studio.on } }
+
+/// The clock in milliseconds, with their parts.
+priv fn exact_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1_000_000.0 }
+
+priv fn live_tape(mux: std.sync.Shared<std.sync.Mutex<Mux>>, move note: TapeNote) needs { std.sys.Clock } {
+    let now = exact_ms()
+    let wall = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
+    std.sync.Shared.with_mutex(mux) { mut m => studio_note(mut m, move note, now, wall) }
+}
+
+/// How long a page gets to say how it looks. One that is busy goes without.
+priv const LOOK_TIMEOUT_MS: u64 = 2_000
+
+/// Notes a command that a call of the test sends, and first looks at the page if a step begins with it.
+priv fn tape_command(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, params: str) needs { Wire, std.sys.Clock } fails { Error } {
+    let start = exact_ms()
+    let wanted = std.sync.Shared.with_mutex(mux) { mut m => studio_command(mut m, session, method, params, start) }
+    let .Some((page, target)) = wanted else { return }
+    let ask = cdp_look_command(page, look_js(target))
+    let frames = match try plain_call(mux, ask.session, ask.method, ask.params, LOOK_TIMEOUT_MS) {
+        .Ok(reply) => cdp_look_text(reply),
+        .Err(.Closed { during }) => fail .Closed { during },
+        // It is on its way to another document, or it is gone. The command itself will tell.
+        .Err(_) => "",
+    }
+    if !frames.is_empty() { live_tape(mux, .Looked { session: page, frames, took: exact_ms() - start }) }
+}
+
+priv fn tape_reply(mux: std.sync.Shared<std.sync.Mutex<Mux>>, method: str, reply: Result<str, Error>) needs { std.sys.Clock } {
+    let now = exact_ms()
+    let why = if reply is .Err(e) { e.message() } else { "" }
+    std.sync.Shared.with_mutex(mux) { mut m =>
+        studio_tick(mut m.studio, now)
+        studio_reply(mut m, method, why)
+    }
 }

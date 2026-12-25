@@ -77,6 +77,12 @@ pub layer Browser.InTest: Browser needs { Browser, Test } {
     fn engine(name: str) -> Option<str> { Browser.engine(name) }
     fn is_stepping() -> bool { Browser.is_stepping() }
     fn stepping() -> Option<Inspector> { Browser.stepping() }
+    fn is_taping() -> bool { Browser.is_taping() }
+    fn tape(move note: TapeNote) { Browser.tape(move note) }
+    fn take_tape(context: str) -> Option<Tape> { Browser.take_tape(context) }
+    fn reels(owner: str, target: str, keep: bool) -> Vec<Reel> { Browser.reels(owner, target, keep) }
+    fn reel_names(owner: str) -> Vec<str> { Browser.reel_names(owner) }
+    fn lacks_picture(owner: str, target: str) -> bool { Browser.lacks_picture(owner, target) }
     fn next_event(query: EventQuery) -> Option<Event> { Browser.next_event(query) }
     fn frames(session: str) -> Vec<FrameState> { Browser.frames(session) }
     fn pages(context: str) -> Vec<Page> { Browser.pages(context) }
@@ -131,6 +137,12 @@ pub layer Browser.Nowhere: Browser needs { std.sys.Clock } {
     fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)> { [] }
     fn times(key: str) -> Times { Times {} }
     fn engine(name: str) -> Option<str> { .None }
+    fn is_taping() -> bool { false }
+    fn tape(move note: TapeNote) {}
+    fn take_tape(context: str) -> Option<Tape> { .None }
+    fn reels(owner: str, target: str, keep: bool) -> Vec<Reel> { [] }
+    fn reel_names(owner: str) -> Vec<str> { [] }
+    fn lacks_picture(owner: str, target: str) -> bool { false }
     fn next_event(query: EventQuery) -> Option<Event> { .None }
     fn frames(session: str) -> Vec<FrameState> { [] }
     fn pages(context: str) -> Vec<Page> { [] }
@@ -432,8 +444,11 @@ pub struct TestOptions {
     pub screenshot: Option<ArtifactMode> = .None,
     /// When to keep the HTML of every page, its address, its console and its errors. `None`: as above.
     pub page_files: Option<ArtifactMode> = .None,
-    pub trace: RecordingMode = .Off,
-    pub video: RecordingMode = .Off,
+    /// When to record a trace for the trace viewer of Playwright, as "trace.zip" in the folder of the test.
+    /// `None`: what the project says, or else never. Only `page_test` records, in the context that it opens.
+    pub trace: Option<RecordingMode> = .None,
+    /// The same for a video of every page of that context, as "video.mov".
+    pub video: Option<RecordingMode> = .None,
     /// The folder of the snapshots. Empty: `$BLOODWRIGHT_SNAPSHOT_DIR`, or else "snapshots".
     pub snapshot_dir: str = "",
     pub annotations: Vec<Annotation> = [],
@@ -494,23 +509,28 @@ priv fn end_of_test(result: TestResult) needs { std.r#test.Asserts } fails { Err
 pub fn attempt_page_test(name: str, options: TestOptions = TestOptions {}, body: Page -> Result<(), Error>) -> TestResult
     needs { Test, Browser, std.sys.Fs }
 {
-    let plan = match try begin_test(name, options) { .Ok(plan) => plan.clone(), .Err(e) => return finish_test(TestPlan {}, .Err(e.clone()), .None) }
-    match try open_test_page(plan) {
-        .Ok((context, page)) => {
-            let outcome = body(page)
-            finish_test(plan, move outcome, .Some(context.clone()))
-        },
-        .Err(e) => finish_test(plan, .Err(e.clone()), .None),
+    let plan = match try begin_test(name, options) { .Ok(plan) => plan.clone(), .Err(e) => return finish_test(TestPlan {}, .Err(e.clone()), .None, .None) }
+    let context = match try open_test_context(plan.settings) { .Ok(context) => context.clone(), .Err(e) => return finish_test(plan, .Err(e.clone()), .None, .None) }
+    // Before the first page, so that a video has it from its start.
+    let recordings: Option<TestRecordings> = .None
+    if plan.trace != .Off || plan.video != .Off {
+        let started = try context.start_recordings(RecordingPlan { trace: plan.trace, video: plan.video, retry: plan.retry, title: plan.title.clone() })
+        match move started {
+            .Ok(running) => { recordings = .Some(running) },
+            .Err(e) => return finish_test(plan, .Err(e), .Some(context), .None),
+        }
     }
+    let outcome: Result<(), Error> = match try context.new_page() { .Ok(page) => body(page), .Err(e) => .Err(e.clone()) }
+    finish_test(plan, move outcome, .Some(context), move recordings)
 }
 
 /// As `run_test`, but gives what came of it and lets the caller go on.
 pub fn attempt_test(name: str, options: TestOptions = TestOptions {}, body: () -> Result<(), Error>) -> TestResult
     needs { Test, Browser, std.sys.Fs }
 {
-    let plan = match try begin_test(name, options) { .Ok(plan) => plan.clone(), .Err(e) => return finish_test(TestPlan {}, .Err(e.clone()), .None) }
+    let plan = match try begin_test(name, options) { .Ok(plan) => plan.clone(), .Err(e) => return finish_test(TestPlan {}, .Err(e.clone()), .None, .None) }
     let outcome = body()
-    finish_test(plan, move outcome, .None)
+    finish_test(plan, move outcome, .None, .None)
 }
 
 /// What `begin_test` has found out for the rest of the test.
@@ -520,7 +540,10 @@ priv struct TestPlan {
     page_files: ArtifactMode = .Off,
     /// The contexts that were open before the test. Their pages are not pages of the test.
     others: Vec<str> = [],
-    recordings: Recordings = Recordings {},
+    trace: RecordingMode = .Off,
+    video: RecordingMode = .Off,
+    retry: u64 = 0,
+    title: str = "",
 }
 
 /// Where the files go when `BLOODWRIGHT_OUTPUT` is not set and a file is wanted all the same.
@@ -545,26 +568,21 @@ priv fn begin_test(name: str, options: TestOptions) -> TestPlan needs { Test, Br
     start.allowed_ms = settings.timeout_ms ?? start.allowed_ms
     let screenshot = settings.screenshot ?? wanted ?? ArtifactMode.Off
     let page_files = settings.page_files ?? wanted ?? ArtifactMode.Off
-    start.writes = wanted.is_some() || screenshot != .Off || page_files != .Off
-    let writes = start.writes
+    // What this try does not record needs no folder either.
+    let trace = started_mode(settings.trace ?? RecordingMode.Off, start.retry)
+    let video = started_mode(settings.video ?? RecordingMode.Off, start.retry)
+    start.writes = wanted.is_some() || screenshot != .Off || page_files != .Off || trace != .Off || video != .Off
+    let (writes, retry) = (start.writes, start.retry)
     Test.change(.Begin(start))
     if writes { prepare_folder()? }
-    TestPlan { settings, screenshot, page_files, others: [one.context.id.clone() for one in Browser.contexts()], recordings: begin_recordings(options) }
-}
-
-/// The context and the page of `page_test`.
-priv fn open_test_page(plan: TestPlan) -> (Context, Page) needs { Browser, std.sys.Fs } fails { Error } {
-    let context = open_test_context(plan.settings)?
-    errdefer dispose_quietly(context.id)
-    let page = context.new_page()?
-    (context, page)
+    TestPlan { settings, screenshot, page_files, others: [one.context.id.clone() for one in Browser.contexts()], trace, video, retry, title: name.clone() }
 }
 
 /// How long the files may take, and then closing the context.
 priv const WRAP_UP_MS: u64 = 4_000
 
 /// Ends the test: finds out what came of it, keeps the files that are wanted, and writes the report.
-priv fn finish_test(plan: TestPlan, move outcome: Result<(), Error>, own: Option<Context>) -> TestResult needs { Test, Browser, std.sys.Fs } {
+priv fn finish_test(plan: TestPlan, move outcome: Result<(), Error>, own: Option<Context>, move recordings: Option<TestRecordings>) -> TestResult needs { Test, Browser, std.sys.Fs } {
     Test.change(.BodyEnds)
     let state = Test.state()
     let ended = verdict(state, overdue(move outcome, state.late_step, state.late))
@@ -577,6 +595,15 @@ priv fn finish_test(plan: TestPlan, move outcome: Result<(), Error>, own: Option
     let pages: Vec<Page> = []
     for one in Browser.contexts() { if !plan.others.contains(one.context.id) { for page in Browser.pages(one.context.id) { pages.push(page.clone()) } } }
     for i in 0..pages.len() { keep_page(plan, pages[i], i + 1, failed, state.retry, mut notes) }
+    // The recordings end while their context is open. Those of a test that was skipped are dropped.
+    if move recordings is .Some(running) {
+        Test.change(.WrapUp(WRAP_UP_MS))
+        let end = if ended.status == .Skipped { RecordingEnd.Drop } else if failed { RecordingEnd.Failed { folder: state.folder.clone() } } else { RecordingEnd.Passed { folder: state.folder.clone() } }
+        match try running.finish(end) {
+            .Ok(files) => for file in files { Test.change(.Attach(Attachment { name: file.name.clone(), path: std.path.file_name(file.path) ?? file.path.clone(), content_type: file.content_type.clone() })) },
+            .Err(e) => add_fault(mut ended, "the recordings could not be kept: ${e.message()}"),
+        }
+    }
     if own is .Some(context) {
         // Pages that did not answer must not take the time for this.
         Test.change(.WrapUp(WRAP_UP_MS))
@@ -584,7 +611,6 @@ priv fn finish_test(plan: TestPlan, move outcome: Result<(), Error>, own: Option
         let closed = try context.clone().close_and_save()
         if closed is .Err(e) { add_fault(mut ended, "the context could not be closed: ${e.message()}") }
     }
-    if end_recordings(plan.recordings, failed) is .Some(why) { add_fault(mut ended, why) }
     if ended.status == .Failed && state.writes { notes.push("files: ${state.folder}") }
     let after = Test.state()
     let result = TestResult {

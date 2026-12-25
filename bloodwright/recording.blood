@@ -20,7 +20,8 @@ pub enum HarContent {
 /// What `ContextOptions.record_har` records.
 @derive(Eq, Show)
 pub struct HarRecording {
-    /// The file that `Context.close_and_save` writes, in place of one that is there.
+    /// The file that `Context.close_and_save` writes, in place of one that is there. One that ends in
+    /// ".zip" has the HAR file and the bodies in it, each as a file, and `Embed` is the same as `Attach`.
     pub path: str,
     /// The requests to record, as in `route`.
     pub url: str = "**",
@@ -40,6 +41,8 @@ priv struct Recording {
     only: str,
     /// The number of the last request before it began.
     after: u64 = 0,
+    /// For `Tracing`, which writes no HAR file.
+    traced: bool = false,
 }
 
 /// What is known of a page that is closed.
@@ -61,7 +64,11 @@ priv enum RecorderChange {
     PageClosing(SeenPage),
     Body { number: u64, bytes: Vec<u8> },
     Given(GivenBody),
+    /// What `Context.request` has asked. Chrome knows nothing of it.
+    Asked(Vec<ApiTrip>),
     Over,
+    /// `Tracing.stop` needs no more.
+    TraceOver,
 }
 
 priv fn change_recorder(mut r: Recorder, move change: RecorderChange) {
@@ -73,7 +80,12 @@ priv fn change_recorder(mut r: Recorder, move change: RecorderChange) {
         .PageClosing(page) => r.pages.push(page),
         .Body { number, bytes } => r.bodies.push((number, bytes)),
         .Given(body) => r.given.push(body),
+        .Asked(trips) => record_trips(mut r, trips),
         .Over => { r = Recorder {} },
+        .TraceOver => {
+            r.runs.retain({ run => !run.traced })
+            if r.runs.is_empty() { r = Recorder {} }
+        },
     }
 }
 
@@ -145,8 +157,9 @@ priv fn record_context(c: Context, wanted: HarRecording) needs { Browser } fails
 /// `context` is the name of its settings.
 priv fn start_recording(call: str, context: str, only: str, wanted: HarRecording) needs { Browser } fails { Error } {
     if wanted.path.is_empty() || wanted.path.ends_with("/") { fail .Protocol { method: call.clone(), detail: "the path ${json_string(wanted.path)} names no file" } }
-    if wanted.path.ends_with(".zip") { fail .Protocol { method: call.clone(), detail: "${json_string(wanted.path)}: a packed file cannot be written; name a .har file" } }
-    let run = Recording { path: wanted.path.clone(), pattern: read_pattern(call, wanted.url)?, content: wanted.content, minimal: wanted.minimal, only: only.clone() }
+    // Playwright keeps the bodies in a packed file as files of their own too.
+    let content = if wanted.content == .Embed && is_zip(wanted.path) { HarContent.Attach } else { wanted.content }
+    let run = Recording { path: wanted.path.clone(), pattern: read_pattern(call, wanted.url)?, content, minimal: wanted.minimal, only: only.clone() }
     let owner = Browser.page_state(context)
     Browser.change_page(context, .Recorder(.Started(run)))
     // The pages that are open already do not keep their bodies yet. Later ones are told when they open.
@@ -156,20 +169,23 @@ priv fn start_recording(call: str, context: str, only: str, wanted: HarRecording
 // ---- The end -------------------------------------------------------------------------------------
 
 /// Closes the context as `close` does, and first writes the files that it has recorded, for
-/// `ContextOptions.record_har` and for `HarOptions.update`.
+/// `ContextOptions.record_har`, `ContextOptions.record_video` and `HarOptions.update`.
 ///
 /// The files have the cookies and passwords of the requests in them, unless `minimal` or `url` leaves
 /// them out, so only their owner can read them. The context is closed also when they cannot be written.
 pub fn Context.close_and_save(move c: Context) needs { Browser, std.sys.Fs } fails { Error } {
     let saved = try save_recordings(c)
     Browser.change_page(settings_key(c), .Recorder(.Over))
+    let filmed = try save_videos(c)
+    Browser.change_page(settings_key(c), .Filmed(.None))
     let closed = try c.close()
     saved?
+    filmed?
     closed?
 }
 
 /// The files that a context still has to write. `Context.close` cannot, and says so.
-priv fn unsaved_recordings(c: Context) -> Vec<str> needs { Browser } { [run.path.clone() for run in Browser.page_state(settings_key(c)).recorder.runs] }
+priv fn unsaved_recordings(c: Context) -> Vec<str> needs { Browser } { [run.path.clone() for run in Browser.page_state(settings_key(c)).recorder.runs if !run.traced] }
 
 priv fn not_saved(paths: Vec<str>) -> Error {
     .Protocol { method: "context.close", detail: "the recording ${std.text.join([json_string(path) for path in paths], ", ")} was not written; close the context with close_and_save, which can write files" }
@@ -222,7 +238,7 @@ priv const LAST_ANSWERS_MS: u64 = 1_000
 
 priv fn save_recordings(c: Context) needs { Browser, std.sys.Fs } fails { Error } {
     let key = settings_key(c)
-    if Browser.page_state(key).recorder.runs.is_empty() { return }
+    if !Browser.page_state(key).recorder.runs.any({ run => !run.traced }) { return }
     let pages: Vec<SeenPage> = []
     for session in Browser.page_state(key).members {
         pages.push(look_or_nothing(session))
@@ -232,19 +248,119 @@ priv fn save_recordings(c: Context) needs { Browser, std.sys.Fs } fails { Error 
     let owner = Browser.page_state(key)
     let log = Browser.exchanges(key, .Recorded)
     for page in owner.recorder.pages { pages.push(page.clone()) }
+    let bodies = gather_bodies(owner, log)?
+    let product = cdp_version()?
+    for run in owner.recorder.runs {
+        if run.traced { continue }
+        let (text, files) = write_har(run, log, pages, bodies, product)
+        if is_zip(run.path) {
+            save_private(run.path, pack_har(text, files) ?? fail .Protocol { method: "close_and_save", detail: "${run.path} would be too large for a zip file; name a .har file" })?
+            continue
+        }
+        save_private(run.path, std.bytes.of_str(text))?
+        let folder = std.path.parent(run.path) ?? "."
+        for (name, bytes) in files { save_private(std.path.join(folder, name), bytes)? }
+    }
+}
+
+priv fn is_zip(path: str) -> bool { path.ends_with(".zip") }
+
+/// What the HAR file in a packed one is called, by Playwright too.
+priv const PACKED_HAR: str = "har.har"
+
+/// The HAR file and the bodies in one file.
+priv fn pack_har(text: str, files: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    zip.Archive.put(mut archive, PACKED_HAR, std.bytes.of_str(text), .Deflated)?
+    for (name, bytes) in files { zip.Archive.put(mut archive, name, bytes, if is_packed(name) { .Stored } else { .Deflated })? }
+    zip.Archive.to_bytes(archive)
+}
+
+/// The bodies that the files want, by the numbers of their requests.
+priv fn gather_bodies(owner: PageState, log: Vec<Exchange>) -> Vec<(u64, Vec<u8>)> needs { Browser } fails { Error } {
     let bodies = owner.recorder.bodies.clone()
     for one in log {
         let number = one.request.record.number
         if !wants_body(owner.recorder.runs, one) || bodies.any({ body => body.0 == number }) { continue }
         if body_from(owner.recorder, owner.members, one)? is .Some(bytes) { bodies.push((number, bytes)) }
     }
-    let product = cdp_version()?
-    for run in owner.recorder.runs {
-        let (text, files) = write_har(run, log, pages, bodies, product)
-        save_private(run.path, std.bytes.of_str(text))?
-        let folder = std.path.parent(run.path) ?? "."
-        for (name, bytes) in files { save_private(std.path.join(folder, name), bytes)? }
+    bodies
+}
+
+// ---- Requests of `Context.request` -----------------------------------------------------------------
+
+/// What the ids of such requests begin with. Chrome's are numbers.
+priv const API_ID: str = "api-"
+
+/// Puts the steps of one call into the log, as if Chrome had told them. All of the time counts as waiting
+/// for the answer, because the client does not tell more.
+priv fn record_trips(mut r: Recorder, trips: Vec<ApiTrip>) {
+    let id = "$API_ID${r.log.last_number + 1}"
+    for hop in 0..trips.len() {
+        let trip = trips[hop]
+        r.log.last_number += 1
+        let number = r.log.last_number
+        let posted = if trip.request.body.is_empty() { "" } else { ",\"postDataEntries\":[{\"bytes\":\"${std.enc.base64_str(trip.request.body, .Standard)}\"}]" }
+        let (start, end) = (seconds(trip.start_ms), seconds(trip.end_ms))
+        let sent = "{\"params\":{\"type\":\"Fetch\",\"wallTime\":$start,\"timestamp\":$start,\"request\":{\"method\":${json_string(trip.request.method)},\"headers\":${header_object(trip.request.headers)}$posted}}}"
+        let status = trip.answer.status
+        let answer = "{\"params\":{\"${if trip.redirect { "redirectResponse" } else { "response" }}\":{\"status\":$status,\"statusText\":${json_string(http.reason(status.to_u16()))},\"protocol\":\"http/1.1\",\"headers\":${header_object(trip.answer.headers)},\"timing\":{\"requestTime\":$start,\"sendStart\":0,\"receiveHeadersStart\":${trip.end_ms.saturating_sub(trip.start_ms)}}}}}"
+        let request = Request { url: trip.request.url.clone(), method: trip.request.method.clone(), post_data: .None, record: Record { id: id.clone(), number, sent } }
+        r.log.exchanges.push(Exchange { id: id.clone(), request, status: .Some(status), hop, answer, end: .Finished { raw: "{\"params\":{\"timestamp\":$end}}" } })
+        if !trip.redirect { r.bodies.push((number, trip.answer.body.clone())) }
     }
+}
+
+priv fn seconds(ms: u64) -> str { thousandths(ms.to_f64() / 1000.0) }
+
+/// Headers as Chrome tells them: the values of one name are in one text, on a line each.
+priv fn header_object(headers: Vec<(str, str)>) -> str {
+    let names: Vec<str> = []
+    let rows: Vec<str> = []
+    for (name, _) in headers {
+        if names.contains(name) { continue }
+        names.push(name.clone())
+        rows.push("${json_string(name)}:${json_string(std.text.join([value.clone() for (other, value) in headers if other == name], "\n"))}")
+    }
+    "{${std.text.join(rows, ",")}}"
+}
+
+// ---- For the trace viewer ------------------------------------------------------------------------
+
+/// Starts to keep the requests of a context for `Tracing`.
+priv fn record_network(context: str, owner: PageState) needs { Browser } fails { Error } {
+    let run = Recording { path: "", pattern: read_pattern("tracing.start", "**")?, content: .Attach, minimal: false, only: "", traced: true }
+    Browser.change_page(context, .Recorder(.Started(run)))
+    if owner.recorder.runs.is_empty() { for session in owner.members { unless_gone(try cdp_keep_bodies(session))? } }
+}
+
+/// The requests of a context since `Tracing.start`, as the trace viewer reads them.
+priv fn traffic_of(c: Context, tape: Tape) -> TapeTraffic needs { Browser } fails { Error } {
+    let key = settings_key(c)
+    let owner = Browser.page_state(key)
+    let all = TapeTraffic {}
+    let log = Browser.exchanges(key, .Recorded)
+    let bodies = gather_bodies(owner, log)?
+    let tabs = tape.pages.clone()
+    for page in Browser.pages(c.id) { tabs.push((page.session.clone(), page.target.clone())) }
+    for run in owner.recorder.runs {
+        if !run.traced { continue }
+        for one in log {
+            if !is_recorded(run, one) { continue }
+            let number = one.request.record.number
+            let body: Option<Vec<u8>> = .None
+            for (known, bytes) in bodies { if known == number { body = .Some(bytes.clone()) } }
+            // The next chunk has it too.
+            if body is .Some(bytes) && !owner.recorder.bodies.any({ kept => kept.0 == number }) { Browser.change_page(key, .Recorder(.Body { number, bytes: bytes.clone() })) }
+            let page = ""
+            for (session, target) in tabs { if session == one.request.record.session { page = "page@$target" } }
+            let entry = har_entry_text(run, one, page, body, redirect_url(log, one), mut all.files)
+            let frame = kept_text(one.request.record.sent, "frameId") ?? ""
+            let more = "\"_frameref\":\"frame@$frame\",\"_monotonicTime\":${thousandths(on_clock(tape, har_timing(one).start_ms))},\"_resourceType\":${json_string(one.request.resource_type())}"
+            all.lines.push("{\"type\":\"resource-snapshot\",\"snapshot\":${entry[0..entry.len() - 1]},$more}}")
+        }
+    }
+    all
 }
 
 /// The body of an answer, from the first page that can tell it. `None` when Chrome does not have it.
@@ -283,16 +399,15 @@ priv fn write_har(run: Recording, log: Vec<Exchange>, pages: Vec<SeenPage>, bodi
         let one = log[i]
         if !is_recorded(run, one) { continue }
         let page = one.request.record.session
-        if !shown.contains(page) {
+        // A request of `Context.request` is of no page.
+        if !page.is_empty() && !shown.contains(page) {
             shown.push(page.clone())
             starts.push(har_timing(one).start_ms)
         }
         let body: Option<Vec<u8>> = .None
-        for (number, bytes) in bodies { if number == one.request.record.number { body = .Some(bytes.clone()) } }
-        // The next step of a redirect says where it went.
-        let next = ""
-        if led_on(one) { for later in log { if later.id == one.id && later.hop == one.hop + 1 { next = later.request.url.clone() } } }
-        entries.push(har_entry_text(run, one, if run.minimal { "" } else { page_name(shown, page) }, body, next, mut files))
+        // Another recording can want what this one leaves out.
+        if run.content != .Omit { for (number, bytes) in bodies { if number == one.request.record.number { body = .Some(bytes.clone()) } } }
+        entries.push(har_entry_text(run, one, if run.minimal { "" } else { page_name(shown, page) }, body, redirect_url(log, one), mut files))
     }
     let head = "\"version\":\"1.2\",\"creator\":{\"name\":\"Bloodwright\",\"version\":\"0.4\"},\"browser\":{\"name\":\"chromium\",\"version\":${json_string(cut(product, "/").1)}}"
     let rows: Vec<str> = []
@@ -309,6 +424,12 @@ priv fn write_har(run: Recording, log: Vec<Exchange>, pages: Vec<SeenPage>, bodi
     }
     let listed = if run.minimal { "" } else { ",\"pages\":[${std.text.join(rows, ",\n")}]" }
     ("{\"log\":{$head$listed,\"entries\":[\n${std.text.join(entries, ",\n")}\n]}}\n", files)
+}
+
+/// Where a redirect went, which the request that followed it says.
+priv fn redirect_url(log: Vec<Exchange>, one: Exchange) -> str {
+    if led_on(one) { for later in log { if later.id == one.id && later.hop == one.hop + 1 { return later.request.url.clone() } } }
+    ""
 }
 
 priv fn page_name(shown: Vec<str>, session: str) -> str {
@@ -350,18 +471,20 @@ priv fn har_entry_text(run: Recording, one: Exchange, page: str, body: Option<Ve
     let size: i64 = if run.minimal { -1 } else if body is .Some(bytes) { bytes.len().to_i64() } else { -1 }
     out.push("\"size\":$size,\"mimeType\":${json_string(kind)}")
     if size >= 0 && body_size_got >= 0 { out.push(",\"compression\":${std.num.max(size - body_size_got, 0)}") }
-    if body is .Some(bytes) { out.push(content_members(run.content, kind, bytes, mut files)) }
+    if body is .Some(bytes) { out.push(content_members(run.content, kind, bytes, mut files, file_member(run))) }
     out.push("},\"headersSize\":$head_size_got,\"bodySize\":$body_size_got,\"redirectURL\":${json_string(next)}")
     if !run.minimal { out.push(",\"_transferSize\":$whole") }
     if one.end is .Failed { why } { out.push(",\"_failureText\":${json_string(why)}") }
-    out.push("},\"cache\":{},\"timings\":${if run.minimal { r#"{"send":-1,"wait":-1,"receive":-1}"# } else { har_timings(timing) }}")
+    out.push("}${if one.id.starts_with(API_ID) { ",\"_apiRequest\":true" } else { "" }},\"cache\":{},\"timings\":${if run.minimal { r#"{"send":-1,"wait":-1,"receive":-1}"# } else { har_timings(timing) }}")
     if !run.minimal { out.push(server_members(one.answer) ?? "") }
     out.push("}")
     out
 }
 
+priv fn file_member(run: Recording) -> str { if run.traced { "_sha1" } else { "_file" } }
+
 /// The members of `content` or `postData` that have the bytes, each with a comma before it.
-priv fn content_members(how: HarContent, kind: str, bytes: Vec<u8>, mut files: Vec<(str, Vec<u8>)>) -> str {
+priv fn content_members(how: HarContent, kind: str, bytes: Vec<u8>, mut files: Vec<(str, Vec<u8>)>, member: str = "_file") -> str {
     match how {
         .Omit => "",
         .Embed => {
@@ -371,7 +494,7 @@ priv fn content_members(how: HarContent, kind: str, bytes: Vec<u8>, mut files: V
         .Attach => {
             let name = "${std.enc.hex_str(std.crypto.sha1(bytes))}.${file_ending(kind)}"
             if !files.any({ file => file.0 == name }) { files.push((name.clone(), bytes.clone())) }
-            ",\"_file\":\"$name\""
+            ",\"$member\":\"$name\""
         },
     }
 }
@@ -381,7 +504,7 @@ priv fn posted_text(run: Recording, kind: str, bytes: Vec<u8>, mut files: Vec<(s
     let fields: Vec<(str, str)> = if form { http.Form.parse(as_text(bytes) ?? "") } else { [] }
     // What is text stays readable, whatever the page has called it.
     let how = if as_text(bytes).is_some() { "text/plain" } else { kind.clone() }
-    let members = content_members(run.content, if run.content == .Embed { how } else { kind.clone() }, bytes, mut files)
+    let members = content_members(run.content, if run.content == .Embed { how } else { kind.clone() }, bytes, mut files, file_member(run))
     let text = if members.contains("\"text\":") { "" } else { ",\"text\":\"\"" }
     "{\"mimeType\":${json_string(kind)}$text$members,\"params\":${har_rows(fields)}}"
 }

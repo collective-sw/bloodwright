@@ -1,0 +1,322 @@
+// Recording a test for the trace viewer of Playwright: `npx playwright show-trace trace.zip`.
+//
+// The file has the steps of the test with their times and errors, pictures of the pages while they
+// change, how each page looked before and after a step, the requests with their bodies, and what the
+// consoles said. It is version 8 of the format, which Playwright 1.58 reads. `tape.blood` has how the
+// steps are noted.
+
+namespace bloodwright
+
+/// What `Tracing.start` records beside the steps, the requests and the consoles.
+@derive(Eq, Show)
+pub struct TraceRecording {
+    /// Pictures of the pages while they change, for the film strip.
+    pub screenshots: bool = false,
+    /// How the page looks before and after each step, as a document that can be inspected.
+    pub snapshots: bool = false,
+    /// The files that `Tracing.group` names, with their text.
+    pub sources: bool = false,
+    /// Shown by the viewer as the name of the recording.
+    pub title: str = "",
+    /// The name of the parts in the file, for several recordings that are put into one. Empty: "trace".
+    pub name: str = "",
+}
+
+/// A line in the source of a test, both numbers from 1.
+@derive(Eq, Show)
+pub struct SourcePlace { pub file: str, pub line: u64, pub column: u64 = 1 }
+
+/// The recording of a context for the trace viewer.
+pub struct Tracing { priv context: Context }
+
+/// Records the context for Playwright's trace viewer. `start_tracing` is for Chrome's own Performance
+/// panel.
+pub fn Context.tracing(c: Context) -> Tracing { Tracing { context: c.clone() } }
+
+/// Whether a context is recorded, when this is the state of its settings.
+@derive(Eq, Show)
+priv struct TapeState { options: TraceRecording, chunk: bool }
+
+/// Starts to record every step in the pages of the context: those that are open, and those to come.
+///
+/// Nothing is written before `stop`. A recording keeps all of it in memory, so a long test is better
+/// recorded in chunks.
+pub fn Tracing.start(t: Tracing, options: TraceRecording = TraceRecording {}) needs { Browser } fails { Error } {
+    let key = settings_key(t.context)
+    let owner = Browser.page_state(key)
+    if owner.taped.is_some() { fail .Protocol { method: "tracing.start", detail: "the context is recorded already; call stop first" } }
+    if options.name.contains("/") || options.name.contains("\\") { fail .Protocol { method: "tracing.start", detail: "the name ${json_string(options.name)} has a slash in it" } }
+    record_network(key, owner)?
+    Browser.change_page(key, .Taped(.Some(TapeState { options: options.clone(), chunk: true })))
+    Browser.tape(.Started(Tape { context: t.context.id.clone(), options: options.clone(), title: options.title.clone() }))
+    if options.screenshots { film_pages(t.context)? }
+}
+
+/// Begins the next chunk of a recording whose last one `stop_chunk` has ended.
+///
+/// Each chunk is a file of its own, with the steps since then. The requests are those since `start`.
+pub fn Tracing.start_chunk(t: Tracing, title: str = "") needs { Browser } fails { Error } {
+    let key = settings_key(t.context)
+    let .Some(state) = Browser.page_state(key).taped else { fail not_recorded("start_chunk") }
+    if state.chunk { fail .Protocol { method: "tracing.start_chunk", detail: "the last chunk has not ended; call stop_chunk first" } }
+    Browser.change_page(key, .Taped(.Some(TapeState { chunk: true, ..state.clone() })))
+    Browser.tape(.Cleared { context: t.context.id.clone(), title: if title.is_empty() { state.options.title.clone() } else { title.clone() } })
+}
+
+priv fn not_recorded(call: str) -> Error { .Protocol { method: "tracing.$call", detail: "the context is not recorded; call start first" } }
+
+/// Ends a chunk and writes it to `path`, a `.zip` file, in place of one that is there. With an empty
+/// path the chunk is dropped.
+///
+/// The file has the passwords, cookies and texts of the test in it, so only its owner can read it.
+pub fn Tracing.stop_chunk(t: Tracing, path: str = "") needs { Browser, std.sys.Fs } fails { Error } { end_chunk(t.context, "stop_chunk", path)? }
+
+/// Ends the recording and writes its last chunk to `path`, as `stop_chunk` does.
+///
+/// The recording is over also when the file cannot be written.
+pub fn Tracing.stop(t: Tracing, path: str = "") needs { Browser, std.sys.Fs } fails { Error } {
+    let key = settings_key(t.context)
+    let .Some(state) = Browser.page_state(key).taped else { fail not_recorded("stop") }
+    let written: Result<(), Error> = if state.chunk { try end_chunk(t.context, "stop", path) } else { .Ok(()) }
+    Browser.change_page(key, .Taped(.None))
+    Browser.change_page(key, .Recorder(.TraceOver))
+    Browser.tape(.Over(t.context.id.clone()))
+    if state.options.screenshots { rest_film(t.context)? }
+    written?
+}
+
+/// Puts the steps from now on into a group with this name, until `group_end`. Groups can be in groups.
+///
+/// `place` is where the viewer goes when somebody picks the group or a step in it. Blood does not tell
+/// a library where it was called, so a step by itself has no place.
+pub fn Tracing.group(t: Tracing, name: str, place: Option<SourcePlace> = .None) needs { Browser } fails { Error } {
+    check_chunk(t.context, "group")?
+    Browser.tape(.Group { context: t.context.id.clone(), step: TapeStep { call: viewer_call("group", .Context), title: name.clone(), params: [("name", json_string(name))], context: t.context.id.clone(), place: place.clone(), fresh: false } })
+}
+
+/// Ends the innermost group. Without one, this does nothing.
+pub fn Tracing.group_end(t: Tracing) needs { Browser } fails { Error } {
+    check_chunk(t.context, "group_end")?
+    Browser.tape(.GroupEnd(t.context.id.clone()))
+}
+
+priv fn check_chunk(c: Context, call: str) needs { Browser } fails { Error } {
+    let state = Browser.page_state(settings_key(c)).taped
+    if state.is_none() { fail not_recorded(call) }
+    if state is .Some(TapeState { chunk: false, .. }) { fail .Protocol { method: "tracing.$call", detail: "no chunk is recorded; call start_chunk first" } }
+}
+
+priv fn end_chunk(c: Context, call: str, path: str) needs { Browser, std.sys.Fs } fails { Error } {
+    check_chunk(c, call)?
+    if path.ends_with("/") { fail .Protocol { method: "tracing.$call", detail: "the path ${json_string(path)} names no file" } }
+    let key = settings_key(c)
+    Browser.tape(.Cut)
+    if !path.is_empty() { look_at_pages(c)? }
+    let taken = Browser.take_tape(c.id)
+    if Browser.page_state(key).taped is .Some(state) { Browser.change_page(key, .Taped(.Some(TapeState { chunk: false, ..state.clone() }))) }
+    let .Some(tape) = taken else { return }
+    if path.is_empty() { return }
+    let bytes = pack_trace(c, tape, traffic_of(c, tape)?)?
+    try { write_private(path, bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail .Protocol { method: "tracing.$call", detail: "could not write $path: ${kind.message()}" },
+    }
+}
+
+/// How the pages look at the end, which is how they looked after the last steps.
+priv fn look_at_pages(c: Context) needs { Browser } fails { Error } {
+    if !(Browser.page_state(settings_key(c)).taped is .Some(TapeState { options: TraceRecording { snapshots: true, .. }, .. })) { return }
+    for page in Browser.pages(c.id) {
+        let start = Browser.now_ms()
+        let ask = cdp_look_command(page.session, look_js(page.target))
+        match try Browser.call(ask.session, ask.method, ask.params, LOOK_TIMEOUT_MS) {
+            .Ok(reply) => Browser.tape(.Looked { session: page.session.clone(), frames: cdp_look_text(reply), took: (Browser.now_ms() - start).to_f64() }),
+            .Err(.Closed { during }) => fail .Closed { during },
+            .Err(_) => {},
+        }
+    }
+}
+
+// ---- The file --------------------------------------------------------------------------------------
+
+/// The lines about requests, and the bodies that go with them.
+priv struct TapeTraffic { lines: Vec<str> = [], files: Vec<(str, Vec<u8>)> = [] }
+
+priv fn pack_trace(c: Context, tape: Tape, traffic: TapeTraffic) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let name = if tape.options.name.is_empty() { "trace" } else { tape.options.name.clone() }
+    let archive = zip.Archive.new()
+    try {
+        zip.Archive.put(mut archive, "$name.trace", std.bytes.of_str(trace_text(c, tape)), .Deflated)?
+        zip.Archive.put(mut archive, "$name.network", std.bytes.of_str(lines_text(traffic.lines)), .Deflated)?
+        for (file, bytes) in traffic.files { zip.Archive.put(mut archive, "resources/$file", bytes, if is_packed(file) { .Stored } else { .Deflated })? }
+        for picture in tape.film { zip.Archive.put(mut archive, "resources/${picture_name(picture)}", std.enc.base64_decode_vec(picture.data, .Standard) ?? [], .Stored)? }
+        if tape.options.sources {
+            for file in source_files(tape) {
+                // One that is not there, or not here, is not shown.
+                let text = std.sys.Fs.read(file) ?? continue
+                zip.Archive.put(mut archive, "resources/src@${std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(file)))}.txt", text, .Deflated)?
+            }
+        }
+        zip.Archive.to_bytes(archive)
+    } catch { _ => fail .Protocol { method: "tracing.stop", detail: "the recording is too large for a zip file; record it in chunks" } }
+}
+
+/// Whether a file of this name is small already.
+priv fn is_packed(name: str) -> bool {
+    for ending in [".jpeg", ".png", ".gif", ".webp", ".avif", ".woff", ".woff2", ".mp3", ".mp4", ".webm", ".zip"] { if name.ends_with(ending) { return true } }
+    false
+}
+
+priv fn source_files(tape: Tape) -> Vec<str> {
+    let files: Vec<str> = []
+    for step in tape.steps { if step.place is .Some(place) && !files.contains(place.file) { files.push(place.file.clone()) } }
+    files
+}
+
+priv fn lines_text(lines: Vec<str>) -> str { if lines.is_empty() { "" } else { "${std.text.join(lines, "\n")}\n" } }
+
+/// The text of `trace.trace`: one JSON object on each line.
+priv fn trace_text(c: Context, tape: Tape) -> str {
+    let lines: Vec<str> = [head_line(c, tape)]
+    for step in tape.steps { step_lines(tape, step, mut lines) }
+    for line in tape.events { lines.push(line.clone()) }
+    for look in tape.looks { look_lines(tape, look, mut lines) }
+    for picture in tape.film { lines.push(film_line(tape, picture)) }
+    lines_text(lines)
+}
+
+priv fn head_line(c: Context, tape: Tape) -> str {
+    let o = c.options
+    let members: Vec<str> = []
+    if o.viewport is .Some(size) { members.push("\"viewport\":{\"width\":${size.width},\"height\":${size.height}}") }
+    if o.device_scale_factor is .Some(factor) { members.push("\"deviceScaleFactor\":$factor") }
+    if o.is_mobile { members.push("\"isMobile\":true") }
+    if !o.user_agent.is_empty() { members.push("\"userAgent\":${json_string(o.user_agent)}") }
+    if !o.base_url.is_empty() { members.push("\"baseURL\":${json_string(o.base_url)}") }
+    let title = if tape.title.is_empty() { "" } else { ",\"title\":${json_string(tape.title)}" }
+    let attribute = if o.test_id_attribute.is_empty() { "data-testid" } else { o.test_id_attribute.clone() }
+    "{\"version\":8,\"type\":\"context-options\",\"origin\":\"library\",\"libraryName\":\"bloodwright\",\"browserName\":\"chromium\",\"sdkLanguage\":\"javascript\",\"options\":{${std.text.join(members, ",")}},\"wallTime\":${thousandths(tape.wall)},\"monotonicTime\":${thousandths(tape.clock)},\"testIdAttributeName\":${json_string(attribute)},\"contextId\":${json_string("browser-context@${tape.context}")}$title}"
+}
+
+priv fn step_lines(tape: Tape, step: TapeStep, mut lines: Vec<str>) {
+    let id = "\"callId\":\"call@${step.number}\""
+    let (class, method) = cut(step.call, ".")
+    let params = std.text.join(["${json_string(name)}:$value" for (name, value) in step.params], ",")
+    let more = ""
+    let title = if step.title.is_empty() && class == "Bloodwright" { method.replace("_", " ") } else { step.title.clone() }
+    if !title.is_empty() { more.push(",\"title\":${json_string(title)}") }
+    if !step.target.is_empty() { more.push(",\"pageId\":\"page@${step.target}\"") }
+    if step.group > 0 { more.push(",\"parentId\":\"call@${step.group}\"") }
+    if !step.before.is_empty() { more.push(",\"beforeSnapshot\":\"${step.before}\"") }
+    if step.place is .Some(place) { more.push(",\"stack\":[{\"file\":${json_string(place.file)},\"line\":${place.line},\"column\":${place.column}}]") }
+    lines.push("{\"type\":\"before\",$id,\"startTime\":${thousandths(step.start)},\"class\":${json_string(class)},\"method\":${json_string(method)},\"params\":{$params}$more}")
+    let end = ""
+    if step.point is .Some((x, y)) {
+        lines.push("{\"type\":\"input\",$id,\"point\":{\"x\":$x,\"y\":$y}}")
+        end.push(",\"point\":{\"x\":$x,\"y\":$y}")
+    }
+    if !step.after.is_empty() { end.push(",\"afterSnapshot\":\"${step.after}\"") }
+    if !step.error.is_empty() { end.push(",\"error\":{\"name\":\"Error\",\"message\":${json_string(step.error)}}") }
+    lines.push("{\"type\":\"after\",$id,\"endTime\":${thousandths(std.num.max(step.end, step.start))}$end}")
+}
+
+/// A moment of Chrome, in milliseconds since 1970, on the clock of the steps.
+priv fn on_clock(tape: Tape, wall: f64) -> f64 { std.num.max(wall - tape.wall + tape.clock, 0.0) }
+
+priv fn look_lines(tape: Tape, look: TapeLook, mut lines: Vec<str>) {
+    if look.frames.is_empty() { return }
+    let wall = thousandths(look.at - tape.clock + tape.wall)
+    for frame in look.frames.split("\n") {
+        lines.push("{\"type\":\"frame-snapshot\",\"snapshot\":{\"callId\":\"${look.name}\",\"snapshotName\":\"${look.name}\",\"timestamp\":${thousandths(look.at)},\"wallTime\":$wall,\"collectionTime\":${thousandths(look.took)},\"resourceOverrides\":[],${frame[1..frame.len()]}}")
+    }
+}
+
+priv fn picture_name(p: FilmFrame) -> str { "page@${p.target}-${(p.at * 1000.0).to_u64()}.jpeg" }
+
+priv fn film_line(tape: Tape, p: FilmFrame) -> str {
+    let wall = p.at * 1000.0
+    "{\"type\":\"screencast-frame\",\"pageId\":\"page@${p.target}\",\"sha1\":\"${picture_name(p)}\",\"width\":${p.width},\"height\":${p.height},\"timestamp\":${thousandths(on_clock(tape, wall))},\"frameSwapWallTime\":${thousandths(wall)}}"
+}
+
+// ---- How a page looks ------------------------------------------------------------------------------
+
+priv fn look_js(target: str) -> str { "$LOOK_AT_PAGE_JS(${json_string(target)})" }
+
+/// Gives one line of JSON for the document and one for each frame in it that it may look into: the
+/// members of a "frame-snapshot" that only the page knows. It changes nothing in the page.
+///
+/// An element is a list of its name, its attributes and what is in it, and a text is a text. What the
+/// document has and its HTML does not, such as the value of a field, goes into attributes that the
+/// viewer knows. Scripts are left out. A frame of another site cannot be looked into and stays empty.
+priv const LOOK_AT_PAGE_JS: str = r#"(target => {
+  const lines = [], elements = 1, texts = 3;
+  const web = (value, base) => { try { return new URL(value, base).href; } catch { return value; } };
+  const rules = sheet => { try { return [...sheet.cssRules].map(rule => rule.cssText).join("\n"); } catch { return null; } };
+  const document_ = (doc, id, main) => {
+    const view = doc.defaultView, base = doc.baseURI;
+    let frames = 0;
+    const adopted = root => [...root.adoptedStyleSheets ?? []].map(sheet => ["template", { "__playwright_style_sheet_": rules(sheet) ?? "" }]);
+    const inside = parent => {
+      const list = [];
+      for (let child = parent.firstChild; child; child = child.nextSibling) {
+        const one = visit(child);
+        if (one !== undefined) list.push(one);
+      }
+      return list;
+    };
+    const visit = node => {
+      if (node.nodeType === texts) return node.nodeValue;
+      if (node.nodeType !== elements) return undefined;
+      const name = node.nodeName, kind = node.localName, attrs = {};
+      if (kind === "script" || kind === "noscript") return undefined;
+      const rel = kind === "link" ? (node.getAttribute("rel") ?? "").toLowerCase() : "";
+      if (rel === "preload" || rel === "prefetch" || rel === "modulepreload") return undefined;
+      if (kind === "meta" && (node.getAttribute("http-equiv") ?? "").toLowerCase() === "content-security-policy") return undefined;
+      for (const { name: key, value } of node.attributes) {
+        const small = key.toLowerCase();
+        if (small.startsWith("on") || small === "nonce" || small === "integrity") continue;
+        if (kind === "iframe" && (small === "src" || small === "srcdoc")) continue;
+        attrs[key] = /^\s*javascript:/i.test(value) ? "" : value;
+      }
+      if (kind === "style") return [name, attrs, (node.sheet && rules(node.sheet)) || node.textContent];
+      if (kind === "input" || kind === "textarea") attrs["__playwright_value_"] = node.type === "password" ? "\u2022".repeat(node.value.length) : node.value;
+      if (kind === "input" && node.type === "password") delete attrs.value;
+      if (kind === "input" && (node.type === "checkbox" || node.type === "radio")) attrs["__playwright_checked_"] = String(node.checked);
+      if (kind === "option") attrs["__playwright_selected_"] = String(node.selected);
+      if (kind === "dialog" && node.open) attrs["__playwright_dialog_open_"] = node.matches(":modal") ? "modal" : "true";
+      if (node.popover && node.matches(":popover-open")) attrs["__playwright_popover_open_"] = "true";
+      if (kind === "img" && node.currentSrc) attrs["__playwright_current_src__"] = node.currentSrc;
+      if (node.scrollTop) attrs["__playwright_scroll_top_"] = String(node.scrollTop);
+      if (node.scrollLeft) attrs["__playwright_scroll_left_"] = String(node.scrollLeft);
+      if (kind === "canvas" || kind === "iframe") {
+        const { left, top, right, bottom } = node.getBoundingClientRect();
+        attrs["__playwright_bounding_rect__"] = JSON.stringify({ left, top, right, bottom });
+      }
+      if (kind === "iframe") {
+        let inner = null;
+        try { inner = node.contentDocument; } catch {}
+        const frame = `${id}-${++frames}`;
+        if (inner?.documentElement) {
+          attrs.src = `/snapshot/${frame}`;
+          document_(inner, frame, false);
+        }
+        return [name, attrs];
+      }
+      const list = kind === "head" ? [["BASE", { href: base }]] : [];
+      if (node.shadowRoot) list.push(["template", { "__playwright_shadow_root_": "open" }, ...inside(node.shadowRoot), ...adopted(node.shadowRoot)]);
+      list.push(...(kind === "head" ? inside(node).filter(child => child[0] !== "BASE") : inside(node)));
+      if (node === doc.documentElement) list.push(...adopted(doc));
+      if (kind === "body") {
+        const own = new Set([...node.querySelectorAll(":defined")].map(one => one.localName).filter(one => one.includes("-")));
+        if (own.size) attrs["__playwright_custom_elements__"] = [...own].join(",");
+      }
+      return [name, attrs, ...list];
+    };
+    const html = visit(doc.documentElement);
+    lines.push(JSON.stringify({
+      pageId: `page@${target}`, frameId: id, frameUrl: web(doc.URL, base), doctype: doc.doctype?.name, html,
+      viewport: { width: view.innerWidth, height: view.innerHeight }, isMainFrame: main,
+    }));
+  };
+  document_(document, `frame@${target}`, true);
+  return lines.join("\n");
+})"#

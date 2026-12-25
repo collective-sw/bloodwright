@@ -1,0 +1,124 @@
+// The recordings around a test: a trace, a video, or both, started from a mode, and kept or dropped when
+// it is known how the test went. For a test wrapper.
+
+namespace bloodwright
+
+/// When a recording is made and kept, as `trace` and `video` in a configuration of Playwright.
+@derive(Copy, Eq, Show)
+pub enum RecordingMode {
+    Off,
+    /// For every test.
+    On,
+    /// For every test, and kept when it fails.
+    RetainOnFailure,
+    /// Only when a test is tried for the second time, and kept however that goes.
+    OnFirstRetry,
+}
+
+/// What to record around a test.
+@derive(Eq, Show)
+pub struct RecordingPlan {
+    pub trace: RecordingMode = .Off,
+    pub video: RecordingMode = .Off,
+    /// Which try this is: 0 for the first. The runner tells it in `BLOODWRIGHT_RETRY`.
+    pub retry: u64 = 0,
+    /// The name of the test, for the trace viewer.
+    pub title: str = "",
+    /// How large the pictures of a video may be. See `VideoRecording.size`.
+    pub video_size: Option<Viewport> = .None,
+}
+
+/// How a test went, and so what to do with its recordings.
+@derive(Eq, Show)
+pub enum RecordingEnd {
+    /// Writes what the modes keep of a test that passed into this folder.
+    Passed { folder: str },
+    /// The same for a test that failed.
+    Failed { folder: str },
+    /// Writes nothing.
+    Drop,
+}
+
+/// A file that was kept, as an attachment of a report has it.
+@derive(Eq, Show)
+pub struct RecordedFile { pub name: str, pub path: str, pub content_type: str }
+
+/// The recordings that run around a test, until `finish`.
+pub struct TestRecordings { priv context: Context, priv trace: RecordingMode, priv video: RecordingMode }
+
+/// Starts the recordings of `plan` for a context that was just opened. What the modes do not want this
+/// time is not started and costs nothing.
+///
+/// The trace has steps, pictures and snapshots. While it runs, `Tracing.start` fails for the context.
+pub fn Context.start_recordings(c: Context, plan: RecordingPlan) -> TestRecordings needs { Browser } fails { Error } {
+    let (trace, video) = (started_mode(plan.trace, plan.retry), started_mode(plan.video, plan.retry))
+    let owner = Browser.page_state(settings_key(c))
+    if trace != .Off && owner.taped.is_some() { fail .Protocol { method: "start_recordings", detail: "the context is recorded already; stop its tracing first" } }
+    if video != .Off && owner.filmed.is_some() { fail .Protocol { method: "start_recordings", detail: "the context has videos already, from record_video" } }
+    // The size is looked at before anything runs.
+    if video != .Off { film_context(c, plan.video_size, "")? }
+    if trace != .Off { c.tracing().start(TraceRecording { screenshots: true, snapshots: true, title: plan.title.clone() })? }
+    TestRecordings { context: c.clone(), trace, video }
+}
+
+/// Ends the recordings and returns the files that were written: "trace.zip", and "video.mov" for the
+/// first page, "video-2.mov" for the second.
+///
+/// Call it before the context is closed. What is dropped is never written, and then this does not fail.
+/// The recordings are over also when a file cannot be written. Only their owner can read the files.
+pub fn TestRecordings.finish(move r: TestRecordings, end: RecordingEnd) -> Vec<RecordedFile> needs { Browser, std.sys.Fs } fails { Error } {
+    let (folder, failed) = match end { .Passed { folder } => (folder.clone(), false), .Failed { folder } => (folder.clone(), true), .Drop => ("", false) }
+    let drops = end is .Drop
+    let (trace, video) = (!drops && is_kept(r.trace, failed), !drops && is_kept(r.video, failed))
+    if (trace || video) && folder.is_empty() {
+        end_both(r, "", false, false)?
+        fail .Protocol { method: "recordings.finish", detail: "the folder is empty; name one for the files" }
+    }
+    let ended = try end_both(r, folder, trace, video)
+    // A context that is closed has nothing left, and nobody wants it.
+    if !trace && !video { return [] }
+    ended?
+}
+
+/// `.Off` for a recording that this try does not want.
+priv fn started_mode(mode: RecordingMode, retry: u64) -> RecordingMode { if mode == .OnFirstRetry && retry != 1 { .Off } else { mode } }
+
+priv fn is_kept(mode: RecordingMode, failed: bool) -> bool { mode == .On || mode == .OnFirstRetry || (mode == .RetainOnFailure && failed) }
+
+priv fn end_both(r: TestRecordings, folder: str, trace: bool, video: bool) -> Vec<RecordedFile> needs { Browser, std.sys.Fs } fails { Error } {
+    let files: Vec<RecordedFile> = []
+    let zip_file = if trace { std.path.join(folder, "trace.zip") } else { "" }
+    let traced: Result<(), Error> = if r.trace == .Off { .Ok(()) } else { try r.context.tracing().stop(zip_file) }
+    let filmed: Result<Vec<RecordedFile>, Error> = if r.video == .Off { .Ok([]) } else { try end_film(r.context, folder, video) }
+    traced?
+    if trace { files.push(RecordedFile { name: "trace", path: zip_file, content_type: "application/zip" }) }
+    files.append_move(filmed?)
+    files
+}
+
+/// Ends the videos of a context, and writes them if they are wanted.
+priv fn end_film(c: Context, folder: str, wanted: bool) -> Vec<RecordedFile> needs { Browser, std.sys.Fs } fails { Error } {
+    let key = settings_key(c)
+    if Browser.page_state(key).filmed.is_none() { fail .Protocol { method: "recordings.finish", detail: "the videos are gone, because the context was closed before" } }
+    let written: Result<Vec<RecordedFile>, Error> = if wanted { try write_films(key, folder) } else { .Ok([]) }
+    Browser.change_page(key, .Filmed(.None))
+    Browser.tape(.ReelsOver(key.clone()))
+    rest_film(c)?
+    written?
+}
+
+priv fn write_films(key: str, folder: str) -> Vec<RecordedFile> needs { Browser, std.sys.Fs } fails { Error } {
+    let files: Vec<RecordedFile> = []
+    for target in Browser.reel_names(key) {
+        await_picture(key, target)?
+        for reel in Browser.reels(key, target, false) {
+            // Chrome never drew this page.
+            let .Some(bytes) = reel_file(reel) else { continue }
+            let name = if files.is_empty() { "video" } else { "video-${files.len() + 1}" }
+            let path = std.path.join(folder, "$name.mov")
+            write_video("recordings.finish", path, bytes)?
+            files.push(RecordedFile { name, path, content_type: "video/quicktime" })
+        }
+    }
+    files
+}
