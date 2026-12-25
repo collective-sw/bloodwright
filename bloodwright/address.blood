@@ -1,0 +1,47 @@
+// Addresses that are relative to the `base_url` of a context.
+
+namespace bloodwright
+
+/// Whether `url` names its scheme, as "https://a/" and "about:blank" do.
+priv fn has_scheme(url: str) -> bool {
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if c == ':' { return i > 0 }
+        if !letter && (i == 0 || !((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.')) { return false }
+    }
+    false
+}
+
+priv fn check_base(base: str) fails { Error } {
+    for scheme in ["http://", "https://"] {
+        if base.starts_with(scheme) && end_of_site(base) > scheme.len() { return }
+    }
+    fail .Protocol { method: "new_context_with", detail: "the base_url ${json_string(base)} is not a whole address; write it as in \"http://localhost:3000\"" }
+}
+
+/// Where the first of `ends` is in `url` from `from` on, or its length.
+priv fn end_at(url: str, from: u64, ends: str) -> u64 {
+    for i in from..url.len() {
+        for k in 0..ends.len() { if url.byte(i) == ends.byte(k) { return i } }
+    }
+    url.len()
+}
+
+/// Where the scheme and the host of `base` end.
+priv fn end_of_site(base: str) -> u64 { end_at(base, (base.find("://") ?? 0) + 3, "/?#") }
+
+/// The address `url` stands for on a page of `base`, as in a link. Chrome takes care of the dots in
+/// it. Without a base, or for a whole address, it is `url` itself.
+priv fn resolve_address(base: str, url: str) -> str {
+    if base.is_empty() || has_scheme(url) { return url.clone() }
+    if url.starts_with("//") { return "${base[0..base.find("//") ?? 0]}$url" }
+    let site = end_of_site(base)
+    if url.starts_with("/") { return "${base[0..site]}$url" }
+    let path_end = end_at(base, site, "?#")
+    if url.is_empty() || url.starts_with("#") { return "${base[0..end_at(base, site, "#")]}$url" }
+    if url.starts_with("?") { return "${base[0..path_end]}$url" }
+    let folder = path_end
+    while folder > site && base.byte(folder - 1) != '/' { folder -= 1 }
+    if folder == site { "${base[0..site]}/$url" } else { "${base[0..folder]}$url" }
+}

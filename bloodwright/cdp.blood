@@ -666,3 +666,96 @@ priv fn cdp_mouse_second_click(session: str, x: f64, y: f64, timeout_ms: u64) ne
         let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
     }
 }
+
+// ---- Contexts, emulation, clock and the browser (0.3) ------------------------------------------
+
+/// Gives the page a window and a screen of its own.
+priv fn cdp_set_device(session: str, device: Device) needs { Browser } fails { Error } {
+    let Device { size, screen, scale, mobile } = device
+    // Only a mobile page is told how the device is held. Chrome would say "landscape" of every one.
+    let held = if !mobile { "" }
+        else if size.width > size.height { r#","screenOrientation":{"type":"landscapePrimary","angle":90}"# }
+        else { r#","screenOrientation":{"type":"portraitPrimary","angle":0}"# }
+    let params = "{\"width\":${size.width},\"height\":${size.height},\"deviceScaleFactor\":$scale,\"mobile\":$mobile,\"screenWidth\":${screen.width},\"screenHeight\":${screen.height}$held}"
+    let _ = cdp_call(session, "Emulation.setDeviceMetricsOverride", params, COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_set_touch(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true,"maxTouchPoints":1}"#, COMMAND_TIMEOUT_MS)?
+}
+
+/// Sets the user agent and the language that requests ask for. An empty one stays that of the
+/// browser.
+priv fn cdp_set_user_agent(session: str, user_agent: str, language: str, mobile: bool) needs { Browser } fails { Error } {
+    let accept = if language.is_empty() { "" } else { ",\"acceptLanguage\":${json_string(language)}" }
+    // Chrome on Android says in further headers what it runs on. Other user agents have no such thing.
+    let more = if index_of(user_agent, "Android ") is .Some(at) {
+        let about = user_agent[at + 8..user_agent.len()].clone()
+        let parts = about[0..about.find(")") ?? about.len()].clone().split("; ")
+        let model = if parts.len() > 1 { parts[1].clone() } else { "" }
+        ",\"userAgentMetadata\":{\"platform\":\"Android\",\"platformVersion\":${json_string(parts[0])},\"architecture\":\"\",\"model\":${json_string(model)},\"mobile\":$mobile}"
+    } else { "" }
+    let _ = cdp_call(session, "Emulation.setUserAgentOverride", "{\"userAgent\":${json_string(user_agent)}$accept$more}", COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_set_locale(session: str, locale: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Emulation.setLocaleOverride", "{\"locale\":${json_string(locale)}}", COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_set_timezone(session: str, zone: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Emulation.setTimezoneOverride", "{\"timezoneId\":${json_string(zone)}}", COMMAND_TIMEOUT_MS)?
+}
+
+/// `None`: the place cannot be found out.
+priv fn cdp_set_geolocation(session: str, place: Option<Geolocation>) needs { Browser } fails { Error } {
+    let params = if place is .Some(known) { "{\"latitude\":${known.latitude},\"longitude\":${known.longitude},\"accuracy\":${known.accuracy}}" } else { "{}" }
+    let _ = cdp_call(session, "Emulation.setGeolocationOverride", params, COMMAND_TIMEOUT_MS)?
+}
+
+/// Runs no script of the page from the next document on. Ours still run.
+priv fn cdp_disable_scripts(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Emulation.setScriptExecutionDisabled", r#"{"value":true}"#, COMMAND_TIMEOUT_MS)?
+}
+
+/// Sets every wish and the kind of media. An empty value leaves that of the machine.
+priv fn cdp_set_all_media(session: str, media: Media) needs { Browser } fails { Error } {
+    let kind = match media.media_type { .Some(.Print) => "print", .Some(.Screen) => "screen", .None => "" }
+    let motion = match media.reduced_motion { .Some(true) => "reduce", .Some(false) => "no-preference", .None => "" }
+    let scheme = match media.color_scheme { .Some(.Dark) => "dark", .Some(.Light) => "light", .None => "" }
+    let forced = match media.forced_colors { .Some(true) => "active", .Some(false) => "none", .None => "" }
+    let contrast = match media.more_contrast { .Some(true) => "more", .Some(false) => "no-preference", .None => "" }
+    let wishes: Vec<(str, str)> = [("prefers-reduced-motion", motion), ("prefers-color-scheme", scheme), ("forced-colors", forced), ("prefers-contrast", contrast)]
+    let features = std.text.join(["{\"name\":\"$name\",\"value\":\"$value\"}" for (name, value) in wishes], ",")
+    let _ = cdp_call(session, "Emulation.setEmulatedMedia", "{\"media\":\"$kind\",\"features\":[$features]}", COMMAND_TIMEOUT_MS)?
+}
+
+/// Chrome's own name of `permission`.
+priv fn permission_name(permission: Permission) -> str {
+    match permission {
+        .Geolocation => "geolocation",
+        .Notifications => "notifications",
+        .Camera => "videoCapture",
+        .Microphone => "audioCapture",
+        .Clipboard => "clipboardReadWrite",
+        .Midi => "midi",
+        .MidiSysex => "midiSysex",
+        .BackgroundSync => "backgroundSync",
+        .Sensors => "sensors",
+        .LocalFonts => "localFonts",
+        .PaymentHandler => "paymentHandler",
+        .StorageAccess => "storageAccess",
+        .LocalNetwork => "localNetworkAccess",
+    }
+}
+
+/// Grants exactly `permissions` to `origin` in `context`, and denies the others. An empty `origin` is
+/// every site.
+priv fn cdp_grant_permissions(context: str, origin: str, permissions: Vec<Permission>) needs { Browser } fails { Error } {
+    let site = if origin.is_empty() { "" } else { ",\"origin\":${json_string(origin)}" }
+    let names = std.text.join(["\"${permission_name(permission)}\"" for permission in permissions], ",")
+    let _ = cdp_call("", "Browser.grantPermissions", "{\"browserContextId\":${json_string(context)}$site,\"permissions\":[$names]}", COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_reset_permissions(context: str) needs { Browser } fails { Error } {
+    let _ = cdp_call("", "Browser.resetPermissions", "{\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?
+}

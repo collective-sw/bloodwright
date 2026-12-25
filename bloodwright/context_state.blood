@@ -1,0 +1,56 @@
+// What `Browser.Live` remembers of a context beside its pages. It is kept in the same list as the
+// state of the pages, under the id of the context, so that every clone of a `Context` changes the
+// same one. A context for which nothing was remembered costs nothing.
+
+namespace bloodwright
+
+priv struct ContextState {
+    /// The sessions of the pages that `Context.new_page` has opened, also of those closed since.
+    pages: Vec<str> = [],
+    /// What `set_geolocation` said last, for the pages to come. `None`: it was not called.
+    geolocation: Option<Option<Geolocation>> = .None,
+    /// The permissions given so far, by the site they are for. An empty site is every site.
+    granted: Vec<Grant> = [],
+}
+
+/// The permissions of one site.
+@derive(Eq, Show)
+priv struct Grant { origin: str, permissions: Vec<Permission> }
+
+/// One change of a `ContextState`, made by a call of the library.
+priv enum ContextChange {
+    PageOpened(str),
+    Geolocation(Option<Geolocation>),
+    /// Adds to what the site may do already.
+    Granted(Grant),
+    GrantsGone,
+}
+
+priv fn change_context(mut c: ContextState, move change: ContextChange) {
+    match move change {
+        .PageOpened(session) => c.pages.push(session),
+        .Geolocation(place) => { c.geolocation = .Some(place) },
+        .Granted(grant) => {
+            for i in 0..c.granted.len() {
+                if c.granted[i].origin != grant.origin { continue }
+                for permission in grant.permissions { if !c.granted[i].permissions.contains(permission) { c.granted[i].permissions.push(permission) } }
+                return
+            }
+            c.granted.push(grant)
+        },
+        .GrantsGone => { c.granted = [] },
+    }
+}
+
+/// What is remembered of the context `id`.
+priv fn context_state(id: str) -> ContextState needs { Browser } { Browser.page_state(id).context.clone() }
+
+priv fn note_in_context(id: str, move change: ContextChange) needs { Browser } { Browser.change_page(id, .Context(move change)) }
+
+/// The outcome of a command to one of the pages of a context. A page that is gone by now needs no
+/// setting, and that it is gone is nobody's fault.
+priv fn unless_gone(move r: Result<(), Error>) fails { Error } {
+    let .Err(e) = move r else { return }
+    if e is .Protocol { detail, .. } && (detail == PAGE_CLOSED || detail == PAGE_CRASHED) { return }
+    fail e
+}

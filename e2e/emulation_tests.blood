@@ -1,0 +1,292 @@
+// The options of a context: device, language, time zone, place, permissions, media, scripts and
+// the base address.
+
+namespace e2e
+
+/// What the lab site saw of a request to `/headers`.
+@derive(std.Json, std.Eq, std.Show)
+struct SeenHeaders { language: str, agent: str, mobile: str, platform: str }
+
+const LAB_PAGE: str = r#"<!DOCTYPE html><meta name="viewport" content="width=device-width"><title>Lab</title>
+<p id=out>no script</p><button id=go>Go</button><a id=next href="other">Next</a><input id=field>
+<script>out.textContent = "script"; go.onclick = () => { out.textContent = "clicked" }</script>"#
+
+/// Beside the pages of `Site`, a site for the tests of contexts.
+layer LabSite: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/headers", 1)?
+        b.add(.Get, "/deep/{name}", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id() {
+            0 | 2 => html(200, LAB_PAGE),
+            _ => http.Response.json(200, SeenHeaders {
+                language: req.header("Accept-Language") ?? "",
+                agent: req.header("User-Agent") ?? "",
+                mobile: req.header("Sec-CH-UA-Mobile") ?? "",
+                platform: req.header("Sec-CH-UA-Platform") ?? "",
+            }),
+        }
+    }
+}
+
+fn seen_headers(page: bloodwright.Page) -> SeenHeaders needs { bloodwright.Browser } fails { bloodwright.Error } {
+    page.eval<SeenHeaders>("JSON.parse(document.body.innerText)")?
+}
+
+/// `getCurrentPosition` as text: "52.5 13.25 7", or "error 1".
+const WHERE: str = "new Promise(done => navigator.geolocation.getCurrentPosition(p => done([p.coords.latitude, p.coords.longitude, p.coords.accuracy].join(' ')), e => done('error ' + e.code)))"
+
+fn may(page: bloodwright.Page, name: str) -> str needs { bloodwright.Browser } fails { bloodwright.Error } {
+    page.eval<str>("navigator.permissions.query({ name: '$name' }).then(p => p.state)")?
+}
+
+@tag("chrome")
+test "a phone: its size, its screen, its touch and its user agent, on every page and after navigations" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context_with(bloodwright.devices.iphone_13())?
+        let page = context.new_page()?
+        let device = "[innerWidth, innerHeight, devicePixelRatio, screen.width, screen.height, navigator.maxTouchPoints]"
+        let about = "[screen.orientation.type, String('ontouchstart' in window), String(matchMedia('(pointer: coarse)').matches)]"
+        with_site() { port =>
+            for url in ["http://127.0.0.1:$port/", "http://localhost:$port/deep/a"] {
+                page.goto(url)?
+                assert page.eval<Vec<f64>>(device)? == [390.0, 844.0, 3.0, 390.0, 844.0, 1.0]
+                assert page.eval<Vec<str>>(about)? == ["portrait-primary", "true", "true"]
+                assert page.eval<str>("navigator.userAgent")?.contains("iPhone OS 17_5")
+            }
+            // Another size leaves the rest of the device, over navigations too.
+            page.set_viewport(500, 300)?
+            page.goto("http://127.0.0.1:$port/")?
+            assert page.eval<Vec<f64>>(device)? == [500.0, 300.0, 3.0, 390.0, 844.0, 1.0]
+            assert page.eval<Vec<str>>(about)?[0] == "landscape-primary"
+            page.goto("http://127.0.0.1:$port/headers")?
+            assert seen_headers(page)?.agent.contains("iPhone OS 17_5")
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the ready devices are what they say, and can be changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let sizes = "[innerWidth, innerHeight, devicePixelRatio, screen.width, screen.height, navigator.maxTouchPoints]"
+        let cases: Vec<(bloodwright.ContextOptions, Vec<f64>)> = [
+            (bloodwright.devices.pixel_7(), [412.0, 915.0, 2.625, 412.0, 915.0, 1.0]),
+            (bloodwright.devices.ipad_10(), [820.0, 1180.0, 2.0, 820.0, 1180.0, 1.0]),
+            (bloodwright.devices.landscape(bloodwright.devices.ipad_10()), [1180.0, 820.0, 2.0, 1180.0, 820.0, 1.0]),
+            (bloodwright.devices.desktop_chrome(), [1280.0, 720.0, 1.0, 1920.0, 1080.0, 0.0]),
+            (bloodwright.ContextOptions { device_scale_factor: .Some(1.5), ..bloodwright.devices.pixel_7() }, [412.0, 915.0, 1.5, 412.0, 915.0, 1.0]),
+        ]
+        with_site() { port =>
+            for (options, expected) in cases {
+                let context = bloodwright.new_context_with(options)?
+                let page = context.new_page()?
+                page.goto("http://127.0.0.1:$port/")?
+                assert page.eval<Vec<f64>>(sizes)? == expected
+                context.close()?
+            }
+            // Chrome on Android tells servers more than its user agent.
+            let context = bloodwright.new_context_with(bloodwright.devices.pixel_7())?
+            let page = context.new_page()?
+            page.goto("http://127.0.0.1:$port/headers")?
+            let seen = seen_headers(page)?
+            assert seen.mobile == "?1" && seen.platform == "\"Android\"" && seen.agent.contains("Pixel 7")
+            assert page.eval<str>("navigator.userAgentData.getHighEntropyValues(['model', 'platformVersion']).then(v => v.model + ' ' + v.platformVersion)")? == "Pixel 7 14"
+            context.close()?
+        }?
+    }
+}
+
+@tag("chrome")
+test "locale, time zone and user agent reach scripts and servers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { locale: "de-DE", timezone: "Asia/Tokyo" })?
+        let page = context.new_page()?
+        let named = bloodwright.new_context_with(bloodwright.ContextOptions { user_agent: "Mine/1.0" })?
+        let other = named.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/headers")?
+            let seen = seen_headers(page)?
+            assert seen.language.starts_with("de-DE")
+            // Without a `user_agent`, that of the browser stays.
+            assert seen.agent.contains("Chrome/")
+            assert page.eval<str>("(1234.5).toLocaleString() + ' ' + navigator.language")? == "1.234,5 de-DE"
+            assert page.eval<str>("Intl.DateTimeFormat().resolvedOptions().timeZone + ' ' + new Date(0).getHours()")? == "Asia/Tokyo 9"
+            other.goto("http://127.0.0.1:$port/headers")?
+            assert seen_headers(other)?.agent == "Mine/1.0"
+            assert other.eval<str>("navigator.userAgent")? == "Mine/1.0"
+            assert !other.eval<str>("Intl.DateTimeFormat().resolvedOptions().timeZone + navigator.language")?.contains("Tokyo")
+        }?
+        context.close()?
+        named.close()?
+    }
+}
+
+@tag("chrome")
+test "a place needs its permission, and moves on all pages of the context" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let berlin = bloodwright.Geolocation { latitude: 52.5, longitude: 13.25, accuracy: 7.0 }
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { geolocation: .Some(berlin), permissions: [.Geolocation] })?
+        let page = context.new_page()?
+        let closed = context.new_page()?
+        closed.close()?
+        let plain = bloodwright.new_context()?
+        let stranger = plain.new_page()?
+        with_site() { port =>
+            page.goto("http://localhost:$port/")?
+            assert page.eval<str>(WHERE)? == "52.5 13.25 7"
+            // A page that is closed by now does not stop the others from moving.
+            context.set_geolocation(.Some(bloodwright.Geolocation { latitude: -1.5, longitude: 2.0 }))?
+            assert page.eval<str>(WHERE)? == "-1.5 2 0"
+            // Pages that open later are there too, and not where the options said.
+            let late = context.new_page()?
+            late.goto("http://localhost:$port/")?
+            assert late.eval<str>(WHERE)? == "-1.5 2 0"
+            context.set_geolocation(.None)?
+            assert page.eval<str>(WHERE)? == "error 2"
+            // Another context knows nothing of it.
+            plain.set_geolocation(.Some(berlin))?
+            stranger.goto("http://localhost:$port/")?
+            plain.grant_permissions([.Notifications])?
+            assert stranger.eval<str>(WHERE)? == "error 1"
+            plain.grant_permissions([.Geolocation])?
+            assert stranger.eval<str>(WHERE)? == "52.5 13.25 7"
+        }?
+        let r = try context.set_geolocation(.Some(bloodwright.Geolocation { latitude: 90.5, longitude: 0.0 }))
+        assert refusal(move r) == "set_geolocation failed: the latitude 90.5 is not between -90 and 90"
+        context.close()?
+        plain.close()?
+    }
+}
+
+@tag("chrome")
+test "permissions add up, are for one site or for all, and can be taken back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            let site = "http://localhost:$port"
+            page.goto("$site/")?
+            assert may(page, "geolocation")? == "prompt"
+            context.grant_permissions([.Geolocation], site)?
+            assert may(page, "geolocation")? == "granted"
+            // What was never granted is denied from now on.
+            assert may(page, "midi")? == "denied"
+            context.grant_permissions([.Midi], site)?
+            assert may(page, "midi")? == "granted" && may(page, "geolocation")? == "granted"
+            page.goto("http://127.0.0.1:$port/")?
+            assert may(page, "geolocation")? == "prompt"
+            context.clear_permissions()?
+            page.goto("$site/")?
+            assert may(page, "geolocation")? == "prompt" && may(page, "midi")? == "prompt"
+            // Those of before are gone for good, and not given again with the next.
+            context.grant_permissions([.Camera], site)?
+            assert may(page, "camera")? == "granted" && may(page, "geolocation")? == "denied"
+        }?
+        assert refusal(try context.grant_permissions([.Midi], "shop.test")) == "grant_permissions failed: \"shop.test\" is not a site; write it as in \"https://shop.test\""
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "every permission has a name that Chrome knows" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        context.grant_permissions([.Geolocation, .Notifications, .Camera, .Microphone, .Clipboard, .Midi, .MidiSysex, .BackgroundSync, .Sensors, .LocalFonts, .PaymentHandler, .StorageAccess, .LocalNetwork])?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "print, forced colors and contrast, for a page and for a context" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let wishes = "['print', '(forced-colors: active)', '(prefers-contrast: more)', '(prefers-color-scheme: dark)', '(prefers-reduced-motion: reduce)'].map(q => matchMedia(q).matches)"
+        let all = bloodwright.Media { media_type: .Some(.Print), forced_colors: .Some(true), more_contrast: .Some(true), color_scheme: .Some(.Dark), reduced_motion: .Some(true) }
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { media: all })?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/")?
+            assert page.eval<Vec<bool>>(wishes)? == [true, true, true, true, true]
+            page.emulate_media(bloodwright.Media { media_type: .Some(.Print) })?
+            assert page.eval<Vec<bool>>(wishes)?[0]
+            assert !page.eval<Vec<bool>>(wishes)?[1]
+            page.emulate_media(bloodwright.Media { media_type: .Some(.Screen), forced_colors: .Some(false), more_contrast: .Some(false), color_scheme: .Some(.Light), reduced_motion: .Some(false) })?
+            assert page.eval<Vec<bool>>(wishes)? == [false, false, false, false, false]
+            assert page.eval<Vec<bool>>("['(forced-colors: none)', '(prefers-contrast: no-preference)', '(prefers-color-scheme: light)', '(prefers-reduced-motion: no-preference)'].map(q => matchMedia(q).matches)")? == [true, true, true, true]
+            page.emulate_media(bloodwright.Media { media_type: .Some(.Print) })?
+            page.emulate_media(bloodwright.Media {})?
+            assert !page.eval<Vec<bool>>(wishes)?[0]
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "without JavaScript the page runs none, and reading it still works" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { java_script: false })?
+        let page = context.new_page()?
+        with_site() { port =>
+            for url in ["http://127.0.0.1:$port/", "http://localhost:$port/"] {
+                page.goto(url)?
+                assert page.locator("#out").text()? == "no script"
+                assert page.eval<u64>("1 + 1")? == 2
+            }
+            page.locator("#field").fill("typed")?
+            assert page.locator("#field").value()? == "typed"
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "relative addresses start from the base_url" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port =>
+            let site = "http://127.0.0.1:$port"
+            let context = bloodwright.new_context_with(bloodwright.ContextOptions { base_url: "$site/deep/" })?
+            let page = context.new_page()?
+            page.goto("one?a=1")?
+            assert page.url()? == "$site/deep/one?a=1"
+            page.goto("/headers")?
+            assert page.url()? == "$site/headers"
+            assert page.goto_status("../deep/two")? == 200
+            page.wait_for_url("/deep/two")?
+            page.goto("about:blank")?
+            assert page.url()? == "about:blank"
+            context.close()?
+            // The error tells the whole address.
+            let nowhere = bloodwright.new_context_with(bloodwright.ContextOptions { base_url: "http://127.0.0.1:1" })?
+            assert refusal(try nowhere.new_page()?.goto("a")) == "goto http://127.0.0.1:1/a: net::ERR_UNSAFE_PORT"
+            nowhere.close()?
+        }?
+    }
+}
+
+@tag("chrome")
+test "options that cannot be are refused with the reason, and leave no context behind" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let phone = bloodwright.devices.iphone_13()
+        for (options, why) in [
+            (bloodwright.ContextOptions { is_mobile: true }, "device_scale_factor, screen and is_mobile need a viewport"),
+            (bloodwright.ContextOptions { device_scale_factor: .Some(0.0), ..phone.clone() }, "a device_scale_factor of 0.0 is not above 0"),
+            (bloodwright.ContextOptions { screen: .Some(bloodwright.Viewport { width: 5, height: 0 }), ..phone.clone() }, "a viewport of 5 by 0 has nothing to show; both sides must be at least 1"),
+            (bloodwright.ContextOptions { geolocation: .Some(bloodwright.Geolocation { latitude: 0.0, longitude: 200.0 }) }, "the longitude 200.0 is not between -180 and 180"),
+            (bloodwright.ContextOptions { base_url: "localhost:3000" }, "the base_url \"localhost:3000\" is not a whole address; write it as in \"http://localhost:3000\""),
+        ] {
+            assert refusal(try bloodwright.new_context_with(options)) == "new_context_with failed: $why"
+        }
+        for (options, why) in [
+            (bloodwright.ContextOptions { timezone: "Mars/One" }, "\"Mars/One\" is not a time zone; use a name such as \"Europe/Berlin\""),
+            (bloodwright.ContextOptions { locale: "not a locale" }, "\"not a locale\" is not a locale; use a name such as \"de-DE\""),
+        ] {
+            let context = bloodwright.new_context_with(options)?
+            assert refusal(try context.new_page()) == "new_page failed: $why"
+            context.close()?
+        }
+    }
+}

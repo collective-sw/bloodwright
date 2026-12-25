@@ -98,6 +98,7 @@ priv fn mux_touch(mut m: Mux, session: str, now_ms: u64) {
 }
 
 priv fn mux_change_page(mut m: Mux, session: str, move change: PageChange) {
+    if change is .ContextClosed { return m.pages.retain({ page => page.session != session }) }
     let i = page_index(mut m, session)
     change_state(mut m.pages[i], move change)
 }

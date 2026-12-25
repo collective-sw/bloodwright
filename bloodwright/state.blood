@@ -42,6 +42,10 @@ pub struct PageState {
     priv traffic: Traffic = Traffic {},
     /// Those that `wait_for_download` has not returned.
     priv downloads: Vec<Loading> = [],
+    /// The device that the page believes to be on, when its context names one.
+    priv device: Option<Device> = .None,
+    /// When this is the state of a context and not of a page.
+    priv context: ContextState = ContextState {},
 }
 
 /// One change of a `PageState`, made by a call of the library.
@@ -59,6 +63,10 @@ pub enum PageChange {
     ForgetRequests,
     /// `wait_for_download` has returned the first download.
     DownloadTold,
+    Device(Device),
+    Context(ContextChange),
+    /// Nothing needs to be remembered any more.
+    ContextClosed,
 }
 
 /// What an event says that changes the state of its page.
@@ -113,6 +121,10 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .Unroute(text) => s.routes.retain({ known => known.pattern.text != text }),
         .ForgetRequests => { s.traffic.exchanges = [] },
         .DownloadTold => { let _ = s.downloads.remove(0) ?? return },
+        .Device(device) => { s.device = .Some(device) },
+        .Context(news) => change_context(mut s.context, news),
+        // `mux_change_page` drops the whole state.
+        .ContextClosed => {},
     }
 }
 
