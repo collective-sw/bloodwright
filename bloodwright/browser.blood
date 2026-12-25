@@ -261,25 +261,28 @@ priv fn frame_corner(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, frame
         }
         x += dx
         y += dy
-        if look && !frame_is_at(mux, page, holder, inner, owner, aim.0 + x, aim.1 + y)? { return .None }
+        if look && !frame_is_at(mux, page, Held { holder: holder.clone(), frame: inner.clone(), owner: owner.clone() }, aim.0 + x, aim.1 + y)? { return .None }
         if root.is_empty() { return .Some((x, y)) }
         inner = root
     }
 }
 
-/// Whether the frame `inner`, or one in it, is what the window of `holder` shows at a point.
-priv fn frame_is_at(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, holder: str, inner: str, owner: str, x: f64, y: f64) -> bool needs { Wire, std.sys.Clock } fails { Error } {
-    let ask = cdp_metrics_command(holder)
-    let metrics = page_call(mux, holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
-    let hit = try { cdp_hit_command(holder, metrics, x, y)? } catch { bad => fail unexpected_reply(ask.method, bad) }
-    let found: str = match try page_call(mux, holder, hit.method, hit.params, COMMAND_TIMEOUT_MS) {
+/// A frame, the session that has its `<iframe>`, and what Chrome says that one is.
+priv struct Held { holder: str, frame: str, owner: str }
+
+/// Whether that frame, or one in it, is what the window of its holder shows at a point.
+priv fn frame_is_at(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, held: Held, x: f64, y: f64) -> bool needs { Wire, std.sys.Clock } fails { Error } {
+    let ask = cdp_metrics_command(held.holder)
+    let metrics = page_call(mux, held.holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
+    let hit = try { cdp_hit_command(held.holder, metrics, x, y)? } catch { bad => fail unexpected_reply(ask.method, bad) }
+    let found: str = match try page_call(mux, held.holder, hit.method, hit.params, COMMAND_TIMEOUT_MS) {
         .Ok(found) => found,
         // There is nothing at all.
         .Err(.Protocol { .. }) => return false,
         .Err(e) => fail e,
     }
-    let (same, frame) = try { cdp_read_hit(found, owner)? } catch { bad => fail unexpected_reply(hit.method, bad) }
-    same || std.sync.Shared.with_mutex(mux) { mut m => life_is_within(m.life, page, frame, inner) }
+    let (same, frame) = try { cdp_read_hit(found, held.owner)? } catch { bad => fail unexpected_reply(hit.method, bad) }
+    same || std.sync.Shared.with_mutex(mux) { mut m => life_is_within(m.life, page, frame, held.frame) }
 }
 
 /// One command to a session that Chrome knows by this name.

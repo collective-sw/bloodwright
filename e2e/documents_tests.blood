@@ -51,7 +51,7 @@ test "navigations with options return the answer of the server" {
             assert page.title()? == "Not here"
             assert refusal(try page.go_forward_with(plain)) == "go_forward failed: this is the last page of the history"
 
-            let from = bloodwright.NavigationOptions { referer: "http://elsewhere.test/x" }
+            let from = bloodwright.NavigationOptions { referer: .Some("http://elsewhere.test/x") }
             let _ = page.goto_with("$site/referer", from)?
             assert page.title()?.starts_with("http://elsewhere.test/")
 

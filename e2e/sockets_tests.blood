@@ -34,7 +34,8 @@ fn echo_sockets(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sys
             }
         } catch {
             // That caller is gone. When this task was cancelled, nobody else comes.
-            _ => if std.tasks.scope_cancelled() { return },
+            std.sys.IoError { .. } | std.Malformed { .. } | std.io.TooLong { .. } => if std.tasks.scope_cancelled() { return },
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => assert "TLS" == "",
         }
     }
 }

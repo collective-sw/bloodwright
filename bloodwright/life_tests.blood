@@ -221,7 +221,7 @@ test "the pattern of a WebSocket route as JavaScript reads it" {
 test "the exact commands of pages and frames" {
     let script = answers([("Page.navigate", r#"{"frameId":"F2","loaderId":"L2"}"#), ("Page.bringToFront", "{}"), ("Runtime.addBinding", "{}"), ("HeapProfiler.collectGarbage", "{}")])
     provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
-        assert cdp_navigate_frame("S1", "F2", "http://a/", "http://b/", 100)?.loaderId == .Some("L2")
+        assert cdp_navigate_frame("S1", "F2", "http://a/", .Some("http://b/"), 100)?.loaderId == .Some("L2")
         cdp_bring_to_front("S1")?
         cdp_add_binding("S1", "f")?
         cdp_collect_garbage("S1")?

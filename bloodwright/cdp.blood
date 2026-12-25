@@ -877,8 +877,8 @@ priv fn add_frames(mut found: Vec<FrameState>, node: TreeNode) {
 }
 
 /// Starts a navigation of `frame`. An empty `referer` sends none.
-priv fn cdp_navigate_frame(session: str, frame: str, url: str, referer: str, timeout_ms: u64) -> Navigation needs { Browser } fails { Error } {
-    let from = if referer.is_empty() { "" } else { ",\"referrer\":${json_string(referer)}" }
+priv fn cdp_navigate_frame(session: str, frame: str, url: str, referer: Option<str>, timeout_ms: u64) -> Navigation needs { Browser } fails { Error } {
+    let from = if referer is .Some(from) { ",\"referrer\":${json_string(from)}" } else { "" }
     try { cdp_command<Navigation>(session, "Page.navigate", "{\"url\":${json_string(url)},\"frameId\":${json_string(frame)}$from}", timeout_ms)? } catch {
         Error.Protocol { detail: "Cannot navigate to invalid URL", .. } => fail .Navigation { url: url.clone(), detail: "not a valid URL" },
         e => fail e,
