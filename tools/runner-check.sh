@@ -295,6 +295,29 @@ if part "server"; then
     config "{\"webServer\": {\"command\": \"python3 -I '$work/server.py' $port '$work/state' 0\", \"url\": \"http://127.0.0.1:$port/\", \"timeout\": 1500}}"
     run "sees its"
     exits 1 "a server that only answers with errors is not ready"
+    # The same with TLS, and a certificate that nobody knows.
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
+    cat >"$work/tls.py" <<'E'
+import http.server, os, socketserver, ssl, sys
+open(sys.argv[2] + "/server.pid", "w").write(str(os.getpid()))
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); context.load_cert_chain(sys.argv[3] + "/cert.pem", sys.argv[3] + "/key.pem")
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self): self.send_response(200); self.end_headers()
+    def log_message(self, *a): pass
+class S(socketserver.TCPServer):
+    allow_reuse_address = True
+    def handle_error(self, *a): pass
+server = S(("127.0.0.1", int(sys.argv[1])), H)
+server.socket = context.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+E
+    config "{\"webServer\": {\"command\": \"python3 -I '$work/tls.py' $port '$work/state' '$work'\", \"url\": \"https://127.0.0.1:$port/\", \"ignoreHTTPSErrors\": true}}"
+    run "shop_tests.blood:5"
+    exits 0 "a server with https and ignoreHTTPSErrors"
+    gone "$(cat "$work/state/server.pid")" "is stopped too"
+    config "{\"webServer\": {\"command\": \"python3 -I '$work/tls.py' $port '$work/state' '$work'\", \"url\": \"https://127.0.0.1:$port/\", \"timeout\": 1500}}"
+    run "shop_tests.blood:5"
+    exits 1 "and without it the certificate counts"
     # One that is there already.
     config "{\"webServer\": {\"command\": \"$serve\", \"url\": \"http://127.0.0.1:$port/ready\"}}"
     python3 -I "$work/server.py" "$port" "$work/state" 0 >/dev/null 2>&1 &

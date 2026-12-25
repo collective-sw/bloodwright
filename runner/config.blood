@@ -79,6 +79,8 @@ pub struct ServerConfig {
     pub port: u64 = 0,
     pub name: str = "WebServer",
     pub reuse_existing: bool = false,
+    /// Whether any certificate of an https address will do.
+    pub any_certificate: bool = false,
     pub timeout_ms: u64 = 60_000,
     pub show_stdout: bool = false,
     pub show_stderr: bool = true,
@@ -103,11 +105,12 @@ priv const TOP_KEYS: Vec<str> = [
 priv const PROJECT_KEYS: Vec<str> = ["dependencies", "teardown"]
 priv const SERVER_KEYS: Vec<str> = [
     "command", "cwd", "env", "url", "port", "name", "reuseExistingServer", "timeout", "stdout", "stderr", "gracefulShutdown",
+    "ignoreHTTPSErrors",
 ]
 /// In Playwright's config, but without a meaning here or not built.
 priv const FOREIGN_KEYS: Vec<str> = [
     "build", "captureGitInfo", "tsconfig",
-    "updateSourceMethod", "ignoreHTTPSErrors", "wait",
+    "updateSourceMethod", "wait",
 ]
 
 /// Reads the text of a config file. `shown` is its name for messages.
@@ -300,6 +303,7 @@ priv fn Fields.server(f: Fields) -> ServerConfig fails { Trouble } {
         port: f.number("port")? ?? 0,
         name: f.text("name")? ?? "WebServer",
         reuse_existing: f.flag("reuseExistingServer")? ?? false,
+        any_certificate: f.flag("ignoreHTTPSErrors")? ?? false,
         timeout_ms: f.number("timeout")? ?? 60_000,
         show_stdout: f.piped("stdout", false)?,
         show_stderr: f.piped("stderr", true)?,

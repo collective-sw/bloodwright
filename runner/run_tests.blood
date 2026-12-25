@@ -97,8 +97,10 @@ test "a web server is on this machine" {
     assert parse_url("http://localhost:3000")? == Address { host: "localhost", port: 3000, path: "/" }
     assert parse_url("http://127.0.0.1/a?b=1")? == Address { host: "127.0.0.1", port: 80, path: "/a?b=1" }
     assert parse_url("http://[::1]:81?x")? == Address { host: "[::1]", port: 81, path: "/?x" }
-    assert url_error("https://localhost") == "webServer: \"https://localhost\" is https, which the runner cannot ask; wait for its port instead"
-    assert url_error("localhost:3000") == "webServer: \"localhost:3000\" must start with http://"
+    assert parse_url("https://localhost")? == Address { host: "localhost", port: 443, path: "/", secure: true }
+    assert parse_url("https://localhost:8443/up")? == Address { host: "localhost", port: 8443, path: "/up", secure: true }
+    assert url_error("ftp://localhost") == "webServer: \"ftp://localhost\" must start with http:// or https://"
+    assert url_error("localhost:3000") == "webServer: \"localhost:3000\" must start with http:// or https://"
     for bad in ["http://example.com/", "http://localhost.example.com/", "http://localhost:0/", "http://localhost:70000/", "http://localhost@example.com/", "http://127.0.0.10:80/"] {
         assert url_error(bad) == "webServer: \"$bad\" must be on this machine, as in http://localhost:3000/ or http://127.0.0.1:3000/"
     }
