@@ -1,0 +1,134 @@
+// The pages of a context and what connects them: which are open, which one opened another, and
+// whether the browser is still there.
+
+namespace bloodwright
+
+// ---- Pop ups -------------------------------------------------------------------------------------
+
+/// The next page that this one has opened, by `window.open`, a link with a `target` or a form. Waits
+/// for it if it is not there yet.
+///
+/// It is a page like any other: it has the settings of its context, its requests, messages and
+/// dialogs are known from its first document on, and it answers dialogs as this page did when it was
+/// opened. It is returned once its first document has begun to arrive, and may still be loading.
+///
+/// In a browser that others use too, one that `BLOODWRIGHT_ENDPOINT` or `Wire.Connect` names, a pop
+/// up cannot be held until all that is set up. What its first document does early can be missing.
+pub fn Page.wait_for_popup(p: Page) -> Page needs { Browser } fails { Error } {
+    let .Popup(popup) = next_logged(p, "wait_for_popup", query_page(p, .Popup))? else { fail wrong_event("wait_for_popup") }
+    let page = Page { timeout_ms: p.timeout_ms, navigation_ms: p.navigation_ms, ..popup.clone() }
+    find_early_frames(page)?
+    page
+}
+
+/// Waits for the first document of a pop up that could not be held at its start, and finds the frames
+/// that were there before its events were turned on.
+priv fn find_early_frames(p: Page) needs { Browser } fails { Error } {
+    let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
+    loop {
+        let known = Browser.frames(p.session)
+        // An event has told of its document, as it does for a page that was held.
+        if known.is_empty() || !known[0].loader.is_empty() { return }
+        let r = try cdp_frames(p.session)
+        let frames: Vec<FrameState> = match move r {
+            .Ok(found) => found,
+            .Err(.Protocol { detail, .. }) if detail == PAGE_CLOSED => return,
+            .Err(e) => fail e,
+        }
+        let blank = known[0].url.is_empty() || known[0].url.starts_with("about:")
+        if blank || frames[0].url != "about:blank" || Browser.now_ms() >= deadline {
+            Browser.change_life(.FramesFound { page: p.session.clone(), frames })
+            return
+        }
+        Browser.pause(EVENT_WAIT_MS)?
+    }
+}
+
+/// The page that opened this one. `None` for a page that the test opened, and when the opener is
+/// closed.
+pub fn Page.opener(p: Page) -> Option<Page> needs { Browser } fails { Error } {
+    settle_any(p)?
+    Browser.origin(p.session).1
+}
+
+/// Whether the page is closed, by the test or by itself. One that has crashed is not.
+pub fn Page.is_closed(p: Page) -> bool needs { Browser } fails { Error } {
+    match try settle(p) {
+        .Ok(_) => false,
+        .Err(.Protocol { detail, .. }) if detail == PAGE_CLOSED => true,
+        .Err(.Protocol { detail, .. }) if detail == PAGE_CRASHED => false,
+        .Err(e) => fail e,
+    }
+}
+
+/// Waits until the page is closed.
+pub fn Page.wait_for_close(p: Page) needs { Browser } fails { Error } {
+    if p.is_closed()? { return }
+    let _ = next_logged(p, "wait_for_close", query_page(p, .Close))?
+}
+
+/// Makes this the page in front, as a click on its tab does.
+pub fn Page.bring_to_front(p: Page) needs { Browser } fails { Error } { cdp_bring_to_front(p.session)? }
+
+/// The context that the page is in.
+///
+/// For a page of the bare `new_page` that is the default context of the browser, which cannot be
+/// closed.
+pub fn Page.context(p: Page) -> Context needs { Browser } {
+    let id = Browser.origin(p.session).0
+    for one in Browser.contexts() { if one.context.id == id { return one.context.clone() } }
+    Context { id, timeout_ms: DEFAULT_TIMEOUT_MS }
+}
+
+/// Asks the page to give back the memory of objects that nothing uses.
+///
+/// With a `WeakRef` in the page, a test can show that an object is not kept.
+pub fn Page.request_gc(p: Page) needs { Browser } fails { Error } { cdp_collect_garbage(p.session)? }
+
+// ---- Contexts ------------------------------------------------------------------------------------
+
+/// The open pages of the context, oldest first, with the pop ups among them.
+pub fn Context.pages(c: Context) -> Vec<Page> needs { Browser } fails { Error } {
+    settle_context(c)?
+    Browser.pages(c.id)
+}
+
+/// The next page that was opened in the context, by the test or by another page. Waits for it if it
+/// is not there yet.
+pub fn Context.wait_for_page(c: Context) -> Page needs { Browser } fails { Error } {
+    let .Page(page) = next_in_context(c, "wait_for_page", .Page)? else { fail wrong_event("wait_for_page") }
+    find_early_frames(page)?
+    page.clone()
+}
+
+/// The same context with another default timeout, for its own waits and for the pages that it opens
+/// from now on.
+pub fn Context.with_timeout(move c: Context, ms: u64) -> Context { Context { timeout_ms: ms, ..c } }
+
+/// The same context with another time for the navigations of the pages that it opens from now on.
+pub fn Context.with_navigation_timeout(move c: Context, ms: u64) -> Context {
+    Context { options: ContextOptions { navigation_timeout_ms: ms, ..c.options }, ..c }
+}
+
+/// The open contexts that this connection has made, oldest first.
+///
+/// The default context of the browser is not among them, nor are those of other users of a shared
+/// browser.
+pub fn contexts() -> Vec<Context> needs { Browser } { [one.context.clone() for one in Browser.contexts()] }
+
+/// Whether the browser is still there.
+pub fn is_connected() -> bool needs { Browser } fails { Error } {
+    match try Browser.pause(EVENT_WAIT_MS) {
+        .Ok(_) => !Browser.is_lost(),
+        .Err(.Closed { .. }) => false,
+        .Err(e) => fail e,
+    }
+}
+
+/// Waits until the connection to the browser is lost, because the browser was closed or has crashed.
+pub fn wait_for_disconnect(timeout_ms: u64) needs { Browser } fails { Error } {
+    let deadline = Browser.now_ms().saturating_add(timeout_ms)
+    while is_connected()? {
+        if Browser.now_ms() >= deadline { fail .Timeout { action: "wait_for_disconnect", target: "", waited_ms: timeout_ms, last: "the browser was still connected" } }
+    }
+}

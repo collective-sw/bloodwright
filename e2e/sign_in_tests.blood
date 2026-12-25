@@ -1,0 +1,25 @@
+namespace e2e
+
+@tag("chrome")
+test "a guest signs in through a pop up and gets a price from the test" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.expose_function("priceFor")?
+        page.goto(page_file("sign-in.html")?)?
+
+        page.locator("#sign-in").click()?
+        let account = page.wait_for_popup()?
+        account.by_label("Name").fill("Ada")?
+        account.by_role("button").named("Continue").click()?
+        account.wait_for_close()?
+
+        let message = page.wait_for_console("signed in")?
+        assert message.kind == "log" && message.args()?[1] == r#"{"name":"Ada"}"#
+
+        let call = page.next_binding_call("priceFor")?
+        assert call.arg<str>(0)? == "Ada"
+        call.resolve("12.5")?
+        page.locator("#price").wait_for_text("Your price is 12.5")?
+        assert page.page_errors()?.is_empty()
+    }
+}

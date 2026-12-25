@@ -1,0 +1,79 @@
+// The WebSockets of a page: what went over them, in both directions.
+
+namespace bloodwright
+
+/// One message of a WebSocket.
+@derive(Eq, Show)
+pub enum SocketData { Text(str), Binary(Vec<u8>) }
+
+/// A WebSocket that a page has opened.
+pub struct WebSocket { priv page: Page, priv id: str, priv url: str }
+
+/// The next WebSocket that the page has opened. Waits for it if it is not there yet.
+pub fn Page.wait_for_websocket(p: Page) -> WebSocket needs { Browser } fails { Error } {
+    let .WebSocket(socket) = next_logged(p, "wait_for_websocket", query_page(p, .WebSocket))? else { fail wrong_event("wait_for_websocket") }
+    WebSocket { page: Page { timeout_ms: p.timeout_ms, ..socket.page.clone() }, ..socket.clone() }
+}
+
+/// Every WebSocket that the page has opened so far, those that are closed too.
+pub fn Page.websockets(p: Page) -> Vec<WebSocket> needs { Browser } fails { Error } {
+    let found: Vec<WebSocket> = []
+    for event in p.events(.WebSocket)? { if event is .WebSocket(socket) { found.push(socket.clone()) } }
+    found
+}
+
+pub fn WebSocket.url(s: WebSocket) -> str { s.url.clone() }
+
+priv fn of_socket(s: WebSocket, kind: EventKind) -> EventQuery { EventQuery { source: .Page(s.page.session.clone()), kind, about: s.id.clone() } }
+
+/// Everything of this kind that has happened to the WebSocket so far, oldest first. The kinds are
+/// `.FrameSent`, `.FrameReceived`, `.SocketError` and `.SocketClose`.
+pub fn WebSocket.events(s: WebSocket, kind: EventKind) -> Vec<Event> needs { Browser } fails { Error } {
+    check_kind("events", kind, is_socket_kind(kind), "a WebSocket")?
+    settle_any(s.page)?
+    Browser.events(of_socket(s, kind))
+}
+
+/// The next event of this kind of the WebSocket. Waits for it if it has not happened yet.
+pub fn WebSocket.wait_for_event(s: WebSocket, kind: EventKind) -> Event needs { Browser } fails { Error } {
+    check_kind("wait_for_event", kind, is_socket_kind(kind), "a WebSocket")?
+    next_logged(s.page, "wait_for_event(${kind_name(kind)})", of_socket(s, kind))?
+}
+
+priv fn is_socket_kind(kind: EventKind) -> bool { kind is .FrameSent | .FrameReceived | .SocketError | .SocketClose }
+
+/// Every message that the page has sent over it so far.
+pub fn WebSocket.sent(s: WebSocket) -> Vec<SocketData> needs { Browser } fails { Error } { data_in(s.events(.FrameSent)?) }
+
+/// Every message that the page has received over it so far.
+pub fn WebSocket.received(s: WebSocket) -> Vec<SocketData> needs { Browser } fails { Error } { data_in(s.events(.FrameReceived)?) }
+
+priv fn data_in(events: Vec<Event>) -> Vec<SocketData> {
+    let found: Vec<SocketData> = []
+    for event in events { match event { .FrameSent(data) | .FrameReceived(data) => found.push(data.clone()), _ => {} } }
+    found
+}
+
+/// The next message that the page has sent. Waits for it if it was not sent yet.
+pub fn WebSocket.wait_for_sent(s: WebSocket) -> SocketData needs { Browser } fails { Error } {
+    let .FrameSent(data) = next_logged(s.page, "wait_for_sent", of_socket(s, .FrameSent))? else { fail wrong_event("wait_for_sent") }
+    data.clone()
+}
+
+/// The next message that the page has received. Waits for it if it is not there yet.
+pub fn WebSocket.wait_for_received(s: WebSocket) -> SocketData needs { Browser } fails { Error } {
+    let .FrameReceived(data) = next_logged(s.page, "wait_for_received", of_socket(s, .FrameReceived))? else { fail wrong_event("wait_for_received") }
+    data.clone()
+}
+
+/// Whether the WebSocket is closed, by either side or with its page.
+pub fn WebSocket.is_closed(s: WebSocket) -> bool needs { Browser } fails { Error } {
+    if s.page.is_closed()? { return true }
+    !Browser.events(of_socket(s, .SocketClose)).is_empty()
+}
+
+/// Waits until the WebSocket is closed.
+pub fn WebSocket.wait_for_close(s: WebSocket) needs { Browser } fails { Error } {
+    if s.is_closed()? { return }
+    let _ = next_logged(s.page, "wait_for_close", of_socket(s, .SocketClose))?
+}

@@ -45,9 +45,18 @@ test "new_page opens, attaches and listens, in the default context" {
     provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
         let page = new_page()?
         assert page.session == "S1" && page.target == "T1" && page.timeout_ms == 5000
-        assert Wire.FakeControl.sent().len() == 5
-        assert Wire.FakeControl.sent()[4] == r#"{"id":1000000001,"method":"Network.enable","sessionId":"S1","params":{"maxPostDataSize":1048576}}"#
-        assert !Wire.FakeControl.sent()[0].contains("browserContextId")
+        assert Wire.FakeControl.sent().len() == 9
+        // The browser is asked for its new pages once, before the first page is opened: a second
+        // session that Chrome attached to a page later would make it drop its emulated media.
+        assert Wire.FakeControl.sent()[0] == r#"{"id":1000000001,"method":"Target.setDiscoverTargets","params":{"discover":true,"filter":[{"type":"page"},{"type":"service_worker"}]}}"#
+        assert Wire.FakeControl.sent()[5] == r#"{"id":1000000002,"method":"Network.enable","sessionId":"S1","params":{"maxPostDataSize":1048576}}"#
+        assert !Wire.FakeControl.sent()[1].contains("browserContextId")
+        // The rest is not waited for either.
+        assert Wire.FakeControl.sent().slice(6, 9) == [
+            r#"{"id":1000000003,"method":"Runtime.enable","sessionId":"S1","params":{}}"#,
+            r#"{"id":1000000004,"method":"Log.enable","sessionId":"S1","params":{}}"#,
+            r#"{"id":1000000005,"method":"Target.setAutoAttach","sessionId":"S1","params":{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"}]}}"#,
+        ]
     }
 }
 
@@ -66,8 +75,8 @@ test "a context opens pages in itself and closes by its id" {
         let _ = context.new_page()?
         context.close()?
         let sent = Wire.FakeControl.sent()
-        assert sent[1].contains(r#""browserContextId":"C1""#)
-        assert sent[6].contains(r#""browserContextId":"C1""#)
+        assert sent[2].contains(r#""browserContextId":"C1""#)
+        assert sent[sent.len() - 1].contains(r#""browserContextId":"C1""#)
     }
 }
 
@@ -81,7 +90,7 @@ test "a page that cannot be set up is closed again, and the first error is kept"
     provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
         let r = try new_page()
         assert r.err() == .Some(.Protocol { method: "Target.attachToTarget", detail: "Not allowed" })
-        assert Wire.FakeControl.sent()[2] == r#"{"id":3,"method":"Target.closeTarget","params":{"targetId":"T1"}}"#
+        assert Wire.FakeControl.sent()[3] == r#"{"id":3,"method":"Target.closeTarget","params":{"targetId":"T1"}}"#
     }
 }
 

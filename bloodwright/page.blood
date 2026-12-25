@@ -19,7 +19,7 @@ priv const EVENT_WAIT_MS: u64 = 1
 /// One tab.
 ///
 /// A plain value: it can be cloned, and it does not close the tab when it is dropped.
-pub struct Page { priv session: str, priv target: str, priv timeout_ms: u64, priv downloads: bool = false, priv base_url: str = "", priv context: str = "" }
+pub struct Page { priv session: str, priv target: str, priv timeout_ms: u64, priv downloads: bool = false, priv base_url: str = "", priv context: str = "", priv navigation_ms: u64 = GOTO_TIMEOUT_MS }
 
 /// Image bytes of a PNG screenshot.
 pub struct Png { pub bytes: Vec<u8> }
@@ -29,18 +29,28 @@ priv fn open_page(context: str, timeout_ms: u64, options: ContextOptions) -> Pag
     let target = cdp_create_target(context)?
     errdefer close_target_quietly(target)
     let session = cdp_attach(target)?
+    let page = Page { session: session.clone(), target: target.clone(), timeout_ms, downloads: options.accept_downloads, navigation_ms: options.navigation_timeout_ms, base_url: options.base_url.clone(), context: context.clone() }
+    Browser.change_life(.PageOpening { page: page.clone(), context: context.clone() })
     cdp_enable_page_events(session)?
     cdp_enable_network(session)?
+    cdp_enable_life(session)?
     set_up_page(session, context, options)?
-    Page { session, target, timeout_ms, downloads: options.accept_downloads, base_url: options.base_url.clone(), context: context.clone() }
+    add_context_scripts(page, context)?
+    Browser.change_life(.PageOpened(session))
+    page
 }
 
 priv fn close_target_quietly(target: str) needs { Browser } { cdp_close_target(target) ?? return }
 
 /// The same page with another default timeout for actions and waits (5000 ms to start).
 ///
-/// `goto` has 30 seconds whatever this says, and so has the JavaScript of `eval` and `run`.
+/// `goto` has 30 seconds whatever this says, unless `with_navigation_timeout` says otherwise. The
+/// JavaScript of `eval` and `run` has 30 seconds too.
 pub fn Page.with_timeout(move p: Page, ms: u64) -> Page { Page { timeout_ms: ms, ..p } }
+
+/// The same page with another time for `goto`, `reload`, `go_back` and `go_forward` (30000 ms to
+/// start).
+pub fn Page.with_navigation_timeout(move p: Page, ms: u64) -> Page { Page { navigation_ms: ms, ..p } }
 
 /// Navigates and waits for the `load` event.
 ///
@@ -64,15 +74,15 @@ pub fn Page.goto_status(p: Page, url: str) -> u64 needs { Browser } fails { Erro
 /// Goes to `url` and waits for `load`. Returns Chrome's id of the document, if there is a new one.
 priv fn navigate(p: Page, address: str) -> Option<str> needs { Browser } fails { Error } {
     let url = resolve_address(p.base_url, address)
-    let deadline = Browser.now_ms().saturating_add(GOTO_TIMEOUT_MS)
+    let deadline = Browser.now_ms().saturating_add(p.navigation_ms)
     let _ = Browser.take_events(p.session)
-    let started = try { cdp_navigate(p.session, url, GOTO_TIMEOUT_MS)? } catch {
-        e => fail timed_out(e, "goto", url, GOTO_TIMEOUT_MS, "the server did not answer"),
+    let started = try { cdp_navigate(p.session, url, p.navigation_ms)? } catch {
+        e => fail timed_out(e, "goto", url, p.navigation_ms, "the server did not answer"),
     }
     if started.errorText is .Some(why) { fail .Navigation { url: url.clone(), detail: why.clone() } }
     let wait = LoadWait { frame: started.frameId.clone(), loader: started.loaderId.clone(), arrived: false }
     if !wait_for_load(p.session, mut wait, Browser.take_events(p.session), deadline)? {
-        fail .Timeout { action: "goto", target: url.clone(), waited_ms: GOTO_TIMEOUT_MS, last: STILL_LOADING }
+        fail .Timeout { action: "goto", target: url.clone(), waited_ms: p.navigation_ms, last: STILL_LOADING }
     }
     wait.loader
 }
@@ -193,25 +203,25 @@ pub fn Page.go_forward(p: Page) needs { Browser } fails { Error } {
 priv fn step_to(p: Page, action: str, history: History, index: u64) needs { Browser } fails { Error } {
     let url = history.entries[index].url.clone()
     let _ = Browser.take_events(p.session)
-    let deadline = Browser.now_ms().saturating_add(GOTO_TIMEOUT_MS)
+    let deadline = Browser.now_ms().saturating_add(p.navigation_ms)
     cdp_go_to_entry(p.session, history.entries[index].id)?
     // Between two entries with the same URL, the step can be one of an iframe. The id of the tab is
     // also that of its top frame.
     let frame = if url == history.entries[history.currentIndex].url { "" } else { p.target.clone() }
     let wait = LoadWait { frame, loader: .None, arrived: false, next: .Step }
     if !wait_for_load(p.session, mut wait, Browser.take_events(p.session), deadline)? {
-        fail .Timeout { action: action.clone(), target: url, waited_ms: GOTO_TIMEOUT_MS, last: STILL_LOADING }
+        fail .Timeout { action: action.clone(), target: url, waited_ms: p.navigation_ms, last: STILL_LOADING }
     }
 }
 
 /// Loads the page again and waits for its `load` event. Has 30 seconds, as `goto` has.
 pub fn Page.reload(p: Page) needs { Browser } fails { Error } {
     let _ = Browser.take_events(p.session)
-    let deadline = Browser.now_ms().saturating_add(GOTO_TIMEOUT_MS)
+    let deadline = Browser.now_ms().saturating_add(p.navigation_ms)
     cdp_reload(p.session)?
     let wait = LoadWait { frame: p.target.clone(), loader: .None, arrived: false, next: .Document }
     if !wait_for_load(p.session, mut wait, Browser.take_events(p.session), deadline)? {
-        fail .Timeout { action: "reload", target: "", waited_ms: GOTO_TIMEOUT_MS, last: STILL_LOADING }
+        fail .Timeout { action: "reload", target: "", waited_ms: p.navigation_ms, last: STILL_LOADING }
     }
 }
 
@@ -370,6 +380,8 @@ pub fn Page.wait_for_dialog(p: Page) -> Dialog needs { Browser } fails { Error }
         let state = Browser.page_state(p.session)
         if state.dialogs.len() > state.dialogs_told {
             Browser.change_page(p.session, .DialogTold)
+            // `wait_for_event` must not give the same one again.
+            let _ = Browser.next_event(query_page(p, .Dialog))
             return state.dialogs[state.dialogs_told].clone()
         }
         if Browser.now_ms() >= deadline {

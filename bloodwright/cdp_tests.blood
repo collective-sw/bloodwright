@@ -51,6 +51,7 @@ test "contexts and tabs: the exact commands and the ids in their replies" {
         cdp_dispose_context("C1")?
         assert Wire.FakeControl.sent() == [
             r#"{"id":1,"method":"Target.createBrowserContext","params":{"disposeOnDetach":true}}"#,
+            r#"{"id":1000000001,"method":"Target.setDiscoverTargets","params":{"discover":true,"filter":[{"type":"page"},{"type":"service_worker"}]}}"#,
             r#"{"id":2,"method":"Target.createTarget","params":{"url":"about:blank","newWindow":true,"browserContextId":"C1"}}"#,
             r#"{"id":3,"method":"Target.createTarget","params":{"url":"about:blank","newWindow":true}}"#,
             r#"{"id":4,"method":"Target.attachToTarget","params":{"targetId":"T1","flatten":true}}"#,

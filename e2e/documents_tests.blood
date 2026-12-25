@@ -1,0 +1,102 @@
+namespace e2e
+
+@tag("chrome")
+test "the content of a page, and scripts and styles added to it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<!DOCTYPE html><title>T</title><p>a &lt; b</p>")?
+        assert page.content()? == "<!DOCTYPE html><html><head><title>T</title></head><body><p>a &lt; b</p></body></html>"
+        page.add_script_tag(.Content("window.one = document.title + '</scr' + 'ipt>'"))?
+        assert page.eval<str>("one")? == "T</script>"
+        page.add_script_tag(.ModuleContent("await 1; window.two = import.meta.url"))?
+        page.wait_for_function("window.two")?
+        page.add_style_tag(.Content("p { color: rgb(4, 5, 6) }"))?
+        assert page.eval<str>("getComputedStyle(document.querySelector('p')).color")? == "rgb(4, 5, 6)"
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/leaf")?
+            page.add_script_tag(.Url("/lib.js"))?
+            assert page.eval<str>("lib")? == "loaded"
+            page.add_script_tag(.ModuleUrl("/module.js"))?
+            assert page.eval<str>("window.module")? == "http://127.0.0.1:$port/module.js"
+            page.add_style_tag(.Url("/lib.css"))?
+            assert page.eval<str>("getComputedStyle(document.querySelector('p')).color")? == "rgb(1, 2, 3)"
+            assert refusal(try page.add_script_tag(.Url("/missing"))).contains("the script from /missing could not be loaded")
+            assert refusal(try page.add_style_tag(.Url("/missing"))).contains("the style from /missing could not be loaded")
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "navigations with options return the answer of the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?.with_timeout(4_000).with_navigation_timeout(4_000)
+        let plain = bloodwright.NavigationOptions {}
+        with_site() { port =>
+            let site = "http://127.0.0.1:$port"
+            let .Some(first) = page.goto_with("$site/leaf", plain)? else { fail bloodwright.Error.Closed { during: "goto" } }
+            assert first.status == 200 && first.url == "$site/leaf"
+            // After all redirects.
+            let .Some(moved) = page.goto_with("$site/moved", plain)? else { fail bloodwright.Error.Closed { during: "moved" } }
+            assert moved.status == 200 && moved.url == "$site/leaf"
+            let .Some(missing) = page.goto_with("$site/missing", plain)? else { fail bloodwright.Error.Closed { during: "missing" } }
+            assert missing.status == 404 && page.title()? == "Not here"
+            let .Some(again) = page.reload_with(plain)? else { fail bloodwright.Error.Closed { during: "reload" } }
+            assert again.status == 404
+            assert page.go_back_with(plain)?.is_none() || page.title()? == "Leaf"
+            assert page.url()? == "$site/leaf"
+            let _ = page.go_forward_with(plain)?
+            assert page.title()? == "Not here"
+            assert refusal(try page.go_forward_with(plain)) == "go_forward failed: this is the last page of the history"
+
+            let from = bloodwright.NavigationOptions { referer: .Some("http://elsewhere.test/x") }
+            let _ = page.goto_with("$site/referer", from)?
+            assert page.title()?.starts_with("http://elsewhere.test/")
+
+            // Nothing to answer.
+            assert page.goto_with("$site/referer#part", plain)?.is_none()
+            assert page.url()?.ends_with("#part")
+            assert page.goto_with("data:text/html,<title>D</title>", plain)?.is_none()
+            assert page.title()? == "D"
+            assert page.goto_with("about:blank", plain)?.is_none()
+        }?
+        assert refusal(try page.goto_with("http://127.0.0.1:1/", plain)) == "goto http://127.0.0.1:1/: net::ERR_UNSAFE_PORT"
+        context.close()?
+        assert refusal(try page.goto_with("about:blank", plain)).contains("closed")
+    }
+}
+
+@tag("chrome")
+test "how far a navigation must have come, and how long it may take" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?.with_timeout(4_000).with_navigation_timeout(4_000)
+        with_site() { port =>
+            let site = "http://127.0.0.1:$port"
+            // A picture that never comes holds the `load` event: nobody takes calls at this port.
+            let silent = http.listen(0)?
+            defer std.sys.Net.close_quiet(move silent)
+            let silent_port = std.sys.Net.local_port(silent)?
+            let slow = "http://127.0.0.1:$silent_port/slow.png"
+            let pictures = "$site/picture?$silent_port"
+            let _ = page.goto_with(pictures, bloodwright.NavigationOptions { until: .Commit })?
+            assert page.url()? == pictures
+            let _ = page.goto_with(pictures, bloodwright.NavigationOptions { until: .DomContentLoaded })?
+            assert page.locator("p").text()? == "here"
+            let short = bloodwright.NavigationOptions { timeout_ms: .Some(150) }
+            assert refusal(try page.goto_with(pictures, short)) == "goto $pictures: timed out after 150ms; the page was still loading"
+            assert refusal(try page.reload_with(short)) == "reload: timed out after 150ms; the page was still loading"
+            assert refusal(try page.clone().with_navigation_timeout(130).goto(pictures)).contains("timed out after 130ms")
+            page.set_content_with("<title>S</title><img src='$slow'>", .DomContentLoaded)?
+            assert page.title()? == "S"
+            assert refusal(try page.clone().with_timeout(120).set_content_with("<img src='$slow'>", .Load)).contains("timed out after 120ms")
+
+            // The `/popup` page asks for something when it is loaded.
+            let _ = page.goto_with("$site/popup", bloodwright.NavigationOptions { until: .NetworkIdle })?
+            assert page.wait_for_response("**/data")?.status == 200
+        }?
+        context.close()?
+    }
+}

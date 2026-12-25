@@ -1,0 +1,219 @@
+namespace e2e
+
+@tag("chrome")
+test "a pop up is a full page, known from its first document on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/links")?
+            page.locator("#blank").click()?
+            let tab = page.wait_for_popup()?
+            assert tab.url()? == "http://127.0.0.1:$port/popup"
+            tab.locator("#text").wait_for_text("popped")?
+            tab.wait_for_load_state(.Load)?
+            // What happened before the test asked for it.
+            assert texts(tab.console_messages()?) == ["pop up at /popup"]
+            assert tab.requests("**/popup")?.len() == 1
+            assert tab.wait_for_request("**/data")?.method == "GET"
+            assert tab.events(.Load)?.len() == 1
+            assert page.console_messages()?.is_empty()
+            // A link with a target has no opener for scripts, and one for tests.
+            let .Some(opener) = tab.opener()? else { fail bloodwright.Error.Closed { during: "opener" } }
+            assert opener.title()? == "Links"
+            assert page.opener()?.is_none()
+
+            // One with a name, from a form.
+            page.locator("#send").click()?
+            assert page.wait_for_popup()?.url()?.starts_with("http://127.0.0.1:$port/popup")
+            assert refusal(try page.clone().with_timeout(60).wait_for_popup()) == "wait_for_popup: timed out after 60ms; all 2 so far were returned before"
+            assert [(one.title()?) for one in context.pages()?] == ["Links", "Pop up", "Pop up"]
+
+            // It can open one itself.
+            tab.run("open('/leaf')")?
+            let leaf = tab.wait_for_popup()?
+            leaf.locator("#tap").click()?
+            leaf.locator("#tap").wait_for_text("tapped")?
+            let known = context.pages()?.len()
+            leaf.close()?
+            assert context.pages()?.len() == known - 1
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a pop up that asks at once is answered as its opener is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/links")?
+            page.locator("#open").click()?
+            let no = page.wait_for_popup()?
+            assert no.wait_for_dialog()?.message == "Stay?"
+            no.wait_for_load_state(.Load)?
+            assert no.eval<bool>("answer")? == false
+            page.on_dialog(.Accept)?
+            page.locator("#open").click()?
+            let yes = page.wait_for_popup()?
+            yes.wait_for_load_state(.Load)?
+            assert yes.eval<bool>("answer")? == true
+            assert page.dialogs()?.is_empty()
+            // From now on it has an answer of its own.
+            yes.on_dialog(.Dismiss)?
+            assert yes.eval<bool>("confirm('b')")? == false
+            assert page.eval<bool>("confirm('c')")? == true
+            page.run("open('/popup?throw')")?
+            assert page.wait_for_popup()?.wait_for_page_error("")?.name == "TypeError"
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a pop up has the settings of its context before its first script runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let options = bloodwright.ContextOptions { viewport: .Some(bloodwright.Viewport { width: 411, height: 500 }) }
+        let context = bloodwright.new_context_with(options)?
+        let page = context.new_page()?
+        // This is a setting of the page, and not of its context.
+        page.add_init_script("window.INIT = 'page only'")?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/links")?
+            page.locator("#blank").click()?
+            let tab = page.wait_for_popup()?
+            tab.wait_for_load_state(.Load)?
+            assert tab.eval<u64>("wide")? == 411
+            assert tab.eval<str>("early")? == "none"
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "in a shared browser pop ups work too, and nobody holds the pages of others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage } {
+        let profile = new_profile_path()?
+        defer remove_folder(profile)
+        provide { bloodwright.Wire.Launch(bloodwright.LaunchOptions { profile_dir: profile.clone() }), bloodwright.Browser.Live } {
+            let endpoint = endpoint_of(profile)?
+            provide { bloodwright.Wire.Connect(endpoint.clone()), bloodwright.Browser.Live } {
+                let context = bloodwright.new_context()?
+                let page = context.new_page()?
+                let stranger = bloodwright.new_context()?.new_page()?
+                with_site() { port =>
+                    // This connection reads nothing meanwhile, and must not stop the other one.
+                    provide { bloodwright.Wire.Connect(endpoint.clone()), bloodwright.Browser.Live } {
+                        let theirs = bloodwright.new_context()?
+                        let own = theirs.new_page()?
+                        own.goto("http://127.0.0.1:$port/links")?
+                        own.locator("#blank").click()?
+                        own.wait_for_popup()?.locator("#text").wait_for_text("popped")?
+                        theirs.close()?
+                    }
+                    page.goto("http://127.0.0.1:$port/links")?
+                    page.locator("#blank").click()?
+                    let tab = page.wait_for_popup()?
+                    assert tab.url()? == "http://127.0.0.1:$port/popup"
+                    tab.locator("#text").wait_for_text("popped")?
+                    tab.wait_for_console("pop up at")?
+                    let .Some(opener) = tab.opener()? else { fail bloodwright.Error.Closed { during: "opener" } }
+                    assert opener.title()? == "Links"
+                    page.run("open('about:blank').document.title = 'Empty'")?
+                    assert page.wait_for_popup()?.title()? == "Empty"
+                    page.run("open('/top')")?
+                    let top = page.wait_for_popup()?
+                    top.wait_for_load_state(.Load)?
+                    assert [(frame.name()?) for frame in top.frames()?] == ["", "kid", "leaf"]
+                }?
+                assert context.pages()?.len() == 4
+                assert stranger.context().pages()?.len() == 1
+                context.close()?
+            }
+        }
+    }
+}
+
+@tag("chrome")
+test "closing: is_closed, the event, and what a wait on a closed page says" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/links")?
+            page.run("window.other = open('/leaf'); 0")?
+            let tab = page.wait_for_popup()?
+            assert !tab.is_closed()?
+            assert refusal(try tab.clone().with_timeout(50).wait_for_close()) == "wait_for_close: timed out after 50ms; there was none"
+            page.run("setTimeout(() => other.close(), 40)")?
+            tab.wait_for_close()?
+            assert tab.is_closed()?
+            // At once the second time.
+            tab.wait_for_close()?
+            assert tab.events(.Close)?.len() == 1
+            assert refusal(try tab.wait_for_console("x")) == "wait_for_console failed: the page is closed"
+            assert tab.opener()?.is_none()
+            // The one that is left has lost its opener.
+            page.run("open('/leaf'); 0")?
+            let orphan = page.wait_for_popup()?
+            page.clone().close()?
+            assert orphan.opener()?.is_none()
+            assert page.is_closed()?
+            assert context.pages()?.len() == 1
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a crash is an event, and the page is not closed by it" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.run("console.log('last words')")?
+        assert (try page.goto("chrome://crash")).is_err()
+        assert page.wait_for_event(.Crash)? is .Crash
+        assert !page.is_closed()?
+        assert texts(page.console_messages()?) == ["last words"]
+        assert refusal(try page.wait_for_popup()) == "wait_for_popup failed: the page crashed"
+    }
+}
+
+@tag("chrome")
+test "contexts, their pages, and the page in front" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        assert bloodwright.contexts().is_empty()
+        let first = bloodwright.new_context()?.with_navigation_timeout(70).with_timeout(90)
+        let second = bloodwright.new_context()?
+        assert bloodwright.contexts().len() == 2
+        assert first.pages()?.is_empty()
+        assert refusal(try first.wait_for_page()) == "wait_for_page: timed out after 90ms; there was none"
+        let page = first.new_page()?
+        page.run("document.title = 'mine'")?
+        assert first.wait_for_page()?.title()? == "mine"
+        assert first.pages()?.len() == 1 && second.pages()?.is_empty()
+        page.context().new_page()?.bring_to_front()?
+        assert first.pages()?.len() == 2
+        page.bring_to_front()?
+        second.close()?
+        assert bloodwright.contexts().len() == 1
+        // A page of the default context.
+        let loose = bloodwright.new_page()?
+        assert loose.context().pages()?.len() == 1
+        assert refusal(try page.locator("#none").text()).contains("timed out after 90ms")
+        page.run("window.kept = new WeakRef({ big: 1 })")?
+        page.request_gc()?
+        assert page.eval<bool>("kept.deref() === undefined")?
+    }
+}
+
+@tag("chrome")
+test "the end of the browser is seen" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        assert bloodwright.is_connected()?
+        assert refusal(try bloodwright.wait_for_disconnect(50)) == "wait_for_disconnect: timed out after 50ms; the browser was still connected"
+        std.sys.Process.kill(browser_pid()?, 9)?
+        bloodwright.wait_for_disconnect(5_000)?
+        assert !bloodwright.is_connected()?
+    }
+}

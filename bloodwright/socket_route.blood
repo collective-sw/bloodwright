@@ -1,0 +1,273 @@
+// WebSockets that the test answers instead of the server.
+//
+// Chrome cannot do this from outside. So a script puts its own `WebSocket` in the place of the one
+// of the page. It tells the test through the binding of `Page.expose_function`, and for the same
+// reason as there, the test takes what the page does from the log.
+
+namespace bloodwright
+
+/// What becomes of the WebSockets that a route is for.
+@derive(Copy, Eq, Show)
+pub enum SocketReply {
+    /// No server is asked. The WebSocket opens at once, and the test is the server.
+    Mock,
+    /// Everything goes to the server and back. The test sees it, and can send messages of its own.
+    PassThrough,
+    /// The server is connected, but no message goes on by itself. The test takes each one and sends
+    /// on what it likes.
+    Intercept,
+}
+
+/// A WebSocket of a page that a route is for.
+pub struct WebSocketRoute { priv page: Page, priv id: str, priv url: str, priv session: str, priv scope: u64 }
+
+/// How a side has closed a WebSocket.
+@derive(Eq, Show)
+pub struct SocketClosed { pub code: u64, pub reason: str }
+
+// No function of a page can have such a name, because of the space.
+priv const ROUTE_OPEN: str = "socket open"
+
+priv fn is_route_call(name: str) -> bool { name.starts_with("socket ") }
+
+/// Handles the WebSockets whose URL fits `pattern` as `reply` says, from now on.
+///
+/// The pattern is a glob as in `Page.route`, such as "**/live". The last route that fits counts.
+/// Those that are open already, and those of workers, stay as they are.
+///
+/// ```blood
+/// page.route_websocket("**/live", .Mock)?
+/// page.goto("http://127.0.0.1:4000/")?
+/// let live = page.wait_for_websocket_route()?
+/// assert live.wait_for_message()? == .Text("subscribe")
+/// live.send(.Text("news"))?
+/// ```
+pub fn Page.route_websocket(p: Page, pattern: str, reply: SocketReply) needs { Browser } fails { Error } {
+    install_script(whole_page(p), route_script(pattern, reply)?)?
+}
+
+/// As `Page.route_websocket`, for all pages of the context, those that are open and those to come.
+pub fn Context.route_websocket(c: Context, pattern: str, reply: SocketReply) needs { Browser } fails { Error } {
+    let script = route_script(pattern, reply)?
+    Browser.change_life(.ScriptExposed { context: c.id.clone(), script: script.clone() })
+    for page in c.pages()? { install_script(page, script)? }
+}
+
+priv fn route_script(pattern: str, reply: SocketReply) -> str fails { Error } {
+    let mode = match reply { .Mock => "mock", .PassThrough => "pass", .Intercept => "hold" }
+    "$ROUTE_JS(${json_string(pattern_regex(read_pattern("route_websocket", pattern)?))}, \"$mode\")"
+}
+
+/// The pattern as a regular expression of JavaScript.
+priv fn pattern_regex(pattern: RequestPattern) -> str {
+    let globs: Vec<str> = []
+    for glob in pattern.globs {
+        let text = ""
+        for piece in glob {
+            match piece {
+                .Byte(b) => {
+                    let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+                    // A URL has only ASCII in it.
+                    if plain { text.push(std.text.from_utf8_slice([b]) ?? "") } else { text.push("\\u00${hex_digit(b / 16)}${hex_digit(b % 16)}") }
+                },
+                .One => text.push("."),
+                .Run => text.push("[^/]*"),
+                .Any => text.push(".*"),
+            }
+        }
+        globs.push(text)
+    }
+    "^(?:${std.text.join(globs, "|")})$$"
+}
+
+priv fn hex_digit(n: u8) -> str { "0123456789abcdef"[n.to_u64()..n.to_u64() + 1].clone() }
+
+/// The next WebSocket that the page has opened and that a route is for. Waits for it if it is not
+/// there yet.
+pub fn Page.wait_for_websocket_route(p: Page) -> WebSocketRoute needs { Browser } fails { Error } {
+    let call = next_route_call(whole_page(p), "wait_for_websocket_route", ROUTE_OPEN)?
+    WebSocketRoute { page: p.clone(), id: call.arg<str>(0)?, url: call.arg<str>(1)?, session: call.session.clone(), scope: call.scope }
+}
+
+priv fn next_route_call(p: Page, action: str, name: str) -> BindingCall needs { Browser } fails { Error } {
+    let query = EventQuery { about: name.clone(), ..query_page(p, .RoutedSocket) }
+    let .BindingCall(call) = next_logged(p, action, query)? else { fail wrong_event(action) }
+    call.clone()
+}
+
+pub fn WebSocketRoute.url(r: WebSocketRoute) -> str { r.url.clone() }
+
+/// The next message that the page has sent. Waits for it if it was not sent yet.
+pub fn WebSocketRoute.wait_for_message(r: WebSocketRoute) -> SocketData needs { Browser } fails { Error } {
+    read_message(next_route_call(r.page, "wait_for_message", "socket page ${r.id}")?)?
+}
+
+/// The next message that the server has sent. Waits for it if it was not sent yet.
+pub fn WebSocketRoute.wait_for_server_message(r: WebSocketRoute) -> SocketData needs { Browser } fails { Error } {
+    read_message(next_route_call(r.page, "wait_for_server_message", "socket server ${r.id}")?)?
+}
+
+priv fn read_message(call: BindingCall) -> SocketData fails { Error } {
+    let data = call.arg<str>(1)?
+    if call.arg<bool>(0)? { .Text(data) } else { .Binary(std.enc.base64_decode_vec(data, .Standard) ?? []) }
+}
+
+/// Sends a message to the page, as if the server had sent it.
+pub fn WebSocketRoute.send(r: WebSocketRoute, data: SocketData) needs { Browser } fails { Error } { route_do(r, "send", "\"toPage\", ${message_js(data)}")? }
+
+/// Sends a message to the server, as if the page had sent it. A `.Mock` has no server.
+pub fn WebSocketRoute.send_to_server(r: WebSocketRoute, data: SocketData) needs { Browser } fails { Error } {
+    route_do(r, "send_to_server", "\"toServer\", ${message_js(data)}")?
+}
+
+priv fn message_js(data: SocketData) -> str {
+    match data {
+        .Text(text) => "true, ${json_string(text)}",
+        .Binary(bytes) => "false, \"${std.enc.base64_str(bytes.view_of(), .Standard)}\"",
+    }
+}
+
+/// Closes the WebSocket for the page, and for the server if there is one. A page expects 1000, or a
+/// code from 3000 to 4999.
+pub fn WebSocketRoute.close(r: WebSocketRoute, code: u64, reason: str) needs { Browser } fails { Error } { route_do(r, "close", "\"end\", $code, ${json_string(reason)}")? }
+
+/// Waits until the page or the server has closed the WebSocket. The code is 1005 when that side gave
+/// none.
+pub fn WebSocketRoute.wait_for_close(r: WebSocketRoute) -> SocketClosed needs { Browser } fails { Error } {
+    let call = next_route_call(r.page, "wait_for_close", "socket close ${r.id}")?
+    SocketClosed { code: call.arg<u64>(0)?, reason: call.arg<str>(1)? }
+}
+
+priv fn route_do(r: WebSocketRoute, action: str, what: str) needs { Browser } fails { Error } {
+    match try cdp_run_in(r.session, r.scope, "__bloodwright_sockets.act(${json_string(r.id)}, $what)") {
+        .Ok(_) => {},
+        .Err(.Script { detail }) => {
+            let why = if detail.contains("no server") { "a mocked WebSocket has no server" } else if detail.contains("not open") { "the WebSocket is not open" } else { detail.clone() }
+            fail .Protocol { method: action.clone(), detail: why }
+        },
+        .Err(.Protocol { .. }) => fail .Protocol { method: action.clone(), detail: "the page that opened the WebSocket has gone to another document" },
+        .Err(e) => fail e,
+    }
+}
+
+priv const ROUTE_JS: str = r#"((pattern, mode) => {
+  const known = globalThis.__bloodwright_sockets;
+  if (known) return void known.routes.unshift({ test: new RegExp(pattern), mode });
+  const send = globalThis.__bloodwright_call, Native = globalThis.WebSocket;
+  if (!send || !Native) return;
+  const routes = [{ test: new RegExp(pattern), mode }], open = new Map();
+  let last = 0;
+  const mark = Math.random().toString(36).slice(2);
+  const tell = (name, ...args) => send(JSON.stringify({ name: `socket ${name}`, id: 0, args }));
+  const pack = data => {
+    let text = "";
+    for (const byte of data) text += String.fromCharCode(byte);
+    return btoa(text);
+  };
+  const unpack = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+  const bytesOf = data => ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+
+  class Routed extends EventTarget {
+    #state = 0; #url; #protocol = ""; #extensions = ""; #type = "blob"; #handlers = {}; #server; #mode; #id; #turn;
+    constructor(url, protocols, mode) {
+      super();
+      this.#url = url; this.#mode = mode; this.#id = `${mark}-${++last}`;
+      open.set(this.#id, this);
+      tell("open", this.#id, url);
+      if (mode === "mock") return void setTimeout(() => this.#opened());
+      const server = this.#server = new Native(url, protocols);
+      server.binaryType = "arraybuffer";
+      server.onopen = () => { this.#protocol = server.protocol; this.#extensions = server.extensions; this.#opened(); };
+      server.onmessage = ({ data }) => {
+        this.#log("server", data);
+        if (mode === "pass") this.#deliver(data);
+      };
+      server.onerror = () => this.#fire(new Event("error"));
+      server.onclose = e => {
+        if (this.#state < 2) tell(`close ${this.#id}`, e.code, e.reason);
+        this.#closed(e.code, e.reason, e.wasClean);
+      };
+    }
+    #opened() { if (this.#state === 0) { this.#state = 1; this.#fire(new Event("open")); } }
+    #closed(code, reason, wasClean) {
+      if (this.#state === 3) return;
+      this.#state = 3;
+      open.delete(this.#id);
+      this.#fire(new CloseEvent("close", { code, reason, wasClean }));
+    }
+    #fire(event) { this.dispatchEvent(event); }
+    #log(side, data) { typeof data === "string" ? tell(`${side} ${this.#id}`, true, data) : tell(`${side} ${this.#id}`, false, pack(bytesOf(data))); }
+    #deliver(data) {
+      if (typeof data !== "string") data = this.#type === "blob" ? new Blob([data]) : bytesOf(data).slice().buffer;
+      this.#fire(new MessageEvent("message", { data, origin: new URL(this.#url).origin }));
+    }
+    act(what, a, b) {
+      if (what === "toServer" && !this.#server) throw new Error("no server");
+      if (this.#state !== 1) throw new Error("not open");
+      if (what === "toPage") this.#deliver(a ? b : unpack(b));
+      else if (what === "toServer") this.#server.send(a ? b : unpack(b));
+      else { this.#server?.close(); this.#closed(a, b, true); }
+    }
+    get url() { return this.#url; }
+    get readyState() { return this.#state; }
+    get protocol() { return this.#protocol; }
+    get extensions() { return this.#extensions; }
+    get bufferedAmount() { return 0; }
+    get binaryType() { return this.#type; }
+    set binaryType(type) { if (type === "blob" || type === "arraybuffer") this.#type = type; }
+    send(data) {
+      if (this.#state === 0) throw new DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", "InvalidStateError");
+      if (this.#state !== 1) return;
+      const go = data => {
+        this.#log("page", data);
+        if (this.#mode === "pass" && this.#server.readyState === 1) this.#server.send(data);
+      };
+      // A blob can only be read later. What is sent after it has to wait for its turn.
+      if (data instanceof Blob || this.#turn) {
+        const turn = this.#turn = (this.#turn ?? Promise.resolve()).then(async () => {
+          go(data instanceof Blob ? await data.arrayBuffer() : data);
+          if (this.#turn === turn) this.#turn = undefined;
+        });
+      }
+      else go(typeof data === "object" && (ArrayBuffer.isView(data) || data instanceof ArrayBuffer) ? data : String(data));
+    }
+    close(code, reason = "") {
+      if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999))
+        throw new DOMException(`Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. ${code} is neither.`, "InvalidAccessError");
+      if (this.#state >= 2) return;
+      this.#state = 2;
+      tell(`close ${this.#id}`, code ?? 1005, reason);
+      if (this.#server) code === undefined ? this.#server.close() : this.#server.close(code, reason);
+      else setTimeout(() => this.#closed(code ?? 1005, reason, true));
+    }
+    static handler(type) {
+      Object.defineProperty(Routed.prototype, `on${type}`, {
+        configurable: true, enumerable: true,
+        get() { return this.#handlers[type]?.call ?? null; },
+        set(call) {
+          if (this.#handlers[type]) this.removeEventListener(type, this.#handlers[type].run);
+          delete this.#handlers[type];
+          if (typeof call !== "function") return;
+          const run = event => call.call(this, event);
+          this.#handlers[type] = { call, run };
+          this.addEventListener(type, run);
+        },
+      });
+    }
+  }
+  for (const type of ["open", "message", "error", "close"]) Routed.handler(type);
+  // So that a page that asks finds a WebSocket.
+  Object.setPrototypeOf(Routed.prototype, Native.prototype);
+  Object.defineProperty(globalThis, "__bloodwright_sockets", { value: { routes, act: (id, ...what) => {
+    const socket = open.get(id);
+    if (!socket) throw new Error("not open");
+    socket.act(...what);
+  } } });
+  globalThis.WebSocket = new Proxy(Native, { construct(target, args, by) {
+    let url;
+    try { url = new URL(args[0], document.baseURI); } catch { return Reflect.construct(target, args, by); }
+    url.protocol = url.protocol.replace("http", "ws");
+    const route = routes.find(({ test }) => test.test(url.href));
+    return route ? new Routed(url.href, args[1] ?? [], route.mode) : Reflect.construct(target, args, by);
+  } });
+})"#

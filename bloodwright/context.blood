@@ -65,6 +65,8 @@ pub struct ContextOptions {
     /// The folder for the files of `accept_downloads`, from the root on. They stay there, under the
     /// names that `Download.path` has. Empty: the browser's temporary profile.
     pub downloads_dir: str = "",
+    /// How long the pages of the context may take for a navigation.
+    pub navigation_timeout_ms: u64 = 30_000,
 }
 
 /// Opens a context of its own for a test or a login. It lasts until it is closed or our
@@ -78,6 +80,7 @@ pub fn new_context_with(options: ContextOptions) -> Context needs { Browser } fa
     errdefer dispose_quietly(id)
     let context = Context { id: id.clone(), timeout_ms: DEFAULT_TIMEOUT_MS, options: options.clone() }
     set_up_context(context, options)?
+    Browser.change_life(.ContextOpened(context.clone()))
     context
 }
 
@@ -125,4 +128,5 @@ pub fn Context.close(move c: Context) needs { Browser } fails { Error } {
         for session in memory_of(c.id).pages { unless_gone(try cdp_close_page(session))? }
     } else { cdp_dispose_context(c.id)? }
     Browser.change_page(c.id, .ContextClosed)
+    Browser.change_life(.ContextClosed(c.id.clone()))
 }

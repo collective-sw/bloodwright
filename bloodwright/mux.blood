@@ -10,8 +10,9 @@ priv const MAX_EVENTS: u64 = 1_000
 priv struct BufferedEvent { session: str, frame: str }
 
 /// The changing state of one connection: the last command id, the events nobody has read yet, the
-/// sessions of open pages that have crashed, and what is remembered of each page.
-priv struct Mux { last_id: u64, last_told_id: u64 = 1_000_000_000, events: Vec<BufferedEvent>, crashed: Vec<str>, pages: Vec<PageState>, raw: Vec<RawEvents> = [] }
+/// sessions of open pages that have crashed, what is remembered of each page, the life around the
+/// pages, which is the matter of `life.blood`, and the events of the user's own sessions.
+priv struct Mux { last_id: u64, last_told_id: u64 = 1_000_000_000, events: Vec<BufferedEvent>, crashed: Vec<str>, pages: Vec<PageState>, raw: Vec<RawEvents> = [], life: Life = Life {} }
 
 /// The unread events of a session that belongs to the user, as in `CdpSession`.
 priv struct RawEvents { session: str, frames: Vec<str> }
@@ -150,6 +151,22 @@ priv fn mux_hear(mut m: Mux, session: str, move news: News, now_ms: u64) -> Opti
     if news is .RequestSent(sent) && sent.id == sent.loader { note_visit(mut m.pages, session, sent.request.url) }
     let i = page_index(mut m, session)
     hear(mut m.pages[i], move news, now_ms)
+}
+
+/// Takes in what an event of `session` says about pages, frames and workers. Returns what must be
+/// sent, if anything.
+priv fn mux_see(mut m: Mux, session: str, move seen: Seen) -> Vec<Command> {
+    if seen is .Nothing { return [] }
+    let before = m.life.pages.len()
+    let commands = life_see(mut m.life, session, move seen)
+    if m.life.pages.len() > before && m.life.pages[before].opener.clone() is .Some(opener) {
+        // A pop up can ask before anybody could say how to answer it.
+        let by = page_index(mut m, opener)
+        let answer = m.pages[by].answer.clone()
+        let i = page_index(mut m, m.life.pages[before].page.session.clone())
+        m.pages[i].answer = answer
+    }
+    commands
 }
 
 /// The JSON frame of one command. `params` must already be a JSON object: it is copied as is.

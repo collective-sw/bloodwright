@@ -11,6 +11,8 @@ pub service Wire {
     fn send(frame: str) fails { Error }
     /// The next frame, or `None` once `deadline_ns` (on `std.sys.Clock.now`) has passed.
     fn recv(deadline_ns: u64) -> Option<str> fails { Error }
+    /// Whether the browser at the other end was started for this connection and has no other user.
+    fn owns_browser() -> bool { false }
 }
 
 /// One scripted answer of the fake connection, used up by the first command named `method`.
@@ -250,6 +252,7 @@ pub layer Wire.Launch(move options: LaunchOptions): Wire
     fn recv(deadline_ns: u64) -> Option<str> fails { Error } {
         std.sync.Shared.with_mutex(cell) { mut browser => ws_recv(mut browser.ws, deadline_ns)? }
     }
+    fn owns_browser() -> bool { true }
 }
 
 /// The fast default for tests: connects to the browser named by `$BLOODWRIGHT_ENDPOINT` when
@@ -267,5 +270,8 @@ pub layer Wire.Auto(move options: LaunchOptions): Wire
     }
     fn recv(deadline_ns: u64) -> Option<str> fails { Error } {
         std.sync.Shared.with_mutex(cell) { mut browser => ws_recv(mut browser.ws, deadline_ns)? }
+    }
+    fn owns_browser() -> bool {
+        std.sync.Shared.with_mutex(cell) { mut browser => browser.chrome.is_some() }
     }
 }

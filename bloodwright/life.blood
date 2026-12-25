@@ -1,0 +1,602 @@
+// What a connection remembers of the life around its pages: which pages, frames and workers there
+// are, how each is reached, and the log of what happened. Pure state, as in `mux.blood`, which
+// keeps one `Life`. `cdp_seen` turns an event into a `Seen`, `life_see` takes it in, and the
+// commands that it gives back are sent without waiting for their replies.
+//
+// Three kinds of session name a place. A page has its own. A worker, and a frame that Chrome gave a
+// process of its own, have theirs too: a `Kid`, whose events count as those of its page. A frame of
+// any kind also goes by the name of its page, a slash and its id, whatever process it is in. Only
+// `Browser.Live` knows such a name, and finds the place for each command.
+
+namespace bloodwright
+
+/// How many entries of the log one page can have. When one more comes, its oldest is forgotten.
+priv const MAX_LOGGED: u64 = 1_000
+
+/// How many entries the pages of a connection can have together.
+priv const MAX_LOGGED_IN_ALL: u64 = 10_000
+
+/// A command whose reply nobody waits for.
+@derive(Eq, Show)
+priv struct Command { session: str, method: str, params: str }
+
+/// One frame of a page, as its events tell it.
+@derive(Eq, Show)
+pub struct FrameState {
+    priv id: str,
+    /// Empty for the main frame.
+    priv parent: str = "",
+    priv name: str = "",
+    priv url: str = "",
+    /// The document that it shows, and how far that has come.
+    priv loader: str = "",
+    priv ready: bool = false,
+    priv loaded: bool = false,
+    /// What Chrome could not load, when it shows its own page about that.
+    priv failed: str = "",
+}
+
+/// Where the scripts of a frame run.
+@derive(Eq, Show)
+priv struct Scope { frame: str, session: str, id: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum KidKind { Frame, Worker, ServiceWorker }
+
+/// A session that belongs to a page or, for a service worker, to a context. `via` is the session
+/// that told of it.
+@derive(Eq, Show)
+priv struct Kid { session: str, kind: KidKind, target: str, page: str, context: str, via: str, url: str }
+
+/// A page that is open, or on its way.
+priv struct PageLife {
+    page: Page,
+    context: str,
+    /// The session of the page that opened it.
+    opener: Option<str> = .None,
+    /// Whether `open_page` is done with it, or its first document has come.
+    announced: bool = false,
+    /// What must be repeated in a frame with a process of its own, so that it is like the others.
+    setup: Vec<Command> = [],
+    /// The part of `setup` that made the page what its context wants. Its pop ups get that too.
+    first_setup: Vec<Command> = [],
+    /// The address of the last window that it asked for.
+    asked_for: str = "",
+    frames: Vec<FrameState> = [],
+    scopes: Vec<Scope> = [],
+}
+
+/// An entry of the log.
+priv struct Logged {
+    /// The session of the page. Empty for what is about a context alone.
+    page: str,
+    context: str,
+    kind: EventKind,
+    /// The worker, WebSocket or function that it is about, if it is about one.
+    about: str,
+    event: Event,
+    /// Whether a wait of the page, and one of the context, has returned it.
+    told_page: bool = false,
+    told_context: bool = false,
+}
+
+/// What all pages of a context get, also those that are opened later.
+pub struct ContextLife {
+    priv context: Context,
+    /// The scripts of `Context.expose_function` and `Context.route_websocket`.
+    priv scripts: Vec<str> = [],
+}
+
+priv struct Life {
+    /// Whether Chrome has been asked to tell of new pages.
+    watching: bool = false,
+    pages: Vec<PageLife> = [],
+    kids: Vec<Kid> = [],
+    contexts: Vec<ContextLife> = [],
+    log: Vec<Logged> = [],
+    /// The connection is gone.
+    lost: bool = false,
+}
+
+/// What an event says about pages, frames, workers and what they do.
+@derive(Eq, Show)
+priv enum Seen {
+    ScopeMade { frame: str, id: u64 },
+    ScopeGone { id: u64 },
+    ScopesGone,
+    FrameAttached { id: str, parent: str },
+    FrameNavigated { id: str, parent: str, name: str, url: str, loader: str, failed: str, restored: bool },
+    /// To another place in the same document.
+    FrameMoved { id: str, url: str },
+    FrameDetached { id: str },
+    DocumentReady { frame: str, loader: str },
+    DocumentLoaded { frame: str, loader: str },
+    Said(Saying),
+    Threw { message: str, name: str, stack: str },
+    /// There is a new target, and nobody is attached to it yet.
+    TargetMade(Target),
+    /// `session` is now attached to a target, which does not start until it is told to if `waits`.
+    TargetAttached { session: str, target: Target, waits: bool },
+    SessionGone { session: str },
+    Crashed,
+    /// The page asks for a window with this address.
+    WindowAsked { url: str },
+    Asked { kind: str, message: str, default_value: str },
+    SocketMade { id: str, url: str },
+    SocketSaid { id: str, sent: bool, text: bool, payload: str },
+    SocketFailed { id: str, why: str },
+    SocketGone { id: str },
+    /// JavaScript has called `CALL_BINDING`.
+    Called { payload: str, scope: u64 },
+    Nothing,
+}
+
+@derive(Eq, Show)
+priv struct Target { id: str, kind: str, url: str, opener: str, context: str }
+
+/// A console message as its event tells it.
+@derive(Eq, Show)
+priv struct Saying { kind: str, text: str, location: Location, values: Vec<RemoteValue> }
+
+/// A change that a call of the library makes.
+pub enum LifeChange {
+    ContextOpened(Context),
+    ContextClosed(str),
+    /// The page has a session, and is being set up.
+    PageOpening { page: Page, context: str },
+    /// It is ready for its owner.
+    PageOpened(str),
+    /// The frames that a page had before its events came.
+    FramesFound { page: str, frames: Vec<FrameState> },
+    /// Every page that the context opens from now on is to have this script.
+    ScriptExposed { context: str, script: str },
+    ForgetEvents { page: str, kind: EventKind },
+}
+
+/// Whose events are asked for.
+pub enum EventSource { Page(str), Context(str) }
+
+/// Which events are asked for. `about` is empty for all of the kind. `text` must be a part of a
+/// console message or an error.
+pub struct EventQuery { priv source: EventSource, priv kind: EventKind, priv about: str = "", priv text: str = "" }
+
+/// Where a session name leads. `scope` is there for a frame that has a document.
+@derive(Eq, Show)
+priv struct Spot { page: str, frame: str, session: str, scope: Option<u64>, known: bool }
+
+// ---- Names of sessions ---------------------------------------------------------------------------
+
+/// The name that commands to a frame go by.
+priv fn frame_session(page: str, frame: str) -> str { "$page/$frame" }
+
+/// The page and the frame in the name of a session. The frame is empty for any other kind.
+priv fn split_session(session: str) -> (str, str) {
+    let .Some(at) = index_of(session, "/") else { return (session.clone(), "") }
+    (session[0..at].clone(), session[at + 1..session.len()].clone())
+}
+
+/// The page that events of `session` count for.
+priv fn owner_of(l: Life, session: str) -> str {
+    for kid in l.kids { if kid.session == session && !kid.page.is_empty() { return kid.page.clone() } }
+    split_session(session).0
+}
+
+priv fn is_kid(l: Life, session: str) -> bool { l.kids.any({ kid => kid.session == session }) }
+
+priv fn spot_of(l: Life, session: str) -> Spot {
+    let (page, frame) = split_session(session)
+    if frame.is_empty() { return Spot { session: page.clone(), page, frame, scope: .None, known: true } }
+    let .Some(i) = life_page(l, page) else { return Spot { session: page.clone(), page, frame, scope: .None, known: false } }
+    let known = l.pages[i].frames.any({ one => one.id == frame })
+    for scope in l.pages[i].scopes {
+        if scope.frame == frame { return Spot { page, frame, session: scope.session.clone(), scope: .Some(scope.id), known } }
+    }
+    Spot { session: page.clone(), page, frame, scope: .None, known }
+}
+
+/// The session whose document has the `<iframe>` of `frame` in it, and the frame at the root of that
+/// session if it is not that of the page itself.
+priv fn holder_of(l: Life, page: str, frame: str) -> (str, str) {
+    let via = page.clone()
+    for kid in l.kids { if kid.kind == .Frame && kid.target == frame { via = kid.via.clone() } }
+    if via == page {
+        // In the same process as its parent.
+        if !l.kids.any({ kid => kid.kind == .Frame && kid.target == frame }) { via = spot_of(l, frame_session(page, frame)).session }
+    }
+    for kid in l.kids { if kid.session == via { return (via, kid.target.clone()) } }
+    (via, "")
+}
+
+priv fn life_page(l: Life, session: str) -> Option<u64> {
+    for i in 0..l.pages.len() { if l.pages[i].page.session == session { return .Some(i) } }
+    .None
+}
+
+// ---- What is sent on -----------------------------------------------------------------------------
+
+/// Notes a command to a page that makes it what it is. Returns the frames that must hear it too.
+priv fn life_sends(mut l: Life, session: str, method: str, params: str) -> Vec<str> {
+    if !cdp_is_setup(method) { return [] }
+    let .Some(i) = life_page(l, session) else { return [] }
+    if !cdp_adds_up(method) { l.pages[i].setup.retain({ old => old.method != cdp_undoes(method) }) }
+    if !cdp_only_undoes(method) { l.pages[i].setup.push(Command { session: "", method: method.clone(), params: params.clone() }) }
+    if !cdp_is_for_frames(method) { return [] }
+    [kid.session.clone() for kid in l.kids if kid.page == session && kid.kind == .Frame]
+}
+
+/// `commands` for another session.
+priv fn readdress(commands: Vec<Command>, session: str) -> Vec<Command> {
+    [Command { session: session.clone(), method: c.method.clone(), params: c.params.clone() } for c in commands]
+}
+
+// ---- The log -------------------------------------------------------------------------------------
+
+priv fn log_event(mut l: Life, page: str, context: str, about: str, kind: EventKind, move event: Event) {
+    let oldest: Option<u64> = .None
+    let count: u64 = 0
+    for i in 0..l.log.len() {
+        if l.log[i].page == page && l.log[i].context == context {
+            count += 1
+            if oldest.is_none() { oldest = .Some(i) }
+        }
+    }
+    let full: Option<u64> = if count >= MAX_LOGGED { oldest } else if l.log.len() >= MAX_LOGGED_IN_ALL { .Some(0) } else { .None }
+    if full is .Some(i) { let _ = l.log.remove(i) ?? return }
+    l.log.push(Logged { page: page.clone(), context: context.clone(), kind, about: about.clone(), event: move event })
+}
+
+/// Logs what is about page `i`.
+priv fn log_page(mut l: Life, i: u64, about: str, kind: EventKind, move event: Event) {
+    let page = l.pages[i].page.session.clone()
+    let context = l.pages[i].context.clone()
+    log_event(mut l, page, context, about, kind, move event)
+}
+
+priv fn is_asked(entry: Logged, query: EventQuery) -> bool {
+    if entry.kind != query.kind { return false }
+    let mine = match query.source {
+        .Page(session) => entry.page == session,
+        // That a page closes is not that its context does.
+        .Context(id) => entry.context == id && (entry.kind != .Close || entry.page.is_empty()),
+    }
+    if !mine || (!query.about.is_empty() && entry.about != query.about) { return false }
+    if query.text.is_empty() { return true }
+    match entry.event {
+        .Console(said) => said.text.contains(query.text),
+        .PageError(thrown) => thrown.message.contains(query.text),
+        _ => false,
+    }
+}
+
+priv fn life_events(l: Life, query: EventQuery) -> Vec<Event> { [entry.event.clone() for entry in l.log if is_asked(entry, query)] }
+
+/// The oldest that no wait of the same page or context has returned.
+priv fn life_next_event(mut l: Life, query: EventQuery) -> Option<Event> {
+    let of_context = query.source is .Context
+    for i in 0..l.log.len() {
+        let told = if of_context { l.log[i].told_context } else { l.log[i].told_page }
+        if told || !is_asked(l.log[i], query) { continue }
+        if of_context { l.log[i].told_context = true } else { l.log[i].told_page = true }
+        return .Some(l.log[i].event.clone())
+    }
+    .None
+}
+
+// ---- Changes that calls make ---------------------------------------------------------------------
+
+priv fn life_change(mut l: Life, move change: LifeChange) {
+    match move change {
+        .ContextOpened(context) => l.contexts.push(ContextLife { context }),
+        .ContextClosed(id) => {
+            l.contexts.retain({ one => one.context.id != id })
+            l.log.retain({ entry => entry.context != id })
+            log_event(mut l, "", id, "", .Close, .Close)
+        },
+        .PageOpening { page, context } => {
+            let main = FrameState { id: page.target.clone(), url: "about:blank" }
+            l.pages.push(PageLife { page, context, frames: [main] })
+        },
+        .PageOpened(session) => {
+            let .Some(i) = life_page(l, session) else { return }
+            l.pages[i].first_setup = l.pages[i].setup.clone()
+            announce(mut l, i)
+        },
+        .FramesFound { page, frames } => {
+            let .Some(i) = life_page(l, page) else { return }
+            for frame in move frames {
+                if frame.id == l.pages[i].page.target { l.pages[i].frames[0] = frame; continue }
+                if !l.pages[i].frames.any({ known => known.id == frame.id }) { l.pages[i].frames.push(frame) }
+            }
+        },
+        .ScriptExposed { context, script } => {
+            for one in mut l.contexts { if one.context.id == context && !one.scripts.contains(script) { one.scripts.push(script.clone()) } }
+        },
+        .ForgetEvents { page, kind } => l.log.retain({ entry => entry.page != page || entry.kind != kind }),
+    }
+}
+
+/// Tells the opener and the context of a page that is ready.
+priv fn announce(mut l: Life, i: u64) {
+    if l.pages[i].announced { return }
+    l.pages[i].announced = true
+    let page = l.pages[i].page.clone()
+    let context = l.pages[i].context.clone()
+    log_event(mut l, "", context, "", .Page, .Page(page.clone()))
+    if l.pages[i].opener.clone() is .Some(opener) { log_event(mut l, opener, context, "", .Popup, .Popup(page)) }
+}
+
+// ---- What events tell ----------------------------------------------------------------------------
+
+/// Takes in what an event of `from` says. Returns what must be sent in answer.
+priv fn life_see(mut l: Life, from: str, move seen: Seen) -> Vec<Command> {
+    match move seen {
+        .Nothing => return [],
+        .TargetMade(target) => {
+            let wanted = if target.kind == "page" { opener_of(l, target).is_some() } else { target.kind == "service_worker" && is_our_context(l, target.context) }
+            return if wanted { [cdp_attach_command(target.id)] } else { [] }
+        },
+        .TargetAttached { session, target, waits } => return target_attached(mut l, from, session, target, waits),
+        .SessionGone { session } => { session_gone(mut l, session); return [] },
+        other => {
+            let owner = owner_of(l, from)
+            let worker = if is_worker(l, from) { from.clone() } else { "" }
+            if life_page(l, owner) is .Some(i) { page_saw(mut l, i, from, worker, move other) } else { worker_saw(mut l, from, move other) }
+        },
+    }
+    []
+}
+
+priv fn is_worker(l: Life, session: str) -> bool { l.kids.any({ kid => kid.session == session && kid.kind != .Frame }) }
+
+priv fn is_our_context(l: Life, context: str) -> bool { l.contexts.any({ one => one.context.id == context }) }
+
+/// The page of ours that opened `target`.
+priv fn opener_of(l: Life, target: Target) -> Option<u64> {
+    if target.opener.is_empty() { return .None }
+    for i in 0..l.pages.len() { if l.pages[i].page.target == target.opener { return .Some(i) } }
+    .None
+}
+
+/// A target has a session. Sets it up if it is ours, and lets it start.
+priv fn target_attached(mut l: Life, from: str, session: str, target: Target, waits: bool) -> Vec<Command> {
+    let go: Vec<Command> = if waits { [cdp_start_command(session)] } else { [] }
+    let known = l.kids.any({ kid => kid.target == target.id && kid.session != session && kid.kind != .Frame })
+    let owner = owner_of(l, from)
+    if target.kind == "page" && from.is_empty() {
+        if opener_of(l, target) is .Some(i) {
+            let opener = l.pages[i]
+            let page = Page { session: session.clone(), target: target.id.clone(), ..opener.page.clone() }
+            let first = opener.first_setup.clone()
+            let context = opener.context.clone()
+            // The scripts that the context got after the opener was open.
+            for one in l.contexts { if one.context.id == context { for script in one.scripts {
+                for command in cdp_expose_commands(CALL_BINDING, script) { if !first.contains(command) { first.push(command.clone()) } }
+            } } }
+            let by = opener.page.session.clone()
+            // Without a loader, this is where it is going.
+            let main = FrameState { id: target.id.clone(), url: opener.asked_for.clone() }
+            l.pages.push(PageLife { page, context, opener: .Some(by), setup: first.clone(), first_setup: first.clone(), frames: [main] })
+            let commands = readdress(first, session)
+            commands.append_move(move go)
+            // It was not stopped, so its first document can be here already, and no event tells.
+            if !waits { announce(mut l, l.pages.len() - 1) }
+            return commands
+        }
+    } else if (target.kind == "iframe" || target.kind == "worker") && !known {
+        if life_page(l, owner) is .Some(i) {
+            let context = l.pages[i].context.clone()
+            let frame = target.kind == "iframe"
+            let kind: KidKind = if frame { .Frame } else { .Worker }
+            // Those that a worker knows, or a frame.
+            let setup = [one.clone() for one in l.pages[i].setup if (frame && cdp_is_for_frames(one.method)) || (!frame && cdp_is_for_workers(one.method))]
+            // The process of a frame that moves on to another site ends only later.
+            if frame { l.kids.retain({ kid => kid.kind != .Frame || kid.target != target.id }) }
+            l.kids.push(Kid { session: session.clone(), kind, target: target.id.clone(), page: owner, context, via: from.clone(), url: target.url.clone() })
+            if !frame {
+                let worker = Worker { session: session.clone(), url: target.url.clone(), timeout_ms: l.pages[i].page.timeout_ms }
+                log_page(mut l, i, session, .Worker, .Worker(worker))
+            }
+            let commands = readdress(setup, session)
+            commands.append_move(move go)
+            return commands
+        }
+    } else if target.kind == "service_worker" && from.is_empty() && !known && is_our_context(l, target.context) {
+        l.kids.push(Kid { session: session.clone(), kind: .ServiceWorker, target: target.id.clone(), page: "", context: target.context.clone(), via: "", url: target.url.clone() })
+        log_event(mut l, "", target.context, session, .ServiceWorker, .ServiceWorker(Worker { session: session.clone(), url: target.url.clone(), timeout_ms: DEFAULT_TIMEOUT_MS }))
+        let commands: Vec<Command> = [cdp_listen_command(session)]
+        commands.append_move(move go)
+        return commands
+    }
+    // Not ours, or a second session for what we know. One that did not wait is one that a call of
+    // the library has asked for.
+    if waits { go.push(cdp_detach_command(session)) }
+    go
+}
+
+priv fn session_gone(mut l: Life, session: str) {
+    if life_page(l, session) is .Some(i) {
+        let target = l.pages[i].page.target.clone()
+        log_page(mut l, i, target, .Close, .Close)
+        l.pages.retain({ one => one.page.session != session })
+        l.kids.retain({ kid => kid.page != session })
+        return
+    }
+    let gone = [kid.clone() for kid in l.kids if kid.session == session]
+    l.kids.retain({ kid => kid.session != session })
+    for kid in gone {
+        if kid.kind != .Frame { log_event(mut l, kid.page, kid.context, session, .WorkerClose, .WorkerClose) }
+        for page in mut l.pages { page.scopes.retain({ scope => scope.session != session }) }
+    }
+}
+
+/// An event of a service worker, which has no page.
+priv fn worker_saw(mut l: Life, from: str, move seen: Seen) {
+    let found: Option<str> = .None
+    for kid in l.kids { if kid.session == from { found = .Some(kid.context.clone()) } }
+    let .Some(context) = found else { return }
+    match move seen {
+        .Said(said) => log_event(mut l, "", context, from, .Console, .Console(console_message(move said, from, .None, from))),
+        .Threw { message, name, stack } => log_event(mut l, "", context, from, .PageError, .PageError(PageError { message, name, stack, page: .None })),
+        _ => {},
+    }
+}
+
+priv fn console_message(move said: Saying, session: str, page: Option<Page>, worker: str) -> ConsoleMessage {
+    ConsoleMessage { kind: said.kind, text: said.text, location: said.location, session: session.clone(), values: said.values, page: page.clone(), worker: worker.clone() }
+}
+
+/// An event of page `i`, of one of its frames or of its worker `worker`.
+priv fn page_saw(mut l: Life, i: u64, from: str, worker: str, move seen: Seen) {
+    let page = l.pages[i].page.clone()
+    match move seen {
+        .ScopeMade { frame, id } => {
+            if !worker.is_empty() || frame.is_empty() { return }
+            l.pages[i].scopes.retain({ scope => scope.frame != frame })
+            l.pages[i].scopes.push(Scope { frame, session: from.clone(), id })
+        },
+        .ScopeGone { id } => l.pages[i].scopes.retain({ scope => scope.session != from || scope.id != id }),
+        .ScopesGone => l.pages[i].scopes.retain({ scope => scope.session != from }),
+        .FrameAttached { id, parent } => {
+            if frame_index(l.pages[i], id).is_some() { return }
+            let state = FrameState { id, parent }
+            l.pages[i].frames.push(state.clone())
+            log_page(mut l, i, state.id, .FrameAttached, .FrameAttached(frame_value(page, state)))
+        },
+        .FrameNavigated { id, parent, name, url, loader, failed, restored } => {
+            for child in frames_under(l.pages[i], id) { frame_detached(mut l, i, child) }
+            let at = frame_index(l.pages[i], id) ?? l.pages[i].frames.len()
+            if at == l.pages[i].frames.len() { l.pages[i].frames.push(FrameState { id: id.clone() }) }
+            let state = FrameState { id, parent, name, url, loader, failed, ready: restored, loaded: restored }
+            l.pages[i].frames[at] = state.clone()
+            if state.id == page.target { announce(mut l, i) }
+            log_page(mut l, i, state.id, .FrameNavigated, .FrameNavigated(frame_value(page, state)))
+        },
+        .FrameMoved { id, url } => {
+            let .Some(at) = frame_index(l.pages[i], id) else { return }
+            l.pages[i].frames[at].url = url
+            let state = l.pages[i].frames[at].clone()
+            log_page(mut l, i, id, .FrameNavigated, .FrameNavigated(frame_value(page, state)))
+        },
+        .FrameDetached { id } => {
+            for child in frames_under(l.pages[i], id) { frame_detached(mut l, i, child) }
+            frame_detached(mut l, i, id)
+        },
+        .DocumentReady { frame, loader } => {
+            let .Some(at) = frame_index(l.pages[i], frame) else { return }
+            if l.pages[i].frames[at].loader != loader { return }
+            l.pages[i].frames[at].ready = true
+            if frame == page.target { log_page(mut l, i, "", .DomContentLoaded, .DomContentLoaded) }
+        },
+        .DocumentLoaded { frame, loader } => {
+            let .Some(at) = frame_index(l.pages[i], frame) else { return }
+            if l.pages[i].frames[at].loader != loader { return }
+            l.pages[i].frames[at].loaded = true
+            if frame == page.target { log_page(mut l, i, "", .Load, .Load) }
+        },
+        .Said(said) => log_page(mut l, i, worker, .Console, .Console(console_message(move said, from, .Some(page.clone()), worker))),
+        .Threw { message, name, stack } => log_page(mut l, i, worker, .PageError, .PageError(PageError { message, name, stack, page: .Some(page.clone()) })),
+        .WindowAsked { url } => { l.pages[i].asked_for = url },
+        .Asked { kind, message, default_value } => log_page(mut l, i, "", .Dialog, .Dialog(AskedDialog { kind, message, default_value, page: page.clone() })),
+        .Crashed => log_page(mut l, i, "", .Crash, .Crash),
+        .SocketMade { id, url } => {
+            let socket = WebSocket { page: page.clone(), id: id.clone(), url }
+            log_page(mut l, i, id, .WebSocket, .WebSocket(socket))
+        },
+        .SocketSaid { id, sent, text, payload } => {
+            let data: SocketData = if text { .Text(payload) } else { .Binary(std.enc.base64_decode_vec(payload, .Standard) ?? []) }
+            if sent { log_page(mut l, i, id, .FrameSent, .FrameSent(data)) } else { log_page(mut l, i, id, .FrameReceived, .FrameReceived(data)) }
+        },
+        .SocketFailed { id, why } => log_page(mut l, i, id, .SocketError, .SocketError(why)),
+        .SocketGone { id } => log_page(mut l, i, id, .SocketClose, .SocketClose),
+        .Called { payload, scope } => {
+            if read_call(page, from, scope, payload) is .Some(call) {
+                let name = call.name.clone()
+                let kind: EventKind = if is_route_call(name) { .RoutedSocket } else { .BindingCall }
+                log_page(mut l, i, name, kind, .BindingCall(call))
+            }
+        },
+        .TargetMade(_) | .TargetAttached { .. } | .SessionGone { .. } | .Nothing => {},
+    }
+}
+
+// ---- What calls ask ------------------------------------------------------------------------------
+
+priv fn life_frames(l: Life, session: str) -> Vec<FrameState> {
+    let .Some(i) = life_page(l, session) else { return [] }
+    l.pages[i].frames.clone()
+}
+
+priv fn life_pages(l: Life, context: str) -> Vec<Page> { [one.page.clone() for one in l.pages if one.context == context && one.announced] }
+
+priv fn life_scope(l: Life, session: str) -> Option<(str, u64)> {
+    let (page, frame) = split_session(session)
+    let .Some(i) = life_page(l, page) else { return .None }
+    let wanted = if frame.is_empty() { l.pages[i].page.target.clone() } else { frame }
+    for scope in l.pages[i].scopes { if scope.frame == wanted { return .Some((scope.session.clone(), scope.id)) } }
+    .None
+}
+
+priv fn life_origin(l: Life, session: str) -> (str, Option<Page>) {
+    let .Some(i) = life_page(l, session) else { return ("", .None) }
+    let opener: Option<Page> = .None
+    if l.pages[i].opener is .Some(by) && life_page(l, by) is .Some(at) { opener = .Some(l.pages[at].page.clone()) }
+    (l.pages[i].context.clone(), opener)
+}
+
+priv fn life_workers(l: Life, source: EventSource) -> Vec<Worker> {
+    let found: Vec<Worker> = []
+    for kid in l.kids {
+        let fits = match source {
+            .Page(session) => kid.kind == .Worker && kid.page == session,
+            .Context(id) => kid.kind == .ServiceWorker && kid.context == id,
+        }
+        if fits { found.push(Worker { session: kid.session.clone(), url: kid.url.clone(), timeout_ms: DEFAULT_TIMEOUT_MS }) }
+    }
+    found
+}
+
+/// Whether `frame` is `outer` or somewhere in it.
+priv fn life_is_within(l: Life, session: str, frame: str, outer: str) -> bool {
+    let .Some(i) = life_page(l, session) else { return false }
+    frame == outer || frames_under(l.pages[i], outer).contains(frame)
+}
+
+/// The frame that `steps` steps up from `frame` lead to. Empty for the main frame.
+priv fn life_above(l: Life, session: str, frame: str, steps: u64) -> str {
+    let .Some(i) = life_page(l, session) else { return "" }
+    let found = frame.clone()
+    for _ in 0..steps {
+        let .Some(at) = frame_index(l.pages[i], found) else { return "" }
+        found = l.pages[i].frames[at].parent.clone()
+    }
+    if found == l.pages[i].page.target { "" } else { found }
+}
+
+priv fn frame_index(p: PageLife, id: str) -> Option<u64> {
+    for i in 0..p.frames.len() { if p.frames[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// All frames below `id`, those deepest inside first.
+priv fn frames_under(p: PageLife, id: str) -> Vec<str> {
+    let found: Vec<str> = [id.clone()]
+    let next: u64 = 0
+    while next < found.len() {
+        for frame in p.frames { if frame.parent == found[next] && !found.contains(frame.id) { found.push(frame.id.clone()) } }
+        next += 1
+    }
+    found.reverse()
+    found.retain({ one => one != id })
+    found
+}
+
+priv fn frame_detached(mut l: Life, i: u64, id: str) {
+    let .Some(at) = frame_index(l.pages[i], id) else { return }
+    let state = l.pages[i].frames[at].clone()
+    let page = l.pages[i].page.clone()
+    l.pages[i].frames.retain({ frame => frame.id != id })
+    l.pages[i].scopes.retain({ scope => scope.frame != id })
+    log_page(mut l, i, id, .FrameDetached, .FrameDetached(frame_value(page, state)))
+}
+
+priv fn frame_value(page: Page, state: FrameState) -> Frame { Frame { page: page.clone(), id: state.id.clone(), name: state.name.clone(), url: state.url.clone() } }

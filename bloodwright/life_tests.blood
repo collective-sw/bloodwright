@@ -1,0 +1,291 @@
+namespace bloodwright
+
+/// A browser that opens the page `T1` in the context `C1`, and sends each of `batches` when it is
+/// asked for its version. The replies that follow are for the commands of a test.
+fn open_browser(batches: Vec<Vec<str>>, replies: Vec<(str, str)>) -> Vec<Canned> {
+    let script = answers([
+        ("Target.createBrowserContext", r#"{"browserContextId":"C1"}"#),
+        ("Target.createTarget", r#"{"targetId":"T1"}"#),
+        ("Target.attachToTarget", r#"{"sessionId":"S1"}"#),
+        ("Page.enable", "{}"),
+        ("Page.setLifecycleEventsEnabled", "{}"),
+    ])
+    for events in batches { script.push(Canned { method: "Browser.getVersion", events: events.clone(), result: "{}" }) }
+    for one in answers(replies) { script.push(one.clone()) }
+    script
+}
+
+/// Lets the next batch of events come, and returns what was sent because of it.
+fn next_batch() -> Vec<str> needs { Browser, Wire.FakeControl } fails { Error } {
+    let before = Wire.FakeControl.sent().len()
+    let _ = Browser.call("", "Browser.getVersion", "{}", 1_000)?
+    let sent = Wire.FakeControl.sent()
+    [plain_command(sent[i]) for i in before + 1..sent.len()]
+}
+
+/// The command without its number.
+fn plain_command(sent: str) -> str {
+    let at = index_of(sent, ",") ?? 0
+    "{${sent[at + 1..sent.len()]}"
+}
+
+fn in_session(session: str, method: str, params: str) -> str { "{\"method\":\"$method\",\"params\":$params,\"sessionId\":\"$session\"}" }
+
+fn attached(from: str, session: str, target: str, kind: str, more: str, waits: bool) -> str {
+    let info = "{\"targetId\":\"$target\",\"type\":\"$kind\",\"title\":\"\",\"url\":\"http://a/$target\",\"attached\":true,\"browserContextId\":\"C1\"$more}"
+    let params = "{\"sessionId\":\"$session\",\"targetInfo\":$info,\"waitingForDebugger\":$waits}"
+    if from.is_empty() { "{\"method\":\"Target.attachedToTarget\",\"params\":$params}" } else { in_session(from, "Target.attachedToTarget", params) }
+}
+
+fn navigated(session: str, frame: str, parent: str, name: str) -> str {
+    in_session(session, "Page.frameNavigated", "{\"frame\":{\"id\":\"$frame\",\"parentId\":\"$parent\",\"name\":\"$name\",\"loaderId\":\"L-$frame\",\"url\":\"http://a/$frame\"},\"type\":\"Navigation\"}")
+}
+
+fn scope_made(session: str, frame: str, id: u64) -> str {
+    in_session(session, "Runtime.executionContextCreated", "{\"context\":{\"id\":$id,\"origin\":\"http://a\",\"name\":\"\",\"auxData\":{\"isDefault\":true,\"type\":\"default\",\"frameId\":\"$frame\"}}}")
+}
+
+fn said(session: str, text: str) -> str { in_session(session, "Runtime.consoleAPICalled", "{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"$text\"}],\"executionContextId\":1}") }
+
+@tag("unit")
+test "a browser of our own is asked to hold new pages, one of others is not" {
+    assert cdp_watch_command(true) == Command { session: "", method: "Target.setAutoAttach", params: r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"page"},{"type":"service_worker"}]}"# }
+    assert cdp_watch_command(false) == Command { session: "", method: "Target.setDiscoverTargets", params: r#"{"discover":true,"filter":[{"type":"page"},{"type":"service_worker"}]}"# }
+}
+
+@tag("unit")
+test "a held pop up is set up as its opener was at first, and let go only then" {
+    let script = open_browser([
+        [attached("", "S2", "T2", "page", ",\"openerId\":\"T1\"", true), said("S2", "early")],
+        [navigated("S2", "T2", "", "")],
+    ], [("Emulation.setDeviceMetricsOverride", "{}")])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = new_context()?.new_page()?
+        // A later setting of the opener is its own.
+        let _ = Browser.call("S1", "Emulation.setDeviceMetricsOverride", "{}", 1_000)?
+        assert next_batch()? == [
+            r#"{"method":"Page.enable","sessionId":"S2","params":{}}"#,
+            r#"{"method":"Page.setLifecycleEventsEnabled","sessionId":"S2","params":{"enabled":true}}"#,
+            r#"{"method":"Network.enable","sessionId":"S2","params":{"maxPostDataSize":1048576}}"#,
+            r#"{"method":"Runtime.enable","sessionId":"S2","params":{}}"#,
+            r#"{"method":"Log.enable","sessionId":"S2","params":{}}"#,
+            r#"{"method":"Target.setAutoAttach","sessionId":"S2","params":{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"}]}}"#,
+            r#"{"method":"Runtime.runIfWaitingForDebugger","sessionId":"S2","params":{}}"#,
+        ]
+        // It is announced with its first document, and has a log from the start.
+        assert Browser.events(query_page(page, .Popup)).is_empty()
+        assert next_batch()?.is_empty()
+        let found = Browser.events(query_page(page, .Popup))
+        assert found.len() == 1
+        let .Popup(tab) = found[0] else { fail wrong_event("test") }
+        assert tab.session == "S2" && tab.target == "T2"
+        assert Browser.events(query_page(tab, .Console)).len() == 1
+        assert Browser.pages("C1").len() == 2
+    }
+}
+
+@tag("unit")
+test "a pop up in a shared browser is asked for, and a page of others is let alone" {
+    let made = "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T2\",\"type\":\"page\",\"url\":\"http://a/\",\"openerId\":\"T1\",\"browserContextId\":\"C1\"}}}"
+    let strange = "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T9\",\"type\":\"page\",\"url\":\"http://a/\",\"openerId\":\"T8\",\"browserContextId\":\"C9\"}}}"
+    let script = open_browser([[made, strange], [attached("", "S9", "T9", "page", ",\"openerId\":\"T8\"", true)]], [])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let _ = new_context()?.new_page()?
+        assert next_batch()? == [r#"{"method":"Target.attachToTarget","params":{"targetId":"T2","flatten":true}}"#]
+        assert next_batch()? == [
+            r#"{"method":"Runtime.runIfWaitingForDebugger","sessionId":"S9","params":{}}"#,
+            r#"{"method":"Target.detachFromTarget","params":{"sessionId":"S9"}}"#,
+        ]
+        assert Browser.pages("C1").len() == 1
+    }
+}
+
+@tag("unit")
+test "a script for a frame goes to its process and names its document" {
+    let script = open_browser([
+        [navigated("S1", "T1", "", ""), navigated("S1", "F2", "T1", "near"), scope_made("S1", "T1", 1), scope_made("S1", "F2", 2)],
+        [attached("S1", "S3", "F3", "iframe", "", true), navigated("S3", "F3", "T1", "far"), scope_made("S3", "F3", 1)],
+        [in_session("S1", "Target.detachedFromTarget", r#"{"sessionId":"S3"}"#)],
+    ], [("Runtime.evaluate", r#"{"result":{"type":"number","value":1}}"#), ("Runtime.evaluate", r#"{"result":{"type":"number","value":1}}"#), ("Runtime.evaluate", r#"{"result":{"type":"number","value":1}}"#)])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = new_context()?.new_page()?
+        assert next_batch()?.is_empty()
+        let begun = next_batch()?
+        assert begun[0] == r#"{"method":"Page.enable","sessionId":"S3","params":{}}"#
+        assert begun[begun.len() - 1] == r#"{"method":"Runtime.runIfWaitingForDebugger","sessionId":"S3","params":{}}"#
+        for (frame, start) in [("F2", r#"{"method":"Runtime.evaluate","sessionId":"S1","params":{"contextId":2,"#), ("F3", r#"{"method":"Runtime.evaluate","sessionId":"S3","params":{"contextId":1,"#)] {
+            assert cdp_evaluate(frame_session("S1", frame), "1", 1_000)? == .Some("1")
+            let sent = Wire.FakeControl.sent()
+            assert plain_command(sent[sent.len() - 1]).starts_with(start)
+        }
+        assert cdp_evaluate("S1", "1", 1_000)? == .Some("1")
+        let sent = Wire.FakeControl.sent()
+        assert !sent[sent.len() - 1].contains("contextId")
+        // Without a document yet, and without a frame.
+        assert next_batch()?.is_empty()
+        assert (try Browser.call("S1/F3", "Runtime.evaluate", "{}", 100)).err() == .Some(.Protocol { method: "Runtime.evaluate", detail: "Cannot find default execution context" })
+        assert (try Browser.call("S1/F9", "Runtime.evaluate", "{}", 100)).err() == .Some(.Protocol { method: "Runtime.evaluate", detail: "the frame is detached" })
+        assert [frame.name.clone() for frame in Browser.frames(page.session)] == ["", "near", "far"]
+    }
+}
+
+@tag("unit")
+test "a click in a frame scrolls to the point and moves it to where the frame is" {
+    let box = r#"{"model":{"content":[35,105,335,105,335,305,35,305],"border":[30,100,340,100,340,310,30,310],"width":310,"height":210}}"#
+    let script = open_browser([[navigated("S1", "T1", "", ""), navigated("S1", "F2", "T1", "near"), scope_made("S1", "F2", 2)]], [
+        ("Runtime.evaluate", r#"{"result":{"type":"number","value":0}}"#), ("DOM.getFrameOwner", r#"{"backendNodeId":7}"#),
+        ("DOM.getBoxModel", box.clone()), ("DOM.scrollIntoViewIfNeeded", "{}"), ("DOM.getBoxModel", box), ("Input.dispatchMouseEvent", "{}"),
+        // Its scripts can see the page. Then the locators have counted from there.
+        ("Runtime.evaluate", r#"{"result":{"type":"number","value":1}}"#), ("Input.dispatchMouseEvent", "{}"),
+    ])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let _ = new_context()?.new_page()?
+        let _ = next_batch()?
+        let before = Wire.FakeControl.sent().len()
+        let _ = Browser.call("S1/F2", "Input.dispatchMouseEvent", r#"{"type":"mousePressed","x":10.5,"y":20}"#, 1_000)?
+        let sent = [plain_command(one) for one in Wire.FakeControl.sent().slice(before + 1, before + 6)]
+        assert sent == [
+            r#"{"method":"DOM.getFrameOwner","sessionId":"S1","params":{"frameId":"F2"}}"#,
+            r#"{"method":"DOM.getBoxModel","sessionId":"S1","params":{"backendNodeId":7}}"#,
+            r#"{"method":"DOM.scrollIntoViewIfNeeded","sessionId":"S1","params":{"backendNodeId":7,"rect":{"x":15.5,"y":25.0,"width":1,"height":1}}}"#,
+            r#"{"method":"DOM.getBoxModel","sessionId":"S1","params":{"backendNodeId":7}}"#,
+            r#"{"method":"Input.dispatchMouseEvent","sessionId":"S1","params":{"type":"mousePressed","x":45.5,"y":125.0}}"#,
+        ]
+        let _ = Browser.call("S1/F2", "Input.dispatchMouseEvent", r#"{"type":"mousePressed","x":10.5,"y":20}"#, 1_000)?
+        let all = Wire.FakeControl.sent()
+        assert plain_command(all[all.len() - 1]) == r#"{"method":"Input.dispatchMouseEvent","sessionId":"S1","params":{"type":"mousePressed","x":10.5,"y":20.0}}"#
+    }
+}
+
+@tag("unit")
+test "touch points are moved too, and everything else is kept" {
+    assert cdp_shift(r#"{"type":"touchStart","touchPoints":[{"x":1,"y":2,"id":3},{"x":4,"y":5}],"modifiers":8}"#, 10.0, 20.0)? == r#"{"type":"touchStart","touchPoints":[{"x":11.0,"y":22.0,"id":3},{"x":14.0,"y":25.0}],"modifiers":8}"#
+    assert cdp_aim(r#"{"type":"touchStart","touchPoints":[{"x":1,"y":2}]}"#) == (1.0, 2.0)
+    assert cdp_aim(r#"{"type":"touchEnd","touchPoints":[]}"#) == (0.0, 0.0)
+    assert cdp_aim(r#"{"type":"mouseMoved","x":3,"y":4}"#) == (3.0, 4.0)
+}
+
+@tag("unit")
+test "a page keeps its last 1000 events, and other pages theirs" {
+    let many: Vec<str> = [said("S1", "first")]
+    for i in 0..1_003 { many.push(said("S1", "n$i")) }
+    let script = open_browser([many], [])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = new_context()?.new_page()?
+        let _ = next_batch()?
+        let kept = Browser.events(query_page(page, .Console))
+        assert kept.len() == 1_000
+        let (.Console(oldest), .Console(newest)) = (kept[0].clone(), kept[999].clone()) else { fail wrong_event("test") }
+        assert oldest.text == "n3" && newest.text == "n1002"
+        // The page itself is still in the log of the context.
+        assert Browser.events(EventQuery { source: .Context("C1"), kind: .Page }).len() == 1
+    }
+}
+
+@tag("unit")
+test "a page and a context remember apart what they have told" {
+    let script = open_browser([[said("S1", "a"), said("S1", "b")]], [])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = new_context()?.new_page()?
+        let _ = next_batch()?
+        let one = query_page(page, .Console)
+        let all = EventQuery { source: .Context("C1"), kind: .Console }
+        assert Browser.next_event(one).is_some() && Browser.next_event(one).is_some() && Browser.next_event(one).is_none()
+        let .Some(.Console(first)) = Browser.next_event(all) else { fail wrong_event("test") }
+        assert first.text == "a"
+        assert Browser.next_event(EventQuery { text: "a", ..all.clone() }).is_none()
+        assert Browser.next_event(EventQuery { text: "b", ..all.clone() }).is_some()
+        assert Browser.events(one).len() == 2
+        Browser.change_life(.ForgetEvents { page: "S1", kind: .Console })
+        assert Browser.events(one).is_empty()
+    }
+}
+
+@tag("unit")
+test "a call of the page is read, and nonsense is not" {
+    let page = test_page()
+    let .Some(call) = read_call(page, "S3", 4, r#"{"name":"add","id":7,"args":[1,"a\"b",{"x":[2]}]}"#) else { fail wrong_event("test") }
+    assert call.name == "add" && call.id == 7 && call.session == "S3" && call.scope == 4
+    assert call.args == ["1", r#""a\"b""#, r#"{"x":[2]}"#]
+    assert read_call(page, "S3", 4, "oops").is_none()
+    assert read_call(page, "S3", 4, r#"{"name":"add","args":[]}"#).is_none()
+}
+
+@tag("unit")
+test "the pattern of a WebSocket route as JavaScript reads it" {
+    assert pattern_regex(read_pattern("t", "ws://a.b/*")?) == "^(?:ws\\u003a\\u002f\\u002fa\\u002eb\\u002f[^/]*)$$"
+    assert pattern_regex(read_pattern("t", "**/{a,b}")?) == "^(?:.*\\u002fa|.*\\u002fb)$$"
+}
+
+@tag("unit")
+test "the exact commands of pages and frames" {
+    let script = answers([("Page.navigate", r#"{"frameId":"F2","loaderId":"L2"}"#), ("Page.bringToFront", "{}"), ("Runtime.addBinding", "{}"), ("HeapProfiler.collectGarbage", "{}")])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        assert cdp_navigate_frame("S1", "F2", "http://a/", .Some("http://b/"), 100)?.loaderId == .Some("L2")
+        cdp_bring_to_front("S1")?
+        cdp_add_binding("S1", "f")?
+        cdp_collect_garbage("S1")?
+        assert [plain_command(one) for one in Wire.FakeControl.sent()] == [
+            r#"{"method":"Page.navigate","sessionId":"S1","params":{"url":"http://a/","frameId":"F2","referrer":"http://b/"}}"#,
+            r#"{"method":"Page.bringToFront","sessionId":"S1","params":{}}"#,
+            r#"{"method":"Runtime.addBinding","sessionId":"S1","params":{"name":"f"}}"#,
+            r#"{"method":"HeapProfiler.collectGarbage","sessionId":"S1","params":{}}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "a frame and a worker are set up with what concerns them" {
+    let script = open_browser([[attached("S1", "S3", "F3", "iframe", "", true)], [attached("S1", "S4", "W4", "worker", "", true)]], [("Emulation.setDeviceMetricsOverride", "{}"), ("Emulation.setLocaleOverride", "{}")])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let _ = new_context()?.new_page()?
+        for method in ["Emulation.setDeviceMetricsOverride", "Emulation.setLocaleOverride"] { let _ = Browser.call("S1", method, "{}", 1_000)? }
+        let frame = std.text.join(next_batch()?, " ")
+        assert frame.contains("Emulation.setLocaleOverride") && frame.contains("Network.enable")
+        // The window has a size, and a frame does not have that one.
+        assert !frame.contains("Emulation.setDeviceMetricsOverride")
+        assert next_batch()? == [
+            r#"{"method":"Network.enable","sessionId":"S4","params":{"maxPostDataSize":1048576}}"#,
+            r#"{"method":"Runtime.enable","sessionId":"S4","params":{}}"#,
+            r#"{"method":"Target.setAutoAttach","sessionId":"S4","params":{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"}]}}"#,
+            r#"{"method":"Runtime.runIfWaitingForDebugger","sessionId":"S4","params":{}}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "a pop up that was not held is given once its first document is there" {
+    let made = "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T2\",\"type\":\"page\",\"url\":\"\",\"openerId\":\"T1\",\"browserContextId\":\"C1\"}}}"
+    let asked = in_session("S1", "Page.windowOpen", r#"{"url":"http://a/shop"}"#)
+    let script = open_browser([[asked, made, attached("", "S2", "T2", "page", ",\"openerId\":\"T1\"", false)]], [
+        ("Page.getFrameTree", r#"{"frameTree":{"frame":{"id":"T2","loaderId":"L1","url":"about:blank"}}}"#),
+        ("Page.getFrameTree", r#"{"frameTree":{"frame":{"id":"T2","loaderId":"L2","url":"http://a/shop"},"childFrames":[{"frame":{"id":"F5","parentId":"T2","loaderId":"L3","name":"in","url":"http://a/in"}}]}}"#),
+    ])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = new_context()?.new_page()?
+        let _ = next_batch()?
+        let .Some(.Popup(tab)) = Browser.next_event(query_page(page, .Popup)) else { fail wrong_event("test") }
+        // The empty document is only the way to the one that was asked for.
+        find_early_frames(tab)?
+        assert [frame.url.clone() for frame in Browser.frames("S2")] == ["http://a/shop", "http://a/in"]
+    }
+}
+
+@tag("unit")
+test "only text and bytes are messages of a WebSocket" {
+    for (code, wanted) in [("1", true), ("2", true), ("8", false), ("9", false)] {
+        let event = std.json.Cursor.new("{\"params\":{\"requestId\":\"R\",\"response\":{\"opcode\":$code,\"payloadData\":\"\"}}}")
+        assert (read_seen("Network.webSocketFrameReceived", event)? is .SocketSaid { .. }) == wanted
+    }
+}
+
+@tag("unit")
+test "a frame with no document yet does not keep a function from the page" {
+    let ok = r#"{"result":{"type":"undefined"}}"#
+    let script = open_browser([[navigated("S1", "T1", "", ""), navigated("S1", "F2", "T1", "empty")]], [("Runtime.addBinding", "{}"), ("Page.addScriptToEvaluateOnNewDocument", "{}"), ("Runtime.evaluate", ok)])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = new_context()?.new_page()?
+        let _ = next_batch()?
+        page.expose_function("f")?
+    }
+}

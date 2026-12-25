@@ -1,0 +1,82 @@
+namespace e2e
+
+@tag("chrome")
+test "an exposed function: called by the page, answered by the test" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?.with_timeout(5_000)
+        page.expose_function("add")?
+        page.expose_function("add")?
+        page.expose_function("$$log_2")?
+        // In the open document, and in the scripts of the next.
+        page.run("add(1, 'two', { three: 3 }).then(v => window.sum = v); $$log_2(); 0")?
+        let call = page.next_binding_call("add")?
+        assert call.name == "add"
+        assert call.args == ["1", "\"two\"", r#"{"three":3}"#]
+        assert call.arg<u64>(0)? == 1 && call.arg<str>(1)? == "two"
+        assert call.arg<Option<u64>>(7)?.is_none()
+        assert refusal(try call.arg<u64>(1)) == "JavaScript result has the wrong shape: argument 1 of add: expected u64, found Token.Str at byte 0"
+        assert page.eval<bool>("window.sum === undefined")?
+        assert refusal(try call.resolve("{oops")).starts_with("resolve failed: the answer is not JSON: ")
+        call.resolve(r#"{"total":6}"#)?
+        page.wait_for_function("window.sum.total === 6")?
+        assert refusal(try call.resolve("1")) == "resolve failed: the call of add was answered before"
+        assert page.next_binding_call("$$log_2")?.args.is_empty()
+
+        page.run("add().catch(e => window.why = e instanceof Error && e.message); 0")?
+        page.next_binding_call("add")?.reject("no \"way\"")?
+        page.wait_for_function("window.why === 'no \"way\"'")?
+        assert refusal(try page.clone().with_timeout(60).next_binding_call("add")) == "next_binding_call(\"add\"): timed out after 60ms; all 2 so far were returned before"
+        assert refusal(try page.expose_function("a-b")) == "expose_function failed: \"a-b\" is not a name that JavaScript can call"
+        assert refusal(try page.expose_function("")) == "expose_function failed: \"\" is not a name that JavaScript can call"
+        assert refusal(try page.expose_function("1a")) == "expose_function failed: \"1a\" is not a name that JavaScript can call"
+
+        with_site() { port =>
+            page.run("add('lost'); 0")?
+            page.goto("http://127.0.0.1:$port/top")?
+            let lost = page.next_binding_call("add")?
+            assert refusal(try lost.resolve("1")) == "resolve failed: the page that called add has gone to another document"
+            assert lost.frame()?.is_none()
+            // In a frame.
+            let kid = frame_of(page, "kid")?
+            kid.run("add('kid').then(v => window.back = v); 0")?
+            let inner = page.next_binding_call("add")?
+            let .Some(from) = inner.frame()? else { fail bloodwright.Error.Closed { during: "frame()" } }
+            assert from.name()? == "kid"
+            assert inner.page().title()? == "Stage"
+            inner.resolve("[1]")?
+            kid.wait_for_function("window.back && window.back[0] === 1")?
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a function of the context is in its pages, open and new, and in their pop ups" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let old = context.new_page()?.with_timeout(5_000)
+        context.expose_function("report")?
+        let fresh = context.new_page()?.with_timeout(5_000)
+        assert bloodwright.new_context()?.new_page()?.eval<bool>("typeof report === 'undefined'")?
+        with_site() { port =>
+            for page in [old.clone(), fresh] {
+                page.goto("http://127.0.0.1:$port/top")?
+                page.run("report('here'); 0")?
+                assert page.next_binding_call("report")?.args == ["\"here\""]
+                // Also in a frame of another process.
+                frame_of(page, "kid")?.run("report('kid').then(v => window.back = v); 0")?
+                let call = page.next_binding_call("report")?
+                assert call.args == ["\"kid\""]
+                call.resolve("5")?
+                frame_of(page, "kid")?.wait_for_function("window.back === 5")?
+            }
+            old.run("open('/leaf'); 0")?
+            let tab = old.wait_for_popup()?
+            tab.wait_for_load_state(.Load)?
+            tab.run("report('tab'); 0")?
+            assert tab.next_binding_call("report")?.args == ["\"tab\""]
+        }?
+        context.close()?
+    }
+}
