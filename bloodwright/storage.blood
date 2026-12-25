@@ -21,10 +21,10 @@ pub struct OriginStorage { pub origin: str, pub local_storage: Vec<(str, str)> =
 /// are not part of it.
 pub fn Context.storage_state(c: Context) -> StorageState needs { Browser } fails { Error } {
     let cookies = c.cookies()?
-    let known = context_state(c.id).origins
+    let known = memory_of(c.id).origins
     // A window that a page has opened has no page of ours. What it shows now is known.
     for url in cdp_context_urls(c.id)? {
-        if site_of(url) is .Some(origin) && !known.contains(origin) { known.push(origin) }
+        if storage_site(url) is .Some(origin) && !known.contains(origin) { known.push(origin) }
     }
     if known.is_empty() { return StorageState { cookies } }
     let page = quiet_page(c.id)?
@@ -69,7 +69,7 @@ priv fn quiet_page(context: str) -> Page needs { Browser } fails { Error } {
 }
 
 /// The site of `url`, if it is one that has storage: "https://shop.test:8443".
-priv fn site_of(url: str) -> Option<str> {
+priv fn storage_site(url: str) -> Option<str> {
     if !url.starts_with("http://") && !url.starts_with("https://") { return .None }
     .Some(url[0..end_of_site(url)].clone())
 }
@@ -111,7 +111,7 @@ pub fn read_storage_state(json: str) -> StorageState fails { Error } {
     let file = try { std.json.decode<StorageFile>(json)? } catch { bad => fail .Protocol { method: "read_storage_state", detail: "not a storage state: ${bad.format()}" } }
     let origins: Vec<OriginStorage> = []
     for site in file.origins {
-        if site_of(site.origin) != .Some(site.origin.clone()) { fail .Protocol { method: "read_storage_state", detail: "${json_string(quoted(site.origin))} is not a site; write it as in \"https://shop.test\"" } }
+        if storage_site(site.origin) != .Some(site.origin.clone()) { fail .Protocol { method: "read_storage_state", detail: "${json_string(quoted(site.origin))} is not a site; write it as in \"https://shop.test\"" } }
         origins.push(OriginStorage { origin: site.origin.clone(), local_storage: [(item.name.clone(), item.value.clone()) for item in site.localStorage] })
     }
     StorageState {

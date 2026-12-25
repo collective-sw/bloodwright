@@ -122,7 +122,7 @@ pub fn Context.new_page(c: Context) -> Page needs { Browser } fails { Error } { 
 /// Closes every page of the context and forgets its cookies and storage.
 pub fn Context.close(move c: Context) needs { Browser } fails { Error } {
     if c.lasting {
-        for session in context_state(c.id).pages { unless_gone(try cdp_close_page(session))? }
+        for session in memory_of(c.id).pages { unless_gone(try cdp_close_page(session))? }
     } else { cdp_dispose_context(c.id)? }
     Browser.change_page(c.id, .ContextClosed)
 }

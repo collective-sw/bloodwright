@@ -19,11 +19,11 @@ test "a clock without a page waits for the first one, and then starts each new d
     provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
         test_context().clock().set_fixed_time(-5)?
         assert Wire.FakeControl.sent().is_empty()
-        assert context_state("C1").clock.waiting == [ClockCall { name: "set_fixed_time", js: "\"fix\", -5" }]
+        assert memory_of("C1").clock.waiting == [ClockCall { name: "set_fixed_time", js: "\"fix\", -5" }]
         set_up_page("S1", "C1", ContextOptions {})?
         let sent = Wire.FakeControl.sent()
         assert sent[0].contains("})(null, \\\"fix\\\", -5)") && sent[1].contains("})({\\\"n\\\":1}, null, null)\"}}")
-        assert context_state("C1").clock.waiting.is_empty() && context_state("C1").clock.scripts == [("S1", "7")]
+        assert memory_of("C1").clock.waiting.is_empty() && memory_of("C1").clock.scripts == [("S1", "7")]
     }
 }
 

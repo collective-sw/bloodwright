@@ -60,14 +60,14 @@ priv fn change_context(mut c: ContextState, move change: ContextChange) {
 
 /// Notes the site that the page of `session` asks for a document, with the context of the page.
 priv fn note_visit(mut pages: Vec<PageState>, session: str, url: str) {
-    let origin = site_of(url) ?? return
+    let origin = storage_site(url) ?? return
     for owner in mut pages {
         if owner.context.pages.contains(session) { return change_context(mut owner.context, .Visited(origin)) }
     }
 }
 
 /// What is remembered of the context `id`.
-priv fn context_state(id: str) -> ContextState needs { Browser } { Browser.page_state(id).context.clone() }
+priv fn memory_of(id: str) -> ContextState needs { Browser } { Browser.page_state(id).context.clone() }
 
 priv fn note_in_context(id: str, move change: ContextChange) needs { Browser } { Browser.change_page(id, .Context(move change)) }
 

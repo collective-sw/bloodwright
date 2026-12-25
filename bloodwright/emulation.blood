@@ -92,7 +92,7 @@ priv fn set_up_page(session: str, context: str, options: ContextOptions) needs {
         if options.geolocation is .Some(place) { cdp_set_geolocation(session, .Some(place))? }
         return
     }
-    let state = context_state(context)
+    let state = memory_of(context)
     if state.geolocation is .Some(place) { cdp_set_geolocation(session, place)? } else if options.geolocation is .Some(first) { cdp_set_geolocation(session, .Some(first))? }
     if !state.clock.state.is_empty() || !state.clock.waiting.is_empty() { start_clock(session, context, state.clock)? }
     note_in_context(context, .PageOpened(session.clone()))
@@ -134,7 +134,7 @@ priv fn resize_page(session: str, size: Viewport) needs { Browser } fails { Erro
 pub fn Context.set_geolocation(c: Context, place: Option<Geolocation>) needs { Browser } fails { Error } {
     if place is .Some(known) { check_place("set_geolocation", known)? }
     note_in_context(c.id, .Geolocation(place))
-    for session in context_state(c.id).pages { unless_gone(try cdp_set_geolocation(session, place))? }
+    for session in memory_of(c.id).pages { unless_gone(try cdp_set_geolocation(session, place))? }
 }
 
 /// Lets the sites of the context do what `permissions` name without asking. `origin` is the one site
@@ -144,7 +144,7 @@ pub fn Context.set_geolocation(c: Context, place: Option<Geolocation>) needs { B
 /// granted, instead of asking.
 pub fn Context.grant_permissions(c: Context, permissions: Vec<Permission>, origin: str = "") needs { Browser } fails { Error } {
     note_in_context(c.id, .Granted(Grant { origin: origin.clone(), permissions: permissions.clone() }))
-    for grant in context_state(c.id).granted {
+    for grant in memory_of(c.id).granted {
         if grant.origin != origin { continue }
         try { cdp_grant_permissions(c.id, origin, grant.permissions)? } catch {
             Error.Protocol { detail, .. } if !origin.is_empty() && detail.contains("origin") => fail .Protocol { method: "grant_permissions", detail: "${json_string(origin)} is not a site; write it as in \"https://shop.test\"" },

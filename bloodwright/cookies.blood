@@ -96,7 +96,7 @@ pub fn Context.clear_cookies_where(c: Context, filter: CookieFilter) needs { Bro
 priv struct CookiePlace { secure: bool, host: str, path: str }
 
 priv fn read_place(call: str, url: str) -> CookiePlace fails { Error } {
-    let .Some(site) = site_of(url) else { fail .Protocol { method: call.clone(), detail: "${json_string(quoted(url))} is not an http or https address" } }
+    let .Some(site) = storage_site(url) else { fail .Protocol { method: call.clone(), detail: "${json_string(quoted(url))} is not an http or https address" } }
     let secure = site.starts_with("https://")
     let from = if secure { 8u64 } else { 7 }
     // A name and a password can stand before the host.

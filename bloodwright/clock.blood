@@ -99,7 +99,7 @@ priv const CLOCK_TRIES: u64 = 3
 /// it.
 priv fn turn(c: Clock, name: str, act: str, value: str) needs { Browser } fails { Error } {
     let call = ClockCall { name: name.clone(), js: "\"$act\", $value" }
-    let context = context_state(c.owner)
+    let context = memory_of(c.owner)
     let pages: Vec<str> = if c.lone { [c.owner.clone()] } else { context.pages }
     let after = ""
     for session in pages {
@@ -147,7 +147,7 @@ priv fn call_clock(owner: str, session: str, before: str, call: ClockCall) -> st
 
 /// Makes `state` what new documents of the page begin with.
 priv fn keep_clock(owner: str, session: str, state: str) needs { Browser } fails { Error } {
-    let old = context_state(owner).clock.scripts
+    let old = memory_of(owner).clock.scripts
     let id = cdp_add_replaceable_script(session, clock_js(state, "null, null"))?
     for (of, script) in old { if of == session { cdp_remove_init_script(session, script)? } }
     note_in_context(owner, .ClockScript { session: session.clone(), id })
