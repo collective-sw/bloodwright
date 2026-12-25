@@ -41,7 +41,7 @@ test "a proxy with a password: of the browser, and of one context" {
 
 @tag("chrome")
 test "the settings of a context as options" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live, bloodwright.Http.Live } {
         with_site() { port =>
             let base = "http://127.0.0.1:$port"
             let context = bloodwright.new_context_with(bloodwright.ContextOptions {
@@ -63,9 +63,13 @@ test "the settings of a context as options" {
         with_door(.Safe, papers()) { port =>
             let trusting = bloodwright.new_context_with(bloodwright.ContextOptions { ignore_https_errors: true })?
             trusting.new_page()?.goto("https://localhost:$port/")?
+            // Its API requests take the same certificates, unless they are told not to.
+            assert trusting.request().get("https://localhost:$port/a")?.status == 299
+            assert refusal(try trusting.request(bloodwright.ApiOptions { ignore_https_errors: .Some(false) }).get("https://localhost:$port/a")).contains("UnknownIssuer")
             trusting.close()?
             let careful = bloodwright.new_context()?
             assert refusal(try careful.new_page()?.goto("https://localhost:$port/")).contains("net::ERR_CERT_AUTHORITY_INVALID")
+            assert refusal(try careful.request().get("https://localhost:$port/a")).contains("UnknownIssuer")
             careful.close()?
         }?
     }
