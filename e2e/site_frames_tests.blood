@@ -169,6 +169,12 @@ fn drag_across(port: u16, apart: bool) needs { bloodwright.Browser } fails { blo
     frame.run("document.title = 'none'")?
     page.locator("#a").drag_to(kid.locator("#y"))?
     assert frame.title()? == "y"
+    // A place in an element that is higher than the window.
+    page.run("scrollTo(0, 0); document.querySelector('iframe').style.cssText = 'width:400px; height:4000px'")?
+    frame.run("document.title = 'none'; const tall = document.createElement('div'); tall.id = 'tall'; tall.style.height = '3500px'; document.body.append(tall)")?
+    page.locator("#a").drag_to(kid.locator("#tall"), bloodwright.DragOptions { target_position: .Some(bloodwright.Point { x: 10.0, y: 3400.0 }) })?
+    assert frame.title()? == "tall"
+    frame.run("tall.remove(); document.title = 'y'")?
     // The mouse is up again after a drag that found no place to go to.
     let failure = refusal(try kid.locator("#y").with_timeout(300).drag_to(kid.locator("#none")))
     assert before_count(failure) == "drag_to, dropping on frame_locator(\"iframe\").locator(\"#none\"): timed out after 300ms; element was missing"
