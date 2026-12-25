@@ -108,6 +108,8 @@ priv struct Life {
     last_serial: u64 = 0,
     /// What `set_default_timeout` and its kin have set, by the session of a page or the id of a context.
     times: Vec<(str, Times)> = [],
+    /// The names and scripts of `register_selector`.
+    engines: Vec<(str, str)> = [],
 }
 
 /// The default times of a page or of a context, as far as a test has set them.
@@ -174,6 +176,7 @@ pub enum LifeChange {
     EventTold { source: EventSource, serial: u64 },
     /// Sets those that are there, for the page or the context with this name.
     TimesSet { key: str, times: Times },
+    EngineAdded { name: str, script: str },
 }
 
 /// Whose events are asked for.
@@ -365,6 +368,7 @@ priv fn life_change(mut l: Life, move change: LifeChange) {
             for one in mut l.contexts { if one.context.id == context && !one.inits.contains(script) { one.inits.push(script.clone()) } }
         },
         .ForgetEvents { page, kind } => l.log.retain({ entry => entry.page != page || entry.kind != kind }),
+        .EngineAdded { name, script } => l.engines.push((name, script)),
         .TimesSet { key, times } => {
             for (known, old) in mut l.times {
                 if known != key { continue }
@@ -699,3 +703,8 @@ priv fn times_under(l: Life, key: str) -> Times {
 }
 
 priv fn first_set(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a.is_some() { a } else { b } }
+
+priv fn life_engine(l: Life, name: str) -> Option<str> {
+    for (known, script) in l.engines { if known == name { return .Some(script.clone()) } }
+    .None
+}

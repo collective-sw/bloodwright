@@ -1,0 +1,102 @@
+// Selector engines, highlights and pause.
+
+namespace e2e
+
+const TAG_ENGINE: str = "({ query: (root, name) => root.querySelector(name), queryAll: (root, name) => root.querySelectorAll(name) })"
+
+@tag("chrome")
+test "a registered selector engine finds like any selector" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content("<div id=a><button>One</button><button>Two</button></div><button>Three</button><iframe name=kid srcdoc='<button>Inside</button>'></iframe>")?
+        // Without the engine it is unknown.
+        assert refusal(try page.locator("tag=button").count()) == "locator(\"tag=button\"): \"tag=button\" uses selector syntax that only Playwright has; chain calls such as filter_text, nth and by_role instead"
+        bloodwright.register_selector("tag", TAG_ENGINE)?
+        // The page was there before it.
+        assert page.locator("tag=button").count()? == 3
+        assert page.locator("tag=button").nth(1).text()? == "Two"
+        assert page.locator("#a").locator("tag=button").all_texts()? == ["One", "Two"]
+        assert page.locator("tag=div").by_text("One").text()? == "One"
+        assert sure(page.query("tag=button")?)?.text()? == "One"
+        assert page.query_all("tag=button")?.len() == 3
+        page.click("tag=button")?
+        assert frame_of(page, "kid")?.locator("tag=button").text()? == "Inside"
+        assert page.frame_locator("tag=iframe").locator("tag=button").text()? == "Inside"
+        assert refusal(try page.locator("tag=button").text()).contains("matched 3 elements")
+        // A new document has it too, and so has a page that comes later.
+        page.goto("about:blank")?
+        page.set_content("<button>Again</button>")?
+        assert page.locator("tag=button").text()? == "Again"
+        let later = bloodwright.new_context()?.new_page()?
+        later.set_content("<button>Later</button>")?
+        assert later.locator("tag=button").text()? == "Later"
+
+        // As a function, and with `query` alone.
+        bloodwright.register_selector("first", "() => ({ query: (root, name) => root.querySelector(name) })")?
+        page.set_content("<i>1</i><i>2</i>")?
+        assert page.locator("first=i").text()? == "1"
+        assert page.locator("first=b").count()? == 0
+
+        assert refusal(try bloodwright.register_selector("tag", TAG_ENGINE)) == "register_selector failed: \"tag\" selector engine has been already registered"
+        assert refusal(try bloodwright.register_selector("css", TAG_ENGINE)) == "register_selector failed: \"css\" is a predefined selector engine"
+        assert refusal(try bloodwright.register_selector("a b", TAG_ENGINE)) == "register_selector failed: the name \"a b\" may only have the characters a-z, A-Z, 0-9, _ and -"
+        assert refusal(try bloodwright.register_selector("", TAG_ENGINE)).contains("may only have the characters")
+        bloodwright.register_selector("empty", "({})")?
+        assert refusal(try page.locator("empty=x").count()).contains("the selector engine \"empty\": Error: the script gives no object with queryAll or query")
+        bloodwright.register_selector("broken", "({ queryAll() { throw new Error('no luck') } })")?
+        assert refusal(try page.locator("broken=x").count()) == "locator(\"broken=x\"): the selector engine \"broken\" failed: no luck"
+    }
+}
+
+@tag("chrome")
+test "a selector engine works in a frame of another process" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port =>
+            let page = nest_page(port, NEST_ONE)?
+            bloodwright.register_selector("tag", TAG_ENGINE)?
+            assert page.frame_locator("tag=iframe").locator("tag=button").first().attr("id")? == .Some("b")
+        }?
+    }
+}
+
+@tag("chrome")
+test "highlight draws around every match and takes no clicks" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content("<body style='margin:0'><button style='position:absolute; left:20px; top:30px; width:80px; height:40px'>A</button><button style='position:absolute; left:200px; top:30px; width:80px; height:40px'>B</button>")?
+        let there = "document.querySelectorAll('bloodwright-highlight').length"
+        let before = page.screenshot()?.bytes
+        page.locator("button").highlight()?
+        assert page.eval<u64>(there)? == 1
+        assert page.screenshot()?.bytes != before
+        // It takes no clicks and is not in the way.
+        page.eval<bool>("(window.hits = 0, addEventListener('click', e => hits += e.target.localName === 'button'), true)")?
+        page.locator("button").first().click()?
+        assert page.eval<u64>("hits")? == 1
+        // It follows its elements: after a move the page looks as if it was drawn there.
+        page.eval<bool>("(document.activeElement.blur(), document.querySelector('button').style.top = '90px', new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true)))))")?
+        let followed = page.screenshot()?.bytes
+        page.locator("button").highlight()?
+        assert page.screenshot()?.bytes == followed
+        page.hide_highlight()?
+        assert page.screenshot()?.bytes != followed
+        page.locator("button").highlight()?
+        // The next one takes the place of the one before.
+        page.locator("button").first().highlight()?
+        assert page.eval<u64>(there)? == 1
+        page.hide_highlight()?
+        assert page.eval<u64>(there)? == 0
+        page.locator("#none").highlight()?
+        assert page.eval<u64>(there)? == 0
+        assert refusal(try page.locator("li[").highlight()).contains("li[")
+    }
+}
+
+@tag("chrome")
+test "pause does nothing in a browser without a window" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.pause()?
+        assert page.eval<bool>("typeof bloodwright === 'undefined'")?
+    }
+}

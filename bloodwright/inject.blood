@@ -277,6 +277,7 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
     const has = el => !unread(el) && ownTexts(el).some(text => squeeze(text) === wanted);
     return [...scopes.filter(scope => scope.nodeType === Node.ELEMENT_NODE && has(scope)), ...byCss(scopes, "*", has)];
   };
+  const ONLY_PLAYWRIGHT = "uses selector syntax that only Playwright has; chain calls such as filter_text, nth and by_role instead";
   // A selector as lists of `[combinator, compound]`, one list for each part between commas.
   const partsOf = css => {
     const lists = [[]];
@@ -318,7 +319,7 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
     } catch (e) {
       if (e instanceof Stop) throw e;
       const own = /^\w+=|>>|:has-text\(|:text(-\w+)?\(|:visible\b|:nth-match\(/.test(css);
-      const why = own ? "uses selector syntax that only Playwright has; chain calls such as filter_text, nth and by_role instead" : "is not a valid CSS selector";
+      const why = own ? ONLY_PLAYWRIGHT : "is not a valid CSS selector";
       return stop({ state: "invalid", detail: own || deep ? `${JSON.stringify(css)} ${why}` : "" });
     }
   };
@@ -348,7 +349,18 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
     if (/^(\(*\/\/|\.\.)/.test(text)) return byPath(scopes, text);
     if (text.startsWith("xpath=")) return byPath(scopes, text.slice(6).trim());
     if (text.startsWith("text=")) return byTextSelector(scopes, text.slice(5).trim());
+    const [, name, body] = /^([\w-]+)=(.*)$/s.exec(text) ?? [];
+    if (name && name !== "css") return byEngine(scopes, text, name, body);
     return byCss(scopes, text.startsWith("css=") ? text.slice(4) : selector);
+  };
+  // An engine of `register_selector`. The library brings it when this document has none of the name.
+  const byEngine = (scopes, text, name, body) => {
+    const engine = globalThis[Symbol.for("bloodwright.engines")]?.get(name);
+    if (!engine) stop({ state: "no engine", what: name, detail: `${JSON.stringify(text)} ${ONLY_PLAYWRIGHT}` });
+    try {
+      const found = scopes.flatMap(scope => engine.queryAll ? [...engine.queryAll(scope, body)] : [engine.query(scope, body)]);
+      return [...new Set(found)].filter(el => el?.nodeType === Node.ELEMENT_NODE);
+    } catch (e) { return stop({ state: "invalid", detail: `the selector engine ${JSON.stringify(name)} failed: ${e?.message ?? e}` }); }
   };
   // `done` is how many steps lead here, or 0 for a locator inside another.
   const enter = (frame, done) => {
