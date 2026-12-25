@@ -111,3 +111,24 @@ pub fn Locator.is_hidden(l: Locator) -> bool needs { Browser } fails { Error } {
 ///
 /// No match is `false`.
 pub fn Locator.is_in_viewport(l: Locator) -> bool needs { Browser } fails { Error } { look_now(l, "is_in_viewport", .One, LOOK_IN_VIEWPORT)?.state == "ready" }
+
+/// All the text in the element as the document has it (`textContent`): not trimmed, also what is not
+/// displayed, and without what is in shadow roots. `text` gives what a person sees.
+pub fn Locator.text_content(l: Locator) -> str needs { Browser } fails { Error } { await_element(l, "text_content", "el => ({ value: el.textContent })", "")?.value ?? "" }
+
+/// `text_content` of every match right now, in document order. Does not wait.
+pub fn Locator.all_text_contents(l: Locator) -> Vec<str> needs { Browser } fails { Error } {
+    look_now(l, "all_text_contents", .Every, "found => ({ texts: found.map(el => el.textContent) })")?.texts
+}
+
+/// The HTML in the element (`innerHTML`).
+pub fn Locator.inner_html(l: Locator) -> str needs { Browser } fails { Error } { await_element(l, "inner_html", "el => ({ value: el.innerHTML })", "")?.value ?? "" }
+
+/// Runs a JavaScript expression about all matches right now, which are the array `els` in it, and
+/// decodes its JSON value. Does not wait: `els` can be empty.
+pub fn Locator.eval_all<T: std.Json>(l: Locator, js: str) -> T needs { Browser } fails { Error } {
+    let value = look_now(l, "eval_all", .Every, "async els => ({ value: JSON.stringify(await (async els => ($js\n))(els)) })")?.value
+    try { std.json.decode<T>(value ?? "null")? } catch {
+        bad => fail .Decode { detail: if value.is_none() { "expected ${bad.expected}, found undefined" } else { bad.format() } },
+    }
+}

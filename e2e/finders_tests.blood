@@ -1,0 +1,197 @@
+namespace e2e
+
+// The ways to find of 0.3, and what a locator says about itself.
+
+const FRUIT_SHOP: str = r##"
+    <section id=a class=card><h3>Apple</h3><button title="Buy now">Buy</button><img alt="Red  apple" src="data:,"></section>
+    <section id=b class="card sold"><h3>Pear</h3><button disabled>Buy</button><i>sold out</i></section>
+    <section id=c class=card hidden><h3>Plum</h3><button>Buy</button></section>
+    <input id=q placeholder="Search the shop"><input id=r placeholder=search>
+    <button id=bold aria-pressed=true>B</button><button id=mixed aria-pressed=mixed>I</button><button id=plain>U</button>
+    <button id=open aria-expanded=true>Menu</button><button id=shut aria-expanded=false>Menu</button>
+    <input id=yes type=checkbox checked><input id=no type=checkbox><input id=half type=checkbox><script>half.indeterminate = true</script>
+    <div role=tablist><div role=tab id=t1 aria-selected=true>One</div><div role=tab id=t2>Two</div></div>"##
+
+/// The ids of all matches, with a space between them.
+fn ids(l: bloodwright.Locator) -> str needs { bloodwright.Browser } fails { bloodwright.Error } { l.eval_all<str>("els.map(el => el.id).join(' ')")? }
+
+@tag("chrome")
+test "alternative text, placeholder and title find in their three forms" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(FRUIT_SHOP)?
+        let a = page.locator("#a")
+        assert page.by_alt_text("red APPLE").count()? == 1 && a.by_alt_text("apple").count()? == 1 && page.locator("#b").by_alt_text("apple").count()? == 0
+        assert page.by_alt_text_exact("Red apple").count()? == 1 && page.by_alt_text_exact("red apple").count()? == 0 && a.by_alt_text_exact("Red").count()? == 0
+        assert page.by_alt_text_matching("^Red").count()? == 1 && a.by_alt_text_matching("^apple").count()? == 0
+        assert ids(page.by_placeholder("SEARCH"))? == "q r" && ids(page.locator("body").by_placeholder("the shop"))? == "q"
+        assert ids(page.by_placeholder_exact("search"))? == "r" && ids(page.locator("body").by_placeholder_exact("Search"))?.is_empty()
+        assert ids(page.by_placeholder_matching("^S"))? == "q" && ids(page.locator("body").by_placeholder_matching("h$$"))? == "r"
+        assert page.by_title("buy").text()? == "Buy" && a.by_title("NOW").count()? == 1
+        assert page.by_title_exact("Buy now").count()? == 1 && a.by_title_exact("Buy").count()? == 0
+        assert page.by_title_matching("now$$").count()? == 1 && a.by_title_matching("^now").count()? == 0
+        assert before_count(message(try page.with_timeout(0).by_placeholder_exact("x").click())) == "click by_placeholder_exact(\"x\"): timed out after 0ms; element was missing"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "filters look into each match: what it has, has not, and whether it is visible" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(FRUIT_SHOP)?
+        let cards = page.locator(".card")
+        assert ids(cards.filter_has(page.by_text("sold out")))? == "b"
+        assert ids(cards.filter_has_not(page.by_text("sold out")))? == "a c"
+        assert ids(cards.filter_has(page.locator("h3").filter_text("Apple")))? == "a"
+        assert ids(cards.filter_has(page.by_role("button").disabled(true)))? == "b"
+        // The inner locator starts at the match, not above it, and is not the match itself.
+        assert ids(cards.filter_has(page.locator(".card")))?.is_empty()
+        assert ids(cards.filter_has(page.locator("body h3")))? == "a b c"
+        assert ids(cards.filter_not_text("SOLD"))? == "a c"
+        assert ids(cards.filter_not_text_exact("Apple Buy"))? == "b c"
+        assert ids(cards.filter_not_text_matching("^(Apple|Pear)"))? == "c"
+        assert ids(cards.filter_visible())? == "a b"
+        assert ids(cards.filter_hidden())? == "c"
+        assert ids(cards.filter_visible().last())? == "b"
+        assert before_count(message(try cards.filter_has(page.locator("h4").nth(1)).with_timeout(0).click()))
+            == "click locator(\".card\").filter_has(locator(\"h4\").nth(1)): timed out after 0ms; element was missing"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "and keeps what both find, or takes what either finds in document order" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(FRUIT_SHOP)?
+        assert page.by_role("button").and(page.by_title("Buy now")).count()? == 1
+        assert ids(page.locator(".sold").or(page.locator("#a")))? == "a b"
+        assert ids(page.locator(".card").or(page.locator("#a")))? == "a b c"
+        assert ids(page.locator(".nope").or(page.locator("#a")))? == "a"
+        // What follows goes on from both.
+        assert page.locator("#a").or(page.locator("#b")).locator("h3").all_texts()? == ["Apple", "Pear"]
+        page.locator("#nope").or(page.by_role("button").named("Menu").first()).click()?
+        let other = context.new_page()?
+        assert message(try page.locator("a").and(other.locator("a")).count()) == "locator(\"a\").and(): the locator given to and() belongs to another page"
+        assert message(try page.locator("a").or(other.locator("a")).count()) == "locator(\"a\").or(): the locator given to or() belongs to another page"
+        assert message(try page.locator("a").filter_has(other.locator("a")).count()).ends_with("filter_has() belongs to another page")
+        assert message(try page.locator("a").filter_has_not(other.locator("a")).count()).ends_with("filter_has_not() belongs to another page")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "roles are chosen by what state they are in" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(FRUIT_SHOP)?
+        let buttons = page.by_role("button")
+        assert ids(buttons.pressed(true))? == "bold"
+        assert ids(buttons.pressed(false))?.trim() == "plain open shut"
+        assert ids(buttons.expanded(true))? == "open" && ids(buttons.expanded(false))? == "shut"
+        assert ids(page.by_role("checkbox").checked(true))? == "yes" && ids(page.by_role("checkbox").checked(false))? == "no"
+        assert ids(page.by_role("tab").selected(true))? == "t1" && ids(page.by_role("tab").selected(false))? == "t2"
+        assert buttons.disabled(true).count()? == 1 && buttons.disabled(false).count()? == 6
+        assert page.by_role("heading").count()? == 2 && page.by_role_or_hidden("heading").count()? == 3
+        assert page.locator("#c").by_role_or_hidden("button").count()? == 1 && page.locator("#c").by_role("button").count()? == 0
+        assert before_count(message(try buttons.pressed(true).expanded(true).with_timeout(0).click())) == "click by_role(\"button\").pressed(true).expanded(true): timed out after 0ms; element was missing"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "selectors can be XPath or text, and one that only Playwright has says so" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(FRUIT_SHOP)?
+        assert ids(page.locator("//section[h3='Pear']"))? == "b"
+        assert ids(page.locator("xpath=//section[2]"))? == "b"
+        assert ids(page.locator_xpath("(//section)[last()]"))? == "c"
+        assert ids(page.locator("//h3").locator(".."))? == "a b c"
+        // Inside a match, a path starts there.
+        assert page.locator("#a").locator("//h3").all_texts()? == ["Apple"]
+        assert page.locator("#a").locator_xpath("//h3").all_texts()? == ["Apple"]
+        assert ids(page.locator("css=.sold"))? == "b"
+        assert page.locator("text=sold OUT").text()? == "sold out"
+        assert page.locator("text='Pear'").count()? == 1 && page.locator("text='pear'").count()? == 0 && page.locator("text=\"Pea\"").count()? == 0
+        assert page.locator("text=/^p/i").text()? == "Pear"
+        assert message(try page.locator("//[").count()) == "locator(\"//[\"): \"//[\" is not a valid XPath that finds elements"
+        assert message(try page.locator_xpath("count(//h3)").count()) == "locator(\"xpath=count(//h3)\"): \"count(//h3)\" is not a valid XPath that finds elements"
+        for selector in ["button:has-text(\"Buy\")", "section >> h3", "role=button", "button:visible"] {
+            assert message(try page.locator(selector).count()) == "locator(${in_quotes(selector)}): ${in_quotes(selector)} uses selector syntax that only Playwright has; chain calls such as filter_text, nth and by_role instead"
+        }
+        assert message(try page.locator("a[").count()) == "locator(\"a[\"): not a valid CSS selector"
+        context.close()?
+    }
+}
+
+fn in_quotes(text: str) -> str { std.json.encode(text) }
+
+@tag("chrome")
+test "a frame and its element lead to each other" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<iframe id=one srcdoc='<p id=in title=x>inside</p><p>more</p><iframe id=deep srcdoc=\"<b>deep</b>\"></iframe>'></iframe><iframe id=two srcdoc='<p>second</p>'></iframe><p id=out title=x>outside</p>")?
+        let frame = page.locator("#one").content_frame()
+        assert frame.locator("#in").text()? == "inside"
+        assert frame.locator("iframe").content_frame().locator("b").text()? == "deep"
+        assert page.locator("iframe").nth(1).content_frame().locator("p").text()? == "second"
+        assert frame.owner().attr("id")? == .Some("one")
+        assert page.frame_locator("iframe").nth(1).owner().attr("id")? == .Some("two")
+        assert page.locator("iframe").nth(1).content_frame().owner().attr("id")? == .Some("two")
+        assert frame.locator("#in").owner().attr("id")? == .Some("one")
+        assert page.frame_locator("#one").owner().to_string() == "locator(\"#one\")"
+        // A second locator is searched where the first one is, and one with a frame from the top.
+        assert frame.locator("p").and(page.by_title("x")).all_texts()? == ["inside"]
+        assert frame.locator("p").and(page.frame_locator("#one").locator("#in")).all_texts()? == ["inside"]
+        assert frame.locator("body").filter_has(page.by_title("x")).count()? == 1
+        assert message(try page.locator("#out").content_frame().locator("p").count()) == "locator(\"#out\").content_frame().locator(\"p\"): <p#out> is not a frame"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a locator can be described, listed and asked for its page" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(FRUIT_SHOP)?
+        let save = page.locator("#save").describe("the save button")
+        assert save.description() == .Some("the save button") && page.locator("#save").description().is_none() && save.locator("b").description().is_none()
+        assert save.to_string() == "locator(\"#save\") (the save button)"
+        assert before_count(message(try save.with_timeout(0).click())) == "click locator(\"#save\") (the save button): timed out after 0ms; element was missing"
+        let rows = page.locator("h3").all()?
+        assert [row.text()? for row in rows] == ["Apple", "Pear", "Plum"]
+        assert rows[1].to_string() == "locator(\"h3\").nth(1)"
+        assert page.locator("h3").nth(1).all()?.len() == 1 && page.locator("h3").nth(3).all()?.is_empty() && page.locator("h4").all()?.is_empty()
+        assert page.locator("h3").page().locator("h3").count()? == 3
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the reads tell what is displayed from what is in the document" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<p id=a> one <i hidden>two</i><b>three</b></p><p>x</p>")?
+        let a = page.locator("#a")
+        assert a.text()? == "one three"
+        assert a.text_content()? == " one twothree"
+        assert a.inner_html()? == " one <i hidden=\"\">two</i><b>three</b>"
+        assert page.locator("p").all_texts()? == ["one three", "x"]
+        assert page.locator("p").all_text_contents()? == [" one twothree", "x"]
+        assert page.locator("p").eval_all<u64>("els.length")? == 2 && page.locator("h1").eval_all<u64>("els.length")? == 0
+        assert message(try page.locator("p").eval_all<u64>("els.nope.x")).starts_with("JavaScript threw: TypeError")
+        assert message(try page.locator("p").eval_all<u64>("undefined")) == "JavaScript result has the wrong shape: expected u64, found undefined"
+        assert before_count(message(try page.locator("h1").with_timeout(0).inner_html())) == "inner_html locator(\"h1\"): timed out after 0ms; element was missing"
+        context.close()?
+    }
+}
