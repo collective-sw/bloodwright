@@ -33,6 +33,8 @@ pub struct PageState {
     priv mouse_x: f64 = 0.0,
     priv mouse_y: f64 = 0.0,
     priv mouse_down: bool = false,
+    /// The bits of the other buttons that are down, as in `buttons` of a mouse event.
+    priv other_buttons: u64 = 0,
     /// The names of the keys that `key_down` holds.
     priv held: Vec<str> = [],
     /// The last one that fits counts.
@@ -71,6 +73,8 @@ pub enum PageChange {
     ContextClosed,
     /// `wait_for_download_start` has returned the first download.
     DownloadTaken,
+    /// A button that is not the left one, by its bit.
+    OtherButton { bit: u64, down: bool },
 }
 
 /// What an event says that changes the state of its page.
@@ -127,6 +131,11 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .DownloadTold => { let _ = s.downloads.remove(0) ?? return },
         .Device(device) => { s.device = .Some(device) },
         .Context(news) => change_context(mut s.context, news),
+        .OtherButton { bit, down } => {
+            let is_down = s.other_buttons / bit % 2 == 1
+            if down && !is_down { s.other_buttons += bit }
+            if !down && is_down { s.other_buttons -= bit }
+        },
         .DownloadTaken => s.taken_downloads.push(s.downloads.remove(0) ?? return),
         // `mux_change_page` drops the whole state.
         .ContextClosed => {},

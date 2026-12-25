@@ -119,3 +119,51 @@ test "type_text presses what is on the keyboard and inserts the rest" {
         ]
     }
 }
+
+@tag("unit")
+test "other buttons: the exact events of a double click and of two buttons at once" {
+    provide { std.sys.Clock.Test, Wire.Fake(events_done("Mouse", 13)), Browser.Live } {
+        let page = test_page()
+        page.mouse_dblclick(1.0, 2.0, MouseOptions { button: .Middle, delay_ms: 30 })?
+        assert Browser.now_ms() == 60
+        page.mouse_down(MouseOptions { button: .Right })?
+        page.mouse_down(MouseOptions { button: .Right })?
+        page.mouse_move(3.0, 2.0)?
+        page.mouse_down()?
+        page.mouse_move(4.0, 2.0)?
+        page.mouse_up(MouseOptions { button: .Right })?
+        page.mouse_up(MouseOptions { button: .Right })?
+        page.mouse_up()?
+        let sent = [text.replace(r#","modifiers":0}"#, "").replace(r#""type":"mouse"#, "") for text in params_sent()?]
+        assert sent == [
+            r#"{Moved","x":1.0,"y":2.0,"button":"none","buttons":0,"clickCount":0"#,
+            r#"{Pressed","x":1.0,"y":2.0,"button":"middle","buttons":4,"clickCount":1"#,
+            r#"{Released","x":1.0,"y":2.0,"button":"middle","buttons":0,"clickCount":1"#,
+            r#"{Pressed","x":1.0,"y":2.0,"button":"middle","buttons":4,"clickCount":2"#,
+            r#"{Released","x":1.0,"y":2.0,"button":"middle","buttons":0,"clickCount":2"#,
+            r#"{Pressed","x":1.0,"y":2.0,"button":"right","buttons":2,"clickCount":1"#,
+            r#"{Pressed","x":1.0,"y":2.0,"button":"right","buttons":2,"clickCount":1"#,
+            r#"{Moved","x":3.0,"y":2.0,"button":"right","buttons":2,"clickCount":0"#,
+            r#"{Pressed","x":3.0,"y":2.0,"button":"left","buttons":3,"clickCount":1"#,
+            r#"{Moved","x":4.0,"y":2.0,"button":"left","buttons":3,"clickCount":0"#,
+            r#"{Released","x":4.0,"y":2.0,"button":"right","buttons":1,"clickCount":1"#,
+            r#"{Released","x":4.0,"y":2.0,"button":"right","buttons":1,"clickCount":1"#,
+            r#"{Released","x":4.0,"y":2.0,"button":"left","buttons":0,"clickCount":1"#,
+        ]
+        assert message(try page.mouse_click(1.0, 1.0, MouseOptions { click_count: 0 })) == "mouse_click failed: a click_count of 0 clicks nothing"
+    }
+}
+
+@tag("unit")
+test "delays of keys count on the driver's clock, and not against the timeout" {
+    provide { std.sys.Clock.Test, Wire.Fake(events_done("Key", 10)), Browser.Live } {
+        let page = test_page().with_timeout(50)
+        page.press("a", 200)?
+        assert Browser.now_ms() == 200
+        page.press("Shift+a", 100)?
+        assert Browser.now_ms() == 300
+        page.type_text("ab", 70)?
+        assert Browser.now_ms() == 440
+        assert params_sent()?.len() == 10
+    }
+}

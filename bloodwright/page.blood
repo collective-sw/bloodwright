@@ -269,11 +269,13 @@ priv const SCRIPT_RUNNING: str = "the JavaScript had not finished"
 /// "Control+Shift+A". "Meta+A", "Meta+Z" and "Meta+Shift+Z" select all, undo and redo on every
 /// system. "Control+A" does what the system of the browser makes of it, which on macOS is not to
 /// select all.
-pub fn Page.press(p: Page, key: str) needs { Browser } fails { Error } {
+///
+/// `delay_ms` is how long the key stays down.
+pub fn Page.press(p: Page, key: str, delay_ms: u64 = 0) needs { Browser } fails { Error } {
     let chord = read_chord(key)?
     let known = find_any_key(chord.key)?
-    let wait = wait_start("press", json_string(key), p.timeout_ms)
-    if chord.modifiers.is_empty() && Browser.page_state(p.session).held.is_empty() { press_key(wait, p.session, known)? } else { press_chord(wait, p, chord)? }
+    let wait = wait_start("press", json_string(key), p.timeout_ms.saturating_add(delay_ms))
+    if delay_ms == 0 && chord.modifiers.is_empty() && Browser.page_state(p.session).held.is_empty() { press_key(wait, p.session, known)? } else { press_chord(wait, p, chord, delay_ms)? }
 }
 
 // ---- Settings of the page ----------------------------------------------------------------------

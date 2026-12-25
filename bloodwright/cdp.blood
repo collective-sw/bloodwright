@@ -826,3 +826,10 @@ priv fn cdp_is_action(frame: str) -> bool {
 priv fn cdp_cancel_download(context: str, id: str) needs { Browser } fails { Error } {
     let _ = cdp_call("", "Browser.cancelDownload", "{\"guid\":${json_string(id)},\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?
 }
+
+/// One mouse event at a place: `button` is what it is about, `buttons` has the bits of those that are
+/// down, and `clicks` counts the clicks in a row. Returns when the page has handled it.
+priv fn cdp_button_event(session: str, kind: str, x: f64, y: f64, button: str, buttons: u64, clicks: u64, modifiers: u64, timeout_ms: u64) needs { Browser } fails { Error } {
+    let params = "{\"type\":\"$kind\",\"x\":$x,\"y\":$y,\"button\":\"$button\",\"buttons\":$buttons,\"clickCount\":$clicks,\"modifiers\":$modifiers}"
+    let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
+}
