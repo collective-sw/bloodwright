@@ -135,7 +135,7 @@ priv fn route_stacks(route: Route) -> bool {
 /// route, unless the new one has `times` or falls back. A request that no route is for goes to the
 /// server. Requests are answered during any call that talks to the browser.
 pub fn Page.route(p: Page, pattern: str, reply: Reply, options: RouteOptions = RouteOptions {}) needs { Browser } fails { Error } {
-    let route = new_route("route", pattern, reply, options, p.timeout_ms)?
+    let route = new_route("route", pattern, reply, options, page_time(p))?
     if reply is .Ask && !Browser.page_state(p.session).asks { fail bad_pattern("route", pattern, NO_HANDLER) }
     Browser.change_page(p.session, .Route(route))
     refresh_stops(p.session)?
@@ -552,14 +552,14 @@ pub struct PausedRoute {
 /// answer: `goto` does, so a route that holds the document itself makes it fail. Use a reply, or a
 /// `RouteHandler`, for that.
 pub fn Page.next_route(p: Page) -> PausedRoute needs { Browser } fails { Error } {
-    let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
+    let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         Browser.change_page(p.session, .HeldTold)
         let state = Browser.page_state(p.session)
         if state.next_held is .Some(request) {
             let home = p.session.clone()
             for held in state.paused { if held.case.paused.id == state.next_held_id { home = told_by(held.case.paused.raw, home) } }
-            return PausedRoute { id: state.next_held_id.clone(), session: p.session.clone(), home, timeout_ms: p.timeout_ms, request: request.clone() }
+            return PausedRoute { id: state.next_held_id.clone(), session: p.session.clone(), home, timeout_ms: page_time(p), request: request.clone() }
         }
         if Browser.now_ms() >= deadline {
             let all = state.routes.clone()
@@ -568,7 +568,7 @@ pub fn Page.next_route(p: Page) -> PausedRoute needs { Browser } fails { Error }
             let last = if !state.paused.is_empty() { "all ${state.paused.len()} held requests were returned before" }
                 else if holds { "no request was held" }
                 else { "no route of the page holds requests; set one with route_manual" }
-            fail .Timeout { action: "next_route", target: "", waited_ms: p.timeout_ms, last }
+            fail .Timeout { action: "next_route", target: "", waited_ms: page_time(p), last }
         }
         Browser.pause(EVENT_WAIT_MS)?
     }
@@ -756,5 +756,8 @@ pub layer Browser.Answering: Browser needs { Wire, std.sys.Clock, RouteHandler }
     }
     fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)> {
         std.sync.Shared.with_mutex(mux) { mut m => life_untold(m.life, query, after) }
+    }
+    fn times(key: str) -> Times {
+        std.sync.Shared.with_mutex(mux) { mut m => life_times(m.life, key) }
     }
 }

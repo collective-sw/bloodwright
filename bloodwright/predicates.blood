@@ -41,7 +41,7 @@ priv fn news_of(kind: EventKind) -> Option<TrafficNews> {
 }
 
 /// The event of this kind, which is one about a request.
-priv fn traffic_event(p: Page, kind: EventKind, one: Exchange) -> Event {
+priv fn traffic_event(p: Page, kind: EventKind, one: Exchange) -> Event needs { Browser } {
     match kind {
         .Response => .Response(response_of(p, one)),
         .RequestFinished => .RequestFinished(request_of(p, one)),
@@ -54,7 +54,7 @@ priv fn traffic_event(p: Page, kind: EventKind, one: Exchange) -> Event {
 priv fn ended_so(one: Exchange, kind: EventKind) -> bool { if kind == .RequestFinished { one.end is .Finished { .. } } else { one.end is .Failed { .. } } }
 
 priv fn hunt_for(p: Page, action: str, kind: EventKind, move ground: Ground) -> Hunt needs { Browser } {
-    Hunt { ground, kind, action: action.clone(), page: p.clone(), timeout_ms: p.timeout_ms, deadline: Browser.now_ms().saturating_add(p.timeout_ms) }
+    Hunt { ground, kind, action: action.clone(), page: p.clone(), timeout_ms: page_time(p), deadline: Browser.now_ms().saturating_add(page_time(p)) }
 }
 
 priv fn hunt_on_page(p: Page, action: str, kind: EventKind) -> Hunt needs { Browser } {
@@ -64,13 +64,13 @@ priv fn hunt_on_page(p: Page, action: str, kind: EventKind) -> Hunt needs { Brow
 
 priv fn hunt_in_context(c: Context, action: str, kind: EventKind) -> Hunt needs { Browser } {
     let ground: Ground = if news_of(kind) is .Some(news) { .Traffic { news, context: c.id.clone() } } else { .Log(EventQuery { source: .Context(c.id.clone()), kind }) }
-    let page = Page { session: "", target: "", timeout_ms: c.timeout_ms }
+    let page = Page { session: "", target: "", timeout_ms: context_time(c), chosen: true }
     hunt_for(page, "$action(${kind_name(kind)})", kind, move ground)
 }
 
 priv fn hunt_in_worker(w: Worker, action: str, kind: EventKind) -> Hunt needs { Browser } fails { Error } {
     check_kind(action, kind, is_worker_kind(kind), "a worker")?
-    let page = Page { session: "", target: "", timeout_ms: w.timeout_ms }
+    let page = Page { session: "", target: "", timeout_ms: w.timeout_ms, chosen: true }
     hunt_for(page, "$action(${kind_name(kind)})", kind, .Log(EventQuery { source: .Worker(w.session.clone()), kind }))
 }
 
@@ -109,7 +109,7 @@ priv fn look_around(mut h: Hunt) -> Option<(u64, Event)> needs { Browser } fails
                 let but = [number for (session, number) in h.shown if session == p.session]
                 let .Some(one) = first_of(Browser.exchanges(p.session, .Untold { news, of_context: !context.is_empty(), but })) else { continue }
                 h.shown.push((p.session.clone(), one.request.record.number))
-                return .Some((h.shown.len() - 1, traffic_event(Page { timeout_ms: h.timeout_ms, ..p.clone() }, h.kind, one)))
+                return .Some((h.shown.len() - 1, traffic_event(Page { timeout_ms: h.timeout_ms, chosen: true, ..p.clone() }, h.kind, one)))
             }
             .None
         },
@@ -130,13 +130,13 @@ priv fn look_around(mut h: Hunt) -> Option<(u64, Event)> needs { Browser } fails
 priv fn dressed(p: Page, event: Event) -> Event needs { Browser } fails { Error } {
     match event {
         .Popup(popup) => {
-            let page = Page { timeout_ms: p.timeout_ms, navigation_ms: p.navigation_ms, ..popup.clone() }
+            let page = with_times_of(p, popup)
             find_early_frames(page)?
             .Popup(page)
         },
         .Page(page) => { find_early_frames(page)?; .Page(page.clone()) },
-        .Worker(worker) => .Worker(Worker { timeout_ms: p.timeout_ms, ..worker.clone() }),
-        .WebSocket(socket) => .WebSocket(WebSocket { page: Page { timeout_ms: p.timeout_ms, ..socket.page.clone() }, ..socket.clone() }),
+        .Worker(worker) => .Worker(Worker { timeout_ms: page_time(p), ..worker.clone() }),
+        .WebSocket(socket) => .WebSocket(WebSocket { page: with_times_of(p, socket.page), ..socket.clone() }),
         _ => event.clone(),
     }
 }
@@ -331,7 +331,7 @@ priv fn url_settles(mut h: UrlHunt, url: str) -> bool needs { Browser } fails { 
 /// wait. With an option: `page.wait_for_url_where(until: .Commit) { url => url.contains("/done") }?`.
 @inline
 pub fn Page.wait_for_url_where(p: Page, options: UrlOptions = UrlOptions {}, fits: str -> bool fails E) needs { Browser } fails { Error, E } {
-    let hunt = hunt_url(p, "wait_for_url_where", options.until, options.timeout_ms ?? p.navigation_ms)
+    let hunt = hunt_url(p, "wait_for_url_where", options.until, options.timeout_ms ?? load_time(p))
     loop {
         let url = next_url(mut hunt)?
         if fits(url)? && url_settles(mut hunt, url)? { return }
@@ -342,7 +342,7 @@ pub fn Page.wait_for_url_where(p: Page, options: UrlOptions = UrlOptions {}, fit
 /// come as far as `until` says: `page.wait_for_url_glob("**/done", until: .Commit)`.
 pub fn Page.wait_for_url_glob(p: Page, glob: str, options: UrlOptions = UrlOptions {}) needs { Browser } fails { Error } {
     let wanted = read_pattern("wait_for_url_glob", glob)?
-    let hunt = hunt_url(p, "wait_for_url_glob", options.until, options.timeout_ms ?? p.navigation_ms)
+    let hunt = hunt_url(p, "wait_for_url_glob", options.until, options.timeout_ms ?? load_time(p))
     hunt.wait.target = json_string(glob)
     loop {
         let url = next_url(mut hunt)?
@@ -357,7 +357,7 @@ pub fn Frame.wait_for_url_glob(f: Frame, glob: str, options: UrlOptions = UrlOpt
 @inline
 pub fn Frame.wait_for_url_where(f: Frame, options: UrlOptions = UrlOptions {}, fits: str -> bool fails E) needs { Browser } fails { Error, E } {
     let p = f.document()
-    let hunt = hunt_url(p, "wait_for_url_where", options.until, options.timeout_ms ?? p.navigation_ms)
+    let hunt = hunt_url(p, "wait_for_url_where", options.until, options.timeout_ms ?? load_time(p))
     loop {
         let url = next_url(mut hunt)?
         if fits(url)? && url_settles(mut hunt, url)? { return }
@@ -367,7 +367,7 @@ pub fn Frame.wait_for_url_where(f: Frame, options: UrlOptions = UrlOptions {}, f
 /// Waits until the address of the page is one that `fits`, and the document is parsed, as `expect(.Url(url))`.
 @inline
 pub fn Page.expect_url_where(p: Page, fits: str -> bool fails E) needs { Browser } fails { Error, E } {
-    let hunt = hunt_url(p, "expect_url_where", .DomContentLoaded, p.timeout_ms)
+    let hunt = hunt_url(p, "expect_url_where", .DomContentLoaded, page_time(p))
     loop {
         let url = next_url(mut hunt)?
         if fits(url)? && url_settles(mut hunt, url)? { return }
@@ -377,7 +377,7 @@ pub fn Page.expect_url_where(p: Page, fits: str -> bool fails E) needs { Browser
 /// Waits until the address of the page is none that `fits`.
 @inline
 pub fn Page.expect_not_url_where(p: Page, fits: str -> bool fails E) needs { Browser } fails { Error, E } {
-    let hunt = hunt_url(p, "expect_not_url_where", .DomContentLoaded, p.timeout_ms)
+    let hunt = hunt_url(p, "expect_not_url_where", .DomContentLoaded, page_time(p))
     loop {
         let url = next_url(mut hunt)?
         if !fits(url)? && url_settles(mut hunt, url)? { return }
@@ -404,7 +404,7 @@ pub struct FunctionOptions {
 
 /// Waits until a JavaScript expression is truthy, as `wait_for_function`, and says how often to look.
 pub fn Page.wait_for_function_with(p: Page, js: str, options: FunctionOptions) needs { Browser } fails { Error } {
-    let wait = wait_start("wait_for_function_with", json_string(js), options.timeout_ms ?? p.timeout_ms)
+    let wait = wait_start("wait_for_function_with", json_string(js), options.timeout_ms ?? page_time(p))
     match options.polling {
         .EveryMs(ms) => {
             wait.pause_ms = std.num.max(ms, 1)

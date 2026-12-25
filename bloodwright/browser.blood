@@ -46,6 +46,8 @@ pub service Browser {
     /// The logged events that fit, that `next_event` would still give, and whose serial is more than
     /// `after`. `LifeChange.EventTold` marks one as given.
     fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)>
+    /// The default times that count for a page, a frame or a context, as far as a test has set them.
+    fn times(key: str) -> Times
 }
 
 priv fn shared_mux() -> std.sync.Shared<std.sync.Mutex<Mux>> { std.sync.Shared.new_mutex(mux_new()) }
@@ -111,6 +113,9 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     }
     fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)> {
         std.sync.Shared.with_mutex(mux) { mut m => life_untold(m.life, query, after) }
+    }
+    fn times(key: str) -> Times {
+        std.sync.Shared.with_mutex(mux) { mut m => life_times(m.life, key) }
     }
 }
 
@@ -239,7 +244,7 @@ priv const COVERED_WAIT_MS: u64 = 50
 priv fn reach_frame(mux: std.sync.Shared<std.sync.Mutex<Mux>>, place: Spot, method: str, params: str, timeout_ms: u64) -> (f64, f64) needs { Wire, std.sys.Clock } fails { Error } {
     let frame = outer_frame(mux, place)?
     let look = cdp_is_approach(params)
-    let patience = std.sync.Shared.with_mutex(mux) { mut m => if life_page(m.life, place.page) is .Some(i) { m.life.pages[i].page.timeout_ms } else { DEFAULT_TIMEOUT_MS } }
+    let patience = std.sync.Shared.with_mutex(mux) { mut m => if life_page(m.life, place.page) is .Some(i) { time_or(life_times(m.life, place.page).timeout_ms, m.life.pages[i].page.timeout_ms) } else { DEFAULT_TIMEOUT_MS } }
     let deadline = deadline_after(if timeout_ms > 0 { timeout_ms } else { patience })
     loop {
         if frame_corner(mux, place.page, frame, cdp_aim(params), look)? is .Some(corner) { return corner }

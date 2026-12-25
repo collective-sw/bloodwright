@@ -39,7 +39,7 @@ impl std.Show for Response {
 }
 
 /// The request of a remembered exchange, as page `p` gives it away.
-priv fn request_of(p: Page, one: Exchange) -> Request { request_in(p.session, p.timeout_ms, one) }
+priv fn request_of(p: Page, one: Exchange) -> Request needs { Browser } { request_in(p.session, page_time(p), one) }
 
 priv fn request_in(session: str, timeout_ms: u64, one: Exchange) -> Request {
     let request = one.request.clone()
@@ -48,7 +48,7 @@ priv fn request_in(session: str, timeout_ms: u64, one: Exchange) -> Request {
     request
 }
 
-priv fn response_of(p: Page, one: Exchange) -> Response { response_in(p.session, p.timeout_ms, one) }
+priv fn response_of(p: Page, one: Exchange) -> Response needs { Browser } { response_in(p.session, page_time(p), one) }
 
 priv fn response_in(session: str, timeout_ms: u64, one: Exchange) -> Response {
     let record = request_in(session, timeout_ms, one).record
@@ -272,7 +272,7 @@ pub fn Context.service_worker_requests(c: Context, pattern: str) -> Vec<Request>
     let found: Vec<Request> = []
     for worker in c.service_workers()? {
         settle_session(worker.session)?
-        for one in Browser.exchanges(worker.session, .Every(wanted.clone())) { found.push(request_in(worker.session, c.timeout_ms, one)) }
+        for one in Browser.exchanges(worker.session, .Every(wanted.clone())) { found.push(request_in(worker.session, context_time(c), one)) }
     }
     found
 }
@@ -555,10 +555,10 @@ pub fn Page.wait_for_request_failed(p: Page, pattern: str) -> Request needs { Br
 
 priv fn wait_for_end(p: Page, action: str, pattern: str, good: bool) -> Request needs { Browser } fails { Error } {
     let wanted = read_pattern(action, pattern)?
-    let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
+    let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         if first_of(Browser.exchanges(p.session, .NextEnded(wanted.clone(), good))) is .Some(one) { return request_of(p, one) }
-        if Browser.now_ms() >= deadline { fail .Timeout { action: action.clone(), target: json_string(pattern), waited_ms: p.timeout_ms, last: seen_ends(p, wanted) } }
+        if Browser.now_ms() >= deadline { fail .Timeout { action: action.clone(), target: json_string(pattern), waited_ms: page_time(p), last: seen_ends(p, wanted) } }
         Browser.pause(EVENT_WAIT_MS)?
     }
 }

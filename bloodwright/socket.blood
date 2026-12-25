@@ -12,7 +12,7 @@ pub struct WebSocket { priv page: Page, priv id: str, priv url: str }
 /// The next WebSocket that the page has opened. Waits for it if it is not there yet.
 pub fn Page.wait_for_websocket(p: Page) -> WebSocket needs { Browser } fails { Error } {
     let .WebSocket(socket) = next_logged(p, "wait_for_websocket", query_page(p, .WebSocket))? else { fail wrong_event("wait_for_websocket") }
-    WebSocket { page: Page { timeout_ms: p.timeout_ms, ..socket.page.clone() }, ..socket.clone() }
+    WebSocket { page: with_times_of(p, socket.page), ..socket.clone() }
 }
 
 /// Every WebSocket that the page has opened so far, those that are closed too.

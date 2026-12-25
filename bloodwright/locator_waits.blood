@@ -76,7 +76,7 @@ pub fn Page.wait_for_title_matching(p: Page, pattern: str) needs { Browser } fai
 }
 
 priv fn await_page(p: Page, action: str, target: str, js: str) needs { Browser } fails { Error } {
-    let wait = wait_start(action, json_string(target), p.timeout_ms)
+    let wait = wait_start(action, json_string(target), page_time(p))
     let _ = wait_ready(mut wait, p.session, js)?
 }
 

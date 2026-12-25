@@ -204,7 +204,7 @@ pub fn Locator.press_sequentially(l: Locator, text: str, delay_ms: u64 = 0) need
         let character = text[at..end].clone()
         at = end
         // Typing takes as long as the text is long. The timeout is for one key.
-        let turn = Wait { deadline: Browser.now_ms().saturating_add(l.timeout_ms), ..wait.clone() }
+        let turn = Wait { deadline: Browser.now_ms().saturating_add(locator_time(l)), ..wait.clone() }
         let known = try find_key(key_of(character))
         match move known {
             .Ok(key) => press_key(turn, l.session, key)?,

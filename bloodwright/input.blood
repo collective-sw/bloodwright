@@ -87,8 +87,8 @@ priv fn buttons_down(state: PageState) -> u64 { state.other_buttons + (if state.
 /// The page scrolls a moment after this returns. Wait for what you expect to see.
 pub fn Page.mouse_wheel(p: Page, dx: f64, dy: f64) needs { Browser } fails { Error } {
     let state = Browser.page_state(p.session)
-    try { cdp_mouse_wheel(p.session, state.mouse_x, state.mouse_y, dx, dy, modifier_bits(state.held), p.timeout_ms)? } catch {
-        e => fail timed_out(e, "mouse_wheel", "", p.timeout_ms, NO_REPLY),
+    try { cdp_mouse_wheel(p.session, state.mouse_x, state.mouse_y, dx, dy, modifier_bits(state.held), page_time(p))? } catch {
+        e => fail timed_out(e, "mouse_wheel", "", page_time(p), NO_REPLY),
     }
 }
 
@@ -100,8 +100,8 @@ priv fn held_button(buttons: u64) -> str {
 /// Sends a mouse event for the mouse as it is remembered.
 priv fn send_mouse(p: Page, action: str, kind: str, button: str, clicks: u64) needs { Browser } fails { Error } {
     let state = Browser.page_state(p.session)
-    try { cdp_button_event(p.session, kind, state.mouse_x, state.mouse_y, button, buttons_down(state), clicks, modifier_bits(state.held), p.timeout_ms)? } catch {
-        e => fail timed_out(e, action, "", p.timeout_ms, NO_REPLY),
+    try { cdp_button_event(p.session, kind, state.mouse_x, state.mouse_y, button, buttons_down(state), clicks, modifier_bits(state.held), page_time(p))? } catch {
+        e => fail timed_out(e, action, "", page_time(p), NO_REPLY),
     }
 }
 
@@ -200,14 +200,14 @@ priv fn send_key(w: Wait, p: Page, name: str, down: bool) needs { Browser } fail
 pub fn Page.key_down(p: Page, key: str) needs { Browser } fails { Error } {
     let _ = find_named(key, "key_down")?
     if modifier_bit(key) > 0 { Browser.change_page(p.session, .KeyHeld(key.clone())) }
-    send_key(wait_start("key_down", json_string(key), p.timeout_ms), p, key, true)?
+    send_key(wait_start("key_down", json_string(key), page_time(p)), p, key, true)?
 }
 
 /// Lets go of a key.
 pub fn Page.key_up(p: Page, key: str) needs { Browser } fails { Error } {
     let _ = find_named(key, "key_up")?
     if modifier_bit(key) > 0 { Browser.change_page(p.session, .KeyFree(key.clone())) }
-    send_key(wait_start("key_up", json_string(key), p.timeout_ms), p, key, false)?
+    send_key(wait_start("key_up", json_string(key), page_time(p)), p, key, false)?
 }
 
 /// `find_any_key`, for an error that names the call.
@@ -248,7 +248,7 @@ priv fn press_chord(w: Wait, p: Page, chord: Chord, delay_ms: u64 = 0) needs { B
 /// have, such as "é", arrives as text without a key. A line break presses Enter. `Locator.fill` is
 /// faster and replaces what was there. `delay_ms` is the pause after each character.
 pub fn Page.type_text(p: Page, text: str, delay_ms: u64 = 0) needs { Browser } fails { Error } {
-    let wait = wait_start("type_text", json_string(quoted(text)), p.timeout_ms.saturating_add(delay_ms.saturating_mul(text.len())))
+    let wait = wait_start("type_text", json_string(quoted(text)), page_time(p).saturating_add(delay_ms.saturating_mul(text.len())))
     let at: u64 = 0
     while at < text.len() {
         let end = at + 1
@@ -269,6 +269,6 @@ pub fn Page.type_text(p: Page, text: str, delay_ms: u64 = 0) needs { Browser } f
 /// Puts `text` in the focused element at once, as when it is pasted. The page sees one `input` and no
 /// keys.
 pub fn Page.insert_text(p: Page, text: str) needs { Browser } fails { Error } {
-    let wait = wait_start("insert_text", json_string(quoted(text)), p.timeout_ms)
+    let wait = wait_start("insert_text", json_string(quoted(text)), page_time(p))
     try { cdp_insert_text(p.session, text, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
 }

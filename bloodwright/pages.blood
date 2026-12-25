@@ -16,7 +16,7 @@ namespace bloodwright
 /// up cannot be held until all that is set up. What its first document does early can be missing.
 pub fn Page.wait_for_popup(p: Page) -> Page needs { Browser } fails { Error } {
     let .Popup(popup) = next_logged(p, "wait_for_popup", query_page(p, .Popup))? else { fail wrong_event("wait_for_popup") }
-    let page = Page { timeout_ms: p.timeout_ms, navigation_ms: p.navigation_ms, ..popup.clone() }
+    let page = with_times_of(p, popup)
     find_early_frames(page)?
     page
 }
@@ -24,7 +24,7 @@ pub fn Page.wait_for_popup(p: Page) -> Page needs { Browser } fails { Error } {
 /// Waits for the first document of a pop up that could not be held at its start, and finds the frames
 /// that were there before its events were turned on.
 priv fn find_early_frames(p: Page) needs { Browser } fails { Error } {
-    let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
+    let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         let known = Browser.frames(p.session)
         // An event has told of its document, as it does for a page that was held.
@@ -103,11 +103,11 @@ pub fn Context.wait_for_page(c: Context) -> Page needs { Browser } fails { Error
 
 /// The same context with another default timeout, for its own waits and for the pages that it opens
 /// from now on.
-pub fn Context.with_timeout(move c: Context, ms: u64) -> Context { Context { timeout_ms: ms, ..c } }
+pub fn Context.with_timeout(move c: Context, ms: u64) -> Context { Context { timeout_ms: ms, chosen: true, ..c } }
 
 /// The same context with another time for the navigations of the pages that it opens from now on.
 pub fn Context.with_navigation_timeout(move c: Context, ms: u64) -> Context {
-    Context { options: ContextOptions { navigation_timeout_ms: ms, ..c.options }, ..c }
+    Context { options: ContextOptions { navigation_timeout_ms: ms, ..c.options }, chosen_load: true, ..c }
 }
 
 /// The open contexts that this connection has made, oldest first.

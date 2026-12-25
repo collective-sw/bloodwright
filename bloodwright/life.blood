@@ -106,7 +106,13 @@ priv struct Life {
     lost: bool = false,
     /// The serial of the last entry.
     last_serial: u64 = 0,
+    /// What `set_default_timeout` and its kin have set, by the session of a page or the id of a context.
+    times: Vec<(str, Times)> = [],
 }
+
+/// The default times of a page or of a context, as far as a test has set them.
+@derive(Copy, Eq, Show)
+pub struct Times { priv timeout_ms: Option<u64> = .None, priv load_ms: Option<u64> = .None }
 
 /// What an event says about pages, frames, workers and what they do.
 @derive(Eq, Show)
@@ -166,6 +172,8 @@ pub enum LifeChange {
     ForgetEvents { page: str, kind: EventKind },
     /// A wait of this source has returned the entry with this serial.
     EventTold { source: EventSource, serial: u64 },
+    /// Sets those that are there, for the page or the context with this name.
+    TimesSet { key: str, times: Times },
 }
 
 /// Whose events are asked for.
@@ -357,6 +365,15 @@ priv fn life_change(mut l: Life, move change: LifeChange) {
             for one in mut l.contexts { if one.context.id == context && !one.inits.contains(script) { one.inits.push(script.clone()) } }
         },
         .ForgetEvents { page, kind } => l.log.retain({ entry => entry.page != page || entry.kind != kind }),
+        .TimesSet { key, times } => {
+            for (known, old) in mut l.times {
+                if known != key { continue }
+                old.timeout_ms = first_set(times.timeout_ms, old.timeout_ms)
+                old.load_ms = first_set(times.load_ms, old.load_ms)
+                return
+            }
+            l.times.push((key, times))
+        },
         .EventTold { source, serial } => {
             for i in 0..l.log.len() { if l.log[i].serial == serial { tell_entry(mut l.log[i], source) } }
         },
@@ -663,3 +680,22 @@ priv fn frame_detached(mut l: Life, i: u64, id: str) {
 }
 
 priv fn frame_value(page: Page, state: FrameState) -> Frame { Frame { page: page.clone(), id: state.id.clone(), name: state.name.clone(), url: state.url.clone() } }
+
+/// The times that count for a page, one of its frames or a context. The page comes before its context, and a
+/// time for navigations before one for everything.
+priv fn life_times(l: Life, session: str) -> Times {
+    if l.times.is_empty() { return Times {} }
+    let key = owner_of(l, session)
+    let own = times_under(l, key)
+    // The default context of the browser can go by an empty name.
+    let around = if life_page(l, key) is .Some(i) { times_under(l, l.pages[i].context) } else { Times {} }
+    let timeout_ms = first_set(own.timeout_ms, around.timeout_ms)
+    Times { timeout_ms, load_ms: first_set(first_set(own.load_ms, own.timeout_ms), first_set(around.load_ms, around.timeout_ms)) }
+}
+
+priv fn times_under(l: Life, key: str) -> Times {
+    for (known, times) in l.times { if known == key { return times } }
+    Times {}
+}
+
+priv fn first_set(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a.is_some() { a } else { b } }

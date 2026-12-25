@@ -46,11 +46,11 @@ priv fn keeping(look: str) -> str {
 priv const LOOK_ANY: str = "() => ({})"
 
 /// The wait of a call that only reads.
-priv fn reading_wait(l: Locator, action: str) -> Wait needs { Browser } { wait_start(action, locator_target(l), l.timeout_ms) }
+priv fn reading_wait(l: Locator, action: str) -> Wait needs { Browser } { wait_start(action, locator_target(l), locator_time(l)) }
 
 /// The handle for what a probe of `l` has kept.
 priv fn handle_of(l: Locator, session: str, key: str, call: str) -> ElementHandle {
-    ElementHandle { owner: Page { session: session.clone(), timeout_ms: l.timeout_ms, ..l.owner.clone() }, key: key.clone(), call: call.clone() }
+    ElementHandle { owner: Page { session: session.clone(), timeout_ms: l.timeout_ms, chosen: l.chosen, ..l.owner.clone() }, key: key.clone(), call: call.clone() }
 }
 
 /// The element as a locator. `attached`: it must be in a document.
@@ -247,7 +247,7 @@ pub fn Locator.eval_handle(l: Locator, js: str) -> JsHandle needs { Browser } fa
     let look = "async el => ({ value: $KEEP_JS(await (async el => ($js\n))(el)) })"
     let found = wait_ready(mut wait, l.session, chain_js(l, .One, look, ""))?
     let value = try { cdp_evaluate_remote(found.session, take_kept_js(found.value ?? ""))? } catch { e => fail handle_gone(e) }
-    JsHandle { session: found.session.clone(), value, page: .Some(Page { session: found.session.clone(), timeout_ms: l.timeout_ms, ..l.owner.clone() }) }
+    JsHandle { session: found.session.clone(), value, page: .Some(Page { session: found.session.clone(), timeout_ms: l.timeout_ms, chosen: l.chosen, ..l.owner.clone() }) }
 }
 
 /// Lets the page forget the element. Any later use of the handle, or of a clone of it, fails.

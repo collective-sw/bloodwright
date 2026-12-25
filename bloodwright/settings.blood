@@ -229,7 +229,7 @@ priv fn mux_login(mut m: Mux, session: str, asked: AuthAsked) -> Answer {
 /// As `Page.route`, for every page of the context, also for those to come. The routes of a page come
 /// first, whenever they were set.
 pub fn Context.route(c: Context, pattern: str, reply: Reply, options: RouteOptions = RouteOptions {}) needs { Browser } fails { Error } {
-    let route = new_route("route", pattern, reply, options, c.timeout_ms)?
+    let route = new_route("route", pattern, reply, options, context_time(c))?
     let key = settings_key(c)
     if reply is .Ask && !Browser.page_state(key).asks { fail bad_pattern("route", pattern, NO_HANDLER) }
     Browser.change_page(key, .Route(route))

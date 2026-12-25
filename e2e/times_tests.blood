@@ -1,0 +1,92 @@
+// The default times of pages and contexts.
+
+namespace e2e
+
+/// How long the wait of this message was, in milliseconds.
+fn waited(said: str) -> str { let rest = said.split("timed out after ")[1].clone(); rest.split("ms")[0].clone() }
+
+@tag("chrome")
+test "a default time counts for every handle that is there already" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<p id=a>x</p><iframe name=kid srcdoc='<p id=b>y</p>'></iframe><input id=off disabled>")?
+        let none = page.locator("#none")
+        let kid = frame_of(page, "kid")?
+        let inside = kid.locator("#none")
+        let off = sure(page.query("#off")?)?
+        let chosen = page.locator("#none").with_timeout(70)
+        let own = page.clone().with_timeout(80)
+
+        page.set_default_timeout(60)
+        assert waited(refusal(try none.click())) == "60"
+        assert waited(refusal(try none.expect(.Visible))) == "60"
+        assert waited(refusal(try inside.text())) == "60"
+        assert waited(refusal(try kid.wait_for_function("false"))) == "60"
+        assert waited(refusal(try off.click())) == "60"
+        assert waited(refusal(try page.wait_for_console("no"))) == "60"
+        assert waited(refusal(try page.wait_for_request("**/no"))) == "60"
+        assert waited(refusal(try page.wait_for_popup())) == "60"
+        assert waited(refusal(try page.wait_for_url("no"))) == "60"
+        assert waited(refusal(try page.wait_for_selector("#none"))) == "60"
+        assert waited(refusal(try page.wait_for_event_where(.Console) { _ => false })) == "60"
+        // What was chosen for one handle stays.
+        assert waited(refusal(try chosen.text())) == "70"
+        assert waited(refusal(try own.locator("#none").text())) == "80"
+        assert waited(refusal(try own.wait_for_console("no"))) == "80"
+        assert waited(refusal(try sure(own.query("#off")?)?.click())) == "80"
+
+        // The context has the settings of all its pages, the later ones too, and a page counts more.
+        context.set_default_timeout(90)
+        let second = context.new_page()?
+        assert waited(refusal(try none.text())) == "60"
+        assert waited(refusal(try second.locator("#none").text())) == "90"
+        assert waited(refusal(try context.wait_for_event(.ServiceWorker))) == "90"
+        context.set_default_timeout(50)
+        assert waited(refusal(try second.locator("#none").text())) == "50"
+        // Not those of another context.
+        let other = bloodwright.new_context()?
+        assert waited(refusal(try other.clone().with_timeout(40).wait_for_event(.ServiceWorker))) == "40"
+        // `with_timeout` of a context counts for the pages that it opens.
+        let third = context.clone().with_timeout(75).new_page()?
+        assert waited(refusal(try third.locator("#none").text())) == "75"
+        third.set_default_timeout(45)
+        assert waited(refusal(try third.locator("#none").text())) == "45"
+
+        // 0 is no limit.
+        page.set_default_timeout(0)
+        page.run("setTimeout(() => document.body.append(Object.assign(document.createElement('i'), { id: 'late', textContent: 'late' })), 200)")?
+        assert page.locator("#late").text()? == "late"
+        assert page.locator("#late").with_timeout(0).text()? == "late"
+    }
+}
+
+@tag("chrome")
+test "a default time for navigations" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try load_times_in_turn(port))? }?
+    }
+}
+
+fn load_times_in_turn(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    let page = context.new_page()?
+    // The picture of this page never comes.
+    page.route("**/never.png", .Hold)?
+    let slow = "http://127.0.0.1:$port/half/$port"
+    context.set_default_timeout(100)
+    assert waited(refusal(try page.goto(slow))) == "100"
+    context.set_default_navigation_timeout(110)
+    assert waited(refusal(try page.goto(slow))) == "110"
+    // The page counts more than the context, for whatever it is set.
+    page.set_default_timeout(120)
+    assert waited(refusal(try page.goto(slow))) == "120"
+    page.set_default_navigation_timeout(130)
+    assert waited(refusal(try page.goto(slow))) == "130"
+    assert waited(refusal(try page.goto_with(slow, bloodwright.NavigationOptions {}))) == "130"
+    assert waited(refusal(try page.reload())) == "130"
+    assert waited(refusal(try page.wait_for_url_glob("**/half/*"))) == "130"
+    assert waited(refusal(try page.locator("#none").text())) == "120"
+    assert waited(refusal(try page.goto_with(slow, bloodwright.NavigationOptions { timeout_ms: .Some(140) }))) == "140"
+    assert waited(refusal(try page.clone().with_navigation_timeout(150).goto(slow))) == "150"
+}

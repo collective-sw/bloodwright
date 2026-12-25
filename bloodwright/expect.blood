@@ -454,7 +454,7 @@ priv fn expect_page(p: Page, action: str, check: PageCheck, options: ExpectOptio
         .UrlMatching(pattern) => ("URL", "pattern", pattern.clone()),
         .UrlGlob(glob) => ("URL", "glob", glob.clone()),
     }
-    let wait = Wait { heeds: heeds_overlays(p.session, action), ..wait_start(action, "", p.timeout_ms) }
+    let wait = Wait { heeds: heeds_overlays(p.session, action), ..wait_start(action, "", page_time(p)) }
     let _ = wait_ready(mut wait, p.session, "$PAGE_CHECK_JS(\"$what\", ${check_words_js(how, text, options)}, $holds)")?
 }
 

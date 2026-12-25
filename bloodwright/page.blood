@@ -18,8 +18,9 @@ priv const EVENT_WAIT_MS: u64 = 1
 
 /// One tab.
 ///
-/// A plain value: it can be cloned, and it does not close the tab when it is dropped.
-pub struct Page { priv session: str, priv target: str, priv timeout_ms: u64, priv downloads: bool = false, priv base_url: str = "", priv context: str = "", priv navigation_ms: u64 = GOTO_TIMEOUT_MS }
+/// A plain value: it can be cloned, and it does not close the tab when it is dropped. `chosen` and
+/// `chosen_load`: `with_timeout` and `with_navigation_timeout` have set its times, so that no setting counts.
+pub struct Page { priv session: str, priv target: str, priv timeout_ms: u64, priv downloads: bool = false, priv base_url: str = "", priv context: str = "", priv navigation_ms: u64 = GOTO_TIMEOUT_MS, priv chosen: bool = false, priv chosen_load: bool = false }
 
 /// Image bytes of a PNG screenshot.
 pub struct Png { pub bytes: Vec<u8> }
@@ -47,11 +48,11 @@ priv fn close_target_quietly(target: str) needs { Browser } { cdp_close_target(t
 ///
 /// `goto` has 30 seconds whatever this says, unless `with_navigation_timeout` says otherwise. The
 /// JavaScript of `eval` and `run` has 30 seconds too.
-pub fn Page.with_timeout(move p: Page, ms: u64) -> Page { Page { timeout_ms: ms, ..p } }
+pub fn Page.with_timeout(move p: Page, ms: u64) -> Page { Page { timeout_ms: ms, chosen: true, ..p } }
 
 /// The same page with another time for `goto`, `reload`, `go_back` and `go_forward` (30000 ms to
 /// start).
-pub fn Page.with_navigation_timeout(move p: Page, ms: u64) -> Page { Page { navigation_ms: ms, ..p } }
+pub fn Page.with_navigation_timeout(move p: Page, ms: u64) -> Page { Page { navigation_ms: ms, chosen_load: true, ..p } }
 
 /// Navigates and waits for the `load` event.
 ///
@@ -75,15 +76,15 @@ pub fn Page.goto_status(p: Page, url: str) -> u64 needs { Browser } fails { Erro
 /// Goes to `url` and waits for `load`. Returns Chrome's id of the document, if there is a new one.
 priv fn navigate(p: Page, address: str) -> Option<str> needs { Browser } fails { Error } {
     let url = resolve_address(p.base_url, address)
-    let deadline = Browser.now_ms().saturating_add(p.navigation_ms)
+    let deadline = Browser.now_ms().saturating_add(load_time(p))
     let _ = Browser.take_events(p.session)
-    let started = try { cdp_navigate(p.session, url, p.navigation_ms)? } catch {
-        e => fail timed_out(e, "goto", url, p.navigation_ms, "the server did not answer"),
+    let started = try { cdp_navigate(p.session, url, load_time(p))? } catch {
+        e => fail timed_out(e, "goto", url, load_time(p), "the server did not answer"),
     }
     if started.errorText is .Some(why) { fail .Navigation { url: url.clone(), detail: "$why${if why.ends_with("TIMED_OUT") { held_too_long(p.session, url) } else { "" }}" } }
     let wait = LoadWait { frame: started.frameId.clone(), loader: started.loaderId.clone(), arrived: false }
     if !wait_for_load(p.session, mut wait, Browser.take_events(p.session), deadline)? {
-        fail .Timeout { action: "goto", target: url.clone(), waited_ms: p.navigation_ms, last: STILL_LOADING }
+        fail .Timeout { action: "goto", target: url.clone(), waited_ms: load_time(p), last: STILL_LOADING }
     }
     wait.loader
 }
@@ -93,9 +94,9 @@ priv fn navigate(p: Page, address: str) -> Option<str> needs { Browser } fails {
 /// The page keeps its URL and its global variables, so a second `set_content` cannot declare the
 /// same top level `const` or `let` again. Go to `about:blank` first for a clean start.
 pub fn Page.set_content(p: Page, html: str) needs { Browser } fails { Error } {
-    let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
+    let deadline = Browser.now_ms().saturating_add(page_time(p))
     let _ = Browser.take_events(p.session)
-    let frame = try { replace_document(p.session, html, deadline)? } catch { e => fail timed_out(e, "set_content", "", p.timeout_ms, STILL_LOADING) }
+    let frame = try { replace_document(p.session, html, deadline)? } catch { e => fail timed_out(e, "set_content", "", page_time(p), STILL_LOADING) }
     // Everything up to here can still be about the document before.
     let events = Browser.take_events(p.session)
     let first: u64 = 0
@@ -104,7 +105,7 @@ pub fn Page.set_content(p: Page, html: str) needs { Browser } fails { Error } {
     }
     let wait = LoadWait { frame: frame.id, loader: .Some(frame.loaderId), arrived: true }
     if !wait_for_load(p.session, mut wait, events.slice(first, events.len()), deadline)? {
-        fail .Timeout { action: "set_content", target: "", waited_ms: p.timeout_ms, last: STILL_LOADING }
+        fail .Timeout { action: "set_content", target: "", waited_ms: page_time(p), last: STILL_LOADING }
     }
 }
 
@@ -204,25 +205,25 @@ pub fn Page.go_forward(p: Page) needs { Browser } fails { Error } {
 priv fn step_to(p: Page, action: str, history: History, index: u64) needs { Browser } fails { Error } {
     let url = history.entries[index].url.clone()
     let _ = Browser.take_events(p.session)
-    let deadline = Browser.now_ms().saturating_add(p.navigation_ms)
+    let deadline = Browser.now_ms().saturating_add(load_time(p))
     cdp_go_to_entry(p.session, history.entries[index].id)?
     // Between two entries with the same URL, the step can be one of an iframe. The id of the tab is
     // also that of its top frame.
     let frame = if url == history.entries[history.currentIndex].url { "" } else { p.target.clone() }
     let wait = LoadWait { frame, loader: .None, arrived: false, next: .Step }
     if !wait_for_load(p.session, mut wait, Browser.take_events(p.session), deadline)? {
-        fail .Timeout { action: action.clone(), target: url, waited_ms: p.navigation_ms, last: STILL_LOADING }
+        fail .Timeout { action: action.clone(), target: url, waited_ms: load_time(p), last: STILL_LOADING }
     }
 }
 
 /// Loads the page again and waits for its `load` event. Has 30 seconds, as `goto` has.
 pub fn Page.reload(p: Page) needs { Browser } fails { Error } {
     let _ = Browser.take_events(p.session)
-    let deadline = Browser.now_ms().saturating_add(p.navigation_ms)
+    let deadline = Browser.now_ms().saturating_add(load_time(p))
     cdp_reload(p.session)?
     let wait = LoadWait { frame: p.target.clone(), loader: .None, arrived: false, next: .Document }
     if !wait_for_load(p.session, mut wait, Browser.take_events(p.session), deadline)? {
-        fail .Timeout { action: "reload", target: "", waited_ms: p.navigation_ms, last: STILL_LOADING }
+        fail .Timeout { action: "reload", target: "", waited_ms: load_time(p), last: STILL_LOADING }
     }
 }
 
@@ -235,7 +236,7 @@ pub fn Page.title(p: Page) -> str needs { Browser } fails { Error } { p.eval<str
 /// The document must also be parsed, so that what is read next is all there. Its images and other
 /// late parts may still be loading. A URL that matches already ends the wait at once.
 pub fn Page.wait_for_url(p: Page, part: str) needs { Browser } fails { Error } {
-    let wait = wait_start("wait_for_url", json_string(part), p.timeout_ms)
+    let wait = wait_start("wait_for_url", json_string(part), page_time(p))
     let _ = wait_ready(mut wait, p.session, url_js(part))?
 }
 
@@ -285,7 +286,7 @@ priv const SCRIPT_RUNNING: str = "the JavaScript had not finished"
 pub fn Page.press(p: Page, key: str, delay_ms: u64 = 0) needs { Browser } fails { Error } {
     let chord = read_chord(key)?
     let known = find_any_key(chord.key)?
-    let wait = wait_start("press", json_string(key), p.timeout_ms.saturating_add(delay_ms))
+    let wait = wait_start("press", json_string(key), page_time(p).saturating_add(delay_ms))
     if delay_ms == 0 && chord.modifiers.is_empty() && Browser.page_state(p.session).held.is_empty() { press_key(wait, p.session, known)? } else { press_chord(wait, p, chord, delay_ms)? }
 }
 
@@ -380,7 +381,7 @@ pub fn Page.dialogs(p: Page) -> Vec<Dialog> needs { Browser } fails { Error } {
 /// Every dialog is returned once, oldest first, so call it after the action that opens one. It has
 /// been answered when this returns.
 pub fn Page.wait_for_dialog(p: Page) -> Dialog needs { Browser } fails { Error } {
-    let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
+    let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         let state = Browser.page_state(p.session)
         if state.dialogs.len() > state.dialogs_told {
@@ -391,7 +392,7 @@ pub fn Page.wait_for_dialog(p: Page) -> Dialog needs { Browser } fails { Error }
         }
         if Browser.now_ms() >= deadline {
             let last = if state.dialogs.is_empty() { "no dialog opened" } else { "no dialog opened after the ${state.dialogs.len()} before" }
-            fail .Timeout { action: "wait_for_dialog", target: "", waited_ms: p.timeout_ms, last }
+            fail .Timeout { action: "wait_for_dialog", target: "", waited_ms: page_time(p), last }
         }
         Browser.pause(EVENT_WAIT_MS)?
     }

@@ -206,7 +206,7 @@ priv fn tap_found(w: Wait, session: str, found: Probe, options: TapOptions) need
 /// Taps at a point of the window, whatever is there. The page must have a touch screen, from
 /// `set_touch`.
 pub fn Page.touch_tap(p: Page, x: f64, y: f64) needs { Browser } fails { Error } {
-    let wait = wait_start("touch_tap", "", p.timeout_ms)
+    let wait = wait_start("touch_tap", "", page_time(p))
     let _ = wait_ready(mut wait, p.session, "navigator.maxTouchPoints > 0 ? { state: 'ready' } : { state: 'invalid', detail: '$NO_TOUCH' }")?
     try { tap_at(p.session, wait, x, y, keys_down(p.session))? } catch { e => fail during(wait, e, NO_REPLY) }
 }

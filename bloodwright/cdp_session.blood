@@ -9,7 +9,7 @@ namespace bloodwright
 pub struct CdpSession { priv id: str, priv timeout_ms: u64 }
 
 /// Opens a session with the page. The browser closes it with the page.
-pub fn Page.new_cdp_session(p: Page) -> CdpSession needs { Browser } fails { Error } { raw_session(cdp_attach(p.target)?, p.timeout_ms) }
+pub fn Page.new_cdp_session(p: Page) -> CdpSession needs { Browser } fails { Error } { raw_session(cdp_attach(p.target)?, page_time(p)) }
 
 /// Opens a session with the browser itself.
 pub fn new_browser_cdp_session() -> CdpSession needs { Browser } fails { Error } { raw_session(cdp_attach_browser()?, DEFAULT_TIMEOUT_MS) }
