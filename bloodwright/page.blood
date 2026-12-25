@@ -25,11 +25,12 @@ pub struct Page { priv session: str, priv target: str, priv timeout_ms: u64 }
 pub struct Png { pub bytes: Vec<u8> }
 
 /// Opens an empty tab in `context` (empty: the default one) and gets it ready for commands.
-priv fn open_page(context: str, timeout_ms: u64) -> Page needs { Browser } fails { Error } {
+priv fn open_page(context: str, timeout_ms: u64, viewport: Option<Viewport>) -> Page needs { Browser } fails { Error } {
     let target = cdp_create_target(context)?
     errdefer close_target_quietly(target)
     let session = cdp_attach(target)?
     cdp_enable_page_events(session)?
+    if viewport is .Some(size) { cdp_set_viewport(session, size)? }
     Page { session, target, timeout_ms }
 }
 
@@ -96,13 +97,37 @@ priv fn timed_out(e: Error, action: str, target: str, waited_ms: u64, last: str)
 /// The document we wait for: `loader` in `frame`. Without a loader, a move inside the current
 /// document. Until the document has `arrived`, commits of others are leftovers of earlier
 /// navigations. After that they are redirects, and we wait for those instead.
-priv struct LoadWait { frame: str, loader: Option<str>, arrived: bool }
+///
+/// `goto` knows the loader from the start. A step through the history and a reload do not: they
+/// set `next`, and take the first document that comes. An empty `frame` is any frame.
+priv struct LoadWait { frame: str, loader: Option<str>, arrived: bool, next: Next = .Known }
+
+/// What a `LoadWait` without a loader takes for its end or for its document.
+@derive(Copy, Eq)
+priv enum Next {
+    /// Only a move inside the current document.
+    Known,
+    /// The next document, or a move inside the current one, whichever comes first.
+    Step,
+    /// The next document.
+    Document,
+}
+
+priv fn LoadWait.is_for(w: LoadWait, frame: str) -> bool { w.frame.is_empty() || w.frame == frame }
 
 /// Whether `event` is the one waited for.
 priv fn LoadWait.ends(mut w: LoadWait, event: PageEvent) -> bool {
     match event {
+        .Committed { frame, loader } if w.next != .Known && w.loader.is_none() => {
+            if !w.is_for(frame) { return false }
+            w.frame = frame.clone()
+            w.loader = .Some(loader.clone())
+            w.arrived = true
+            false
+        },
+        .Restored { frame } => w.next != .Known && w.is_for(frame),
         .Loaded { frame, loader } => w.loader == .Some(loader.clone()) && w.frame == frame,
-        .Moved { frame } => w.loader.is_none() && w.frame == frame,
+        .Moved { frame } => w.loader.is_none() && w.next != .Document && w.is_for(frame),
         .Committed { frame, loader } => {
             if w.frame != frame || w.loader.is_none() { return false }
             if w.loader == .Some(loader.clone()) { w.arrived = true } else if w.arrived { w.loader = .Some(loader.clone()) }
@@ -125,6 +150,49 @@ priv fn wait_for_load(session: str, mut wait: LoadWait, move events: Vec<str>, d
         if Browser.now_ms() >= deadline { return false }
         Browser.pause(EVENT_WAIT_MS)?
         events = Browser.take_events(session)
+    }
+}
+
+/// Goes one step back in the history of the page, and waits until it is there.
+///
+/// For another document that is its `load` event. A step inside the document, as routers in the
+/// browser make them, is done when the URL has changed: what the page then draws can still be on
+/// its way. With nothing to go back to, `Error.Protocol`. Has 30 seconds, as `goto` has.
+pub fn Page.go_back(p: Page) needs { Browser } fails { Error } {
+    let history = cdp_history(p.session)?
+    if history.currentIndex == 0 { fail .Protocol { method: "go_back", detail: "this is the first page of the history" } }
+    step_to(p, "go_back", history, history.currentIndex - 1)?
+}
+
+/// Goes one step forward in the history of the page. Waits as `go_back` does.
+pub fn Page.go_forward(p: Page) needs { Browser } fails { Error } {
+    let history = cdp_history(p.session)?
+    if history.currentIndex + 1 >= history.entries.len() { fail .Protocol { method: "go_forward", detail: "this is the last page of the history" } }
+    step_to(p, "go_forward", history, history.currentIndex + 1)?
+}
+
+priv fn step_to(p: Page, action: str, history: History, index: u64) needs { Browser } fails { Error } {
+    let url = history.entries[index].url.clone()
+    let _ = Browser.take_events(p.session)
+    let deadline = Browser.now_ms().saturating_add(GOTO_TIMEOUT_MS)
+    cdp_go_to_entry(p.session, history.entries[index].id)?
+    // Between two entries with the same URL, the step can be one of an iframe. The id of the tab is
+    // also that of its top frame.
+    let frame = if url == history.entries[history.currentIndex].url { "" } else { p.target.clone() }
+    let wait = LoadWait { frame, loader: .None, arrived: false, next: .Step }
+    if !wait_for_load(p.session, mut wait, Browser.take_events(p.session), deadline)? {
+        fail .Timeout { action: action.clone(), target: url, waited_ms: GOTO_TIMEOUT_MS, last: STILL_LOADING }
+    }
+}
+
+/// Loads the page again and waits for its `load` event. Has 30 seconds, as `goto` has.
+pub fn Page.reload(p: Page) needs { Browser } fails { Error } {
+    let _ = Browser.take_events(p.session)
+    let deadline = Browser.now_ms().saturating_add(GOTO_TIMEOUT_MS)
+    cdp_reload(p.session)?
+    let wait = LoadWait { frame: p.target.clone(), loader: .None, arrived: false, next: .Document }
+    if !wait_for_load(p.session, mut wait, Browser.take_events(p.session), deadline)? {
+        fail .Timeout { action: "reload", target: "", waited_ms: GOTO_TIMEOUT_MS, last: STILL_LOADING }
     }
 }
 
@@ -176,13 +244,129 @@ priv const SCRIPT_RUNNING: str = "the JavaScript had not finished"
 /// Does not wait for anything. With no element focused, the page itself gets the key. A key is a
 /// character of a US keyboard, F1 to F12, or Enter, Tab, Escape, Backspace, Delete, Space,
 /// ArrowLeft, ArrowUp, ArrowRight, ArrowDown, Home, End, PageUp or PageDown. Any other name is
-/// `Error.Selector` at once, as are combinations such as "Control+a".
+/// `Error.Selector` at once.
+///
+/// Shift, Control, Alt and Meta can come before the key, each with a plus sign: "Shift+Tab",
+/// "Control+Shift+A". "Meta+A", "Meta+Z" and "Meta+Shift+Z" select all, undo and redo on every
+/// system. "Control+A" does what the system of the browser makes of it, which on macOS is not to
+/// select all.
 pub fn Page.press(p: Page, key: str) needs { Browser } fails { Error } {
-    let known = find_key(key)?
-    press_key(wait_start("press", json_string(key), p.timeout_ms), p.session, known)?
+    let chord = read_chord(key)?
+    let known = find_any_key(chord.key)?
+    let wait = wait_start("press", json_string(key), p.timeout_ms)
+    if chord.modifiers.is_empty() && Browser.page_state(p.session).held.is_empty() { press_key(wait, p.session, known)? } else { press_chord(wait, p, chord)? }
 }
+
+// ---- Settings of the page ----------------------------------------------------------------------
+
+/// Gives the visible part of the page this size, in CSS pixels, from now on.
+///
+/// It stays over every navigation of this page. Other pages keep theirs. `new_context_with` can set
+/// the size that all pages of a context start with.
+pub fn Page.set_viewport(p: Page, width: u64, height: u64) needs { Browser } fails { Error } {
+    let size = Viewport { width, height }
+    check_viewport("set_viewport", size)?
+    cdp_set_viewport(p.session, size)?
+}
+
+/// The size of the visible part of the page, with its scroll bars.
+pub fn Page.viewport(p: Page) -> Viewport needs { Browser } fails { Error } {
+    let size = p.eval<Vec<u64>>("[innerWidth, innerHeight]")?
+    Viewport { width: size[0], height: size[1] }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColorScheme { Light, Dark }
+
+/// What the page is told about the wishes of its reader. `None` leaves what the machine says.
+@derive(Copy, Eq, Show)
+pub struct Media {
+    /// `prefers-reduced-motion`: `reduce` for `true`, `no-preference` for `false`.
+    pub reduced_motion: Option<bool> = .None,
+    /// `prefers-color-scheme`.
+    pub color_scheme: Option<ColorScheme> = .None,
+}
+
+/// Sets both wishes of `media`, from now on and over every navigation. `Media {}` takes them back.
+pub fn Page.emulate_media(p: Page, media: Media) needs { Browser } fails { Error } { cdp_set_media(p.session, media)? }
+
+/// Runs `script` before any script of the page, in every document that it opens from now on, frames
+/// too.
+///
+/// The document that is open now does not run it, and `set_content` opens no new document. Scripts
+/// run in the order they were added. One that is not valid JavaScript is `Error.Script` at once.
+pub fn Page.add_init_script(p: Page, script: str) needs { Browser } fails { Error } {
+    // Chrome would drop it in silence at every navigation. This compiles it and does not run it.
+    try { cdp_run(p.session, "new Function(${json_string(script)}), undefined", COMMAND_TIMEOUT_MS)? } catch {
+        e => fail timed_out(e, "add_init_script", "", COMMAND_TIMEOUT_MS, SCRIPT_RUNNING),
+    }
+    cdp_add_init_script(p.session, script)?
+}
+
+/// Waits this long and does nothing else.
+///
+/// Only for a test that something does not happen. To wait for something that does, use a call that
+/// waits for it: those return as soon as it is there.
+pub fn Page.wait_ms(_p: Page, ms: u64) needs { Browser } fails { Error } { Browser.pause(ms)? }
+
+// ---- Dialogs -----------------------------------------------------------------------------------
+
+/// How every `alert`, `confirm` and `prompt` of this page is answered from now on.
+///
+/// Until this is called they are dismissed. The question whether a page with unsaved changes may be
+/// left, `beforeunload`, always gets a yes. A dialog is answered during the next call that talks to
+/// the browser, whichever that is, so the page never hangs on one.
+pub fn Page.on_dialog(p: Page, move answer: DialogAnswer) needs { Browser } fails { Error } {
+    // Those that are open already get the answer of before.
+    settle(p)?
+    Browser.change_page(p.session, .AnswerDialogs(move answer))
+}
+
+/// Every dialog that the page has opened so far, oldest first. Does not wait for more.
+///
+/// Those of the last 1000 that is, which no test should get to.
+pub fn Page.dialogs(p: Page) -> Vec<Dialog> needs { Browser } fails { Error } {
+    settle(p)?
+    Browser.page_state(p.session).dialogs.clone()
+}
+
+/// The next dialog of the page. Waits for it if it has not opened yet.
+///
+/// Every dialog is returned once, oldest first, so call it after the action that opens one. It has
+/// been answered when this returns.
+pub fn Page.wait_for_dialog(p: Page) -> Dialog needs { Browser } fails { Error } {
+    let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
+    loop {
+        let state = Browser.page_state(p.session)
+        if state.dialogs.len() > state.dialogs_told {
+            Browser.change_page(p.session, .DialogTold)
+            return state.dialogs[state.dialogs_told].clone()
+        }
+        if Browser.now_ms() >= deadline {
+            let last = if state.dialogs.is_empty() { "no dialog opened" } else { "no dialog opened after the ${state.dialogs.len()} before" }
+            fail .Timeout { action: "wait_for_dialog", target: "", waited_ms: p.timeout_ms, last }
+        }
+        Browser.pause(EVENT_WAIT_MS)?
+    }
+}
+
+/// Reads all events that the page has sent up to now.
+///
+/// They come over one connection in order, so they are all here when the answer to a question is.
+priv fn settle(p: Page) needs { Browser } fails { Error } {
+    let r = try cdp_evaluate(p.session, "0", COMMAND_TIMEOUT_MS)
+    match move r {
+        .Ok(_) => {},
+        .Err(e) => if !is_context_lost(e) { fail e },
+    }
+}
+
+// ---- Screenshots -------------------------------------------------------------------------------
 
 /// A PNG of the visible part of the page.
 pub fn Page.screenshot(p: Page) -> Png needs { Browser } fails { Error } { Png { bytes: cdp_screenshot(p.session)? } }
+
+/// A PNG of the whole page, also of what is below the visible part.
+pub fn Page.screenshot_full(p: Page) -> Png needs { Browser } fails { Error } { Png { bytes: cdp_full_screenshot(p.session)? } }
 
 pub fn Page.close(move p: Page) needs { Browser } fails { Error } { cdp_close_target(p.target)? }

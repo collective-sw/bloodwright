@@ -1,0 +1,160 @@
+namespace e2e
+
+@derive(std.Json, std.Eq, std.Show)
+struct Place { left: u64, top: u64, log: Vec<str> }
+
+const PLACE: str = "({ left: box.offsetLeft, top: box.offsetTop, log })"
+
+@tag("chrome")
+test "a drag by hand: move, down, move in steps, up" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.goto(page_file("drag.html")?)?
+        page.mouse_move(120.0, 120.0)?
+        page.mouse_down()?
+        page.mouse_move_steps(170.0, 150.0, 5)?
+        // Every step is a move of its own. The first of 10 px starts the drag.
+        assert page.eval<Place>(PLACE)? == Place { left: 150, top: 130, log: ["start", "move", "move", "move", "move", "move"] }
+        page.mouse_up()?
+        assert page.eval<str>("log.splice(0).pop()")? == "end"
+        // With the button up, the box stays.
+        page.mouse_move(300.0, 300.0)?
+        assert page.eval<Place>(PLACE)? == Place { left: 150, top: 130, log: [] }
+        // One jump is enough for a library that needs one move.
+        page.mouse_move(170.0, 150.0)?
+        page.mouse_down()?
+        page.mouse_move(21.5, 20.0)?
+        page.mouse_up()?
+        assert page.eval<Place>(PLACE)?.log == ["start", "move", "end"]
+        assert page.eval<f64>("parseFloat(box.style.left)")? == 1.5
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the browser's own drag and drop works by hand too" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.goto(page_file("drag.html")?)?
+        page.mouse_move(320.0, 120.0)?
+        page.mouse_down()?
+        page.mouse_move_steps(440.0, 140.0, 4)?
+        page.mouse_up()?
+        page.locator("#target").wait_for_text("guest 1")?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the mouse clicks, holds modifiers and scrolls where it is" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<!DOCTYPE html><body style='margin: 0; height: 3000px'><script>window.seen = []; for (const t of ['mousedown', 'mouseup', 'click']) addEventListener(t, e => seen.push([t, e.clientX, e.clientY, e.button, e.buttons, e.shiftKey, e.isTrusted].join(' ')))</script>")?
+        page.mouse_click(30.0, 40.0)?
+        assert page.eval<Vec<str>>("seen.splice(0)")? == ["mousedown 30 40 0 1 false true", "mouseup 30 40 0 0 false true", "click 30 40 0 0 false true"]
+        page.key_down("Shift")?
+        page.mouse_down()?
+        page.key_up("Shift")?
+        page.mouse_up()?
+        assert page.eval<Vec<str>>("seen.splice(0)")? == ["mousedown 30 40 0 1 true true", "mouseup 30 40 0 0 false true", "click 30 40 0 0 false true"]
+        page.mouse_wheel(0.0, 250.0)?
+        assert page.eval<u64>("new Promise(done => { const look = () => scrollY >= 250 ? done(scrollY) : requestAnimationFrame(look); look() })")? == 250
+        // After `Locator.click`, the mouse is where that click was.
+        page.set_content("<button id=go style='position: fixed; left: 200px; top: 100px; width: 100px; height: 50px'>Go</button><script>addEventListener('mousedown', e => { window.at = [e.clientX, e.clientY] })</script>")?
+        page.locator("#go").click()?
+        page.run("window.at = null")?
+        page.mouse_down()?
+        page.mouse_up()?
+        assert page.eval<Vec<u64>>("at")? == [250, 125]
+        context.close()?
+    }
+}
+
+const FIELD: str = "<!DOCTYPE html><input id=a value=hello><input id=b><input id=c><script>window.keys = []; for (const t of ['keydown', 'keyup']) addEventListener(t, e => keys.push([t, e.key, e.code, e.ctrlKey, e.shiftKey, e.altKey, e.metaKey].join(' ')))</script>"
+
+@tag("chrome")
+test "combinations press the modifiers, the key, and let go in reverse" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(FIELD)?
+        page.run("b.focus()")?
+        page.press("Shift+Tab")?
+        assert page.eval<str>("document.activeElement.id")? == "a"
+        assert page.eval<Vec<str>>("keys.splice(0)")? == [
+            "keydown Shift ShiftLeft false true false false",
+            "keydown Tab Tab false true false false",
+            "keyup Tab Tab false true false false",
+            "keyup Shift ShiftLeft false false false false",
+        ]
+        page.press("Control+Alt+k")?
+        assert page.eval<Vec<str>>("keys.splice(0)")? == [
+            "keydown Control ControlLeft true false false false",
+            "keydown Alt AltLeft true false true false",
+            "keydown k KeyK true false true false",
+            "keyup k KeyK true false true false",
+            "keyup Alt AltLeft true false false false",
+            "keyup Control ControlLeft false false false false",
+        ]
+        // Nothing of that was typed.
+        assert page.locator("#a").value()? == "hello"
+        page.press("Meta+A")?
+        assert page.eval<Vec<u64>>("[a.selectionStart, a.selectionEnd]")? == [0, 5]
+        page.press("Shift+a")?
+        page.press("Shift+1")?
+        page.press("Shift+Space")?
+        page.press("+")?
+        page.press("Shift++")?
+        assert page.locator("#a").value()? == "A! ++"
+        page.press("Meta+A")?
+        page.press("Backspace")?
+        page.press("Meta+Z")?
+        assert page.locator("#a").value()? == "A! ++"
+        page.press("Meta+Shift+Z")?
+        assert page.locator("#a").value()? == ""
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "keys are held until key_up, and text is typed key by key" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(FIELD)?
+        page.run("b.focus()")?
+        page.key_down("Shift")?
+        page.press("b")?
+        page.press("Tab")?
+        page.key_up("Shift")?
+        assert page.eval<str>("document.activeElement.id")? == "a"
+        assert page.locator("#b").value()? == "B"
+        page.press("Tab")?
+        page.press("Tab")?
+        page.run("keys.length = 0")?
+        page.type_text("Hé, 1 \"x\"?")?
+        assert page.locator("#c").value()? == "Hé, 1 \"x\"?"
+        // One down and one up for each character but the é.
+        assert page.eval<u64>("keys.length")? == 18
+        page.set_content("<textarea id=t autofocus></textarea>")?
+        page.run("t.focus()")?
+        page.type_text("one\ntwo")?
+        assert page.locator("#t").value()? == "one\ntwo"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a page that never finishes handling a mouse or key event times out" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?.with_timeout(150)
+        page.set_content("<script>for (const t of ['mousedown', 'keydown']) addEventListener(t, () => { const end = Date.now() + 1300; while (Date.now() < end); })</script>")?
+        assert refusal(try page.mouse_down()) == "mouse_down: timed out after 150ms; the page was still handling the last event"
+        assert refusal(try page.press("Shift+a")) == "press \"Shift+a\": timed out after 150ms; the page was still handling the last event"
+        context.close()?
+    }
+}

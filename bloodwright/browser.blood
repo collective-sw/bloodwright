@@ -13,6 +13,10 @@ pub service Browser {
     fn now_ms() -> u64
     /// Waits `ms`, still answering browser events that need an answer.
     fn pause(ms: u64) fails { Error }
+    /// What is remembered of the page behind `session`, as far as its events have been read.
+    fn page_state(session: str) -> PageState
+    /// Changes what is remembered of the page behind `session`. Sends nothing to Chrome.
+    fn change_page(session: str, move change: PageChange)
 }
 
 priv fn shared_mux() -> std.sync.Shared<std.sync.Mutex<Mux>> { std.sync.Shared.new_mutex(mux_new()) }
@@ -33,6 +37,12 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     fn now_ms() -> u64 { std.sys.Clock.now() / NS_PER_MS }
     fn pause(ms: u64) fails { Error } {
         try { live_pause(mux, ms)? } catch { e => fail closed_during(e, "pause") }
+    }
+    fn page_state(session: str) -> PageState {
+        std.sync.Shared.with_mutex(mux) { mut m => mux_page_state(mut m, session) }
+    }
+    fn change_page(session: str, move change: PageChange) {
+        std.sync.Shared.with_mutex(mux) { mut m => mux_change_page(mut m, session, move change) }
     }
 }
 
@@ -95,12 +105,16 @@ priv fn live_pause(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ms: u64) needs { W
     }
 }
 
-/// Every event passes here once, on arrival: answered if `auto_reply` says so, then buffered.
-/// Returns the session that it ended, if any.
+/// Every event passes here once, on arrival: remembered if it is about the state of its page,
+/// answered if the page stands still until then, and buffered. Returns the session that it ended,
+/// if any.
 priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, frame: str) -> Option<SessionEnd> needs { Wire } fails { Error } {
-    if auto_reply(method, frame) is .Some(answer) {
+    let news = cdp_news(method, frame)
+    let answer = std.sync.Shared.with_mutex(mux) { mut m => mux_hear(mut m, session, news.clone()) }
+    if answer is .Some(needed) {
+        let reply = auto_reply(needed)
         // Nobody waits for the reply to this command. It is dropped as a late one.
-        let _ = send_command(mux, session, answer.method, answer.params)?
+        let _ = send_command(mux, session, reply.method, reply.params)?
     }
     let ended = session_end(session, method, frame)
     // The browser itself says that a page was closed. The page's own events are where that is

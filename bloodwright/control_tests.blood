@@ -1,0 +1,220 @@
+// Cookies, the settings of a page, its history and its dialogs, on a scripted connection.
+
+namespace bloodwright
+
+/// Plain `{}` replies to commands, in turn.
+fn done(methods: Vec<str>) -> Vec<Canned> { [Canned { method: method.clone(), events: [], result: "{}" } for method in methods] }
+
+/// A dialog of session S1.
+fn opened(kind: str, message: str) -> str {
+    "{\"method\":\"Page.javascriptDialogOpening\",\"params\":{\"message\":${json_string(message)},\"type\":\"$kind\"},\"sessionId\":\"S1\"}"
+}
+
+fn test_context() -> Context { Context { id: "C1", timeout_ms: 5000 } }
+
+@tag("unit")
+test "cookies: the exact commands and what is read from the reply" {
+    let script = done(["Storage.setCookies", "Storage.setCookies", "Storage.clearCookies"])
+    script.push(Canned { method: "Storage.getCookies", events: [], result: r#"{"cookies":[{"name":"a","value":"\"1\"","domain":"localhost","path":"/","expires":-1,"size":2,"httpOnly":true,"secure":false,"session":true},{"name":"b","value":"","domain":".a.com","path":"/x","expires":1800000000.25,"httpOnly":false,"secure":true,"sameSite":"None"}]}"# })
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let context = test_context()
+        context.add_cookies([
+            Cookie { name: "a", value: "\"1\"", domain: "localhost" },
+            Cookie { name: "b", value: "2", domain: ".a.com", path: "/x", http_only: true, secure: true, same_site: .Some(.Strict), expires: .Some(1_800_000_000) },
+        ])?
+        context.clear_cookies()?
+        assert context.cookies()? == [
+            Cookie { name: "a", value: "\"1\"", domain: "localhost", http_only: true },
+            Cookie { name: "b", value: "", domain: ".a.com", path: "/x", secure: true, same_site: .Some(.None), expires: .Some(1_800_000_000) },
+        ]
+        assert Wire.FakeControl.sent() == [
+            r#"{"id":1,"method":"Storage.setCookies","params":{"browserContextId":"C1","cookies":[{"name":"a","value":"\"1\"","domain":"localhost","path":"/","httpOnly":false,"secure":false}]}}"#,
+            r#"{"id":2,"method":"Storage.setCookies","params":{"browserContextId":"C1","cookies":[{"name":"b","value":"2","domain":".a.com","path":"/x","httpOnly":true,"secure":true,"sameSite":"Strict","expires":1800000000}]}}"#,
+            r#"{"id":3,"method":"Storage.clearCookies","params":{"browserContextId":"C1"}}"#,
+            r#"{"id":4,"method":"Storage.getCookies","params":{"browserContextId":"C1"}}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "a refused cookie is named, and those after it are not sent" {
+    let script: Vec<Canned> = [Canned { method: "Storage.setCookies", events: [refused(1, "Something new")], result: "" }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let cookie = Cookie { name: "a", value: "1", domain: "localhost" }
+        assert message(try test_context().add_cookies([cookie.clone(), cookie.clone()])) == "add_cookies failed: cookie \"a\": Something new"
+        let insecure = Cookie { same_site: .Some(.None), ..cookie }
+        assert message(try test_context().add_cookies([insecure])) == "add_cookies failed: cookie \"a\": same_site .None needs secure: true"
+        assert Wire.FakeControl.sent().len() == 1
+    }
+}
+
+@tag("unit")
+test "settings of a page: the exact commands" {
+    let script = done(["Emulation.setDeviceMetricsOverride", "Emulation.setEmulatedMedia", "Emulation.setEmulatedMedia", "Emulation.setEmulatedMedia"])
+    script.push(Canned { method: "Runtime.evaluate", events: [], result: r#"{"result":{"type":"undefined"}}"# })
+    script.push(Canned { method: "Page.addScriptToEvaluateOnNewDocument", events: [], result: r#"{"identifier":"1"}"# })
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page()
+        page.set_viewport(375, 812)?
+        page.emulate_media(Media { reduced_motion: .Some(true), color_scheme: .Some(.Dark) })?
+        page.emulate_media(Media { reduced_motion: .Some(false), color_scheme: .Some(.Light) })?
+        page.emulate_media(Media {})?
+        page.add_init_script("window.a = \"b\"")?
+        let motion = "Emulation.setEmulatedMedia\",\"sessionId\":\"S1\",\"params\":{\"features\":[{\"name\":\"prefers-reduced-motion\",\"value\":\""
+        assert Wire.FakeControl.sent() == [
+            r#"{"id":1,"method":"Emulation.setDeviceMetricsOverride","sessionId":"S1","params":{"width":375,"height":812,"deviceScaleFactor":0,"mobile":false}}"#,
+            "{\"id\":2,\"method\":\"${motion}reduce\"},{\"name\":\"prefers-color-scheme\",\"value\":\"dark\"}]}}",
+            "{\"id\":3,\"method\":\"${motion}no-preference\"},{\"name\":\"prefers-color-scheme\",\"value\":\"light\"}]}}",
+            "{\"id\":4,\"method\":\"$motion\"},{\"name\":\"prefers-color-scheme\",\"value\":\"\"}]}}",
+            r#"{"id":5,"method":"Runtime.evaluate","sessionId":"S1","params":{"expression":"new Function(\"window.a = \\\"b\\\"\"), undefined","returnByValue":false,"awaitPromise":true}}"#,
+            r#"{"id":6,"method":"Page.addScriptToEvaluateOnNewDocument","sessionId":"S1","params":{"source":"window.a = \"b\""}}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "a viewport of the context is set on each new page, and only then" {
+    let size = Viewport { width: 375, height: 667 }
+    let answered: Vec<(str, str)> = [
+        ("Target.createBrowserContext", r#"{"browserContextId":"C1"}"#),
+        ("Target.createTarget", r#"{"targetId":"T1"}"#),
+        ("Target.attachToTarget", r#"{"sessionId":"S1"}"#),
+        ("Page.enable", "{}"),
+        ("Page.setLifecycleEventsEnabled", "{}"),
+        ("Emulation.setDeviceMetricsOverride", "{}"),
+    ]
+    for wanted in [Option<Viewport>.Some(size), .None] {
+        provide { std.sys.Clock.Test, Wire.Fake(answers(answered)), Browser.Live } {
+            let _ = new_context_with(ContextOptions { viewport: wanted })?.new_page()?
+            assert ["" for frame in Wire.FakeControl.sent() if frame.contains(r#""width":375,"height":667"#)].len() == if wanted.is_some() { 1 } else { 0 }
+        }
+    }
+    provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        let r = try new_context_with(ContextOptions { viewport: .Some(Viewport { height: 0, ..size }) })
+        assert message(move r) == "new_context_with failed: a viewport of 375 by 0 has nothing to show; both sides must be at least 1"
+        assert Wire.FakeControl.sent().is_empty()
+    }
+}
+
+/// A history of three entries. The page is `T1` and shows the entry `at`.
+fn history(at: u64) -> Canned {
+    Canned { method: "Page.getNavigationHistory", events: [], result: "{\"currentIndex\":$at,\"entries\":[{\"id\":7,\"url\":\"http://a/\"},{\"id\":8,\"url\":\"http://b/\"},{\"id\":9,\"url\":\"http://b/\"}]}" }
+}
+
+fn moved(frame: str) -> str { "{\"method\":\"Page.navigatedWithinDocument\",\"params\":{\"frameId\":\"$frame\",\"url\":\"http://a/\"},\"sessionId\":\"S1\"}" }
+
+const RESTORED: str = r#"{"method":"Page.frameNavigated","params":{"frame":{"id":"T1","loaderId":"L1"},"type":"BackForwardCacheRestore"},"sessionId":"S1"}"#
+
+@tag("unit")
+test "a step through the history ends with what it leads to" {
+    let reply = r#"{"id":2,"result":{}}"#
+    let cases: Vec<Vec<str>> = [
+        [reply.clone(), committed("T1", "L2"), loaded("T1", "L2")],
+        // The page that comes sends itself on.
+        [committed("T1", "L2"), reply.clone(), committed("T1", "L3"), loaded("T1", "L2"), loaded("T1", "L3")],
+        [reply.clone(), moved("T1")],
+        [reply.clone(), RESTORED],
+    ]
+    for frames in cases {
+        let script: Vec<Canned> = [history(1), Canned { method: "Page.navigateToHistoryEntry", events: frames.clone(), result: "" }]
+        provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+            test_page().go_back()?
+            assert Browser.now_ms() < 10
+            assert Wire.FakeControl.sent()[1] == r#"{"id":2,"method":"Page.navigateToHistoryEntry","sessionId":"S1","params":{"entryId":7}}"#
+        }
+    }
+}
+
+@tag("unit")
+test "a step is not fooled by another frame, unless both entries have the same URL" {
+    let reply = r#"{"id":2,"result":{}}"#
+    let elsewhere: Vec<str> = [reply, moved("F2"), committed("F2", "L2"), loaded("F2", "L2"), loaded("T1", "L0")]
+    provide { std.sys.Clock.Test, Wire.Fake([history(1), Canned { method: "Page.navigateToHistoryEntry", events: elsewhere.clone(), result: "" }]), Browser.Live } {
+        assert message(try test_page().go_back()) == "go_back http://a/: timed out after 30000ms; the page was still loading"
+    }
+    provide { std.sys.Clock.Test, Wire.Fake([history(1), Canned { method: "Page.navigateToHistoryEntry", events: elsewhere, result: "" }]), Browser.Live } {
+        test_page().go_forward()?
+        assert Wire.FakeControl.sent()[1].contains(r#"{"entryId":9}"#)
+    }
+}
+
+@tag("unit")
+test "a reload needs a new document" {
+    let reply = r#"{"id":1,"result":{}}"#
+    provide { std.sys.Clock.Test, Wire.Fake([Canned { method: "Page.reload", events: [reply.clone(), committed("T1", "L2"), loaded("T1", "L2")], result: "" }]), Browser.Live } {
+        test_page().reload()?
+        assert Browser.now_ms() < 10
+    }
+    provide { std.sys.Clock.Test, Wire.Fake([Canned { method: "Page.reload", events: [reply, moved("T1"), loaded("T1", "L1")], result: "" }]), Browser.Live } {
+        assert message(try test_page().reload()) == "reload: timed out after 30000ms; the page was still loading"
+    }
+}
+
+@tag("unit")
+test "a dialog gets the answer that its page was given" {
+    let cases: Vec<(DialogAnswer, str, str)> = [
+        (.Dismiss, "confirm", r#"{"accept":false}"#),
+        (.Accept, "prompt", r#"{"accept":true}"#),
+        (.AcceptWith("\"é\""), "prompt", r#"{"accept":true,"promptText":"\"é\""}"#),
+        (.Dismiss, "beforeunload", r#"{"accept":true}"#),
+        (.AcceptWith("x"), "beforeunload", r#"{"accept":true}"#),
+    ]
+    for (answer, kind, params) in cases {
+        let script = answers([("Runtime.evaluate", r#"{"result":{"type":"number","value":0}}"#)])
+        script.push(Canned { method: "Page.enable", events: [opened(kind, "sure?")], result: "{}" })
+        provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+            test_page().on_dialog(answer.clone())?
+            let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+            assert Wire.FakeControl.sent()[2] == "{\"id\":3,\"method\":\"Page.handleJavaScriptDialog\",\"sessionId\":\"S1\",\"params\":$params}"
+            assert test_page().wait_for_dialog()? == Dialog { kind: kind.clone(), message: "sure?" }
+            assert Browser.page_state("S2").dialogs.is_empty()
+        }
+    }
+}
+
+@tag("unit")
+test "wait_for_dialog returns each dialog once and then times out" {
+    let script: Vec<Canned> = [Canned { method: "Page.enable", events: [opened("alert", "a"), opened("alert", "b")], result: "{}" }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page().with_timeout(100)
+        assert message(try page.wait_for_dialog()) == "wait_for_dialog: timed out after 100ms; no dialog opened"
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert page.wait_for_dialog()?.message == "a"
+        assert page.wait_for_dialog()?.message == "b"
+        assert message(try page.wait_for_dialog()) == "wait_for_dialog: timed out after 100ms; no dialog opened after the 2 before"
+    }
+}
+
+@tag("unit")
+test "only the newest dialogs are kept, and none is returned twice" {
+    let state = PageState { session: "S1" }
+    for i in 0..MAX_DIALOGS + 2 {
+        let _ = hear(mut state, .DialogOpened { kind: "alert", message: "$i" })
+        if i == 0 { change_state(mut state, .DialogTold) }
+    }
+    assert state.dialogs.len() == MAX_DIALOGS
+    assert state.dialogs[state.dialogs_told].message == "2"
+}
+
+@tag("unit")
+test "what is remembered of a page goes with it" {
+    let m = mux_new()
+    mux_change_page(mut m, "S1", .KeyHeld("Shift"))
+    mux_change_page(mut m, "S2", .KeyHeld("Alt"))
+    assert mux_page_state(mut m, "S1").held == ["Shift"]
+    mux_end_session(mut m, SessionEnd { session: "S1", why: PAGE_CLOSED })
+    assert m.pages.len() == 1
+    assert mux_page_state(mut m, "S1").held.is_empty()
+    // A page that crashed is still there.
+    mux_end_session(mut m, SessionEnd { session: "S2", why: PAGE_CRASHED })
+    assert mux_page_state(mut m, "S2").held == ["Alt"]
+}
+
+@tag("unit")
+test "a full screenshot takes the size of the page" {
+    let script = answers([("Page.getLayoutMetrics", r#"{"cssContentSize":{"x":0,"y":0,"width":800,"height":3000.5}}"#), ("Page.captureScreenshot", r#"{"data":"iVBORw=="}"#)])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        assert test_page().screenshot_full()?.bytes == [0x89, 'P', 'N', 'G']
+        assert Wire.FakeControl.sent()[1] == r#"{"id":2,"method":"Page.captureScreenshot","sessionId":"S1","params":{"format":"png","captureBeyondViewport":true,"clip":{"x":0,"y":0,"width":800.0,"height":3000.5,"scale":1}}}"#
+    }
+}

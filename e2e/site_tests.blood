@@ -1,0 +1,111 @@
+// A small web site on this machine, for the Chrome tests that need HTTP: cookies, statuses,
+// redirects, request bodies and downloads.
+//
+// It runs inside the test process, on a port that the system picks, for as long as the body of
+// `with_site` runs. There is no process of its own to leave behind: when the body ends, in whatever
+// way, the task is cancelled, and when the test process dies, the site dies with it.
+
+namespace e2e
+
+/// What the site saw of a request to `/echo`.
+@derive(std.Json, std.Eq, std.Show)
+struct Echo { method: str, cookie: str, content_type: str, body: str }
+
+const HOME: str = "<!DOCTYPE html><title>Home</title><p id=text>home</p><a id=next href=/second>Next</a>"
+
+const SECOND: str = "<!DOCTYPE html><title>Second</title><p id=text>second</p>"
+
+/// Routes in the browser, as Next.js does: `visit` changes the URL without a new document. With
+/// `dirty` set, leaving asks first, and a no goes back to where it was.
+const ROUTER: str = r#"<!DOCTYPE html><title>Router</title><p id=view></p><script>
+    window.dirty = false
+    window.loads = Number(sessionStorage.loads ?? 0) + 1
+    sessionStorage.loads = window.loads
+    const show = () => { document.querySelector('#view').textContent = location.pathname }
+    const visit = path => { history.pushState(null, '', path); show() }
+    addEventListener('popstate', () => {
+        if (dirty && !confirm('You have unsaved changes. Leave without saving?')) { dirty = false; history.go(1); return }
+        show()
+    })
+    show()
+</script>"#
+
+layer Site: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/second", 1)?
+        b.add(.Get, "/router/{name}", 2)?
+        b.add(.Get, "/missing", 3)?
+        b.add(.Get, "/missing-empty", 4)?
+        b.add(.Get, "/moved", 5)?
+        b.add(.Get, "/report.csv", 6)?
+        b.add(.Get, "/sign-in", 7)?
+        // Each route needs a number of its own.
+        b.add(.Get, "/echo", 10)?
+        b.add(.Post, "/echo", 11)?
+        b.add(.Put, "/echo", 12)?
+        b.add(.Patch, "/echo", 13)?
+        b.add(.Delete, "/echo", 14)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id() {
+            0 => html(200, HOME),
+            1 => html(200, SECOND),
+            2 => html(200, ROUTER),
+            3 => html(404, "<title>Not here</title>"),
+            4 => http.Response.empty(404),
+            5 => http.Response.empty(302).with_header("Location", "/second"),
+            6 => http.Response.text(200, "name,seat\r\nAda,1\r\n").with_header("Content-Disposition", "attachment; filename=\"report.csv\""),
+            7 => html(200, HOME).with_header("Set-Cookie", "from=server; Path=/; HttpOnly"),
+            _ => http.Response.json(200, Echo {
+                method: http.Method.name(req.method()),
+                cookie: req.header("Cookie") ?? "",
+                content_type: req.header("Content-Type") ?? "",
+                body: std.text.from_utf8_slice(req.body_bytes()) ?? "not UTF-8",
+            }),
+        }
+    }
+}
+
+fn html(status: u16, page: str) -> http.Response { http.Response.text(status, page.clone()).with_content_type("text/html; charset=utf-8") }
+
+fn serve(listener: std.os.Fd) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try { http.serve_on(listener, http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue })? } catch {
+        // Without this, a site that could not start would only show as pages that never answer.
+        _ => { assert "the site could not start" == "" }
+    }
+}
+
+/// Runs `body` with the port of a site that is up, and takes the site down.
+///
+/// Inlined, because only then may `body` use the browser while a task runs beside it.
+@inline
+fn with_site(body: |u16| -> () fails E) needs { http.App, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, E } {
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { serve(listener) }
+        defer std.tasks.Task.cancel(move server)
+        body(port)?
+    }
+}
+
+@tag("chrome")
+test "the site answers, and nobody listens there afterwards" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let used: u16 = 0
+        with_site() { port =>
+            used = port
+            page.goto("http://127.0.0.1:$port/")?
+            assert page.title()? == "Home"
+        }?
+        let r = try page.goto("http://127.0.0.1:$used/")
+        assert r.err() == .Some(.Navigation { url: "http://127.0.0.1:$used/", detail: "net::ERR_CONNECTION_REFUSED" })
+        context.close()?
+    }
+}

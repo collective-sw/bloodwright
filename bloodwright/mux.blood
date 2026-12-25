@@ -9,9 +9,9 @@ priv const MAX_EVENTS: u64 = 1_000
 
 priv struct BufferedEvent { session: str, frame: str }
 
-/// The changing state of one connection: the last command id, the events nobody has read yet and
-/// the sessions of open pages that have crashed.
-priv struct Mux { last_id: u64, events: Vec<BufferedEvent>, crashed: Vec<str> }
+/// The changing state of one connection: the last command id, the events nobody has read yet, the
+/// sessions of open pages that have crashed, and what is remembered of each page.
+priv struct Mux { last_id: u64, events: Vec<BufferedEvent>, crashed: Vec<str>, pages: Vec<PageState> }
 
 /// What an incoming frame means to the caller that waits for the reply to one command.
 @derive(Eq, Show)
@@ -28,7 +28,7 @@ priv enum Incoming {
     Malformed { detail: str },
 }
 
-priv fn mux_new() -> Mux { Mux { last_id: 0, events: [], crashed: [] } }
+priv fn mux_new() -> Mux { Mux { last_id: 0, events: [], crashed: [], pages: [] } }
 
 /// A fresh command id: 1, 2, 3 and so on.
 priv fn mux_next_id(mut m: Mux) -> u64 {
@@ -57,7 +57,34 @@ priv fn mux_take_events(mut m: Mux, session: str) -> Vec<str> {
 /// it. To a crashed one it never replies.
 priv fn mux_end_session(mut m: Mux, end: SessionEnd) {
     m.crashed = [session.clone() for session in m.crashed if session != end.session]
-    if end.why == PAGE_CRASHED { m.crashed.push(end.session.clone()) }
+    if end.why == PAGE_CRASHED { m.crashed.push(end.session.clone()) } else { m.pages.retain({ page => page.session != end.session }) }
+}
+
+/// Where the state of `session` is in `m.pages`. A page that is new gets one.
+priv fn page_index(mut m: Mux, session: str) -> u64 {
+    for i in 0..m.pages.len() {
+        if m.pages[i].session == session { return i }
+    }
+    m.pages.push(PageState { session: session.clone() })
+    m.pages.len() - 1
+}
+
+/// A copy of what is remembered of `session`.
+priv fn mux_page_state(mut m: Mux, session: str) -> PageState {
+    let i = page_index(mut m, session)
+    m.pages[i].clone()
+}
+
+priv fn mux_change_page(mut m: Mux, session: str, move change: PageChange) {
+    let i = page_index(mut m, session)
+    change_state(mut m.pages[i], move change)
+}
+
+/// Takes in what an event of `session` says, and returns what must be answered, if anything.
+priv fn mux_hear(mut m: Mux, session: str, move news: News) -> Option<Answer> {
+    if news is .Nothing { return .None }
+    let i = page_index(mut m, session)
+    hear(mut m.pages[i], move news)
 }
 
 /// The JSON frame of one command. `params` must already be a JSON object: it is copied as is.
