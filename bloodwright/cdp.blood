@@ -444,16 +444,6 @@ priv fn cdp_add_init_script(session: str, script: str) needs { Browser } fails {
     let _ = cdp_call(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${json_string(script)}}", COMMAND_TIMEOUT_MS)?
 }
 
-/// One mouse event at a place, with the state of the left button and Chrome's bits for the held
-/// modifier keys. Returns when the page has handled it.
-priv fn cdp_mouse_event(session: str, kind: str, x: f64, y: f64, down: bool, modifiers: u64, timeout_ms: u64) needs { Browser } fails { Error } {
-    let buttons: u64 = if down { 1 } else { 0 }
-    let button = if kind == "mouseMoved" && !down { "none" } else { "left" }
-    let clicks: u64 = if kind == "mouseMoved" { 0 } else { 1 }
-    let params = "{\"type\":\"$kind\",\"x\":$x,\"y\":$y,\"button\":\"$button\",\"buttons\":$buttons,\"clickCount\":$clicks,\"modifiers\":$modifiers}"
-    let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
-}
-
 /// Turns the wheel over a place. Returns when the page has handled the event, which can be before
 /// it has scrolled.
 priv fn cdp_mouse_wheel(session: str, x: f64, y: f64, dx: f64, dy: f64, modifiers: u64, timeout_ms: u64) needs { Browser } fails { Error } {
@@ -660,23 +650,6 @@ priv fn session_end(from: str, method: str, event: str) -> Option<SessionEnd> {
     if method != "Target.detachedFromTarget" { return .None }
     let session = try { std.json.Cursor.new(event).field("params")?.field("sessionId")?.as_str()? } catch { std.json.Bad { .. } => return .None }
     .Some(SessionEnd { session, why: PAGE_CLOSED })
-}
-
-// ---- For the locator actions of 0.2 ----------------------------------------------------------
-
-/// Moves the mouse and waits until the page has handled that, which takes up to one frame.
-priv fn cdp_mouse_hover(session: str, x: f64, y: f64, timeout_ms: u64) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y}", timeout_ms)?
-}
-
-/// Presses and releases the left button a second time, so that the page sees a double click.
-/// `cdp_mouse_press` and `cdp_mouse_release` come first, at the same place.
-priv fn cdp_mouse_second_click(session: str, x: f64, y: f64, timeout_ms: u64) needs { Browser } fails { Error } {
-    let steps: Vec<(str, u64)> = [("mousePressed", 1), ("mouseReleased", 0)]
-    for (kind, buttons) in steps {
-        let params = "{\"type\":\"$kind\",\"x\":$x,\"y\":$y,\"button\":\"left\",\"buttons\":$buttons,\"clickCount\":2}"
-        let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
-    }
 }
 
 // ---- For the locators of 0.3 -----------------------------------------------------------------

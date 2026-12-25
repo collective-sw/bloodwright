@@ -31,7 +31,7 @@ test "an aria snapshot is kept in a file, and waited for" {
         assert std.sys.Fs.read_text("${folder.path()}/failures/guests-actual.aria.yml")? == main.aria_snapshot()? && std.sys.Fs.read_text("${folder.path()}/failures/guests-expected.aria.yml")? == short
         assert before_count(message(try page.locator("nav").with_timeout(50).expect_aria_snapshot("guests", options))) == "expect(AriaSnapshot(..)) locator(\"nav\"): timed out after 50ms; element was missing"
 
-        std.sys.Fs.write(file, std.bytes.of_str("- list: [\n"))?
+        std.sys.Fs.write(file, std.bytes.of_str("- lst\n"))?
         assert message(try main.expect_aria_snapshot("guests", options)).starts_with("snapshot guests: the baseline $file is not an aria snapshot: ")
         std.sys.Fs.write(file, [0xFFu8])?
         assert message(try main.expect_aria_snapshot("guests", options)) == "snapshot guests: the baseline $file is not text"
