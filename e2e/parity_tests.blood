@@ -188,15 +188,16 @@ fn checks_of_actions() -> Vec<(str, str)> {
 @tag("chrome")
 test "each action waits for what it waits for in Playwright, and for nothing else" {
     provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
-        let page = bloodwright.new_context()?.new_page()?.with_timeout(40)
+        let page = bloodwright.new_context()?.new_page()?
         page.set_touch(true)?
         page.set_content(CHECKS_PAGE)?
+        let quick = page.clone().with_timeout(40)
         let wrong = ""
         for (action, needs_not) in move checks_of_actions() {
             let blocked: Vec<str> = []
             for state in ["hidden", "moving", "covered", "disabled", "readonly"] {
                 page.run("be('$state')")?
-                let r = try do_action(page, action)
+                let r = try do_action(quick, action)
                 match move r {
                     .Ok(_) => {},
                     .Err(.Timeout { .. }) => blocked.push(state.clone()),
@@ -213,19 +214,20 @@ test "each action waits for what it waits for in Playwright, and for nothing els
 @tag("chrome")
 test "a key goes to a button whose middle is covered" {
     provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
-        let page = bloodwright.new_context()?.new_page()?.with_timeout(60)
+        let page = bloodwright.new_context()?.new_page()?
         page.set_content(PARITY_PAGE)?
+        let quick = page.clone().with_timeout(60)
         let under = page.locator("#under")
         under.press("ArrowRight")?
         under.press_sequentially("xy")?
         assert page.eval<str>("told(log)")? == "key ArrowRight key x key y"
-        assert before_count(message(try under.click())) == "click locator(\"#under\"): timed out after 60ms; element was covered by <div.cover>"
+        assert before_count(message(try quick.locator("#under").click())) == "click locator(\"#under\"): timed out after 60ms; element was covered by <div.cover>"
         // `aria-disabled` stops a click but not a key, and `aria-readonly` counts where there is a role.
         page.run("under.setAttribute('aria-disabled', 'true')")?
         under.press("z")?
         assert page.eval<str>("told(log)")? == "key z"
         page.set_content("<div id=rich contenteditable role=textbox aria-readonly=true>old</div><input id=plain aria-readonly=true>")?
-        assert before_count(message(try page.locator("#rich").fill("new"))) == "fill locator(\"#rich\"): timed out after 60ms; element was readonly"
+        assert before_count(message(try quick.locator("#rich").fill("new"))) == "fill locator(\"#rich\"): timed out after 60ms; element was readonly"
         page.locator("#plain").fill("new")?
         assert page.locator("#plain").is_editable()? && !page.locator("#rich").is_editable()?
     }
@@ -234,21 +236,21 @@ test "a key goes to a button whose middle is covered" {
 @tag("chrome")
 test "scrolling needs a place in the page and nobody who can see it" {
     provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
-        let page = bloodwright.new_context()?.new_page()?.with_timeout(60)
+        let page = bloodwright.new_context()?.new_page()?
         page.set_content("<div style='height: 3000px'></div><p id=unseen style='visibility: hidden'>x</p><p id=empty style='height: 0'></p><p id=gone style='display: none'>x</p>")?
         page.locator("#unseen").scroll_into_view()?
         assert page.eval<bool>("scrollY > 1000")?
         page.run("scrollTo(0, 0)")?
         page.locator("#empty").scroll_into_view()?
         assert page.eval<bool>("scrollY > 1000")?
-        assert before_count(message(try page.locator("#gone").scroll_into_view())) == "scroll_into_view locator(\"#gone\"): timed out after 60ms; element was hidden: <p#gone> is not displayed"
+        assert before_count(message(try page.locator("#gone").with_timeout(60).scroll_into_view())) == "scroll_into_view locator(\"#gone\"): timed out after 60ms; element was hidden: <p#gone> is not displayed"
     }
 }
 
 @tag("chrome")
 test "a trial presses and releases the modifiers, and does nothing else" {
     provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
-        let page = bloodwright.new_context()?.new_page()?.with_timeout(60)
+        let page = bloodwright.new_context()?.new_page()?
         page.set_touch(true)?
         page.set_content(PARITY_PAGE)?
         page.run("window.keys = []; for (const kind of ['keydown', 'keyup', 'touchstart']) addEventListener(kind, e => keys.push(kind + ' ' + e.key))")?
@@ -265,7 +267,78 @@ test "a trial presses and releases the modifiers, and does nothing else" {
         assert page.eval<str>("told(keys)")? == "keydown Shift keyup Shift"
         assert page.eval<str>("told(log) + told(moves)")? == ""
         // Not before the element is ready.
-        assert before_count(message(try page.locator("#under").click(click))) == "click locator(\"#under\"): timed out after 60ms; element was covered by <div.cover>"
+        assert before_count(message(try page.locator("#under").with_timeout(60).click(click))) == "click locator(\"#under\"): timed out after 60ms; element was covered by <div.cover>"
         assert page.eval<str>("told(keys)")? == ""
+    }
+}
+
+const TEXTS_PAGE: str = r#"<!DOCTYPE html><title>Save</title><div id=root>
+    <h3 id=up style="text-transform: uppercase">Unassigned</h3><p id=hid style="display: none">Save</p><p id=p>Save <b id=b>now</b></p>
+    <input type=submit id=sub value="Save it"><button id=nl>
+      Spaced   out
+    </button><p id=br>one<br>two</p><div id=o><span id=s><i id=i>Deep</i></span></div><script id=sc>var Save</script>
+    <label id=l style="text-transform: uppercase">Country <span hidden>secret</span><select id=sel><option>Aa</select></label>
+    <p id=zw>zero&#x200b;width soft&shy;hyphen</p><p id=mix>Mixed <b id=x>x</b></p></div>
+    <my-card id=card>light</my-card>
+    <script>card.attachShadow({ mode: "open" }).innerHTML = "<style>.Shade {}</style><p id=in>Shade</p>"</script>"#
+
+// What each of these finds was asked of Playwright 1.58.2 itself.
+@tag("chrome")
+test "text is read as Playwright reads it" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content(TEXTS_PAGE)?
+        // Hidden text counts, and so does the value of a button. The title and the script do not.
+        assert ids(page.by_text("save"))? == "hid p sub"
+        assert ids(page.by_text("save").filter_visible())? == "p sub"
+        assert ids(page.by_text_exact("Save now"))? == "p"
+        // The document has it in small letters, whatever the style makes of it.
+        assert ids(page.by_text_exact("Unassigned"))? == "up" && ids(page.by_text_exact("UNASSIGNED"))? == ""
+        assert ids(page.locator("h3").filter_text_matching("Unassigned"))? == "up" && ids(page.locator("h3").filter_text_exact("Unassigned"))? == "up"
+        assert ids(page.locator("p").filter_text("save"))? == "hid p" && ids(page.locator("p").filter_not_text("save"))? == "br zw mix in"
+        assert ids(page.by_text("onetwo"))? == "br" && ids(page.by_text_matching("^one"))? == "br"
+        assert ids(page.by_text("spaced out"))? == "nl"
+        assert ids(page.by_text("zerowidth softhyphen"))? == "zw"
+        // The smallest element, which can be the one that the search starts from.
+        assert ids(page.locator("#i").by_text("Deep"))? == "i" && ids(page.locator("#o, #s").by_text("Deep"))? == "i" && ids(page.by_text_matching("^Deep$$"))? == "i"
+        // In quotes, a text that is directly in the element.
+        assert ids(page.locator("text=\"Mixed\""))? == "mix" && ids(page.locator("text=\"Mixed x\""))? == "" && ids(page.locator("text='Save it'"))? == "sub"
+        assert ids(page.locator("#mix").locator("text='Mixed'"))? == "mix"
+        assert ids(page.locator("text=/^mixed/i"))? == "mix"
+        // A label is all its text too.
+        assert ids(page.by_label("secret"))? == "sel" && ids(page.by_label("Country"))? == "sel" && ids(page.by_label_exact("Country"))? == ""
+        assert ids(page.by_text("shade"))? == "in" && ids(page.locator("my-card").filter_text_exact("lightShade"))? == "card"
+    }
+}
+
+@tag("chrome")
+test "the checks of text compare all the text in the element" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content(TEXTS_PAGE)?
+        let shown = bloodwright.ExpectOptions { use_inner_text: true }
+        let up = page.locator("#up")
+        up.expect(.Text("Unassigned"))?
+        up.expect(.Text("UNASSIGNED"), shown)?
+        up.wait_for_text("Unass")?
+        up.wait_for_text_exact("Unassigned")?
+        up.wait_for_text_matching("^Unassigned$$")?
+        page.locator("#sub").expect(.Text("Save it"))?
+        page.locator("#hid").expect(.Text("Save"))?
+        page.locator("#br").expect(.Text("onetwo"))?
+        page.locator("#br").expect(.Text("one two"), shown)?
+        page.locator("#nl").wait_for_text("Spaced out")?
+        page.locator("#card").expect(.Text("lightShade"))?
+        page.locator("#card").expect(.Text("Shade"), shown)?
+        page.locator("#root").expect_not(.ContainsText("var"))?
+        page.locator("#l").expect(.ContainsText("secret"))?
+        page.locator("#l").expect_not(.ContainsText("SECRET"), shown)?
+        page.locator("#root > p").expect(.Texts(["Save", "Save now", "onetwo", "zerowidth softhyphen", "Mixed x"]))?
+        page.locator("#up, #hid").expect(.ContainsTexts(["Unassigned", "Save"]))?
+        page.locator("#up").expect(.Texts(["UNASSIGNED"]), shown)?
+        // Reading stays what a person sees, or what the document has.
+        assert up.text()? == "UNASSIGNED" && up.text_content()? == "Unassigned"
+        assert before_count(message(try up.clone().with_timeout(0).expect(.Text("UNASSIGNED")))) == "expect(Text(\"UNASSIGNED\")) locator(\"#up\"): timed out after 0ms; element text was \"Unassigned\", not \"UNASSIGNED\""
+        assert before_count(message(try up.clone().with_timeout(0).wait_for_text("UNASS"))) == "wait_for_text locator(\"#up\"): timed out after 0ms; element text was \"Unassigned\", not \"UNASS\""
     }
 }

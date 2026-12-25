@@ -44,8 +44,8 @@ test "locators find by CSS, by test id and by the smallest element with a text" 
         assert page.by_text("  CHAIR ").text()? == "Chair"
         assert page.by_text("small shop").attr("class")? == .None
         assert page.by_text("small shop").text()? == "The small shop"
-        // Not the script, the style or the hidden paragraph, and in the case that is shown.
-        assert page.by_text("checkout").all_texts()? == ["CHECKout"]
+        // Not the script or the style, but the hidden paragraph too.
+        assert page.by_text("checkout").all_texts()? == ["CHECKout", "Checkout is closed"]
         // The bold word alone, not the row around it.
         assert page.by_text("lamp").all_texts()? == ["Lamp", "lamp"]
         assert page.by_text("Drawn").text()? == "Drawn"

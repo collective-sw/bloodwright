@@ -174,13 +174,13 @@ test "what a check cannot be asked of fails at once, both ways" {
 }
 
 @tag("chrome")
-test "case, and text that is not displayed, count only when asked to" {
+test "case, and how the text is displayed, count only when asked to" {
     provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
         let context = bloodwright.new_context()?
         let page = context.new_page()?
         page.set_content(CHECKED_PAGE)?
         let any_case = bloodwright.ExpectOptions { ignore_case: true }
-        let content = bloodwright.ExpectOptions { text_content: true }
+        let shown = bloodwright.ExpectOptions { use_inner_text: true }
         let text = page.locator("#text").with_timeout(0)
         let cases: Vec<bloodwright.Check> = [
             .Text("READY to send?"), .ContainsText("SEND"), .TextMatching("^READY"), .Id("TEXT"), .Class("A B"), .AttrIs("title", "TIP"), .AttrMatching("title", "^TIP"),
@@ -194,11 +194,14 @@ test "case, and text that is not displayed, count only when asked to" {
         page.locator("#name").with_timeout(0).expect(.Value("ANN"), any_case)?
         // The style writes capitals, and the document does not.
         let loud = page.locator("#upper").with_timeout(0)
-        loud.expect(.Text("LOUD"))?
-        loud.expect(.Text("loud"), content)?
-        loud.expect_not(.Text("LOUD"), content)?
-        loud.expect(.Texts(["loud"]), content)?
-        loud.expect(.Text("LOUD"), bloodwright.ExpectOptions { ignore_case: true, text_content: true })?
+        loud.expect(.Text("loud"))?
+        loud.expect_not(.Text("LOUD"))?
+        loud.expect(.Texts(["loud"]))?
+        loud.expect(.Text("LOUD"), shown)?
+        loud.expect_not(.Text("loud"), shown)?
+        loud.expect(.TextMatching("^LOUD"), shown)?
+        loud.expect(.Texts(["LOUD"]), shown)?
+        loud.expect(.Text("loud"), bloodwright.ExpectOptions { ignore_case: true, use_inner_text: true })?
         context.close()?
     }
 }

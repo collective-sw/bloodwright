@@ -71,10 +71,11 @@ priv fn locate(p: Page, move by: By) -> Locator {
 /// Also takes XPath, which starts with `//`, `..` or `xpath=`, and the prefixes `css=` and `text=`.
 pub fn Page.locator(p: Page, css: str) -> Locator { locate(p, .Css(css.clone())) }
 
-/// By visible text, ignoring case and surrounding space; the smallest element that contains it.
+/// By text, ignoring case and how it is spaced; the smallest element that contains it.
 ///
-/// Text that is not displayed is not found. Neither is the label of an `<input type="submit">`,
-/// which is a value and not a text.
+/// This is the text of the document, hidden or not, as Playwright has it: `text-transform` changes
+/// nothing. Add `filter_visible` to leave out what is hidden. The text of an `<input type="submit">` or
+/// `<input type="button">` is its value.
 pub fn Page.by_text(p: Page, text: str) -> Locator { locate(p, .Text(text.clone())) }
 
 /// By `data-testid` attribute.
@@ -105,24 +106,24 @@ pub fn Locator.with_timeout(move l: Locator, ms: u64) -> Locator { Locator { tim
 /// By CSS selector, inside this one.
 pub fn Locator.locator(l: Locator, css: str) -> Locator { then_by(l, .Css(css.clone())) }
 
-/// By visible text, as `Page.by_text`, inside this one.
+/// By text, as `Page.by_text`, in this one. It can be the element itself.
 pub fn Locator.by_text(l: Locator, text: str) -> Locator { then_by(l, .Text(text.clone())) }
 
 /// By `data-testid` attribute, inside this one.
 pub fn Locator.by_test_id(l: Locator, id: str) -> Locator { then_by(l, .TestId(id.clone())) }
 
-/// By visible text that is `text` and nothing more, in the same case; the smallest such element.
+/// By text that is `text` and nothing more, in the same case; the smallest such element.
 pub fn Page.by_text_exact(p: Page, text: str) -> Locator { locate(p, .Words(.Exact(text.clone()))) }
 
-/// By visible text that is `text` and nothing more, inside this one.
+/// By text that is `text` and nothing more, in this one.
 pub fn Locator.by_text_exact(l: Locator, text: str) -> Locator { then_by(l, .Words(.Exact(text.clone()))) }
 
-/// By visible text that matches a JavaScript regular expression; the smallest such element.
+/// By text that matches a JavaScript regular expression; the smallest such element.
 ///
 /// Start the pattern with `(?i)` to ignore case. Runs of space count as one space.
 pub fn Page.by_text_matching(p: Page, pattern: str) -> Locator { locate(p, .Words(.Pattern(pattern.clone()))) }
 
-/// By visible text that matches a pattern, inside this one.
+/// By text that matches a pattern, in this one.
 pub fn Locator.by_text_matching(l: Locator, pattern: str) -> Locator { then_by(l, .Words(.Pattern(pattern.clone()))) }
 
 /// By ARIA role, such as "button", "link" or "heading". Most HTML elements have one by themselves.
@@ -135,6 +136,8 @@ pub fn Page.by_role(p: Page, role: str) -> Locator { locate(p, .Role(role.clone(
 pub fn Locator.by_role(l: Locator, role: str) -> Locator { then_by(l, .Role(role.clone())) }
 
 /// By label: a `<label>`, `aria-label` or `aria-labelledby` that contains `text`, in any case.
+///
+/// All the text in a `<label>` counts, as in `by_text`, also that of a control in it.
 pub fn Page.by_label(p: Page, text: str) -> Locator { locate(p, .Label(.Part(text.clone()))) }
 
 /// By label, inside this one.
@@ -161,7 +164,7 @@ pub fn Page.frame_locator(p: Page, css: str) -> Locator { locate(p, .Frame(css.c
 /// The document in the one `<iframe>` that `css` matches inside this one.
 pub fn Locator.frame_locator(l: Locator, css: str) -> Locator { then_by(l, .Frame(css.clone())) }
 
-/// Only the matches whose text contains `text`, in any case.
+/// Only the matches whose text contains `text`, in any case. The text is what `Page.by_text` reads.
 pub fn Locator.filter_text(l: Locator, text: str) -> Locator { then_by(l, .HasText(.Part(text.clone()))) }
 
 /// Only the matches whose text is `text` and nothing more, in the same case.
@@ -290,9 +293,9 @@ pub fn Locator.is_visible(l: Locator) -> bool needs { Browser } fails { Error } 
 /// can still be transparent, covered by another element or outside the window.
 pub fn Locator.wait_for(l: Locator) needs { Browser } fails { Error } { expect_as(l, "wait_for", .Visible, ExpectOptions {}, true)? }
 
-/// Waits until the element's text contains `want`.
+/// Waits until the element's text contains `want`, in the same case. Space does not matter.
 ///
-/// The text is what `text` returns. Upper and lower case are different here.
+/// The text is all that is in the element, seen or not, as for `expect(.ContainsText(want))`.
 pub fn Locator.wait_for_text(l: Locator, want: str) needs { Browser } fails { Error } { let _ = await_element(l, "wait_for_text", LOOK_FOR_TEXT, want)? }
 
 priv const NO_REPLY: str = "the page was still handling the last event"

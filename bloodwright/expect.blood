@@ -6,7 +6,8 @@ namespace bloodwright
 
 /// What `Locator.expect` can wait for.
 ///
-/// A text is compared without regard to how it is spaced, and in the same case unless
+/// A text is all the text in the element, seen or not, unless `ExpectOptions.use_inner_text` says
+/// otherwise. It is compared without regard to how it is spaced, and in the same case unless
 /// `ExpectOptions.ignore_case` says otherwise. The checks named `...Matching` take a pattern, as in
 /// `Page.by_text_matching`. Only the checks of several elements work on more than one match.
 @derive(std.Eq, std.Show)
@@ -152,9 +153,9 @@ priv fn strings_js(texts: Vec<str>) -> str { "[${std.text.join([json_string(text
 @derive(Copy)
 pub struct ExpectOptions {
     pub ignore_case: bool = false,
-    /// For the checks of text: compare all the text in the element (`textContent`), and not only what
-    /// is displayed (`innerText`).
-    pub text_content: bool = false,
+    /// For the checks of text: compare what the page shows (`innerText`, as `Locator.text` gives it), and
+    /// not all the text in the element. Then `text-transform` counts, and hidden text does not.
+    pub use_inner_text: bool = false,
 }
 
 /// The check that the JavaScript property `name` is `want`: `expect(property_is("paused", true))`.
@@ -264,9 +265,9 @@ priv fn state_look(state: str) -> Look { Look { reach: .One, js: "$LOOK_STATE_JS
 
 priv fn text_look(how: str, text: str, options: ExpectOptions) -> Look {
     let words = check_words_js(how, text, options)
-    let source = if options.text_content { ",\"content\"]" } else { "]" }
-    // `content` is the fourth member, so the third must be there.
-    let flags = if options.text_content && !options.ignore_case && how != "pattern" { ",\"\"" } else { "" }
+    let source = if options.use_inner_text { ",\"shown\"]" } else { "]" }
+    // `shown` is the fourth member, so the third must be there.
+    let flags = if options.use_inner_text && !options.ignore_case && how != "pattern" { ",\"\"" } else { "" }
     Look { reach: .One, js: LOOK_FOR_WORDS, arg: "${words[0..words.len() - 1]}$flags$source" }
 }
 
@@ -280,7 +281,7 @@ priv fn string_look(source: Source, how: str, text: str, options: ExpectOptions)
 
 priv fn every_look(source: str, mode: str, list: str) -> Look { Look { reach: .Every, js: LOOK_FOR_LIST, arg: "[\"$source\",\"$mode\",$list]" } }
 
-priv fn text_source(options: ExpectOptions) -> str { if options.text_content { "content" } else { "texts" } }
+priv fn text_source(options: ExpectOptions) -> str { if options.use_inner_text { "shown" } else { "texts" } }
 
 /// What `matcher` in `PROBE_JS` takes.
 priv fn check_words_js(how: str, text: str, options: ExpectOptions) -> str {
@@ -358,9 +359,9 @@ priv const LOOK_FOR_STRING: str = r#"(el, arg, { cut, squeeze, matcher, about })
 
 /// For all matches. The argument is JSON: what to compare, whether `all` or only `some` of the
 /// matches must fit, and the words for each.
-priv const LOOK_FOR_LIST: str = r#"(found, arg, { cut, squeeze, textOf, matcher }) => {
+priv const LOOK_FOR_LIST: str = r#"(found, arg, { cut, squeeze, textOf, fullText, matcher }) => {
   const [source, mode, wanted] = JSON.parse(arg), what = source === "classes" ? "classes" : "texts";
-  const now = found.map(el => source === "classes" ? el.classList.toString() : source === "content" ? el.textContent : textOf(el));
+  const now = found.map(el => source === "classes" ? el.classList.toString() : source === "shown" ? textOf(el) : fullText(el));
   const tests = wanted.map(([how, want, flags]) => how === "classes" ? text => squeeze(want).split(" ").every(one => text.split(/\s+/).includes(one)) : matcher([how, want, flags]));
   let passes = now.length === tests.length && now.every((text, i) => tests[i](text));
   if (mode === "some") {

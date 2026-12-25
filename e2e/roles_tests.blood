@@ -88,9 +88,9 @@ test "by_label takes labels around and beside a control, and the ARIA ones" {
         for (text, id) in [("edit passcode", "a"), ("Event name", "b"), ("seat for", "d"), ("Test Event", "e"), ("Plan", "f"), ("First", "g"), ("Second", "g")] {
             assert page.by_label(text).attr("id")? == .Some(id.clone())
         }
-        // The choices are not a part of the label.
-        assert page.by_label_exact("Country").attr("id")? == .Some("c")
-        assert page.by_label("Austria").count()? == 0
+        // The choices in a label are a part of its text.
+        assert page.by_label("Country").attr("id")? == .Some("c") && page.by_label("Austria").attr("id")? == .Some("c")
+        assert page.by_label_exact("Country").count()? == 0
         assert page.by_label_exact("Event").count()? == 0
         assert page.by_label_exact("event name").count()? == 0
         assert page.by_label_matching("^To confirm, type").attr("id")? == .Some("e")
