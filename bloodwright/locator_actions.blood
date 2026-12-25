@@ -6,7 +6,7 @@ namespace bloodwright
 /// How `fill`, `clear`, `select_option` and the like go about it.
 @derive(Copy)
 pub struct ForceOptions {
-    /// Do not wait for the element to be visible, enabled or editable.
+    /// Do not wait for the element to be visible, enabled or editable, whichever the action asks for.
     pub force: bool = false,
 }
 
@@ -91,12 +91,13 @@ priv const LOOK_SELECT_TEXT: str = r#"(el, _, { hiddenWhy }) => {
 /// Focuses the element, then presses one key, or several together such as "Shift+Tab" and
 /// "ControlOrMeta+a".
 ///
-/// Waits as `click` does. The names of the keys are those of `Page.press`, and `ControlOrMeta` is
+/// Waits only until the element exists and takes the focus, so it can be covered, in motion or outside
+/// the window. The names of the keys are those of `Page.press`, and `ControlOrMeta` is
 /// Meta on macOS and Control elsewhere. An element that cannot have the focus is `Error.Selector`.
 pub fn Locator.press(l: Locator, key: str, options: PressOptions = PressOptions {}) needs { Browser } fails { Error } {
     let known = find_chord(key)?
     let wait = watching_wait(l, "press")
-    let _ = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_ACTIONABLE, "press"))?
+    let _ = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_PRESS, ""))?
     let down = keys_down(l.session)
     if known.modifiers.is_empty() && options.modifiers.is_empty() && options.delay_ms == 0 && down == 0 { return press_key(wait, l.session, known.key)? }
     // Whether `ControlOrMeta` is Meta is for the page to say.
@@ -225,8 +226,8 @@ pub enum OptionChoice {
 
 /// Picks an option of a `<select>`, by its `value`, or by its label when no value fits.
 ///
-/// Waits until the element is ready as for `click`, and until it has such an option that is not
-/// disabled. The page gets an `input` and a `change` event. In a `<select multiple>` it becomes the
+/// Waits until the element is visible and enabled, and until it has such an option that is not
+/// disabled. It can be covered or in motion. The page gets an `input` and a `change` event. In a `<select multiple>` it becomes the
 /// only one that is picked. Any other element is `Error.Selector` at once.
 pub fn Locator.select_option(l: Locator, value: str, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } {
     let _ = select_as(l, "select_option", [.Either(value.clone())], options)?
@@ -252,7 +253,7 @@ priv fn select_as(l: Locator, action: str, choices: Vec<OptionChoice>, options: 
     }
     let wait = watching_wait(l, action)
     let arg = "{\"force\":${options.force},\"choices\":[${std.text.join(wanted, ",")}]}"
-    wait_ready(mut wait, l.session, chain_js(l, .One, look_select(), arg))?.texts
+    wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_SELECT, arg))?.texts
 }
 
 /// Makes sure that a checkbox, a radio button or a switch is checked, and clicks it if it is not.
@@ -287,13 +288,12 @@ priv fn check_as(l: Locator, action: str, want: bool, options: CheckOptions) nee
 
 /// Moves the mouse to the middle of the element, or to `HoverOptions.position`, and leaves it there.
 ///
-/// Waits as `click` does. Returns when the page has seen the mouse.
+/// Waits as `click` does, but takes a disabled element too. Returns when the page has seen the mouse.
 pub fn Locator.hover(l: Locator, options: HoverOptions = HoverOptions {}) needs { Browser } fails { Error } {
     let wait = watching_wait(l, "hover")
-    let act = if options.trial { "look" } else { "point" }
-    let arg = if options.position.is_none() && !options.force && !options.trial { "point" } else { plan_js(act, options.position, options.force) }
+    let arg = if options.position.is_none() && !options.force { "point" } else { plan_js("point", options.position, options.force) }
     let found = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_ACTIONABLE, arg))?
-    if options.trial { return }
+    if options.trial { return touch_modifiers(wait, l.session, options.modifiers, found)? }
     let own = held_bits(options.modifiers, found)
     let held = if own > 0 { own } else { keys_down(l.session) }
     try {
@@ -314,7 +314,8 @@ pub fn Locator.focus(l: Locator) needs { Browser } fails { Error } { let _ = awa
 pub fn Locator.blur(l: Locator) needs { Browser } fails { Error } { let _ = await_element(l, "blur", "el => { el.blur(); return {}; }", "")? }
 
 /// Scrolls until the element is in the middle of the visible part of the page, unless all of it is
-/// visible already. Waits until the element is visible in the sense of `wait_for`.
+/// there already. Waits until the element has a place in the page and is at rest. It can be empty or
+/// have `visibility: hidden`.
 pub fn Locator.scroll_into_view(l: Locator) needs { Browser } fails { Error } { let _ = await_element(l, "scroll_into_view", LOOK_SCROLL, "")? }
 
 /// Sends the element an event that a script makes, visible or not. Waits until it exists.

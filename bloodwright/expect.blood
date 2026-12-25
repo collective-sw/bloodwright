@@ -318,7 +318,7 @@ priv const LOOK_STATE_JS: str = r#"(stateOf => (el, want, { hiddenWhy, isDisable
     const field = ["input", "select", "textarea"].includes(el.localName);
     const role = ["checkbox", "combobox", "grid", "gridcell", "listbox", "radiogroup", "searchbox", "slider", "spinbutton", "switch", "textbox", "treegrid"].includes(el.getAttribute("role"));
     if (!field && !el.isContentEditable && !role) return unusable("is nothing that can be edited");
-    return isDisabled(el) ? { state: "disabled" } : el.readOnly || el.getAttribute("aria-readonly") === "true" ? { state: "readonly" } : yes;
+    return isDisabled(el) ? { state: "disabled" } : (field ? el.readOnly : role && el.getAttribute("aria-readonly") === "true") ? { state: "readonly" } : yes;
   }
   if (want === "focused") {
     const now = focusedIn(el);

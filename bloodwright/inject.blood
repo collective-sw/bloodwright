@@ -381,8 +381,8 @@ priv const LOOK_FOR_TEXT: str = r#"(el, want, { textOf, cut }) => {
   return text.includes(want) ? {} : { state: "other text", detail: cut(text, 201), value: want };
 }"#
 
-/// Whether the element is ready for the mouse, which takes two frames. Then it gets ready for what
-/// `act` says: `press` gives it the focus, `click` sets a guard, and `point` only tells where it is.
+/// Whether the element is ready for the mouse, which takes two frames. `act` says for what: `click` sets
+/// a guard, `look` only tells where the element is, and so does `point`, which also takes a disabled one.
 ///
 /// The guard sees the next press and release of the mouse before the page does. When one of them
 /// lands on another element, the guard keeps it and the rest of the click from the page.
@@ -392,11 +392,11 @@ priv const LOOK_FOR_TEXT: str = r#"(el, want, { textOf, cut }) => {
 ///
 /// The point to click is the middle of the element. When its text runs over several lines, that
 /// can be beside it, so there it is the middle of its largest part.
-priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisabled, placesOf, boxOf, within, around, focusedIn }) => {
+priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisabled, placesOf, boxOf, within, around }) => {
   const plan = act.startsWith("{") ? JSON.parse(act) : { act };
   const unready = () => {
     const detail = hiddenWhy(el);
-    return detail ? { state: "hidden", detail } : isDisabled(el) && !plan.force ? { state: "disabled" } : null;
+    return detail ? { state: "hidden", detail } : isDisabled(el) && !plan.force && plan.act !== "point" ? { state: "disabled" } : null;
   };
   const middle = () => {
     if (plan.at) {
@@ -457,10 +457,6 @@ priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisa
     if (other) return { state: "covered", detail: other };
   }
 
-  if (plan.act === "press") {
-    el.focus();
-    return within(el, focusedIn(el)) ? {} : { state: "unusable", detail: "cannot take the focus" };
-  }
   const [x, y] = middle();
   const answer = { x, y, what: /Mac/.test(navigator.platform) ? "mac" : "" };
   if (plan.act !== "click" || plan.force) return answer;
@@ -530,7 +526,8 @@ priv const LOOK_EDITABLE: str = r#"(el, text, { hiddenWhy, isDisabled, within, f
   const detail = hiddenWhy(el);
   if (detail) return { state: "hidden", detail };
   if (isDisabled(el)) return { state: "disabled" };
-  if (field && el.readOnly && !force) return { state: "readonly" };
+  const readonly = field ? el.readOnly : el.hasAttribute("role") && el.getAttribute("aria-readonly") === "true";
+  if (readonly && !force) return { state: "readonly" };
   el.focus();
   const focused = focusedIn(el);
   if (focused !== el && (field || !focused || !within(focused, el))) return { state: "not taking the focus" };
@@ -625,29 +622,45 @@ priv const LOOK_FOCUS: str = r#"(el, _, { within, focusedIn }) => {
   return within(el, focusedIn(el)) ? {} : { state: "not taking the focus" };
 }"#
 
-/// Scrolls only when a part of the element is outside the window, and then to the middle.
-priv const LOOK_SCROLL: str = r#"async (el, _, { hiddenWhy, ratioOf }) => {
+/// Gives the element the focus for a key. One that does not take it can still do so once it is visible
+/// and enabled. If it is both, it never will.
+priv const LOOK_PRESS: str = r#"(el, _, { hiddenWhy, isDisabled, within, focusedIn }) => {
+  el.focus();
+  if (within(el, focusedIn(el))) return {};
   const detail = hiddenWhy(el);
   if (detail) return { state: "hidden", detail };
+  return isDisabled(el) ? { state: "disabled" } : { state: "unusable", detail: "cannot take the focus" };
+}"#
+
+/// Scrolls only when a part of the element is outside the window, and then to the middle. The element
+/// must be at rest and have a place in the page. Nobody needs to see it.
+priv const LOOK_SCROLL: str = r#"async (el, _, { boxOf, ratioOf }) => {
+  if (el.getClientRects().length === 0) return { state: "hidden", detail: "is not displayed" };
+  const frame = () => new Promise(done => requestAnimationFrame(done)), box = () => Object.values(boxOf(el)).join(" ");
+  await frame();
+  const before = box(), then = document.timeline.currentTime;
+  // As in `LOOK_ACTIONABLE`, two frames can be of one moment.
+  do await frame(); while (document.timeline.currentTime === then);
+  if (!el.isConnected || !el.ownerDocument.defaultView) return { state: "removed" };
+  if (box() !== before) return { state: "moving" };
   if (await ratioOf(el) < 1) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
   return {};
 }"#
 
-/// Picks options of a `select` that is ready for the mouse, and tells the page as a choice by a
-/// person does. The argument is JSON: whether to `force`, and the choices as `[by, what]`. One that
+/// Picks options of a `select` that is visible and enabled, and tells the page as a choice by a person
+/// does. The argument is JSON: whether to `force`, and the choices as `[by, what]`. One that
 /// is by `either` is the option with this value, or else the one with this label.
-priv fn look_select() -> str { "$SELECT_JS($LOOK_ACTIONABLE)" }
-
-priv const SELECT_JS: str = r#"(ready => async (el, arg, tools) => {
+priv const LOOK_SELECT: str = r#"(el, arg, { hiddenWhy, isDisabled, squeeze }) => {
   const { force, choices } = JSON.parse(arg);
   if (el.localName !== "select") return { state: "unusable", detail: "is not a <select>" };
   if (choices.length > 1 && !el.multiple) return { state: "unusable", detail: "takes only one option, because it is not a <select multiple>" };
-  const early = await ready(el, JSON.stringify({ act: "look", force }), tools);
-  if (early.state) return early;
+  const detail = force ? "" : hiddenWhy(el);
+  if (detail) return { state: "hidden", detail };
+  if (isDisabled(el) && !force) return { state: "disabled" };
   const options = [...el.options], picked = new Set();
   for (const [by, want] of choices) {
-    const label = tools.squeeze(String(want)), value = by === "either" ? want : `${by} ${want}`;
-    const byValue = option => option.value === want, byLabel = option => tools.squeeze(option.label) === label;
+    const label = squeeze(String(want)), value = by === "either" ? want : `${by} ${want}`;
+    const byValue = option => option.value === want, byLabel = option => squeeze(option.label) === label;
     const option = by === "index" ? options[want] : by === "value" ? options.find(byValue) : by === "label" ? options.find(byLabel) : options.find(byValue) ?? options.find(byLabel);
     if (!option) return { state: "no option", value };
     if ((option.disabled || option.closest("optgroup")?.disabled) && !force) return { state: "option disabled", value };
@@ -660,7 +673,7 @@ priv const SELECT_JS: str = r#"(ready => async (el, arg, tools) => {
   el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
   el.dispatchEvent(new Event("change", { bubbles: true }));
   return { texts: [...el.selectedOptions].map(option => option.value) };
-})"#
+}"#
 
 /// Whether a checkbox, radio button or switch is checked, or `undefined` for anything else. A label
 /// stands for its control.

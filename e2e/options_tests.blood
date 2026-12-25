@@ -76,8 +76,8 @@ test "force acts at once on what is not ready, and trial does not act at all" {
         let quick = page.with_timeout(60)
         assert before_count(message(try quick.locator("#under").click())) == "click locator(\"#under\"): timed out after 60ms; element was covered by <div#over>"
         assert click_with(quick.locator("#under"), bloodwright.ClickOptions { force: true }, "0, 1")? == "mousedown over, mouseup over, click over"
-        quick.locator("#off").hover(bloodwright.HoverOptions { force: true })?
-        assert before_count(message(try quick.locator("#off").hover())) == "hover locator(\"#off\"): timed out after 60ms; element was disabled"
+        assert before_count(message(try quick.locator("#off").click())) == "click locator(\"#off\"): timed out after 60ms; element was disabled"
+        quick.locator("#off").click(bloodwright.ClickOptions { force: true })?
         // Even force needs a place to click.
         quick.run("pad.hidden = true; document.getElementById('pad').style.display = 'none'")?
         assert before_count(message(try quick.locator("#pad").click(bloodwright.ClickOptions { force: true }))) == "click locator(\"#pad\"): timed out after 60ms; element was hidden: <div#pad> is not displayed"

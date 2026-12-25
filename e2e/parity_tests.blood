@@ -99,3 +99,173 @@ test "an action goes on from where raw moves left the mouse, with the button tha
         assert page.eval<str>("told(moves) + ' ' + told(log)")? == "250,225,1 mouseup b@250,225"
     }
 }
+
+const CHECKS_PAGE: str = r#"<!DOCTYPE html>
+    <style>
+      body > * { position: fixed; width: 100px; height: 20px; margin: 0; padding: 0; border: 0; left: 20px }
+      .moving { animation: go 3s linear infinite } @keyframes go { to { transform: translateX(300px) } }
+      #cover { inset: 0; width: auto; height: auto; z-index: 1 } .above { z-index: 2; left: 500px }
+    </style>
+    <input id=field style="top: 20px"><input id=date type=date style="top: 50px"><input id=file type=file style="top: 80px">
+    <select id=choice style="top: 110px"><option>one<option>two</select>
+    <input id=box type=checkbox style="top: 140px"><input id=on type=checkbox style="top: 170px">
+    <div id=from class=above style="top: 20px">from</div><div id=to class=above style="top: 50px">to</div>
+    <script>
+      const all = [field, date, file, choice, box, on];
+      window.be = state => {
+        document.getElementById("cover")?.remove();
+        if (state === "covered") { const cover = document.createElement("div"); cover.id = "cover"; document.body.append(cover); }
+        for (const el of all) {
+          el.style.visibility = state === "hidden" ? "hidden" : "";
+          el.className = state === "moving" ? "moving" : "";
+          el.disabled = state === "disabled";
+          el.readOnly = state === "readonly";
+          el.blur();
+        }
+        box.checked = false;
+        on.checked = true;
+      };
+    </script>"#
+
+fn do_action(p: bloodwright.Page, name: str) needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    let field = p.locator("#field")
+    match name {
+        "click" => field.click()?,
+        "dblclick" => field.dblclick()?,
+        "hover" => field.hover()?,
+        "tap" => field.tap()?,
+        "check" => p.locator("#box").check()?,
+        "uncheck" => p.locator("#on").uncheck()?,
+        "set_checked" => p.locator("#box").set_checked(true)?,
+        "drag_to, from it" => field.drag_to(p.locator("#to"))?,
+        "drag_to, onto it" => p.locator("#from").drag_to(field)?,
+        "screenshot" => { let _ = field.screenshot()? },
+        "fill" => field.fill("x")?,
+        "clear" => field.clear()?,
+        "set_value" => p.locator("#date").set_value("2026-12-24")?,
+        "select_option" => p.locator("#choice").select_option("two")?,
+        "select_text" => field.select_text()?,
+        "scroll_into_view" => field.scroll_into_view()?,
+        "press" => field.press("a")?,
+        "press_sequentially" => field.press_sequentially("a")?,
+        "focus" => field.focus()?,
+        "blur" => field.blur()?,
+        "dispatch_event" => field.dispatch_event("party")?,
+        "set_input_files" => p.locator("#file").set_input_files(["e2e/pages/plain.html"])?,
+        _ => { assert false },
+    }
+}
+
+/// What each action waits for, as in the table of Playwright's guide. A key needs the focus, which
+/// Chrome does not give to an element that is hidden or disabled.
+fn checks_of_actions() -> Vec<(str, str)> {
+    [
+        ("click", "hidden moving covered disabled"),
+        ("dblclick", "hidden moving covered disabled"),
+        ("tap", "hidden moving covered disabled"),
+        ("check", "hidden moving covered disabled"),
+        ("uncheck", "hidden moving covered disabled"),
+        ("set_checked", "hidden moving covered disabled"),
+        ("hover", "hidden moving covered"),
+        ("drag_to, from it", "hidden moving covered"),
+        ("drag_to, onto it", "hidden moving covered"),
+        ("screenshot", "hidden moving"),
+        ("fill", "hidden disabled readonly"),
+        ("clear", "hidden disabled readonly"),
+        ("set_value", "hidden disabled readonly"),
+        ("select_option", "hidden disabled"),
+        ("select_text", "hidden"),
+        ("scroll_into_view", "moving"),
+        ("press", "hidden disabled"),
+        ("press_sequentially", "hidden disabled"),
+        ("focus", "hidden disabled"),
+        ("blur", ""),
+        ("dispatch_event", ""),
+        ("set_input_files", ""),
+    ]
+}
+
+@tag("chrome")
+test "each action waits for what it waits for in Playwright, and for nothing else" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?.with_timeout(40)
+        page.set_touch(true)?
+        page.set_content(CHECKS_PAGE)?
+        let wrong = ""
+        for (action, needs_not) in move checks_of_actions() {
+            let blocked: Vec<str> = []
+            for state in ["hidden", "moving", "covered", "disabled", "readonly"] {
+                page.run("be('$state')")?
+                let r = try do_action(page, action)
+                match move r {
+                    .Ok(_) => {},
+                    .Err(.Timeout { .. }) => blocked.push(state.clone()),
+                    .Err(e) => wrong.push("$action $state: ${e.message()}\n"),
+                }
+            }
+            let seen = std.text.join(blocked, " ")
+            if seen != needs_not { wrong.push("$action: \"$seen\", not \"$needs_not\"\n") }
+        }
+        assert wrong == ""
+    }
+}
+
+@tag("chrome")
+test "a key goes to a button whose middle is covered" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?.with_timeout(60)
+        page.set_content(PARITY_PAGE)?
+        let under = page.locator("#under")
+        under.press("ArrowRight")?
+        under.press_sequentially("xy")?
+        assert page.eval<str>("told(log)")? == "key ArrowRight key x key y"
+        assert before_count(message(try under.click())) == "click locator(\"#under\"): timed out after 60ms; element was covered by <div.cover>"
+        // `aria-disabled` stops a click but not a key, and `aria-readonly` counts where there is a role.
+        page.run("under.setAttribute('aria-disabled', 'true')")?
+        under.press("z")?
+        assert page.eval<str>("told(log)")? == "key z"
+        page.set_content("<div id=rich contenteditable role=textbox aria-readonly=true>old</div><input id=plain aria-readonly=true>")?
+        assert before_count(message(try page.locator("#rich").fill("new"))) == "fill locator(\"#rich\"): timed out after 60ms; element was readonly"
+        page.locator("#plain").fill("new")?
+        assert page.locator("#plain").is_editable()? && !page.locator("#rich").is_editable()?
+    }
+}
+
+@tag("chrome")
+test "scrolling needs a place in the page and nobody who can see it" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?.with_timeout(60)
+        page.set_content("<div style='height: 3000px'></div><p id=unseen style='visibility: hidden'>x</p><p id=empty style='height: 0'></p><p id=gone style='display: none'>x</p>")?
+        page.locator("#unseen").scroll_into_view()?
+        assert page.eval<bool>("scrollY > 1000")?
+        page.run("scrollTo(0, 0)")?
+        page.locator("#empty").scroll_into_view()?
+        assert page.eval<bool>("scrollY > 1000")?
+        assert before_count(message(try page.locator("#gone").scroll_into_view())) == "scroll_into_view locator(\"#gone\"): timed out after 60ms; element was hidden: <p#gone> is not displayed"
+    }
+}
+
+@tag("chrome")
+test "a trial presses and releases the modifiers, and does nothing else" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?.with_timeout(60)
+        page.set_touch(true)?
+        page.set_content(PARITY_PAGE)?
+        page.run("window.keys = []; for (const kind of ['keydown', 'keyup', 'touchstart']) addEventListener(kind, e => keys.push(kind + ' ' + e.key))")?
+        let a = page.locator("#a")
+        let click = bloodwright.ClickOptions { trial: true, modifiers: [.Shift, .Alt] }
+        let all = "keydown Alt keydown Shift keyup Alt keyup Shift"
+        a.click(click)?
+        assert page.eval<str>("told(keys)")? == all
+        a.dblclick(click)?
+        assert page.eval<str>("told(keys)")? == all
+        a.hover(bloodwright.HoverOptions { trial: true, modifiers: [.Shift] })?
+        assert page.eval<str>("told(keys)")? == "keydown Shift keyup Shift"
+        a.tap(bloodwright.TapOptions { trial: true, modifiers: [.Shift] })?
+        assert page.eval<str>("told(keys)")? == "keydown Shift keyup Shift"
+        assert page.eval<str>("told(log) + told(moves)")? == ""
+        // Not before the element is ready.
+        assert before_count(message(try page.locator("#under").click(click))) == "click locator(\"#under\"): timed out after 60ms; element was covered by <div.cover>"
+        assert page.eval<str>("told(keys)")? == ""
+    }
+}

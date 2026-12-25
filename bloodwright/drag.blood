@@ -9,7 +9,7 @@ pub struct DragOptions {
     pub source_position: Option<Point> = .None,
     /// Where to let go of it on the other one. Without it, the middle of that.
     pub target_position: Option<Point> = .None,
-    /// Do not wait for the elements to be enabled, at rest and not covered.
+    /// Do not wait for the elements to be at rest and not covered.
     pub force: bool = false,
     /// Wait until both are ready, and do not drag.
     pub trial: bool = false,
@@ -19,19 +19,18 @@ pub struct DragOptions {
 
 /// Drags this element with the mouse and drops it on `target`.
 ///
-/// Waits as `click` does for this element, takes hold of it, waits in the same way for `target`, and
+/// Waits as `hover` does for this element, takes hold of it, waits in the same way for `target`, and
 /// goes there. Works with pages that follow the mouse or the pointer, and with HTML drag and drop
 /// (`draggable`, `dragstart`, `drop`). When `target` is outside the window, the drag begins with a move of
 /// a few pixels, and then the page scrolls to it. All of it shares the timeout of this locator.
 pub fn Locator.drag_to(l: Locator, target: Locator, options: DragOptions = DragOptions {}) needs { Browser } fails { Error } {
     if l.session != target.session { fail .Selector { target: locator_target(l), detail: "the locator given to drag_to() belongs to another page" } }
     let wait = watching_wait(l, "drag_to")
-    let act = if options.trial { "look" } else { "point" }
     let look = if options.trial { LOOK_ACTIONABLE } else { "$ARM_DRAG_JS($LOOK_ACTIONABLE)" }
-    let from = wait_ready(mut wait, l.session, chain_js(l, .One, look, plan_js(act, options.source_position, options.force)))?
+    let from = wait_ready(mut wait, l.session, chain_js(l, .One, look, plan_js("point", options.source_position, options.force)))?
     // From here on, messages are about the other element.
     let to_wait = Wait { target: locator_target(target), action: "drag_to, dropping on", ..wait.clone() }
-    let to_js = chain_js(target, .One, LOOK_ACTIONABLE, plan_js("look", options.target_position, options.force))
+    let to_js = chain_js(target, .One, LOOK_ACTIONABLE, plan_js("point", options.target_position, options.force))
     if options.trial {
         let _ = wait_ready(mut to_wait, l.session, to_js)?
         return
@@ -166,7 +165,7 @@ pub fn Locator.tap(l: Locator, options: TapOptions = TapOptions {}) needs { Brow
     let wait = watching_wait(l, "tap")
     let look = "$NEEDS_TOUCH_JS($LOOK_ACTIONABLE)"
     let found = wait_ready(mut wait, l.session, chain_js(l, .One, look, plan_js("look", options.position, options.force)))?
-    if options.trial { return }
+    if options.trial { return touch_modifiers(wait, l.session, options.modifiers, found)? }
     let own = held_bits(options.modifiers, found)
     try {
         hold_modifiers(wait, l.session, own)?

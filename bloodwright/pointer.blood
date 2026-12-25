@@ -27,7 +27,7 @@ pub struct ClickOptions {
     /// Click without waiting for the element to be enabled, at rest and not covered. What is on top
     /// of it gets the click. It must still be visible.
     pub force: bool = false,
-    /// Wait until the element is ready, and do not click.
+    /// Wait until the element is ready, press and release `modifiers`, and do not click.
     pub trial: bool = false,
     /// How long the button stays down.
     pub delay_ms: u64 = 0,
@@ -78,8 +78,8 @@ priv fn click_as(l: Locator, action: str, options: ClickOptions, count: u64) nee
     let arg = if options.position.is_none() && !options.force && !options.trial { "click" } else { plan_js(act, options.position, options.force) }
     let js = chain_js(l, .One, LOOK_ACTIONABLE, arg)
     if options.trial {
-        let _ = wait_ready(mut wait, l.session, js)?
-        return
+        let found = wait_ready(mut wait, l.session, js)?
+        return touch_modifiers(wait, l.session, options.modifiers, found)?
     }
     let _ = click_until_landed(l, mut wait, js, options, count)?
 }
@@ -213,6 +213,15 @@ priv fn hold_modifiers(w: Wait, session: str, bits: u64) needs { Browser } fails
             cdp_modifier_key(session, Key { key, code, windows_code, text: "", shift: false }, true, down, answer_time(w))?
         }
     }
+}
+
+/// All that a trial does with the page: presses the modifiers and lets them go.
+priv fn touch_modifiers(w: Wait, session: str, modifiers: Vec<Modifier>, found: Probe) needs { Browser } fails { Error } {
+    let own = held_bits(modifiers, found)
+    try {
+        hold_modifiers(w, session, own)?
+        free_modifiers(w, session, own)?
+    } catch { e => fail during(w, e, NO_REPLY) }
 }
 
 priv fn free_modifiers(w: Wait, session: str, bits: u64) needs { Browser } fails { Error } {
