@@ -128,3 +128,12 @@ priv fn list_text(report: Report) -> str {
     out.push("Total: ${count_of(report.cases.len(), "test", "tests")} in ${count_of(files.len(), "file", "files")}\n")
     out
 }
+
+/// The steps of a test for the list reporter, one on each line.
+priv fn listed_steps(look: Look, steps: Vec<Step>, by: str) -> str {
+    let out = ""
+    for s in steps {
+        out.push("$by${if s.error.is_empty() { s.title.clone() } else { look.red(s.title) }}${look.dim(" (${show_ms(s.duration_ms)})")}\n${listed_steps(look, s.steps, "$by  ")}")
+    }
+    out
+}

@@ -1,0 +1,48 @@
+namespace runner
+
+fn git_in(folder: str, words: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["-c", "user.name=Ada", "-c", "user.email=ada@localhost", "-c", "commit.gpgsign=false"]
+    for w in words { cmd.args.push(w.clone()) }
+    cmd.cwd = folder.clone()
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status == (std.sys.Exit.Code { code: 0 })
+}
+
+fn info(root: str, wish: GitWish, env: Vec<(str, str)>, metadata: str = "{}") -> std.json.Value needs { std.sys.Process, std.sys.Fs } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(env) ?? std.sys.EnvMap.empty()) } { json_of(with_git_info(metadata, wish, root)) }
+}
+
+test "the commit and the diff are in the metadata when the config asks for them" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        assert info(root, GitWish { commit: .Some(true), diff: .Some(true) }, []).encode() == "{}"
+        git_in(root, ["init", "-q", "-b", "trunk"])?
+        std.sys.write_text("$root/a", "one\n")?
+        git_in(root, ["add", "a"])?
+        git_in(root, ["commit", "-qm", "First\n\nWith a body"])?
+        assert info(root, GitWish {}, []).encode() == "{}"
+        std.sys.write_text("$root/a", "two\n")?
+        let v = info(root, GitWish { commit: .Some(true), diff: .Some(true) }, [])
+        let commit = v.get("gitCommit") ?? std.json.Value.Null
+        assert said(commit, ["subject"]) == "First" && said(commit, ["branch"]) == "trunk"
+        assert said(commit, ["body"]) == "First\n\nWith a body"
+        assert said(commit, ["hash"]).starts_with(said(commit, ["shortHash"])) && said(commit, ["hash"]).len() == 40
+        assert said(commit.get("author") ?? std.json.Value.Null, ["name"]) == "Ada"
+        assert said(v, ["gitDiff"]).contains("+two")
+        // What the config says itself wins, and all else in it stays.
+        assert info(root, GitWish { commit: .Some(true) }, [], r#"{"gitCommit":1,"team":"a"}"#).encode() == r#"{"gitCommit":1,"team":"a"}"#
+        // In CI the commit is there without being asked for, and the job with it.
+        let ci = info(root, GitWish {}, [("GITLAB_CI", "true"), ("CI_PROJECT_URL", "https://git.test/shop"), ("CI_COMMIT_SHA", "abc")])
+        assert (ci.get("ci") ?? std.json.Value.Null).encode() == r#"{"commitHref":"https://git.test/shop/-/commit/abc","commitHash":"abc"}"#
+        assert ci.get_view("gitCommit").is_some() && ci.get_view("gitDiff").is_none()
+        assert info(root, GitWish { commit: .Some(false) }, [("GITLAB_CI", "true")]).get_view("gitCommit").is_none()
+    }
+}
+
+test "captureGitInfo is read from the config" {
+    assert parse_config(r#"{"captureGitInfo": {"commit": true}}"#, "c")?.git == GitWish { commit: .Some(true) }
+    assert (try parse_config(r#"{"captureGitInfo": {"commits": true}}"#, "c")).err() == .Some(Trouble { message: "c: captureGitInfo.commits is not an option" })
+}

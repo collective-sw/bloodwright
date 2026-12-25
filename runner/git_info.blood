@@ -1,0 +1,114 @@
+// captureGitInfo: which commit and which CI job a run belongs to, in the `metadata` of the reports.
+// The members have the names that Playwright gives them.
+
+namespace runner
+
+/// What the config asks for. `.None` leaves it to the machine: yes in CI, no elsewhere.
+@derive(Copy, std.Eq, std.Show)
+pub struct GitWish { pub commit: Option<bool> = .None, pub diff: Option<bool> = .None }
+
+priv const GIT_NS: u64 = 3_000_000_000
+priv const MAX_DIFF_BYTES: u64 = 100_000
+
+/// `metadata` with `ci`, `gitCommit` and `gitDiff`. What the config says itself stays as it is, and
+/// what git does not tell is left out.
+priv fn with_git_info(metadata: str, wish: GitWish, root: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let all = (try std.json.Value.parse(metadata)).ok() ?? std.json.Value.Null
+    if !all.is_object() { all = std.json.ObjectBuilder.finish(std.json.object()) }
+    let ci = ci_info()
+    let in_ci = !ci.is_null()
+    if in_ci && all.get_view("ci").is_none() { all = with_member(all, "ci", ci.clone()) }
+    if (wish.commit ?? in_ci) && all.get_view("gitCommit").is_none() {
+        let commit = commit_info(root)
+        if !commit.is_null() { all = with_member(all, "gitCommit", commit) }
+    }
+    if (wish.diff ?? in_ci) && all.get_view("gitDiff").is_none() {
+        let diff = work_diff(root, said(ci, ["prBaseHash"]), in_ci)
+        if !diff.is_empty() { all = with_member(all, "gitDiff", .Str { value: diff }) }
+    }
+    all.encode()
+}
+
+/// An object of the texts that are there.
+priv fn texts_object(fields: Vec<(str, str)>) -> std.json.Value {
+    let out = std.json.object()
+    for (key, value) in fields { if !value.is_empty() { out.push(key, .Str { value: value.clone() }) } }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn env_text(name: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? "" }
+
+/// The job of GitHub, GitLab or Jenkins, or null.
+priv fn ci_info() -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    if !env_text("GITHUB_ACTIONS").is_empty() {
+        let home = "${env_text("GITHUB_SERVER_URL")}/${env_text("GITHUB_REPOSITORY")}"
+        let event = (try std.json.Value.parse(std.sys.Fs.read_text(env_text("GITHUB_EVENT_PATH")) ?? "")).ok() ?? std.json.Value.Null
+        let pull = event.get("pull_request") ?? std.json.Value.Null
+        let number = whole_ms(pull, "number") ?? 0
+        return texts_object([
+            ("commitHref", "$home/commit/${env_text("GITHUB_SHA")}"),
+            ("commitHash", env_text("GITHUB_SHA")),
+            ("prHref", if number > 0 { "$home/pull/$number" } else { "" }),
+            ("prTitle", said(pull, ["title"])),
+            ("prBaseHash", said(pull.get("base") ?? std.json.Value.Null, ["sha"])),
+            ("buildHref", "$home/actions/runs/${env_text("GITHUB_RUN_ID")}"),
+        ])
+    }
+    if !env_text("GITLAB_CI").is_empty() {
+        return texts_object([
+            ("commitHref", "${env_text("CI_PROJECT_URL")}/-/commit/${env_text("CI_COMMIT_SHA")}"),
+            ("commitHash", env_text("CI_COMMIT_SHA")),
+            ("buildHref", env_text("CI_JOB_URL")),
+            ("branch", env_text("CI_COMMIT_REF_NAME")),
+        ])
+    }
+    if !env_text("JENKINS_URL").is_empty() && !env_text("BUILD_URL").is_empty() {
+        return texts_object([("commitHref", env_text("BUILD_URL")), ("commitHash", env_text("GIT_COMMIT")), ("branch", env_text("GIT_BRANCH"))])
+    }
+    std.json.Value.Null
+}
+
+/// What git prints, or "" when it fails, takes too long, or is not there.
+priv fn git_text(root: str, words: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = words.clone()
+    cmd.cwd = root.clone()
+    cmd.timeout_ns = GIT_NS
+    let out = std.sys.Process.run_status(cmd) ?? return ""
+    if out.status == (std.sys.Exit.Code { code: 0 }) { out.stdout.trim() } else { "" }
+}
+
+/// The last commit, or null outside of a repository.
+priv fn commit_info(root: str) -> std.json.Value needs { std.sys.Process } {
+    // The body comes last, because it alone can have more than one line.
+    let lines = git_text(root, ["log", "-1", "--no-show-signature", "--pretty=format:%H%n%h%n%s%n%an%n%ae%n%at%n%cn%n%ce%n%ct%n%B"]).split("\n")
+    if lines.len() < 10 { return std.json.Value.Null }
+    let body: Vec<str> = [lines[i].clone() for i in 9..lines.len()]
+    let out = texts_object([("shortHash", lines[1].clone()), ("hash", lines[0].clone()), ("subject", lines[2].clone()), ("body", std.text.join(body, "\n"))])
+    out = with_member(out, "author", person(lines[3], lines[4], lines[5]))
+    out = with_member(out, "committer", person(lines[6], lines[7], lines[8]))
+    with_member(out, "branch", .Str { value: git_text(root, ["rev-parse", "--abbrev-ref", "HEAD"]) })
+}
+
+priv fn person(name: str, email: str, seconds: str) -> std.json.Value {
+    let ms = (std.num.parse_i64(seconds) ?? 0) * 1000
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("name", name)
+        w.field_str("email", email)
+        w.field_i64("time", ms)
+    }
+    (try std.json.Value.parse(std.json.Writer.finish(move w))).ok() ?? std.json.Value.Null
+}
+
+/// In CI what a pull request changes, as far as its base is here. Elsewhere what is not committed
+/// yet, or else what the last commit has changed.
+priv fn work_diff(root: str, base: str, in_ci: bool) -> str needs { std.sys.Process } {
+    let diff = ""
+    if !base.is_empty() && !base.starts_with("-") { diff = git_text(root, ["diff", base.clone(), "HEAD"]) }
+    if diff.is_empty() && !in_ci {
+        diff = git_text(root, ["diff"])
+        if diff.is_empty() { diff = git_text(root, ["diff", "HEAD~1"]) }
+    }
+    if diff.len() > MAX_DIFF_BYTES { diff[0..diff.floor_char_boundary(MAX_DIFF_BYTES)].clone() } else { diff }
+}

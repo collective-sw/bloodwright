@@ -74,6 +74,31 @@ priv fn put_texts(mut w: std.json.Writer, key: str, text: str) {
     w.field_array(key) { mut w => if !text.is_empty() { w.object() { mut w => w.field_str("text", text) } } }
 }
 
+/// The first error by itself, as Playwright has it, and all of them.
+priv fn put_errors(mut w: std.json.Writer, root: str, c: Case, a: Attempt) {
+    if !a.errors.is_empty() { w.field_object("error") { mut w => w.field_str("message", a.errors[0]) } }
+    w.field_array("errors") { mut w =>
+        for e in a.errors {
+            w.object() { mut w =>
+                w.field_str("message", e)
+                if error_place(e, c) is .Some(place) { put_location(mut w, "location", "$root/${place.0}", place.1) }
+            }
+        }
+    }
+}
+
+priv fn put_attachments(mut w: std.json.Writer, list: Vec<Attachment>) {
+    w.field_array("attachments") { mut w =>
+        for x in list {
+            w.object() { mut w =>
+                w.field_str("name", x.name)
+                w.field_str("contentType", x.content_type)
+                w.field_str("path", x.path)
+            }
+        }
+    }
+}
+
 priv fn put_attempt(mut w: std.json.Writer, report: Report, c: Case, a: Attempt) {
     w.object() { mut w =>
         // `blood test` does not say which worker ran a test.
@@ -82,30 +107,14 @@ priv fn put_attempt(mut w: std.json.Writer, report: Report, c: Case, a: Attempt)
         if report.shard is .Some(s) { w.field_u64("shardIndex", s.current) }
         w.field_str("status", a.status.word())
         w.field_u64("duration", a.duration_ms)
-        if !a.errors.is_empty() { w.field_object("error") { mut w => w.field_str("message", a.errors[0]) } }
-        w.field_array("errors") { mut w =>
-            for e in a.errors {
-                w.object() { mut w =>
-                    w.field_str("message", e)
-                    if error_place(e, c) is .Some(place) { put_location(mut w, "location", "${report.root}/${place.0}", place.1) }
-                }
-            }
-        }
+        put_errors(mut w, report.root, c, a)
         put_texts(mut w, "stdout", a.stdout)
         put_texts(mut w, "stderr", a.stderr)
         w.field_u64("retry", a.retry)
         if !a.steps.is_empty() { put_steps(mut w, a.steps) }
         w.field_str("startTime", iso_time(a.started_ms))
         put_annotations(mut w, a.annotations)
-        w.field_array("attachments") { mut w =>
-            for x in a.attachments {
-                w.object() { mut w =>
-                    w.field_str("name", x.name)
-                    w.field_str("contentType", x.content_type)
-                    w.field_str("path", x.path)
-                }
-            }
-        }
+        put_attachments(mut w, a.attachments)
         if !a.errors.is_empty() { if error_place(a.errors[0], c) is .Some(place) { put_location(mut w, "errorLocation", "${report.root}/${place.0}", place.1) } }
     }
 }
@@ -138,34 +147,85 @@ priv fn put_raw(mut w: std.json.Writer, key: str, json: str) {
     w.field(key, if v.is_null() { std.json.ObjectBuilder.finish(std.json.object()) } else { v })
 }
 
-priv fn json_report(report: Report) -> str {
-    let w = std.json.Writer.new()
-    w.object() { mut w =>
-        w.field_object("config") { mut w =>
-            w.field_str("rootDir", report.root)
-            w.field_str("version", VERSION)
-            w.field_u64("workers", report.workers)
-            put_raw(mut w, "metadata", report.metadata)
-            if report.shard is .Some(s) {
-                w.field_object("shard") { mut w =>
-                    w.field_u64("total", s.total)
-                    w.field_u64("current", s.current)
-                }
+/// The config of the run. `settings` has the options that nothing else in a report needs.
+priv fn put_config(mut w: std.json.Writer, report: Report) {
+    w.field_object("config") { mut w =>
+        w.field_str("rootDir", report.root)
+        w.field_str("version", VERSION)
+        w.field_u64("workers", report.workers)
+        put_raw(mut w, "metadata", report.metadata)
+        for (key, value) in members((try std.json.Value.parse(report.settings)).ok() ?? std.json.Value.Null) { w.field(key, value) }
+        w.field_array("tags") { mut w => for tag in report.tags { w.str(tag) } }
+        if report.shard is .Some(s) {
+            w.field_object("shard") { mut w =>
+                w.field_u64("total", s.total)
+                w.field_u64("current", s.current)
             }
-            w.field_array("projects") { mut w =>
-                for p in report.projects {
-                    w.object() { mut w =>
-                        w.field_str("outputDir", p.output)
-                        w.field_u64("repeatEach", p.repeat_each)
-                        w.field_u64("retries", p.retries)
-                        put_raw(mut w, "metadata", p.metadata)
-                        w.field_str("id", p.name)
-                        w.field_str("name", p.name)
-                        w.field_u64("timeout", p.timeout_ms)
-                    }
+        } else { w.field_null("shard") }
+        w.field_array("projects") { mut w =>
+            for p in report.projects {
+                w.object() { mut w =>
+                    w.field_str("outputDir", p.output)
+                    w.field_u64("repeatEach", p.repeat_each)
+                    w.field_u64("retries", p.retries)
+                    put_raw(mut w, "metadata", p.metadata)
+                    w.field_str("id", p.name)
+                    w.field_str("name", p.name)
+                    w.field_str("testDir", p.test_dir)
+                    w.field_array("testIgnore") { mut w => for one in p.test_ignore { w.str(one) } }
+                    w.field_array("testMatch") { mut w => for one in p.test_match { w.str(one) } }
+                    w.field_u64("timeout", p.timeout_ms)
                 }
             }
         }
+    }
+}
+
+/// What the config says about the run as a whole, for `Report.settings`.
+priv fn settings_json(plan: Plan) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_bool("forbidOnly", plan.forbid_only)
+        w.field_bool("fullyParallel", true)
+        w.field_array("globalSetup") { mut w => for one in plan.global_setup { w.str(one) } }
+        w.field_array("globalTeardown") { mut w => for one in plan.global_teardown { w.str(one) } }
+        w.field_u64("globalTimeout", plan.global_timeout_ms)
+        if plan.grep is .Some(p) { w.field_str("grep", p.text) } else { w.field_null("grep") }
+        if plan.grep_invert is .Some(p) { w.field_str("grepInvert", p.text) } else { w.field_null("grepInvert") }
+        w.field_u64("maxFailures", plan.max_failures)
+        w.field_str("preserveOutput", plan.preserve_output)
+        w.field_bool("quiet", plan.quiet)
+        w.field_array("reporter") { mut w =>
+            for r in plan.reporters {
+                w.array() { mut w =>
+                    w.str(r.name)
+                    if !r.options.is_null() { w.value(r.options) }
+                }
+            }
+        }
+        if plan.slow is .Some(s) {
+            w.field_object("reportSlowTests") { mut w =>
+                w.field_u64("max", s.max)
+                w.field_u64("threshold", s.threshold_ms)
+            }
+        } else { w.field_null("reportSlowTests") }
+        w.field_array("webServer") { mut w =>
+            for s in plan.servers {
+                w.object() { mut w =>
+                    w.field_str("command", s.command)
+                    if s.port > 0 { w.field_u64("port", s.port) }
+                    if !s.url.is_empty() { w.field_str("url", s.url) }
+                }
+            }
+        }
+    }
+    std.json.Writer.finish(move w)
+}
+
+priv fn json_report(report: Report) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        put_config(mut w, report)
         w.field_array("suites") { mut w => for file in files_of(report) { put_file(mut w, report, file) } }
         w.field_array("errors") { mut w => for e in report.errors { w.object() { mut w => w.field_str("message", e) } } }
         let t = report.totals()

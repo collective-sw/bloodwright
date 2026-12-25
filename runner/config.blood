@@ -28,6 +28,7 @@ pub struct Config {
     pub shared_browser: bool = false,
     /// The script that starts it. Empty: look for tools/start-browser.sh.
     pub browser_script: str = "",
+    pub git: GitWish = GitWish {},
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -90,7 +91,7 @@ priv const SELECTION_KEYS: Vec<str> = [
 priv const TOP_KEYS: Vec<str> = [
     "$$schema", "preserveOutput", "globalTimeout", "maxFailures", "forbidOnly", "failOnFlakyTests", "passWithNoTests", "fullyParallel",
     "quiet", "reporter", "reportSlowTests", "shard", "updateSnapshots", "tag", "projects", "webServer", "globalSetup",
-    "globalTeardown", "sharedBrowser",
+    "globalTeardown", "sharedBrowser", "captureGitInfo",
 ]
 priv const PROJECT_KEYS: Vec<str> = ["dependencies", "teardown", "fullyParallel"]
 priv const SERVER_KEYS: Vec<str> = [
@@ -98,7 +99,7 @@ priv const SERVER_KEYS: Vec<str> = [
 ]
 /// In Playwright's config, but without a meaning here or not built.
 priv const FOREIGN_KEYS: Vec<str> = [
-    "build", "captureGitInfo", "expect", "ignoreSnapshots", "respectGitIgnore", "snapshotPathTemplate", "tsconfig",
+    "build", "expect", "ignoreSnapshots", "respectGitIgnore", "snapshotPathTemplate", "tsconfig",
     "updateSourceMethod", "ignoreHTTPSErrors", "wait",
 ]
 
@@ -147,6 +148,12 @@ pub fn parse_config(text: str, shown: str) -> Config fails { Trouble } {
         } else {
             config.shared_browser = top.flag("sharedBrowser")? ?? false
         }
+    }
+    let git = top.object("captureGitInfo")?
+    if !git.is_null() {
+        let f = Fields { value: git, place: "${top.place}captureGitInfo." }
+        f.only([["commit", "diff"]])?
+        config.git = GitWish { commit: f.flag("commit")?, diff: f.flag("diff")? }
     }
     let i: u64 = 0
     for f in top.objects("projects", false)? {

@@ -83,3 +83,34 @@ test "the html report escapes all text, opens what failed and has no dashes as p
     assert page.contains("Retry #1: failed, 1.5s")
     assert !page.contains("—") && !page.contains("–")
 }
+
+test "the junit report can leave out colours and name the project" {
+    assert without_ansi("\u{1b}[31mred\u{1b}[0m and [plain] \u{1b}") == "red and [plain] \u{1b}"
+    assert without_ansi("\u{1b}[1;31mé\u{1b}[") == "é"
+    let r = a_report()
+    r.cases[0].attempts[0].stdout = "\u{1b}[32mgreen\u{1b}[0m"
+    assert junit_report(r).contains("[32mgreen[0m")
+    let text = junit_report(r, JunitOptions { strip: true, named: true, id: "7", title: "night" })
+    assert text.contains("<system-out>green</system-out>")
+    assert text.contains("<testcase name=\"[p] shop.good\"")
+    assert text.contains("<testsuites id=\"7\" name=\"night\"")
+}
+
+test "the list reporter can show the steps" {
+    let steps = a_report().cases[1].attempts[0].steps.clone()
+    assert listed_steps(Look { color: false, tty: false }, steps, "  ") == "  open <a> (5ms)\n    inner (0ms)\n"
+}
+
+test "the json report has the config of the run" {
+    let plan = make_plan(parse_args(["--max-failures", "3", "-g", "a b"])?, parse_config(r#"{"reporter": [["json", {"outputFile": "x"}]], "testMatch": "*_tests.blood", "webServer": {"command": "./serve", "port": 3000}}"#, "c")?, "/w", 1, true, false)?
+    let v = json_of(settings_json(plan))
+    assert whole_ms(v, "maxFailures") == .Some(3) && said(v, ["grep"]) == "a b"
+    assert (v.get("reporter") ?? std.json.Value.Null).encode() == r#"[["json",{"outputFile":"x"}],["dot"]]"#
+    assert (v.get("webServer") ?? std.json.Value.Null).encode() == r#"[{"command":"./serve","port":3000}]"#
+    let r = a_report()
+    r.settings = settings_json(plan)
+    r.projects[0].test_match = ["*_tests.blood"]
+    let config = json_of(json_report(r)).get("config") ?? std.json.Value.Null
+    assert said(config, ["preserveOutput"]) == "always"
+    assert (items(config, "projects")[0].get("testMatch") ?? std.json.Value.Null).encode() == r#"["*_tests.blood"]"#
+}
