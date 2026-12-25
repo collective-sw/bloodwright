@@ -342,3 +342,89 @@ test "the checks of text compare all the text in the element" {
         assert before_count(message(try up.clone().with_timeout(0).wait_for_text("UNASS"))) == "wait_for_text locator(\"#up\"): timed out after 0ms; element text was \"Unassigned\", not \"UNASS\""
     }
 }
+
+const TWICE_PAGE: str = r#"
+    <p hidden>no</p><p>yes</p>
+    <input class=t value=1><input class=t value=2 disabled><input class=c type=checkbox><input class=c type=checkbox checked>
+    <select><option>a<option>b</select><select disabled></select><input class=f type=file><input class=f type=file>
+    <button class=b title=one>1</button><button class=b title=two>2</button><div class=d>from</div><div class=d>x</div><div class=e>to</div><div class=e>y</div>
+    <script>
+      window.got = [];
+      for (const kind of ["click", "dblclick", "mouseover", "touchstart", "party", "mouseup", "keydown"]) addEventListener(kind, e => got.push(kind + " " + e.target.textContent));
+      window.had = what => { const yes = got.includes(what); got.length = 0; return yes; };
+    </script>"#
+
+@tag("chrome")
+test "the calls on the page take the first match, or are strict when asked" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_touch(true)?
+        page.set_content(TWICE_PAGE)?
+        page.click(".b")?
+        assert page.eval<bool>("had('click 1')")?
+        page.dblclick(".b")?
+        assert page.eval<bool>("had('dblclick 1')")?
+        page.hover(".d")?
+        page.run("got.length = 0")?
+        page.hover(".b")?
+        assert page.eval<bool>("had('mouseover 1')")?
+        page.tap(".b")?
+        assert page.eval<bool>("had('touchstart 1')")?
+        page.dispatch_event(".b", "party")?
+        assert page.eval<bool>("had('party 1')")?
+        page.press_on(".b", "a")?
+        assert page.eval<bool>("had('keydown 1')")?
+        page.drag_and_drop(".d", ".e")?
+        assert page.eval<bool>("had('mouseup to')")?
+        page.focus(".t")?
+        page.fill(".t", "x")?
+        assert page.value(".t")? == "x"
+        page.clear(".t")?
+        assert page.locator(".t").eval_all<str>("els.map(el => el.value).join()")? == ",2"
+        page.check(".c")?
+        assert page.is_checked(".c")?
+        page.uncheck(".c")?
+        page.set_checked(".c", true)?
+        page.set_checked(".c", false)?
+        assert !page.is_checked(".c")?
+        page.select_option("select", "b")?
+        assert page.select_options("select", [.Index(0)])? == ["a"]
+        page.set_input_files(".f", ["e2e/pages/plain.html"])?
+        assert page.locator(".f").eval_all<str>("els.map(el => el.files.length).join()")? == "1,0"
+        assert page.text("p")? == "no" && page.text_content("p")? == "no" && page.inner_html("p")? == "no" && page.attr(".b", "title")? == .Some("one")
+        assert !page.is_visible("p")? && page.is_hidden("p")? && page.is_enabled(".t")? && !page.is_disabled(".t")? && page.is_editable(".t")?
+        assert page.count("p")? == 2
+        // Every one of them can be strict.
+        let several = "locator(\".b\"): matched 2 elements; add .nth(i) or a narrower selector"
+        assert message(try page.click(".b", bloodwright.ClickOptions { strict: true })) == several && message(try page.click(".b", strict: true)) == several
+        assert message(try page.dblclick(".b", strict: true)) == several && message(try page.hover(".b", strict: true)) == several
+        assert message(try page.tap(".b", strict: true)) == several && message(try page.fill(".b", "x", strict: true)) == several
+        assert message(try page.clear(".b", strict: true)) == several && message(try page.check(".b", strict: true)) == several
+        assert message(try page.uncheck(".b", strict: true)) == several && message(try page.set_checked(".b", true, strict: true)) == several
+        assert message(try page.select_option(".b", "x", strict: true)) == several && message(try page.select_options(".b", [], strict: true)) == several
+        assert message(try page.set_input_files(".b", [], strict: true)) == several && message(try page.focus(".b", strict: true)) == several
+        assert message(try page.dispatch_event(".b", "party", "{}", strict: true)) == several && message(try page.text(".b", strict: true)) == several
+        assert message(try page.text_content(".b", strict: true)) == several && message(try page.inner_html(".b", strict: true)) == several
+        assert message(try page.value(".b", strict: true)) == several && message(try page.attr(".b", "title", strict: true)) == several
+        assert message(try page.is_visible(".b", strict: true)) == several && message(try page.is_hidden(".b", strict: true)) == several
+        assert message(try page.is_enabled(".b", strict: true)) == several && message(try page.is_disabled(".b", strict: true)) == several
+        assert message(try page.is_editable(".b", strict: true)) == several && message(try page.is_checked(".b", strict: true)) == several
+        assert message(try page.press_on(".b", "a", strict: true)) == several && message(try page.drag_and_drop(".b", ".e", strict: true)) == several
+        // Both ends of a drag.
+        assert message(try page.drag_and_drop("p:not([hidden])", ".b", strict: true)) == several
+        // A locator is always strict.
+        assert message(try page.locator(".b").click()) == several
+    }
+}
+
+@tag("chrome")
+test "expect_ok gives the value of the steps" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let title = bloodwright.expect_ok(try {
+            let page = bloodwright.new_context()?.new_page()?
+            page.set_content("<title>Hello</title>")?
+            page.title()?
+        })?
+        assert title == "Hello"
+    }
+}
