@@ -476,8 +476,11 @@ priv fn read_attempt(choice: Choice, file: Option<TestFile>, elapsed_ms: u64) ->
         a.steps = f.steps.clone()
         a.attachments = f.attachments.clone()
         a.annotations = f.annotations.clone()
-        if f.duration_ms is .Some(ms) { a.duration_ms = ms }
-        if !f.error.is_empty() { a.errors.push(f.error.clone()) }
+        // The test helpers write a file when a test begins, with 0 for the time, and again when it
+        // ends. With only the first, `blood test` alone knows how the test ended.
+        let cut_off = f.duration_ms == .Some(0)
+        if f.duration_ms is .Some(ms) { if !cut_off { a.duration_ms = ms } }
+        if cut_off { if stop == "Failed" { a.errors.push(verdict_text(detail)) } } else if !f.error.is_empty() { a.errors.push(f.error.clone()) }
         for soft in f.soft_failures { if !soft.is_empty() && !a.errors.contains(soft) { a.errors.push(soft.clone()) } }
         if a.status is .Passed {
             if f.status == "skipped" { a.status = .Skipped }
@@ -494,10 +497,26 @@ priv fn verdict_text(detail: str) -> str {
     let from = verdict_start(detail)
     for line in detail[from..detail.len()].lines() {
         if line.starts_with("backtrace:") { break }
-        kept.push(line.clone())
+        kept.push(without_marks(line))
     }
     let text = std.text.join(kept, "\n").trim()
     if text.is_empty() { "the test failed without a message" } else { text }
+}
+
+/// `line` without the marks of the compiler behind names, such as "#118447dedf2c".
+priv fn without_marks(line: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) != '#' { i += 1; continue }
+        let end = i + 1
+        while end < line.len() && ((line.byte(end) >= '0' && line.byte(end) <= '9') || (line.byte(end) >= 'a' && line.byte(end) <= 'f')) { end += 1 }
+        if end - i > 12 { out.push(line[from..i]); from = end }
+        i = end
+    }
+    out.push(line[from..line.len()])
+    out
 }
 
 priv fn verdict_start(text: str) -> u64 {
