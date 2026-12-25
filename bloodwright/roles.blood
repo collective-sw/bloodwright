@@ -1,0 +1,195 @@
+// What an element is and what it is called, as assistive technology sees it. `by_role`, `named`
+// and `by_label` need this, so only their probes carry it.
+//
+// The page cannot ask Chrome for its accessibility tree, so this follows the rules themselves:
+// ARIA for explicit roles, HTML-AAM for the roles of HTML elements, and "Accessible Name and
+// Description Computation" for names. Where Chrome does something else, we do as Chrome does.
+
+namespace bloodwright
+
+/// Gives `roleOf(el)`, `nameOf(el)`, `levelOf(el)`, `labelsOf(el)` and `inTree(el)`, and
+/// `known(role)`: the role itself, or an empty text when there is no such role.
+priv const ROLES_JS: str = r#"(() => {
+  const KNOWN = new Set(("alert alertdialog application article banner blockquote button caption cell checkbox code columnheader combobox " +
+    "complementary contentinfo definition deletion dialog directory document emphasis feed figure form generic grid gridcell group heading " +
+    "img insertion link list listbox listitem log main mark marquee math menu menubar menuitem menuitemcheckbox menuitemradio meter " +
+    "navigation none note option paragraph presentation progressbar radio radiogroup region row rowgroup rowheader scrollbar search searchbox " +
+    "sectionfooter sectionheader separator slider spinbutton status strong subscript superscript switch tab table tablist tabpanel term textbox time timer toolbar " +
+    "tooltip tree treegrid treeitem").split(" "));
+  const FROM_CONTENT = new Set(("button cell checkbox columnheader gridcell heading link menuitem menuitemcheckbox menuitemradio option radio " +
+    "row rowheader switch tab tooltip treeitem").split(" "));
+  const SAME = new Set("article blockquote button caption code main math meter search time".split(" "));
+  const PLAIN = {
+    address: "group", del: "deletion", details: "group", datalist: "listbox", dfn: "term", dialog: "dialog", em: "emphasis", fieldset: "group", figure: "figure", form: "form",
+    dd: "definition", dt: "term", h1: "heading", h2: "heading", h3: "heading", h4: "heading", h5: "heading", h6: "heading", hr: "separator",
+    html: "document", ins: "insertion", li: "listitem", mark: "mark", menu: "list", nav: "navigation", ol: "list", optgroup: "group",
+    option: "option", output: "status", p: "paragraph", progress: "progressbar", strong: "strong", sub: "subscript", sup: "superscript",
+    svg: "img", table: "table", tbody: "rowgroup", textarea: "textbox", tfoot: "rowgroup", thead: "rowgroup", tr: "row", ul: "list",
+  };
+  const INPUT = {
+    button: "button", checkbox: "checkbox", file: "button", image: "button", number: "spinbutton", radio: "radio", range: "slider",
+    reset: "button", submit: "button",
+  };
+  const LANDMARK_LIMIT = "article, aside, main, nav, section, [role=article], [role=complementary], [role=main], [role=navigation], [role=region]";
+  const GLOBAL = ["aria-atomic", "aria-busy", "aria-controls", "aria-current", "aria-describedby", "aria-details", "aria-dropeffect", "aria-flowto",
+    "aria-grabbed", "aria-keyshortcuts", "aria-label", "aria-labelledby", "aria-live", "aria-owns", "aria-relevant", "aria-roledescription"];
+  const LABELABLE = "button, input:not([type=hidden]), meter, output, progress, select, textarea";
+
+  const attr = (el, name) => (el.getAttribute(name) ?? "").trim();
+  const known = role => role === "image" ? "img" : KNOWN.has(role) ? role : "";
+  const explicitOf = el => attr(el, "role").toLowerCase().split(/\s+/).map(known).find(Boolean) ?? "";
+  const isNone = role => role === "none" || role === "presentation";
+  const canFocus = el => el.tabIndex >= 0 || el.hasAttribute("tabindex");
+  // An element that says it is nothing, but can have the focus or says more about itself, is what it was.
+  const isNothing = el => isNone(explicitOf(el)) && !canFocus(el) && !GLOBAL.some(name => el.hasAttribute(name));
+  // What a list or a table is made of means nothing when the list or the table says it is nothing.
+  const partOfNothing = el => {
+    const whole = { li: "ul, ol, menu", dt: "dl", dd: "dl", tr: "table", td: "table", th: "table", tbody: "table", thead: "table", tfoot: "table" }[el.localName];
+    const parent = whole && el.parentElement?.closest(whole);
+    return !!parent && isNothing(parent);
+  };
+
+  const cellRole = el => {
+    const table = el.closest("table"), inGrid = table && ["grid", "treegrid"].includes(explicitOf(table));
+    if (el.localName === "td") return inGrid ? "gridcell" : "cell";
+    const scope = attr(el, "scope").toLowerCase();
+    if (scope === "col" || scope === "colgroup") return "columnheader";
+    if (scope === "row" || scope === "rowgroup") return "rowheader";
+    const row = el.parentElement;
+    return row?.localName === "tr" && row.querySelector(":scope > td") ? "rowheader" : "columnheader";
+  };
+  const implicitOf = el => {
+    const tag = el.localName;
+    if (SAME.has(tag)) return tag;
+    if (partOfNothing(el)) return "";
+    if (Object.hasOwn(PLAIN, tag)) return PLAIN[tag];
+    switch (tag) {
+      case "a": case "area": return el.hasAttribute("href") || el.hasAttribute("xlink:href") ? "link" : "";
+      case "aside": return el.parentElement?.closest("article, aside, nav, section") && !nameOf(el) ? "" : "complementary";
+      case "footer": return el.closest(LANDMARK_LIMIT) ? "sectionfooter" : "contentinfo";
+      case "header": return el.closest(LANDMARK_LIMIT) ? "sectionheader" : "banner";
+      case "section": return nameOf(el) ? "region" : "";
+      case "img": return el.getAttribute("alt") === "" && !attr(el, "title") && !canFocus(el) && !GLOBAL.some(name => el.hasAttribute(name)) ? "" : "img";
+      case "select": return el.multiple || el.size > 1 ? "listbox" : "combobox";
+      case "td": case "th": return cellRole(el);
+      case "input": {
+        if (el.type === "hidden") return "";
+        if (["email", "search", "tel", "text", "url"].includes(el.type) && el.list) return "combobox";
+        return el.type === "search" ? "searchbox" : INPUT[el.type] ?? "textbox";
+      }
+    }
+    return "";
+  };
+  const roleOf = el => {
+    const role = explicitOf(el);
+    if (!role) return implicitOf(el);
+    if (role === "region" && !nameOf(el)) return "";
+    return isNone(role) ? isNothing(el) ? "" : implicitOf(el) : role;
+  };
+
+  // An option of a closed list has no box of its own.
+  const inTree = el => {
+    if (el.closest("[aria-hidden=true], [inert]")) return false;
+    const list = el.closest("option, optgroup") && el.closest("select");
+    if (list) return inTree(list);
+    if (getComputedStyle(el).visibility !== "visible") return false;
+    let shown = el;
+    while (shown && getComputedStyle(shown).display === "contents") shown = shown.parentElement;
+    return !!shown && shown.checkVisibility();
+  };
+
+  const tidy = text => text.replace(/\s+/g, " ").trim();
+  const refsOf = (el, name) => attr(el, name).split(/\s+/).map(id => id && el.getRootNode().getElementById?.(id)).filter(Boolean);
+  const cssText = (el, part) => {
+    const { content, display } = getComputedStyle(el, part);
+    if (display === "none" || content === "none" || content === "normal") return "";
+    // `content: "→" / "next"` says what to read out.
+    const [, spoken] = content.match(/ \/ "((?:[^"\\]|\\.)*)"$/) ?? [];
+    const text = spoken ?? [...content.replace(/url\("(?:[^"\\]|\\.)*"\)/g, "").matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(found => found[1]).join("");
+    return display === "inline" ? text : ` ${text} `;
+  };
+  const contentOf = (el, walk) => {
+    const kids = el.shadowRoot ? el.shadowRoot.childNodes : el.localName === "slot" && el.assignedNodes().length ? el.assignedNodes() : el.childNodes;
+    let text = cssText(el, "::before");
+    for (const kid of [...kids, ...refsOf(el, "aria-owns")]) {
+      if (kid.nodeType === Node.TEXT_NODE) text += kid.data;
+      if (kid.nodeType !== Node.ELEMENT_NODE) continue;
+      const own = textFor(kid, { ...walk, top: false }), { display } = getComputedStyle(kid);
+      const apart = !["inline", "contents"].includes(display) || ["br", "img"].includes(kid.localName) || kid.parentNode !== el;
+      text += apart ? ` ${own} ` : own;
+    }
+    return text + cssText(el, "::after");
+  };
+  const childText = (el, tag, walk) => {
+    const child = [...el.children].find(child => child.localName === tag);
+    return child ? tidy(textFor(child, { ...walk, top: false })) : "";
+  };
+  // What a control inside a label or a heading adds to it: what is in the control.
+  const valueOf = (el, role) => {
+    if (role === "textbox" || role === "searchbox") return el.value ?? el.textContent;
+    if (role === "combobox" || role === "listbox") {
+      if (el.localName === "select") return [...el.selectedOptions].map(option => option.text).join(" ");
+      return el.value ?? [...el.querySelectorAll("[aria-selected=true]")].map(option => option.textContent).join(" ");
+    }
+    if (["slider", "spinbutton", "scrollbar", "meter", "progressbar"].includes(role)) return el.getAttribute("aria-valuetext") ?? el.getAttribute("aria-valuenow") ?? String(el.value ?? "");
+    return null;
+  };
+  const labelText = (label, el, seen) => tidy(textFor(label, { seen: new Set([...seen, el]), named: true, unseen: !inTree(label) }));
+  const nativeName = (el, walk) => {
+    const tag = el.localName, title = attr(el, "title");
+    const labels = tidy([...el.labels ?? []].filter(inTree).map(label => labelText(label, el, walk.seen)).join(" "));
+    if (labels) return labels;
+    if (tag === "input") {
+      if (["button", "submit", "reset"].includes(el.type)) return el.value.trim() || { submit: "Submit", reset: "Reset" }[el.type] || title;
+      if (el.type === "image") return attr(el, "alt") || title || "Submit";
+      if (["checkbox", "radio", "range", "color", "file"].includes(el.type)) return title;
+    }
+    if (tag === "input" || tag === "textarea") return title || attr(el, "placeholder") || attr(el, "aria-placeholder");
+    if (tag === "img" || tag === "area") return attr(el, "alt") || (el.hasAttribute("alt") ? "" : title);
+    if (tag === "fieldset") return childText(el, "legend", walk) || title;
+    if (tag === "figure") return childText(el, "figcaption", walk) || title;
+    if (tag === "table") return childText(el, "caption", walk) || title;
+    if (tag === "optgroup" || tag === "option" && el.hasAttribute("label")) return attr(el, "label");
+    if (el.namespaceURI === "http://www.w3.org/2000/svg") return childText(el, "title", { ...walk, unseen: true });
+    return "";
+  };
+  // `top` for the element whose name is asked, and `named` inside what labels it, where no other
+  // label counts. `unseen` when that label is hidden as a whole: then all the text in it counts.
+  const textFor = (el, walk) => {
+    if (walk.seen.has(el)) return "";
+    walk = { ...walk, seen: new Set([...walk.seen, el]) };
+    if (["script", "style", "template", "noscript"].includes(el.localName)) return "";
+    if (!walk.top && !walk.unseen && !inTree(el)) return "";
+    if (!walk.named) {
+      const refs = refsOf(el, "aria-labelledby");
+      const name = tidy(refs.map(ref => ref === el ? textFor(el, { seen: new Set(), top: true, named: true }) : labelText(ref, el, [])).join(" "));
+      if (name) return name;
+    }
+    // Whether these have a role depends on their name, and the role never says how to find that.
+    const role = ["aside", "section"].includes(el.localName) || explicitOf(el) === "region" ? explicitOf(el) : roleOf(el), label = attr(el, "aria-label");
+    if (!walk.top) {
+      const value = valueOf(el, role);
+      if (value !== null) return value || label;
+    }
+    if (label) return label;
+    const native = nativeName(el, walk);
+    if (native) return native;
+    if (!walk.top || FROM_CONTENT.has(role) || el.localName === "summary") {
+      const text = contentOf(el, walk);
+      if (text.trim()) return text;
+    }
+    // An empty `alt` says that there is nothing to tell.
+    return el.getAttribute("alt") === "" ? "" : attr(el, "title");
+  };
+  const nameOf = el => tidy(textFor(el, { seen: new Set(), top: true, named: false }));
+
+  const levelOf = el => Number(attr(el, "aria-level")) || Number(/^h([1-6])$/.exec(el.localName)?.[1]) || (roleOf(el) === "heading" ? 2 : 0);
+  // Each text that labels the element. The labels are tried one by one, not as one long name.
+  const labelsOf = el => {
+    const refs = refsOf(el, "aria-labelledby");
+    if (refs.length) return refs.map(ref => labelText(ref, el, []));
+    const label = attr(el, "aria-label");
+    return label ? [label] : [...el.labels ?? []].map(label => labelText(label, el, []));
+  };
+  return { known, LABELABLE, roleOf, nameOf, levelOf, labelsOf, inTree };
+})"#

@@ -2,14 +2,42 @@
 
 namespace bloodwright
 
-/// How a locator finds its element.
-pub enum By { Css(str), Text(str), TestId(str) }
+/// How a locator finds its element: one step of the way.
+pub enum By {
+    Css(str),
+    Text(str),
+    TestId(str),
+    Words(Words),
+    Label(Words),
+    Role(str),
+    /// Goes on in the document of a frame.
+    Frame(str),
+    // The others choose among what the step before found.
+    HasText(Words),
+    Name(Words),
+    Level(u64),
+    Parent,
+    Last,
+}
+
+/// How a text is compared. All but `Pattern` ignore how it is spaced.
+pub enum Words {
+    /// Contains it, in any case.
+    Part(str),
+    /// Is this and nothing else, in the same case.
+    Exact(str),
+    /// Matches this JavaScript regular expression, which can start with `(?i)`.
+    Pattern(str),
+}
+
+/// A step that another one follows.
+priv struct Step { by: By, index: Option<u64> }
 
 /// A way to find one element, resolved again on every use.
 ///
 /// A plain value that makes no call to the browser until it is used. Unless `nth` picks a match,
 /// every use that needs one element fails with `Error.Selector` when several match.
-pub struct Locator { priv session: str, priv by: By, priv index: Option<u64>, priv timeout_ms: u64 }
+pub struct Locator { priv session: str, priv by: By, priv index: Option<u64>, priv timeout_ms: u64, priv before: Vec<Step> = [] }
 
 priv fn locate(p: Page, move by: By) -> Locator {
     Locator { session: p.session.clone(), by: move by, index: .None, timeout_ms: p.timeout_ms }
@@ -30,17 +58,139 @@ pub fn Page.by_test_id(p: Page, id: str) -> Locator { locate(p, .TestId(id.clone
 /// The `i`-th match (from 0) instead of requiring exactly one.
 pub fn Locator.nth(move l: Locator, i: u64) -> Locator { Locator { index: .Some(i), ..l } }
 
+/// The first match instead of requiring exactly one.
+pub fn Locator.first(move l: Locator) -> Locator { l.nth(0) }
+
+/// The last match instead of requiring exactly one.
+pub fn Locator.last(l: Locator) -> Locator { extend(l, .Last) }
+
+/// The locator that goes on from `l` with one more step. All of them are taken in one look.
+priv fn extend(l: Locator, move by: By) -> Locator {
+    let before = l.before.clone()
+    before.push(Step { by: l.by.clone(), index: l.index })
+    Locator { session: l.session.clone(), by: move by, index: .None, timeout_ms: l.timeout_ms, before }
+}
+
 /// The same locator with another timeout. A new locator has the timeout of its page.
 pub fn Locator.with_timeout(move l: Locator, ms: u64) -> Locator { Locator { timeout_ms: ms, ..l } }
 
-/// The call that made the locator, for messages: `locator(".row").nth(2)`.
+// The page and a locator find with the same calls. A locator finds inside the elements that it
+// matches itself, all of them, and only what is meant in the end must be one element.
+
+/// By CSS selector, inside this one.
+pub fn Locator.locator(l: Locator, css: str) -> Locator { extend(l, .Css(css.clone())) }
+
+/// By visible text, as `Page.by_text`, inside this one.
+pub fn Locator.by_text(l: Locator, text: str) -> Locator { extend(l, .Text(text.clone())) }
+
+/// By `data-testid` attribute, inside this one.
+pub fn Locator.by_test_id(l: Locator, id: str) -> Locator { extend(l, .TestId(id.clone())) }
+
+/// By visible text that is `text` and nothing more, in the same case; the smallest such element.
+pub fn Page.by_text_exact(p: Page, text: str) -> Locator { locate(p, .Words(.Exact(text.clone()))) }
+
+/// By visible text that is `text` and nothing more, inside this one.
+pub fn Locator.by_text_exact(l: Locator, text: str) -> Locator { extend(l, .Words(.Exact(text.clone()))) }
+
+/// By visible text that matches a JavaScript regular expression; the smallest such element.
+///
+/// Start the pattern with `(?i)` to ignore case. Runs of space count as one space.
+pub fn Page.by_text_matching(p: Page, pattern: str) -> Locator { locate(p, .Words(.Pattern(pattern.clone()))) }
+
+/// By visible text that matches a pattern, inside this one.
+pub fn Locator.by_text_matching(l: Locator, pattern: str) -> Locator { extend(l, .Words(.Pattern(pattern.clone()))) }
+
+/// By ARIA role, such as "button", "link" or "heading". Most HTML elements have one by themselves.
+///
+/// Elements that are hidden from assistive technology are not found. `named` and its kin choose
+/// by accessible name, and `level` by the level of a heading.
+pub fn Page.by_role(p: Page, role: str) -> Locator { locate(p, .Role(role.clone())) }
+
+/// By ARIA role, inside this one.
+pub fn Locator.by_role(l: Locator, role: str) -> Locator { extend(l, .Role(role.clone())) }
+
+/// By label: a `<label>`, `aria-label` or `aria-labelledby` that contains `text`, in any case.
+pub fn Page.by_label(p: Page, text: str) -> Locator { locate(p, .Label(.Part(text.clone()))) }
+
+/// By label, inside this one.
+pub fn Locator.by_label(l: Locator, text: str) -> Locator { extend(l, .Label(.Part(text.clone()))) }
+
+/// By label that is `text` and nothing more, in the same case.
+pub fn Page.by_label_exact(p: Page, text: str) -> Locator { locate(p, .Label(.Exact(text.clone()))) }
+
+/// By label that is `text` and nothing more, inside this one.
+pub fn Locator.by_label_exact(l: Locator, text: str) -> Locator { extend(l, .Label(.Exact(text.clone()))) }
+
+/// By label that matches a pattern, as in `by_text_matching`.
+pub fn Page.by_label_matching(p: Page, pattern: str) -> Locator { locate(p, .Label(.Pattern(pattern.clone()))) }
+
+/// By label that matches a pattern, inside this one.
+pub fn Locator.by_label_matching(l: Locator, pattern: str) -> Locator { extend(l, .Label(.Pattern(pattern.clone()))) }
+
+/// The document in the one `<iframe>` that `css` matches, to find elements in.
+///
+/// Used by itself, it is the root element of that document. The frame must have the origin of the
+/// page, as one with `srcdoc` does; any other is `Error.Selector`.
+pub fn Page.frame_locator(p: Page, css: str) -> Locator { locate(p, .Frame(css.clone())) }
+
+/// The document in the one `<iframe>` that `css` matches inside this one.
+pub fn Locator.frame_locator(l: Locator, css: str) -> Locator { extend(l, .Frame(css.clone())) }
+
+/// Only the matches whose text contains `text`, in any case.
+pub fn Locator.filter_text(l: Locator, text: str) -> Locator { extend(l, .HasText(.Part(text.clone()))) }
+
+/// Only the matches whose text is `text` and nothing more, in the same case.
+pub fn Locator.filter_text_exact(l: Locator, text: str) -> Locator { extend(l, .HasText(.Exact(text.clone()))) }
+
+/// Only the matches whose text matches a pattern, as in `by_text_matching`.
+pub fn Locator.filter_text_matching(l: Locator, pattern: str) -> Locator { extend(l, .HasText(.Pattern(pattern.clone()))) }
+
+/// Only the matches whose accessible name contains `name`, in any case.
+pub fn Locator.named(l: Locator, name: str) -> Locator { extend(l, .Name(.Part(name.clone()))) }
+
+/// Only the matches whose accessible name is `name` and nothing more, in the same case.
+pub fn Locator.named_exact(l: Locator, name: str) -> Locator { extend(l, .Name(.Exact(name.clone()))) }
+
+/// Only the matches whose accessible name matches a pattern, as in `by_text_matching`.
+pub fn Locator.named_matching(l: Locator, pattern: str) -> Locator { extend(l, .Name(.Pattern(pattern.clone()))) }
+
+/// Only the headings of this level: 1 for `<h1>`.
+pub fn Locator.level(l: Locator, level: u64) -> Locator { extend(l, .Level(level)) }
+
+/// The element that each match is directly in.
+pub fn Locator.parent(l: Locator) -> Locator { extend(l, .Parent) }
+
+/// The calls that made the locator, for messages: `locator(".row").nth(2).by_text("Save")`.
 priv fn locator_target(l: Locator) -> str {
-    let call = match l.by {
+    let calls: Vec<str> = [step_call(step.by, step.index) for step in l.before]
+    calls.push(step_call(l.by, l.index))
+    std.text.join(calls, ".")
+}
+
+priv fn step_call(by: By, index: Option<u64>) -> str {
+    let call = match by {
         .Css(css) => "locator(${json_string(css)})",
         .Text(text) => "by_text(${json_string(text)})",
         .TestId(id) => "by_test_id(${json_string(id)})",
+        .Words(words) => words_call("by_text", words),
+        .Label(words) => words_call("by_label", words),
+        .Role(role) => "by_role(${json_string(role)})",
+        .Frame(css) => "frame_locator(${json_string(css)})",
+        .HasText(words) => words_call("filter_text", words),
+        .Name(words) => words_call("named", words),
+        .Level(level) => "level($level)",
+        .Parent => "parent()",
+        .Last => "last()",
     }
-    if l.index is .Some(i) { "$call.nth($i)" } else { call }
+    if index is .Some(i) { "$call.nth($i)" } else { call }
+}
+
+priv fn words_call(name: str, words: Words) -> str {
+    match words {
+        .Part(text) => "$name(${json_string(text)})",
+        .Exact(text) => "${name}_exact(${json_string(text)})",
+        .Pattern(pattern) => "${name}_matching(${json_string(pattern)})",
+    }
 }
 
 priv fn locator_wait(l: Locator, action: str) -> Wait needs { Browser } { wait_start(action, locator_target(l), l.timeout_ms) }
@@ -52,13 +202,13 @@ priv fn watching_wait(l: Locator, action: str) -> Wait needs { Browser } { Wait 
 /// Waits until the one element is there and `look` finds it ready.
 priv fn await_element(l: Locator, action: str, look: str, arg: str) -> Probe needs { Browser } fails { Error } {
     let wait = locator_wait(l, action)
-    wait_ready(mut wait, l.session, probe_js(l.by, l.index, .One, look, arg))?
+    wait_ready(mut wait, l.session, chain_js(l, .One, look, arg))?
 }
 
 /// Looks once, whatever there is to see.
 priv fn look_now(l: Locator, action: str, reach: Reach, look: str) -> Probe needs { Browser } fails { Error } {
     let wait = locator_wait(l, action)
-    wait_answer(mut wait, l.session, probe_js(l.by, l.index, reach, look, ""))?
+    wait_answer(mut wait, l.session, chain_js(l, reach, look, ""))?
 }
 
 /// The text a person would see (`innerText`), trimmed.
@@ -112,11 +262,17 @@ pub fn Locator.wait_for_text(l: Locator, want: str) needs { Browser } fails { Er
 /// on: the next call waits by itself, or use `wait_for_url`.
 pub fn Locator.click(l: Locator) needs { Browser } fails { Error } {
     let wait = watching_wait(l, "click")
-    let js = probe_js(l.by, l.index, .One, LOOK_ACTIONABLE, "click")
+    let _ = click_until_landed(l, mut wait, chain_js(l, .One, LOOK_ACTIONABLE, "click"))?
+}
+
+/// Clicks when the probe `js` is ready, until the click lands on the element. Returns the probe of
+/// that click. A probe with a `value` says that no click is needed.
+priv fn click_until_landed(l: Locator, mut wait: Wait, js: str) -> Probe needs { Browser } fails { Error } {
     loop {
         let found = wait_ready(mut wait, l.session, js)?
+        if found.value.is_some() { return found }
         let landed = click_at(wait, l.session, found.x ?? 0.0, found.y ?? 0.0)?
-        if landed.is_empty() { return }
+        if landed.is_empty() { return found }
         wait_retry(mut wait, "the click landed on $landed")?
     }
 }
@@ -168,7 +324,7 @@ priv fn last_event(move r: Result<(), Error>) fails { Error } {
 /// text, such as a checkbox or a date, is `Error.Selector` at once.
 pub fn Locator.fill(l: Locator, text: str) needs { Browser } fails { Error } {
     let wait = locator_wait(l, "fill")
-    let _ = wait_ready(mut wait, l.session, probe_js(l.by, l.index, .One, LOOK_EDITABLE, text))?
+    let _ = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_EDITABLE, text))?
     try { cdp_insert_text(l.session, text, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
 }
 
@@ -179,7 +335,7 @@ pub fn Locator.fill(l: Locator, text: str) needs { Browser } fails { Error } {
 pub fn Locator.press(l: Locator, key: str) needs { Browser } fails { Error } {
     let known = find_key(key)?
     let wait = watching_wait(l, "press")
-    let _ = wait_ready(mut wait, l.session, probe_js(l.by, l.index, .One, LOOK_ACTIONABLE, "press"))?
+    let _ = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_ACTIONABLE, "press"))?
     press_key(wait, l.session, known)?
 }
 

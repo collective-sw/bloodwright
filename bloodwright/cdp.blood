@@ -351,3 +351,20 @@ priv fn session_end(from: str, method: str, event: str) -> Option<SessionEnd> {
     let session = try { std.json.Cursor.new(event).field("params")?.field("sessionId")?.as_str()? } catch { std.json.Bad { .. } => return .None }
     .Some(SessionEnd { session, why: PAGE_CLOSED })
 }
+
+// ---- For the locator actions of 0.2 ----------------------------------------------------------
+
+/// Moves the mouse and waits until the page has handled that, which takes up to one frame.
+priv fn cdp_mouse_hover(session: str, x: f64, y: f64, timeout_ms: u64) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y}", timeout_ms)?
+}
+
+/// Presses and releases the left button a second time, so that the page sees a double click.
+/// `cdp_mouse_press` and `cdp_mouse_release` come first, at the same place.
+priv fn cdp_mouse_second_click(session: str, x: f64, y: f64, timeout_ms: u64) needs { Browser } fails { Error } {
+    let steps: Vec<(str, u64)> = [("mousePressed", 1), ("mouseReleased", 0)]
+    for (kind, buttons) in steps {
+        let params = "{\"type\":\"$kind\",\"x\":$x,\"y\":$y,\"button\":\"left\",\"buttons\":$buttons,\"clickCount\":2}"
+        let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
+    }
+}

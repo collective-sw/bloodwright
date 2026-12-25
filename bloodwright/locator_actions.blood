@@ -1,0 +1,59 @@
+// The actions that 0.2 adds. All but `focus` and `scroll_into_view` wait as `click` does.
+
+namespace bloodwright
+
+/// Picks an option of a `<select>`, by its `value`, or by its label when no value fits.
+///
+/// Waits until the element is ready as for `click`, and until it has such an option that is not
+/// disabled. The page gets an `input` and a `change` event. In a `<select multiple>` it becomes the
+/// only one that is picked. Any other element is `Error.Selector` at once.
+pub fn Locator.select_option(l: Locator, value: str) needs { Browser } fails { Error } {
+    let wait = watching_wait(l, "select_option")
+    let _ = wait_ready(mut wait, l.session, chain_js(l, .One, look_select(), value))?
+}
+
+/// Moves the mouse to the middle of the element, and leaves it there.
+///
+/// Waits as `click` does. Returns when the page has seen the mouse.
+pub fn Locator.hover(l: Locator) needs { Browser } fails { Error } {
+    let wait = watching_wait(l, "hover")
+    let found = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_ACTIONABLE, "point"))?
+    try { cdp_mouse_hover(l.session, found.x ?? 0.0, found.y ?? 0.0, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
+}
+
+/// Clicks twice, so that the page gets two clicks and a `dblclick`.
+///
+/// The first click is that of `click`. The second one follows at once in the same place, whatever
+/// is there by then.
+pub fn Locator.dblclick(l: Locator) needs { Browser } fails { Error } {
+    let wait = watching_wait(l, "dblclick")
+    let found = click_until_landed(l, mut wait, chain_js(l, .One, LOOK_ACTIONABLE, "click"))?
+    try { last_event(try cdp_mouse_second_click(l.session, found.x ?? 0.0, found.y ?? 0.0, answer_time(wait)))? } catch {
+        e => fail during(wait, e, NO_REPLY),
+    }
+}
+
+/// Makes sure that a checkbox, a radio button or a switch is checked, and clicks it if it is not.
+///
+/// Waits as `click` does, and then until the page shows it as checked. Works on `<input>`, on
+/// elements with such a role and `aria-checked`, and on the `<label>` of one. Anything else is
+/// `Error.Selector` at once.
+pub fn Locator.check(l: Locator) needs { Browser } fails { Error } { set_checked(l, "check", "true")? }
+
+/// Makes sure that a checkbox or a switch is not checked. A radio button that is checked is
+/// `Error.Selector`, because only another one can uncheck it.
+pub fn Locator.uncheck(l: Locator) needs { Browser } fails { Error } { set_checked(l, "uncheck", "false")? }
+
+priv fn set_checked(l: Locator, action: str, want: str) needs { Browser } fails { Error } {
+    let wait = watching_wait(l, action)
+    if click_until_landed(l, mut wait, chain_js(l, .One, look_check(), want))?.value.is_some() { return }
+    // One click must do. Another one would undo it when the page is only slow to show it.
+    let _ = wait_ready(mut wait, l.session, chain_js(l, .One, look_checked(), want))?
+}
+
+/// Gives the element the focus, without the mouse. Waits until it takes it.
+pub fn Locator.focus(l: Locator) needs { Browser } fails { Error } { let _ = await_element(l, "focus", LOOK_FOCUS, "")? }
+
+/// Scrolls until the element is in the middle of the visible part of the page, unless all of it is
+/// visible already. Waits until the element is visible in the sense of `wait_for`.
+pub fn Locator.scroll_into_view(l: Locator) needs { Browser } fails { Error } { let _ = await_element(l, "scroll_into_view", LOOK_SCROLL, "")? }
