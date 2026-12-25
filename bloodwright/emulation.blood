@@ -52,6 +52,11 @@ priv fn check_options(options: ContextOptions) fails { Error } {
     if options.device_scale_factor is .Some(scale) && !(scale > 0.0) { fail .Protocol { method: call, detail: "a device_scale_factor of $scale is not above 0" } }
     if options.geolocation is .Some(place) { check_place(call, place)? }
     if !options.base_url.is_empty() { check_base(options.base_url)? }
+    if options.proxy is .Some(proxy) {
+        if proxy_mistake(proxy) is .Some(why) { fail .Protocol { method: call, detail: why } }
+    }
+    if !options.downloads_dir.is_empty() && !options.accept_downloads { fail .Protocol { method: call, detail: "downloads_dir needs accept_downloads: true" } }
+    if !options.downloads_dir.is_empty() && !options.downloads_dir.starts_with("/") { fail .Protocol { method: call, detail: "the downloads_dir ${json_string(options.downloads_dir)} must start at the root, with /" } }
 }
 
 priv fn check_place(call: str, place: Geolocation) fails { Error } {

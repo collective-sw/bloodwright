@@ -14,7 +14,56 @@ pub struct LaunchOptions {
     /// Extra command-line flags, added after Bloodwright's own.
     pub args: Vec<str> = [],
     pub start_timeout_ms: u64 = 15_000,
+    /// An installed Chrome by its name, when `executable` is empty: "chrome", "chrome-beta",
+    /// "chrome-dev", "chrome-canary", "chromium" or "chromium-headless-shell". Empty: as for
+    /// `executable`.
+    pub channel: str = "",
+    /// Flags of Bloodwright's own to leave out, such as "--disable-background-networking". Those that
+    /// keep the browser to this machine, to its profile and off your keychain cannot be left out.
+    pub ignore_default_args: Vec<str> = [],
+    /// Environment variables for Chrome, added to those of this process.
+    pub env: Vec<(str, str)> = [],
+    /// Where all requests of the browser go. `ContextOptions.proxy` has one for a single context.
+    pub proxy: Option<Proxy> = .None,
+    /// Waits so long before each mouse and key event and each navigation, to watch what a test does.
+    pub slow_mo_ms: u64 = 0,
 }
+
+/// A proxy server. One that asks for a name and a password is not supported.
+@derive(Eq, Show)
+pub struct Proxy {
+    /// Such as "http://127.0.0.1:3128", "socks5://127.0.0.1:1080" or "127.0.0.1:3128".
+    pub server: str,
+    /// The hosts to ask without it, such as "localhost" and ".shop.test".
+    pub bypass: Vec<str> = [],
+}
+
+/// What is wrong with `proxy`, if anything. Chrome would go without it and not say so.
+priv fn proxy_mistake(proxy: Proxy) -> Option<str> {
+    let shown = json_string(quoted(proxy.server))
+    if proxy.server.is_empty() || proxy.server.contains(" ") || proxy.server.contains(",") || proxy.server.contains(";") {
+        return .Some("$shown is not a proxy server; write it as in \"http://127.0.0.1:3128\"")
+    }
+    if proxy.server.contains("@") { return .Some("a proxy server with a name and a password is not supported") }
+    for host in proxy.bypass {
+        if host.is_empty() || host.contains(",") || host.contains(";") { return .Some("${json_string(quoted(host))} in the bypass of a proxy is not one host") }
+    }
+    .None
+}
+
+/// Chrome leaves out this machine unless it is told not to. A test is mostly about a server on it.
+/// The last rule that fits counts, so `bypass` can still name this machine.
+priv fn bypass_list(proxy: Proxy) -> str {
+    let hosts: Vec<str> = ["<-loopback>"]
+    for host in proxy.bypass { if host != "<-loopback>" { hosts.push(host.clone()) } }
+    std.text.join(hosts, ",")
+}
+
+/// The program that a launch with these options starts. Fails when there is none.
+pub fn chrome_path(options: LaunchOptions = LaunchOptions {}) -> str needs { std.sys.Process, std.sys.Env } fails { Error } { find_chrome(options)? }
+
+/// The browser that Bloodwright drives: "chromium".
+pub fn browser_name() -> str { "chromium" }
 
 /// Runs Chrome (`$0` with the arguments) for as long as our end of its stdin pipe is open. The
 /// pipe closes however our process ends, even on a trap or `kill -9`. Then Chrome is stopped, by
@@ -65,6 +114,7 @@ priv struct Chrome { child: std.sys.IoChild, endpoint: str }
 priv fn start_chrome(options: LaunchOptions) -> Chrome
     needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Error }
 {
+    check_launch(options)?
     let executable = find_chrome(options)?
     let temp_profile = if options.profile_dir.is_empty() { temp_profile_path()? } else { "" }
     let profile = if temp_profile.is_empty() { options.profile_dir.clone() } else { temp_profile.clone() }
@@ -72,7 +122,7 @@ priv fn start_chrome(options: LaunchOptions) -> Chrome
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", WATCHDOG, executable.clone()]
     for flag in move chrome_flags(options, profile) { cmd.args.push(flag) }
-    cmd.env = .Some(watchdog_env(temp_profile))
+    cmd.env = .Some(watchdog_env(temp_profile, options.env))
     let streams = std.sys.SpawnOptions.piped()
     streams.stdout = .Null
     let child = try { std.sys.spawn_io(cmd, streams)? } catch {
@@ -101,13 +151,16 @@ priv fn stop_child(move child: std.sys.IoChild) needs { std.sys.Process } {
 /// so that no caller of Bloodwright needs `std.sys.Fs`.
 priv fn find_chrome(options: LaunchOptions) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
     if !options.executable.is_empty() { return options.executable.clone() }
-    if std.sys.Env.var_non_empty("BLOODWRIGHT_CHROME") is .Some(path) { return path }
+    if options.channel.is_empty() && std.sys.Env.var_non_empty("BLOODWRIGHT_CHROME") is .Some(path) { return path }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let names = if options.channel.is_empty() { chrome_candidates(home, options.headless) } else { channel_candidates(home, options.channel)? }
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", FIND_PROGRAM, "sh"]
-    for name in move chrome_candidates(std.sys.Env.var("HOME") ?? "", options.headless) { cmd.args.push(name) }
+    for name in move names { cmd.args.push(name) }
     let found = try { std.sys.Process.run_status(cmd)?.stdout } catch {
         std.sys.IoError { kind, path } => fail .Launch { detail: "$path: ${kind.message()}" },
     }
+    if found.is_empty() && !options.channel.is_empty() { fail .Launch { detail: "the channel \"${options.channel}\" is not installed" } }
     if found.is_empty() { fail .Launch { detail: "no executable found; set BLOODWRIGHT_CHROME or LaunchOptions.executable" } }
     found
 }
@@ -124,6 +177,53 @@ priv fn chrome_candidates(home: str, headless: bool) -> Vec<str> {
         if !home.is_empty() { names.push("$home/Applications/$app.app/Contents/MacOS/$app") }
     }
     names
+}
+
+/// Where the Chrome of `channel` usually is on Linux and macOS.
+priv fn channel_candidates(home: str, channel: str) -> Vec<str> fails { Error } {
+    let (programs, app): (Vec<str>, str) = match channel {
+        "chrome" => (["google-chrome-stable", "google-chrome", "/opt/google/chrome/chrome"], "Google Chrome"),
+        "chrome-beta" => (["google-chrome-beta", "/opt/google/chrome-beta/chrome"], "Google Chrome Beta"),
+        "chrome-dev" => (["google-chrome-unstable", "/opt/google/chrome-unstable/chrome"], "Google Chrome Dev"),
+        "chrome-canary" => (["google-chrome-canary", "/opt/google/chrome-canary/chrome"], "Google Chrome Canary"),
+        "chromium" => (["chromium", "chromium-browser", "/snap/bin/chromium"], "Chromium"),
+        "chromium-headless-shell" => (["chrome-headless-shell", "chromium-headless-shell"], ""),
+        _ => fail .Launch { detail: "the channel ${json_string(quoted(channel))} is not known; use \"chrome\", \"chrome-beta\", \"chrome-dev\", \"chrome-canary\", \"chromium\" or \"chromium-headless-shell\"" },
+    }
+    let names = programs
+    if app.is_empty() { return names }
+    names.push("/Applications/$app.app/Contents/MacOS/$app")
+    if !home.is_empty() { names.push("$home/Applications/$app.app/Contents/MacOS/$app") }
+    names
+}
+
+/// The flags that `ignore_default_args` must not leave out.
+priv const KEPT_FLAGS: Vec<str> = ["user-data-dir", "remote-debugging-address", "remote-debugging-port", "use-mock-keychain", "password-store"]
+
+/// The name of a flag: "lang" for "--lang=de". Chrome takes one dash for two.
+priv fn flag_name(flag: str) -> str {
+    let start: u64 = 0
+    while start < flag.len() && start < 2 && flag.byte(start) == '-' { start += 1 }
+    flag[start..flag.find("=") ?? flag.len()].clone()
+}
+
+/// Refuses what would open the browser to other machines or delete a folder that is not ours, before
+/// anything is started.
+priv fn check_launch(options: LaunchOptions) fails { Error } {
+    for flag in options.ignore_default_args {
+        if KEPT_FLAGS.contains(flag_name(flag)) { fail .Launch { detail: "ignore_default_args cannot leave out ${json_string(quoted(flag))}, which keeps the browser and your data safe" } }
+    }
+    for arg in options.args {
+        if flag_name(arg) == "remote-debugging-address" && !arg.ends_with("=127.0.0.1") {
+            fail .Launch { detail: "${json_string(quoted(arg))} in args would let other machines control the browser" }
+        }
+    }
+    for (name, _) in options.env {
+        if name.is_empty() || name.contains("=") || name == TEMP_PROFILE_VAR { fail .Launch { detail: "${json_string(quoted(name))} cannot be a name in env" } }
+    }
+    if options.proxy is .Some(proxy) {
+        if proxy_mistake(proxy) is .Some(why) { fail .Launch { detail: why } }
+    }
 }
 
 /// Chrome's command line. The user's own arguments come last, so they win.
@@ -143,6 +243,12 @@ priv fn chrome_flags(options: LaunchOptions, profile: str) -> Vec<str> {
         "--disable-component-update",
     ]
     if options.headless { flags.push("--headless=new") }
+    if options.proxy is .Some(proxy) {
+        flags.push("--proxy-server=${proxy.server}")
+        flags.push("--proxy-bypass-list=${bypass_list(proxy)}")
+    }
+    let left_out: Vec<str> = [flag_name(flag) for flag in options.ignore_default_args]
+    flags.retain({ flag => !left_out.contains(flag_name(flag)) })
     // Instead of the new tab page, which loads things from the network.
     flags.push("about:blank")
     for arg in options.args { flags.push(arg.clone()) }
@@ -158,12 +264,16 @@ priv fn temp_profile_path() -> str needs { std.sys.Env, std.sys.Random } fails {
 }
 
 /// Our own environment, with exactly one `TEMP_PROFILE_VAR`. An inherited one must never pass:
-/// it names a folder to delete.
-priv fn watchdog_env(temp_profile: str) -> Vec<str> needs { std.sys.Env } {
+/// it names a folder to delete. `more` wins over ours.
+priv fn watchdog_env(temp_profile: str, more: Vec<(str, str)> = []) -> Vec<str> needs { std.sys.Env } {
     let entries: Vec<str> = ["$TEMP_PROFILE_VAR=$temp_profile"]
     for (key, value) in std.sys.Env.vars() {
-        if key != TEMP_PROFILE_VAR { entries.push("$key=$value") }
+        if key == TEMP_PROFILE_VAR { continue }
+        let replaced = false
+        for (name, _) in more { if name == key { replaced = true } }
+        if !replaced { entries.push("$key=$value") }
     }
+    for (name, value) in more { entries.push("$name=$value") }
     entries
 }
 

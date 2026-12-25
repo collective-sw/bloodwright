@@ -43,7 +43,7 @@ test "what is no storage state is refused, and a file that is none is named" {
         assert message(try load_storage_state("/s/a.json")).starts_with("load_storage_state failed: /s/a.json is not a storage state: ")
         std.sys.Fs.write_atomic("/s/b.json", [0xFFu8])?
         assert message(try load_storage_state("/s/b.json")) == "load_storage_state failed: /s/b.json is not text"
-        assert message(try StorageState {}.save("/s/a.json/b.json")).starts_with("StorageState.save failed: could not write /s/a.json/b.json: ")
+        assert message(try StorageState {}.save("/s/a.json/b.json")).starts_with("save failed: could not write /s/a.json/b.json: ")
         StorageState {}.save("/s/new/c.json")?
         assert load_storage_state("/s/new/c.json")? == StorageState {}
     }

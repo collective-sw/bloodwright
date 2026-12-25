@@ -132,7 +132,7 @@ pub fn StorageState.save(s: StorageState, path: str) needs { std.sys.Fs } fails 
         }
         std.sys.AtomicFile.commit(move file)?
     } catch {
-        std.sys.IoError { kind, .. } => fail .Protocol { method: "StorageState.save", detail: "could not write $path: ${kind.message()}" },
+        std.sys.IoError { kind, .. } => fail .Protocol { method: "save", detail: "could not write $path: ${kind.message()}" },
     }
 }
 

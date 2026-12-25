@@ -795,3 +795,29 @@ priv fn cdp_add_replaceable_script(session: str, script: str) -> str needs { Bro
 priv fn cdp_remove_init_script(session: str, name: str) needs { Browser } fails { Error } {
     let _ = cdp_call(session, "Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${json_string(name)}}", COMMAND_TIMEOUT_MS)?
 }
+
+priv fn cdp_create_context_with_proxy(server: str, bypass: str) -> str needs { Browser } fails { Error } {
+    let params = "{\"disposeOnDetach\":true,\"proxyServer\":${json_string(server)},\"proxyBypassList\":${json_string(bypass)}}"
+    cdp_command<ContextReply>("", "Target.createBrowserContext", params, COMMAND_TIMEOUT_MS)?.browserContextId
+}
+
+@derive(std.Json)
+priv struct DefaultContextReply { defaultBrowserContextId: Option<str> }
+
+/// The id of the context that the browser came with.
+priv fn cdp_default_context() -> str needs { Browser } fails { Error } {
+    cdp_command<DefaultContextReply>("", "Target.getBrowserContexts", "{}", COMMAND_TIMEOUT_MS)?.defaultBrowserContextId
+        ?? fail .Protocol { method: "Target.getBrowserContexts", detail: "this Chrome is too old: it does not name its default context" }
+}
+
+/// Closes the page of `session` without asking it.
+priv fn cdp_close_page(session: str) needs { Browser } fails { Error } { let _ = cdp_call(session, "Page.close", "{}", COMMAND_TIMEOUT_MS)? }
+
+/// Whether a command as it goes over the wire is a mouse, touch or key event, or a navigation.
+priv fn cdp_is_action(frame: str) -> bool {
+    let method = "\"method\":\""
+    let .Some(at) = index_of(frame, method) else { return false }
+    let name: view str = frame[at + method.len()..frame.len()]
+    for start in ["Input.dispatch", "Input.insertText\"", "Page.navigate", "Page.reload\""] { if name.starts_with(start) { return true } }
+    false
+}

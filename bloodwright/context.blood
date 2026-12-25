@@ -6,7 +6,13 @@ namespace bloodwright
 pub fn version() -> str needs { Browser } fails { Error } { cdp_version()? }
 
 /// An isolated set of cookies and storage, like a fresh browser profile.
-pub struct Context { priv id: str, priv timeout_ms: u64, priv options: ContextOptions = ContextOptions {} }
+pub struct Context {
+    priv id: str,
+    priv timeout_ms: u64,
+    priv options: ContextOptions = ContextOptions {},
+    /// Whether it is the one that the browser came with, which cannot be closed.
+    priv lasting: bool = false,
+}
 
 /// The size of the part of a page that is visible, in CSS pixels.
 @derive(Copy, Eq, Show)
@@ -52,6 +58,11 @@ pub struct ContextOptions {
     pub base_url: str = "",
     /// Cookies and local storage to start with, from `Context.storage_state` or `load_storage_state`.
     pub storage_state: Option<StorageState> = .None,
+    /// Where the requests of the context go, instead of `LaunchOptions.proxy`.
+    pub proxy: Option<Proxy> = .None,
+    /// The folder for the files of `accept_downloads`, from the root on. They stay there, under the
+    /// names that `Download.path` has. Empty: the browser's temporary profile.
+    pub downloads_dir: str = "",
 }
 
 /// Opens a context of its own for a test or a login. It lasts until it is closed or our
@@ -61,13 +72,33 @@ pub fn new_context() -> Context needs { Browser } fails { Error } { new_context_
 /// Opens a context as `new_context` does, set up by `options`.
 pub fn new_context_with(options: ContextOptions) -> Context needs { Browser } fails { Error } {
     check_options(options)?
-    let id = cdp_create_context()?
+    let id = if options.proxy is .Some(proxy) { cdp_create_context_with_proxy(proxy.server, bypass_list(proxy))? } else { cdp_create_context()? }
     errdefer dispose_quietly(id)
-    if options.accept_downloads { accept_downloads(id)? }
     let context = Context { id: id.clone(), timeout_ms: DEFAULT_TIMEOUT_MS, options: options.clone() }
+    set_up_context(context, options)?
+    context
+}
+
+/// The context that the browser came with. With `LaunchOptions.profile_dir`, its cookies and storage
+/// are those of that profile, and are still there at the next launch.
+///
+/// `Context.close` closes the pages that were opened with it, and nothing more. What is set for it,
+/// such as permissions, counts for all who use the same browser.
+pub fn default_context(options: ContextOptions = ContextOptions {}) -> Context needs { Browser } fails { Error } {
+    check_options(options)?
+    if options.proxy.is_some() { fail .Protocol { method: "default_context", detail: "the browser has its proxy already; set it in LaunchOptions" } }
+    let context = Context { id: cdp_default_context()?, timeout_ms: DEFAULT_TIMEOUT_MS, options: options.clone(), lasting: true }
+    set_up_context(context, options)?
+    context
+}
+
+/// The settings that belong to a whole context.
+priv fn set_up_context(context: Context, options: ContextOptions) needs { Browser } fails { Error } {
+    if options.accept_downloads {
+        if options.downloads_dir.is_empty() { accept_downloads(context.id)? } else { cdp_accept_downloads(context.id, options.downloads_dir)? }
+    }
     if !options.permissions.is_empty() { context.grant_permissions(options.permissions)? }
     if options.storage_state is .Some(state) { restore_storage(context, state)? }
-    context
 }
 
 priv fn dispose_quietly(id: str) needs { Browser } { cdp_dispose_context(id) ?? return }
@@ -88,6 +119,8 @@ pub fn Context.new_page(c: Context) -> Page needs { Browser } fails { Error } { 
 
 /// Closes every page of the context and forgets its cookies and storage.
 pub fn Context.close(move c: Context) needs { Browser } fails { Error } {
-    cdp_dispose_context(c.id)?
+    if c.lasting {
+        for session in context_state(c.id).pages { unless_gone(try cdp_close_page(session))? }
+    } else { cdp_dispose_context(c.id)? }
     Browser.change_page(c.id, .ContextClosed)
 }
