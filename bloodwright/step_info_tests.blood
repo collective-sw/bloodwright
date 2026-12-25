@@ -1,0 +1,87 @@
+// What a step says about itself, steps that end themselves, checks of values, and the settings of the kept
+// files. No browser runs here.
+
+namespace bloodwright
+
+@tag("unit")
+test "a step knows its title, and an attachment knows its steps" {
+    let env = run_env([("BLOODWRIGHT_OUTPUT", "/out")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        assert step_info() == .None
+        let result = attempt_test("shop > pays") { => try {
+            expect_true(step_info().is_none(), "there is no step yet")?
+            attach_text("before", "a")?
+            step("order") {
+                step("soup") {
+                    expect_equal("the step", step_info(), .Some(StepInfo { title: "soup", title_path: ["shop", "pays", "order", "soup"] }))?
+                    attach_text("in it", "b")?
+                    Browser.pause(7)?
+                }?
+                expect_equal("the outer step", step_info(), .Some(StepInfo { title: "order", title_path: ["shop", "pays", "order"] }))?
+            }?
+            expect_equal("the time so far", test_duration_ms(), 7)?
+        } }
+        assert result.error == ""
+        assert result.attachments == [
+            Attachment { name: "before", path: "attachments/1-before.txt", content_type: "text/plain" },
+            Attachment { name: "in it", path: "attachments/2-in-it.txt", content_type: "text/plain", steps: ["order", "soup"] },
+        ]
+        assert result_text("/out/shop-pays").contains("\"content_type\":\"text/plain\"},{\"name\":\"in it\",\"path\":\"attachments/2-in-it.txt\",\"content_type\":\"text/plain\",\"steps\":[\"order\",\"soup\"]}]")
+    }
+}
+
+@tag("unit")
+test "a step can end itself as skipped, and the test goes on" {
+    let env = run_env([("BLOODWRIGHT_OUTPUT", "/out")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        let went_on = false
+        let result = attempt_test("t") { => try {
+            skippable_step("pays") { => try { step("looks for the card") { skip_step("no cards here")? }?; fail_check("it went on")? } }?
+            skippable_step("runs") { => try { Browser.pause(1)? } }?
+            went_on = true
+            // One whose failure is caught in the step does not count for a later one.
+            skippable_step("changes its mind") { => { let _: Result<(), Error> = try skip_step(); .Ok(()) } }?
+            skippable_step("breaks") { => try { fail_check("no good")? } }?
+        } }
+        assert went_on && result.message == "t: in step \"breaks\": no good\n  files: /out/t"
+        assert result_text("/out/t").contains("\"steps\":[{\"name\":\"pays\",\"duration_ms\":0,\"error\":null,\"steps\":[{\"name\":\"looks for the card\",\"duration_ms\":0,\"error\":null,\"steps\":[],\"skipped\":true}],\"skipped\":true,\"reason\":\"no cards here\"},{\"name\":\"runs\",\"duration_ms\":1,\"error\":null,\"steps\":[]},{\"name\":\"changes its mind\",\"duration_ms\":0,\"error\":null,\"steps\":[]},{\"name\":\"breaks\",\"duration_ms\":0,\"error\":\"no good\",\"steps\":[]}]")
+        // `skip` is about the whole test, also in such a step.
+        assert attempt_test("all") { => try { skippable_step("s") { => try { skip("not today")? } }?; fail_check("it went on")? } }.status == .Skipped
+        assert attempt_test("late") { => try { skippable_step("s") { => { let _: Result<(), Error> = try skip_step(); .Ok(()) } }?; skippable_step("u") { => try { skip()? } }? } }.status == .Skipped
+        assert attempt_test("plain") { => try { step("s") { skip_step()? }? } }.error == "skip_step is for the body of skippable_step; to skip the whole test, use skip"
+    }
+}
+
+@tag("unit")
+test "checks of values show what they got and what they wanted" {
+    let list: Vec<u64> = [1, 2]
+    let good: Vec<Result<(), Error>> = [
+        try expect_not_equal("n", 1u64, 2), try expect_contains("t", "a menu", "men"), try expect_item("l", list, 2), try expect_length("l", list, 2), try expect_above("n", 3u64, 2), try expect_at_least("n", 2u64, 2),
+        try expect_below("n", 1u64, 2), try expect_at_most("n", 2u64, 2), try expect_close("n", 0.1 + 0.2, 0.3), try expect_close("n", 1.0, 2.0, 1.5), try expect_above("n", "b", "a"),
+    ]
+    for one in good { assert one.is_ok() }
+    let rows: Vec<(Result<(), Error>, str)> = [
+        (try expect_not_equal("n", 2u64, 2), "n: got 2, and it should be something else"), (try expect_contains("t", "a \"menu\"", "soup"), "t: \"a \\\"menu\\\"\" has no \"soup\" in it"),
+        (try expect_item("l", list, 3), "l: 3 is not in [1, 2]"), (try expect_length("l", list, 3), "l: got 2 items, not 3: [1, 2]"),
+        (try expect_above("n", 2u64, 2), "n: got 2, which is not above 2"), (try expect_at_least("n", 1u64, 2), "n: got 1, which is not at least 2"), (try expect_below("n", 2u64, 2), "n: got 2, which is not below 2"),
+        (try expect_at_most("n", 3u64, 2), "n: got 3, which is not at most 2"), (try expect_close("n", 1.0, 1.5), "n: got 1.0, which is not within 0.005 of 1.5"), (try expect_close("n", 1.5, 1.0, 0.5), "n: got 1.5, which is not within 0.5 of 1.0"),
+        (try expect_above("n", 0.0f64 / 0.0, 1.0), "n: got NaN, which is not above 1.0"),
+    ]
+    for (got, want) in rows { std.r#test.assert_eq_str(want, message(got.clone()), want) }
+    let long = std.text.repeat("é", 300)
+    assert message(try expect_contains("t", long, "x")) == "t: \"${std.text.repeat("é", 200)}...\" has no \"x\" in it"
+}
+
+@tag("unit")
+test "the kept picture, traces and videos take options, and those of the test go first" {
+    let s = read_project(r#"{"screenshot":{"mode":"on","fullPage":true,"omitBackground":true},"trace":{"mode":"on-all-retries"},"video":{"mode":"retain-on-first-failure","size":{"width":320,"height":200}}}"#)?
+    assert s.screenshot == .Some(.On) && s.full_page && s.omit_background && s.trace == .Some(.OnAllRetries) && s.video == .Some(.RetainOnFirstFailure) && s.video_size == .Some(Viewport { width: 320, height: 200 })
+    let own = with_options(s, TestOptions { screenshot: .Some(.Off), trace: .Some(.Off), video: .Some(.On), video_size: .Some(Viewport { width: 64, height: 48 }) })
+    assert own.screenshot == .Some(.Off) && own.trace == .Some(.Off) && own.video == .Some(.On) && own.video_size == .Some(Viewport { width: 64, height: 48 })
+    let rows: Vec<(str, str)> = [
+        (r#"{"screenshot":{"path":"x"}}"#, "there is no setting \"screenshot.path\""), (r#"{"trace":{"sources":true}}"#, "there is no setting \"trace.sources\""), (r#"{"video":{"dir":"x"}}"#, "there is no setting \"video.dir\""),
+        (r#"{"trace":"always"}"#, "\"always\" is not off, on, retain-on-failure, on-first-retry, on-all-retries or retain-on-first-failure"),
+        (r#"{"screenshot":{"mode":"always"}}"#, "\"always\" is not off, on, only-on-failure or on-first-failure"),
+    ]
+    for (json, why) in rows { std.r#test.assert_eq_str(json, message(try read_project(json)), "BLOODWRIGHT_PROJECT_OPTIONS: $why") }
+}

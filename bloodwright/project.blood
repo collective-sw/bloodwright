@@ -22,8 +22,12 @@ priv struct ProjectSettings {
     action_timeout_ms: Option<u64> = .None,
     screenshot: Option<ArtifactMode> = .None,
     page_files: Option<ArtifactMode> = .None,
+    /// How the picture of `screenshot` is taken.
+    full_page: bool = false,
+    omit_background: bool = false,
     trace: Option<RecordingMode> = .None,
     video: Option<RecordingMode> = .None,
+    video_size: Option<Viewport> = .None,
     /// How the browser of `ChromeTest` starts.
     headless: bool = true,
     channel: str = "",
@@ -105,11 +109,36 @@ priv fn read_settings(json: str) -> ProjectSettings fails { Error, std.json.Bad 
             "serviceworkers" => { s.no_workers = v.as_str()? == "block" },
             "timeout" | "timeoutms" => { s.timeout_ms = .Some(v.as_u64()?) },
             "actiontimeout" | "actiontimeoutms" => { s.action_timeout_ms = .Some(v.as_u64()?) },
-            "screenshot" => { s.screenshot = .Some(mode_named(v.as_str()?)?) },
+            "screenshot" => if v.kind()? == .Str { s.screenshot = .Some(mode_named(v.as_str()?)?) } else {
+                while v.next_field()? is .Some(field) {
+                    let name = std.text.from_utf8_lossy(field.key_raw)
+                    match plain_name(name) {
+                        "mode" => { s.screenshot = .Some(mode_named(field.value.as_str()?)?) },
+                        "fullpage" => { s.full_page = field.value.as_bool()? },
+                        "omitbackground" => { s.omit_background = field.value.as_bool()? },
+                        _ => fail unknown_setting("screenshot.$name"),
+                    }
+                }
+            },
             "pagefiles" => { s.page_files = .Some(mode_named(v.as_str()?)?) },
             // For whom the runner is there, and not the test.
-            "trace" => { s.trace = .Some(recording_named(v.as_str()?)?) },
-            "video" => { s.video = .Some(recording_named(v.as_str()?)?) },
+            "trace" => if v.kind()? == .Str { s.trace = .Some(recording_named(v.as_str()?)?) } else {
+                while v.next_field()? is .Some(field) {
+                    let name = std.text.from_utf8_lossy(field.key_raw)
+                    if plain_name(name) != "mode" { fail unknown_setting("trace.$name") }
+                    s.trace = .Some(recording_named(field.value.as_str()?)?)
+                }
+            },
+            "video" => if v.kind()? == .Str { s.video = .Some(recording_named(v.as_str()?)?) } else {
+                while v.next_field()? is .Some(field) {
+                    let name = std.text.from_utf8_lossy(field.key_raw)
+                    match plain_name(name) {
+                        "mode" => { s.video = .Some(recording_named(field.value.as_str()?)?) },
+                        "size" => { s.video_size = .Some(read_size(field.value)?) },
+                        _ => fail unknown_setting("video.$name"),
+                    }
+                }
+            },
             "snapshotpathtemplate" => { s.snapshots.template = read_template("snapshotPathTemplate", v)? },
             "ignoresnapshots" => { s.snapshots.ignored = v.as_bool()? },
             "updatesnapshots" => { s.snapshots.update = .Some(update_named(v.as_str()?)?) },
@@ -143,7 +172,8 @@ priv fn mode_named(name: str) -> ArtifactMode fails { Error } {
 priv fn recording_named(name: str) -> RecordingMode fails { Error } {
     match name {
         "off" => .Off, "on" => .On, "retain-on-failure" => .RetainOnFailure, "on-first-retry" => .OnFirstRetry,
-        _ => fail bad_project("${json_string(quoted(name))} is not off, on, retain-on-failure or on-first-retry"),
+        "on-all-retries" => .OnAllRetries, "retain-on-first-failure" => .RetainOnFirstFailure,
+        _ => fail bad_project("${json_string(quoted(name))} is not off, on, retain-on-failure, on-first-retry, on-all-retries or retain-on-first-failure"),
     }
 }
 
@@ -174,6 +204,7 @@ priv fn with_options(base: ProjectSettings, own: TestOptions) -> ProjectSettings
     if own.page_files.is_some() { s.page_files = own.page_files }
     if own.trace.is_some() { s.trace = own.trace }
     if own.video.is_some() { s.video = own.video }
+    if own.video_size.is_some() { s.video_size = own.video_size }
     if own.debug is .Some(debug) { s.debug = debug }
     // A state of the test's own takes the place of the project's file.
     if own.context.storage_state.is_some() { s.state_file = "" }

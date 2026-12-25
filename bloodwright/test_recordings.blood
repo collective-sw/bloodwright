@@ -117,7 +117,7 @@ priv fn record_opened(c: Context) needs { Test, Browser } fails { Error } {
 
 priv fn begin_record(c: Context, trace: RecordingMode, video: RecordingMode, t: TestState) needs { Test, Browser } fails { Error } {
     if trace == .Off && video == .Off { return }
-    let _ = c.start_recordings(RecordingPlan { trace, video, retry: t.retry, title: t.name.clone() })?
+    let _ = c.start_recordings(RecordingPlan { trace, video, retry: t.retry, title: t.name.clone(), video_size: t.video_size })?
     Test.change(.Recorded(TestRecord { context: c.clone(), trace, video }))
 }
 

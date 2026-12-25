@@ -289,3 +289,23 @@ test "a test records one of its contexts by itself" {
         }
     }
 }
+
+@tag("chrome")
+test "the kept picture is taken as the test or the project says" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let settings = r#"{"viewport":{"width":200,"height":100},"pageFiles":"off","screenshot":{"mode":"on","omitBackground":true}}"#
+        provide { bloodwright.ChromeTest, std.sys.Env.Overlay(project_env(dir, settings)?) } {
+            for (name, full, height) in [("seen", false, 100u64), ("whole", true, 700)] {
+                let result = bloodwright.attempt_page_test(name, bloodwright.TestOptions { picture: bloodwright.ShotOptions { full_page: full } }) { page => try { page.set_content("<body style='margin:0'><div style='height:700px'></div>")? } }
+                assert result.error == ""
+                let image = bloodwright.Png { bytes: std.sys.Fs.read("${result.folder}/page-1.png")? }.decode()?
+                assert image.height() == height
+                // Without a background nothing is drawn there.
+                assert image.rgba()[3] == 0
+            }
+        }
+    }
+}

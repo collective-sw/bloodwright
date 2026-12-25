@@ -256,6 +256,8 @@ pub struct Attachment {
     /// From the folder of the test on. Empty when the test run keeps no files.
     pub path: str,
     pub content_type: str,
+    /// The steps that it was attached in, the outermost first.
+    pub steps: Vec<str> = [],
 }
 
 @derive(Copy, Eq, Show)
@@ -273,6 +275,9 @@ priv struct TestStep {
     /// Why it has failed. Empty until that is known.
     error: str = "",
     place: Option<SourcePlace> = .None,
+    /// Whether `skip_step` can end it, and why that has.
+    skippable: bool = false,
+    reason: str = "",
 }
 
 /// All that is remembered of the running test. Only the library can look inside.
@@ -293,6 +298,8 @@ pub struct TestState {
     /// The limit that was over when that step failed, and the one that was over at the end of the body.
     priv late_step: Option<TimeLimit> = .None,
     priv late: Option<TimeLimit> = .None,
+    /// Whether `skip_step` is on its way out of a step.
+    priv leaving: bool = false,
     /// The steps that are under way, the innermost last.
     priv open: Vec<u64> = [],
     priv soft: Vec<str> = [],
@@ -312,6 +319,7 @@ pub struct TestState {
     /// What to record of the contexts that the test opens, what is recorded, and what went wrong with it.
     priv trace: RecordingMode = .Off,
     priv video: RecordingMode = .Off,
+    priv video_size: Option<Viewport> = .None,
     priv records: Vec<TestRecord> = [],
     priv record_faults: Vec<str> = [],
     /// Whether a trace runs, which wants to know of the steps, and what it has not been told.
@@ -326,6 +334,10 @@ pub enum TestChange {
     Begin(TestStart),
     StepBegins { name: str, boxed: bool, timeout_ms: u64, place: Option<SourcePlace> },
     StepEnds(StepOutcome),
+    /// `skip_step` can end the step that has just begun.
+    StepSkippable,
+    /// It does so, for this reason.
+    LeaveStep(str),
     /// Why the steps failed that have just failed.
     Because(str),
     Soft(str),
@@ -370,6 +382,7 @@ pub struct TestStart {
     priv watched: bool = false,
     priv trace: RecordingMode = .Off,
     priv video: RecordingMode = .Off,
+    priv video_size: Option<Viewport> = .None,
 }
 
 priv fn rules_of(t: TestState) -> TestRules { TestRules { snapshots: t.rules.clone(), times: t.checks.clone(), owner: owner_in(t) } }
@@ -383,8 +396,8 @@ priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
     match move change {
         .Begin(start) => {
             let setup = t.setup.clone()
-            let TestStart { name, retry, allowed_ms, folder, writes, snapshot_dir, annotations, file, rules, checks, watched, trace, video } = move start
-            t = TestState { setup, name, running: true, began: now, retry, folder, writes, snapshot_dir, annotations, file, rules, checks, watched, trace, video }
+            let TestStart { name, retry, allowed_ms, folder, writes, snapshot_dir, annotations, file, rules, checks, watched, trace, video, video_size } = move start
+            t = TestState { setup, name, running: true, began: now, retry, folder, writes, snapshot_dir, annotations, file, rules, checks, watched, trace, video, video_size }
             allow(mut t, allowed_ms)
         },
         .StepBegins { name, boxed, timeout_ms, place } => {
@@ -396,8 +409,12 @@ priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
             t.steps.push(TestStep { name, parent, boxed, began: now, place })
             t.open.push(at)
         },
+        .StepSkippable => { if !t.open.is_empty() { t.steps[t.open[t.open.len() - 1]].skippable = true } },
+        .LeaveStep(reason) => leave_step(mut t, reason),
         .StepEnds(outcome) => {
             let at = t.open.pop() ?? return
+            if t.steps[at].skippable { t.leaving = false }
+            if outcome == .Skipped { excuse_steps(mut t, at) }
             if outcome == .Done { explain_steps(mut t, CAUGHT) }
             if outcome == .Failed {
                 t.unexplained = true
@@ -413,7 +430,7 @@ priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
             explain_steps(mut t, why)
             t.soft.push(why)
         },
-        .Attach(one) => t.attachments.push(one),
+        .Attach(one) => t.attachments.push(Attachment { steps: open_steps(t), ..one }),
         .Annotate(one) => t.annotations.push(one),
         .Allow(ms) => allow(mut t, ms),
         .ExpectFailure => { t.expected = .Failed },
@@ -519,6 +536,8 @@ pub struct TestOptions {
     /// When to keep a picture of every page. `None`: after a failure if `BLOODWRIGHT_OUTPUT` is set, and
     /// else never.
     pub screenshot: Option<ArtifactMode> = .None,
+    /// How that picture is taken, such as `full_page` and `omit_background`.
+    pub picture: ShotOptions = ShotOptions {},
     /// When to keep the HTML of every page, its address, its console and its errors. `None`: as above.
     pub page_files: Option<ArtifactMode> = .None,
     /// When to record a trace for the trace viewer of Playwright, as "trace.zip" in the folder of the test.
@@ -527,6 +546,8 @@ pub struct TestOptions {
     pub trace: Option<RecordingMode> = .None,
     /// The same for a video of every page of those contexts, as "video.mov".
     pub video: Option<RecordingMode> = .None,
+    /// How large the pictures of a video may be. See `VideoRecording.size`.
+    pub video_size: Option<Viewport> = .None,
     /// The folder of the snapshots. Empty: `$BLOODWRIGHT_SNAPSHOT_DIR`, or else "snapshots".
     pub snapshot_dir: str = "",
     pub annotations: Vec<Annotation> = [],
@@ -621,6 +642,7 @@ priv struct TestPlan {
     settings: ProjectSettings = ProjectSettings {},
     screenshot: ArtifactMode = .Off,
     page_files: ArtifactMode = .Off,
+    picture: ShotOptions = ShotOptions {},
     /// The contexts that were open before the test. Their pages are not pages of the test.
     others: Vec<str> = [],
     pause: PauseOptions = PauseOptions {},
@@ -660,10 +682,12 @@ priv fn begin_test(name: str, options: TestOptions) -> TestPlan needs { Test, Br
     start.writes = wanted.is_some() || screenshot != .Off || page_files != .Off || trace != .Off || video != .Off
     start.trace = trace
     start.video = video
+    start.video_size = settings.video_size
     let writes = start.writes
     Test.change(.Begin(start))
     if writes { prepare_folder()? }
-    TestPlan { settings, screenshot, page_files, others: [one.context.id.clone() for one in Browser.contexts()], pause: options.pause.clone() }
+    let picture = ShotOptions { full_page: options.picture.full_page || settings.full_page, omit_background: options.picture.omit_background || settings.omit_background, ..options.picture.clone() }
+    TestPlan { settings, screenshot, page_files, picture, others: [one.context.id.clone() for one in Browser.contexts()], pause: options.pause.clone() }
 }
 
 /// How long the files may take, and then closing the context.

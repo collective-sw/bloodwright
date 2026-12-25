@@ -5,11 +5,11 @@ namespace bloodwright
 @tag("unit")
 test "a mode says in which tries there is a recording, and after which end it is kept" {
     let rows: Vec<str> = []
-    for mode in [RecordingMode.Off, .On, .RetainOnFailure, .OnFirstRetry] {
+    for mode in [RecordingMode.Off, .On, .RetainOnFailure, .OnFirstRetry, .OnAllRetries, .RetainOnFirstFailure] {
         let tries = std.text.join([if started_mode(mode, retry) == .Off { "-" } else { "r" } for retry in 0..3], "")
         rows.push("$tries ${is_kept(mode, false)} ${is_kept(mode, true)}")
     }
-    assert std.text.join(rows, "\n") == "--- false false\nrrr true true\nrrr false true\n-r- true true"
+    assert std.text.join(rows, "\n") == "--- false false\nrrr true true\nrrr false true\n-r- true true\n-rr true true\nr-- false true"
 }
 
 @tag("unit")

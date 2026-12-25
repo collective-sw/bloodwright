@@ -1,0 +1,76 @@
+// What a step can ask and say about itself, as `TestStepInfo` of Playwright, and a step that can end itself.
+
+namespace bloodwright
+
+/// The step that is under way.
+@derive(Eq, Show)
+pub struct StepInfo {
+    pub title: str,
+    /// The parts of the name of the test, then the steps around this one, then this one.
+    pub title_path: Vec<str>,
+}
+
+/// The innermost step that is under way. `None` outside of all steps.
+pub fn step_info() -> Option<StepInfo> needs { Test } {
+    let t = Test.state()
+    if t.open.is_empty() { return .None }
+    let title_path = [part.trim().clone() for part in t.name.split(" > ")]
+    for name in open_steps(t) { title_path.push(name.clone()) }
+    .Some(StepInfo { title: title_path[title_path.len() - 1].clone(), title_path })
+}
+
+/// The names of the steps that are under way, the outermost first.
+priv fn open_steps(t: TestState) -> Vec<str> { [t.steps[id].name.clone() for id in t.open] }
+
+/// Runs `body` as a step that `skip_step` can end:
+///
+///     skippable_step("pay by card") { => try {
+///         if !page.by_label("Card").is_visible()? { skip_step("no cards in this country")? }
+///         page.by_label("Card").check()?
+///     } }?
+///
+/// The body gives its outcome as a value, as that of `page_test` does.
+pub fn skippable_step(name: str, options: StepOptions = StepOptions {}, body: () -> Result<(), Error>) needs { Test } fails { Error } {
+    Test.change(.StepBegins { name: name.clone(), boxed: options.boxed, timeout_ms: options.timeout_ms, place: options.place.clone() })
+    Test.change(.StepSkippable)
+    let outcome = body()
+    if outcome is .Err(.Skipped { .. }) && Test.state().leaving { return Test.change(.StepEnds(.Skipped)) }
+    if outcome is .Err(e) {
+        Test.change(.StepEnds(.Failed))
+        fail e.clone()
+    }
+    Test.change(.StepEnds(.Done))
+}
+
+/// Ends the innermost `skippable_step` here. The report shows it as skipped, with the reason, and the test
+/// goes on after it. `skip` ends the whole test.
+pub fn skip_step(reason: str = "") needs { Test } fails { Error } {
+    let t = Test.state()
+    if !t.open.any({ id => t.steps[id].skippable }) { fail .Check { detail: "skip_step is for the body of skippable_step; to skip the whole test, use skip" } }
+    Test.change(.LeaveStep(reason.clone()))
+    fail .Skipped { reason: reason.clone() }
+}
+
+/// Notes that the innermost skippable step is left, and why.
+priv fn leave_step(mut t: TestState, reason: str) {
+    let id = t.open.len()
+    while id > 0 {
+        id -= 1
+        let at = t.open[id]
+        if t.steps[at].skippable {
+            t.steps[at].reason = reason.clone()
+            t.leaving = true
+            return
+        }
+    }
+}
+
+/// The steps in `at`, which was skipped, have not failed. The failure that left them was on its way out.
+priv fn excuse_steps(mut t: TestState, at: u64) {
+    t.unexplained = false
+    t.late_step = .None
+    for i in at..t.steps.len() { if t.steps[i].end == .Failed && t.steps[i].error.is_empty() { t.steps[i].end = .Skipped } }
+}
+
+/// How long the test has run so far.
+pub fn test_duration_ms() -> u64 needs { Test, Browser } { Browser.now_ms().saturating_sub(Test.state().began) }
