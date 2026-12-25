@@ -743,6 +743,7 @@ priv fn read_pause(params: std.json.Cursor, raw: str) -> News fails { std.json.B
     }
     let request = read_paused(params)?
     request.raw = raw.clone()
+    request.redirected_from = params.str_or("redirectedRequestId", "")?
     .RequestPaused(request)
 }
 

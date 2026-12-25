@@ -116,6 +116,8 @@ priv struct Route {
     serial: u64 = 0,
     /// How long a request may be held.
     hold_ms: u64 = DEFAULT_TIMEOUT_MS,
+    /// The HAR file that it answers from. Not there in a copy that `Browser.page_state` gives.
+    archive: Option<Archive> = .None,
 }
 
 /// Whether it goes on top of a route with the same pattern, and does not replace it.
@@ -256,6 +258,8 @@ priv struct Paused {
     asks_for: Option<(str, str)>,
     /// The server sent it here from another URL.
     redirected: bool,
+    /// The id of the request that was answered with the redirect.
+    redirected_from: str = "",
     /// Its id in the log of the page. Empty when Chrome does not say.
     network: str = "",
     /// The whole event.
@@ -274,6 +278,8 @@ priv struct Case {
     changes: Overrides = Overrides {},
     /// How long the route that was asked last lets it wait.
     hold_ms: u64 = DEFAULT_TIMEOUT_MS,
+    /// Whether the answer comes from a HAR file.
+    from_har: bool = false,
 }
 
 /// More than any route has.
@@ -309,6 +315,13 @@ priv fn judge(mut routes: Vec<Route>, mut case: Case) -> Option<Verdict> {
         if case.paused.asks_for.is_none() && routes[i].left is .Some(left) { routes[i].left = .Some(left - 1) }
         case.below = routes[i].serial
         case.hold_ms = routes[i].hold_ms
+        if routes[i].archive is .Some(archive) {
+            if from_archive(archive, case) is .Some(verdict) {
+                case.from_har = true
+                return .Some(verdict.clone())
+            }
+            continue
+        }
         if decide(routes[i].reply, mut case) is .Some(verdict) { return .Some(verdict.clone()) }
     }
     .None
@@ -408,7 +421,7 @@ priv fn give(request: Paused, answer: Fulfillment) -> Verdict {
 /// Takes `case` through the routes of its page and then those of its context.
 priv fn mux_rule(mut m: Mux, session: str, move case: Case, now_ms: u64) -> Option<Answer> {
     // A route is for what the page asks for, not for where the server sends it on to.
-    if case.paused.redirected { return .Some(.Request { id: case.paused.id.clone(), verdict: pass(case, false) }) }
+    if case.paused.redirected && !m.pages[page_index(mut m, session)].archived.contains(case.paused.redirected_from) { return .Some(.Request { id: case.paused.id.clone(), verdict: pass(case, false) }) }
     let at = page_index(mut m, session)
     let verdict: Option<Verdict> = .None
     if !case.past_page {
@@ -423,6 +436,7 @@ priv fn mux_rule(mut m: Mux, session: str, move case: Case, now_ms: u64) -> Opti
         let owner = page_index(mut m, context)
         verdict = judge(mut m.pages[owner].routes, mut case)
     }
+    if case.from_har && verdict is .Some(given) { note_redirect(mut m.pages[at], case, given) }
     mux_carry_out(mut m, at, case, verdict ?? pass(case, false), now_ms)
 }
 
@@ -449,7 +463,7 @@ priv fn mux_said(mut m: Mux, session: str, move case: Case, reply: Reply, now_ms
 priv fn case_request(state: PageState, case: Case) -> Request {
     let request = Request { url: "", method: "", post_data: .None, record: Record { id: case.paused.network.clone(), sent: case.paused.raw.clone() } }
     if last_step(state.traffic, case.paused.network) is .Some(i) { request = state.traffic.exchanges[i].request.clone() }
-    else { request.post_data = try { kept(case.paused.raw)?.field("request")?.opt_str("postData")? } catch { std.json.Bad { .. } => .None } }
+    else { request.post_data = paused_body(case.paused.raw) }
     request.url = case_url(case)
     request.method = case_method(case)
     if case.changes.post_data is .Some(body) { request.post_data = .Some(std.text.from_utf8_slice(body) ?? "") }
