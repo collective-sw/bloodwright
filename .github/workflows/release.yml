@@ -1,0 +1,99 @@
+# Makes a GitHub release from a tag. Push a tag such as v0.2.0, or v0.2.0-rc.1 for a prerelease:
+#
+#   git tag v0.2.0 && git push origin v0.2.0
+#
+# The tag must match the version in bloodwright/package.blood, and CHANGELOG.md must have a part for
+# that version. The release gets that part as its notes, and one archive for each target with the
+# programs of tools/release/programs.txt. Users of the library need no archive: they add the tag with
+# `blood pkg add github:collective-sw/bloodwright@v0.2.0 --path bloodwright`.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Check the tag and the library
+    runs-on: macos-15
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag matches the version
+        id: tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: echo "version=$(tools/release/check-tag.sh "$TAG")" >> "$GITHUB_OUTPUT"
+      - name: The changelog has notes for the version
+        run: tools/release/notes.sh "${{ steps.tag.outputs.version }}" > /dev/null
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.22
+      - name: Check and lint
+        run: |
+          blood check
+          blood lint bloodwright e2e
+      - name: Tests that need no browser
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: blood test --skip-tag chrome
+      - name: Protocol names stay in one file
+        run: tools/check-cdp-strings.sh
+
+  build:
+    name: Build for ${{ matrix.target }}
+    needs: verify
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { target: macos-arm64, os: macos-15 }
+          - { target: linux-x64, os: ubuntu-24.04 }
+          - { target: linux-arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.22
+      - name: Build and pack
+        run: tools/release/build.sh "${{ needs.verify.outputs.version }}" "${{ matrix.target }}" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  release:
+    name: Publish the release
+    needs: [verify, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -eu
+          tools/release/notes.sh "$VERSION" > notes.md
+          mkdir -p dist
+          set -- "$TAG" --title "Bloodwright $TAG" --notes-file notes.md --verify-tag
+          case "$TAG" in *-*) set -- "$@" --prerelease ;; esac
+          for file in dist/*.tar.gz dist/*.sha256; do
+            if [ -f "$file" ]; then set -- "$@" "$file"; fi
+          done
+          gh release create "$@"
