@@ -133,7 +133,10 @@ const look = async () => {
   if (waiting === seen) return;
   seen = waiting;
   if (!waiting) return;
-  await fetch("http://127.0.0.1:PORT/say", { method: "POST", mode: "no-cors", body: waiting });
+  // What the test does between two steps must not be recorded.
+  if (document.getElementById("record").textContent === "Record") document.getElementById("record").click();
+  const code = document.getElementById("code").textContent;
+  await fetch("http://127.0.0.1:PORT/say", { method: "POST", mode: "no-cors", body: waiting + (code ? " with " + code : "") });
   document.getElementById(waiting.includes(LAST) ? "resume" : "step").click();
 };
 new MutationObserver(look).observe(document.getElementById("waiting"), { childList: true });"#
@@ -154,6 +157,8 @@ fn walk(port: u16) -> str needs { bloodwright.Browser } fails { bloodwright.Erro
     page.mouse_move(5.0, 5.0)?
     page.mouse_wheel(0.0, 10.0)?
     page.reload()?
+    // In the middle of the steps this is one more.
+    page.pause(bloodwright.PauseOptions { headless: true })?
     page.goto("http://127.0.0.1:$port/#next")?
     page.go_back()?
     let _ = page.by_label("Name").value()?
@@ -178,6 +183,7 @@ press "Tab"
 mouse_move 5.0, 5.0
 mouse_wheel 0.0, 10.0
 reload
+page.pause()
 goto http://127.0.0.1:PORT/#next
 go_back
 value by_label("Name")"#.replace("PORT", "$port"))

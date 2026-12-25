@@ -414,3 +414,72 @@ page1.by_role("button").named("Two").click()?"#)
         assert wrong == ""
     }
 }
+
+@derive(std.Json)
+struct TabTold { targetInfo: TabPlace }
+
+@derive(std.Json)
+struct TabPlace { browserContextId: str }
+
+/// Opens a tab as a person does in the window: nobody has asked the library for it.
+fn open_tab(beside: bloodwright.Page, url: str) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let session = beside.new_cdp_session()?
+    let info = session.send("Target.getTargetInfo")?
+    let id = try { std.json.decode<TabTold>(info)?.targetInfo.browserContextId } catch { bad => fail .Decode { detail: bad.format() } }
+    session.detach()?
+    let _ = bloodwright.new_browser_cdp_session()?.send("Target.createTarget", "{\"url\":\"$url\",\"browserContextId\":\"$id\"}")?
+}
+
+fn follow_person() -> str needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    let page = context.new_page()?.with_timeout(2_000)
+    page.set_content("<button>One</button>")?
+    // A recording can come after another one, and is the only one that hears then.
+    let first = context.record()?
+    page.by_role("button").click()?
+    until(mut first, "One")?
+    first.stop()?
+    page.by_role("button").click()?
+    let recorder = context.record(bloodwright.RecorderOptions { follow_tabs: true })?
+    assert recorder.actions().is_empty()
+    page.by_role("button").dblclick()?
+    until(mut recorder, "dblclick")?
+    page.goto("data:text/html,<button>Two</button>")?
+    until(mut recorder, "goto")?
+    page.by_role("button").click()?
+    until(mut recorder, "Two\").click")?
+
+    open_tab(page, "data:text/html,<button>Three</button>")?
+    until(mut recorder, "page1.goto")?
+    let tab = recorder.pages()[1].clone().with_timeout(2_000)
+    tab.by_role("button").click()?
+    until(mut recorder, "Three\").click")?
+    tab.close()?
+    until(mut recorder, "close")?
+    let steps = steps_of(recorder)
+    assert first.actions().len() == 1
+
+    // Afterwards a tab of the person is nobody's again.
+    recorder.stop()?
+    let open = context.pages()?.len()
+    open_tab(page, "about:blank")?
+    page.wait_ms(50)?
+    assert context.pages()?.len() == open
+    context.close()?
+    steps
+}
+
+@tag("chrome")
+test "tabs that a person opens belong to a recording that follows them" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let steps = bloodwright.expect_ok(try follow_person())?
+        let wrong = difference(steps, r#"page.by_role("button").named("One").dblclick()?
+page.goto("data:text/html,<button>Two</button>")?
+page.by_role("button").named("Two").click()?
+let page1 = context.new_page()?
+page1.goto("data:text/html,<button>Three</button>")?
+page1.by_role("button").named("Three").click()?
+page1.close()?"#)
+        assert wrong == ""
+    }
+}
