@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<title>Shop</title>
+<button id="sign-in">Sign in</button>
+<p id="who">Nobody is signed in</p>
+<p id="price"></p>
+<script>
+  document.querySelector('#sign-in').onclick = () => {
+    const tab = open('about:blank')
+    tab.document.write(`<title>Account</title><label>Name <input></label><button>Continue</button>`)
+    tab.document.querySelector('button').onclick = async () => {
+      const name = tab.document.querySelector('input').value
+      console.log('signed in', { name })
+      tab.close()
+      document.querySelector('#who').textContent = `Hello ${name}`
+      document.querySelector('#price').textContent = `Your price is ${await priceFor(name)}`
+    }
+  }
+</script>
