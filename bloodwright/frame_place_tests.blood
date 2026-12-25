@@ -1,0 +1,76 @@
+namespace bloodwright
+
+/// The page `S1` with the frame `F1`, whose process is `S2`.
+fn far_frame() -> Vec<Vec<str>> {
+    [[navigated("S1", "T1", "", ""), scope_made("S1", "T1", 1), attached("S1", "S2", "F1", "iframe", "", false), navigated("S2", "F1", "T1", "kid"), scope_made("S2", "F1", 3)]]
+}
+
+fn told(value: str) -> str { "{\"result\":{\"type\":\"object\",\"value\":$value}}" }
+
+@tag("unit")
+test "a locator goes on in the process of a frame, with the steps that are left" {
+    let script = open_browser(far_frame(), [
+        ("Runtime.evaluate", told(r#"{"count":1,"state":"another site","element":"<iframe>","detail":"1"}"#)),
+        ("Runtime.evaluate", r#"{"result":{"type":"object","objectId":"O1"}}"#), ("DOM.describeNode", r#"{"node":{"nodeId":0,"frameId":"F1"}}"#), ("Runtime.releaseObject", "{}"),
+        ("Runtime.evaluate", told(r#"{"count":1,"state":"ready","value":"x"}"#)),
+    ])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = new_context()?.new_page()?
+        let _ = next_batch()?
+        let before = Wire.FakeControl.sent().len()
+        assert page.frame_locator("iframe").locator("p").text()? == "x"
+        let all = Wire.FakeControl.sent()
+        let sent = [plain_command(one) for one in all.slice(before, all.len())]
+        assert sent.len() == 5
+        assert sent[0].starts_with(r#"{"method":"Runtime.evaluate","sessionId":"S1","#) && sent[0].contains(r#"(\"steps\", [["#)
+        assert sent[1].starts_with(r#"{"method":"Runtime.evaluate","sessionId":"S1","#) && sent[1].contains("bloodwright.frame")
+        assert sent[2] == r#"{"method":"DOM.describeNode","sessionId":"S1","params":{"objectId":"O1"}}"#
+        assert sent[3] == r#"{"method":"Runtime.releaseObject","sessionId":"S1","params":{"objectId":"O1"}}"#
+        assert sent[4].starts_with(r#"{"method":"Runtime.evaluate","sessionId":"S2","params":{"contextId":3,"#) && sent[4].contains(r#"(\"steps from 1\", [["#)
+    }
+}
+
+@tag("unit")
+test "where a frame starts in the window is asked of the document around it" {
+    let script = open_browser(far_frame(), [
+        ("Runtime.evaluate", r#"{"result":{"type":"number","value":0}}"#), ("DOM.getFrameOwner", r#"{"backendNodeId":7}"#),
+        ("DOM.getBoxModel", r#"{"model":{"content":[35,105,335,105,335,305,35,305],"border":[30,100,340,100,340,310,30,310],"width":310,"height":210}}"#),
+    ])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let _ = new_context()?.new_page()?
+        let _ = next_batch()?
+        let before = Wire.FakeControl.sent().len()
+        // The page itself needs no command.
+        assert window_corner("S1")? == (0.0, 0.0)
+        assert Wire.FakeControl.sent().len() == before
+        assert window_corner("S1/F1")? == (35.0, 105.0)
+        let all = Wire.FakeControl.sent()
+        assert plain_command(all[before]).starts_with(r#"{"method":"Runtime.evaluate","sessionId":"S2","#)
+        assert [plain_command(one) for one in all.slice(before + 1, all.len())] == [
+            r#"{"method":"DOM.getFrameOwner","sessionId":"S1","params":{"frameId":"F1"}}"#,
+            r#"{"method":"DOM.getBoxModel","sessionId":"S1","params":{"backendNodeId":7}}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "a frame that goes away on the way is looked for again" {
+    let away = ("Runtime.evaluate", told(r#"{"count":1,"state":"another site","element":"<iframe>","detail":"1"}"#))
+    let kept = ("Runtime.evaluate", r#"{"result":{"type":"object","objectId":"O1"}}"#)
+    let free = ("Runtime.releaseObject", "{}")
+    // It shows nothing any more.
+    let script = open_browser(far_frame(), [away.clone(), kept.clone(), ("DOM.describeNode", r#"{"node":{"nodeId":0}}"#), free.clone(), away.clone(), kept.clone()])
+    // Its document is gone with the element.
+    script.push(Canned { method: "DOM.describeNode", events: [refused(12, "Could not find node with given id")], result: "" })
+    // The frame is not known yet. And then all is well.
+    for one in answers([
+        free.clone(), away.clone(), kept.clone(), ("DOM.describeNode", r#"{"node":{"nodeId":0,"frameId":"F9"}}"#), free.clone(),
+        away.clone(), kept.clone(), ("DOM.describeNode", r#"{"node":{"nodeId":0,"frameId":"F1"}}"#), free.clone(),
+        ("Runtime.evaluate", told(r#"{"count":1,"state":"ready","value":"x"}"#)),
+    ]) { script.push(one.clone()) }
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = new_context()?.new_page()?
+        let _ = next_batch()?
+        assert (try page.frame_locator("iframe").locator("p").text()) == .Ok("x")
+    }
+}

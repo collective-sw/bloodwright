@@ -100,9 +100,13 @@ priv fn click_until_landed(l: Locator, mut wait: Wait, js: str, options: ClickOp
     loop {
         let found = wait_ready(mut wait, l.session, js)?
         if found.value.is_some() { return found }
-        let landed = click_at(wait, l.session, found, options, count)?
-        if landed.is_empty() { return found }
-        wait_retry(mut wait, "the click landed on $landed")?
+        match try click_at(wait, found.session, found, options, count) {
+            .Ok(landed) => {
+                if landed.is_empty() { return found }
+                wait_retry(mut wait, "the click landed on $landed")?
+            },
+            .Err(e) => retry_in_frame(mut wait, l, found, e)?,
+        }
     }
 }
 
@@ -173,7 +177,8 @@ priv fn move_mouse(w: Wait, session: str, found: Probe, steps: u64, held: u64, s
         let part = i.to_f64() / steps.to_f64()
         mouse_to(w, session, from.mouse_x + (x - from.mouse_x) * part, from.mouse_y + (y - from.mouse_y) * part, held)?
     }
-    if settle || held > 0 || from.mouse_down { mouse_to(w, session, x, y, held)? } else { cdp_mouse_move(session, x, y)? }
+    // A frame of another site can be covered, and the wait for that has to end with that of the locator.
+    if settle || held > 0 || from.mouse_down || is_in_frame(session) { mouse_to(w, session, x, y, held)? } else { cdp_mouse_move(session, x, y)? }
 }
 
 // The mouse of a page is one, whoever moves it. `mouse_to` and `mouse_button`, and `cdp_mouse_move` for a

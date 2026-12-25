@@ -56,3 +56,62 @@ test "a document without an element has no text, and a search in it does not thr
         page.close()?
     }
 }
+
+// What only works when the parts of 0.4 work together: locators that lead into a frame of another site,
+// with labels, files, pictures and masks.
+
+fn far_frame_together() needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    let page = bloodwright.new_page()?
+    page.set_content("<body style='margin:0'><iframe style='border:0; width:300px; height:200px' src=\"data:text/html,<body style='margin:0'><div id=box style='width:40px; height:40px; background:rgb(0,128,0)'><div id=m style='width:20px; height:20px'></div></div><label>Card <input id=card></label><label>Size <select id=size><option>S<option>L</select></label><input id=pick type=file>\"></iframe>")?
+    let far = page.frame_locator("iframe")
+    let frame = page.frames()?[1]
+
+    // A label stands for its field, also on the far side of a frame.
+    far.by_text("Card").fill("4242")?
+    assert frame.eval<str>("card.value")? == "4242"
+    far.by_text("Size").select_option("L")?
+    assert frame.eval<str>("size.value")? == "L"
+
+    // Files go to the document in which the input was found.
+    far.locator("#pick").set_input_files([upload("plain.html")])?
+    assert frame.eval<str>("pick.files[0].name")? == "plain.html"
+
+    // A picture of an element there, with a mask there, and the box of the mask is gone afterwards.
+    let shot = far.locator("#box").screenshot(bloodwright.ShotOptions { mask: [far.locator("#m")], mask_color: "rgb(1, 2, 3)" })?.decode()?
+    assert shot.width() == 40 && shot.height() == 40
+    assert image_pixel(shot, 5, 5) == [1, 2, 3, 255] && image_pixel(shot, 30, 30) == [0, 128, 0, 255]
+    assert frame.eval<u64>("document.documentElement.children.length")? == 2
+    page.close()?
+}
+
+@tag("chrome")
+test "labels, files, pictures and masks work through a locator into a frame of another site" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        bloodwright.expect_ok(try far_frame_together())?
+    }
+}
+
+fn early_scripts_from_files() needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    context.add_init_script_file("e2e/pages/early.js")?
+    let page = context.new_page()?
+    page.add_init_script_file("e2e/pages/early.js")?
+    // The script of the context and that of the page both run, before those of the document.
+    page.set_content("<script>document.title = String(window.early)</script>")?
+    page.goto("data:text/html,<script>document.title = String(window.early)</script>")?
+    assert page.title()? == "2"
+    let other = context.new_page()?
+    other.goto("data:text/html,<script>document.title = String(window.early)</script>")?
+    assert other.title()? == "1"
+    let gone = "e2e/pages/no-such-file.js"
+    assert message(try page.add_init_script_file(gone)).starts_with("add_init_script_file failed: could not read $gone: ")
+    assert message(try context.add_init_script_file(gone)).starts_with("add_init_script_file failed: could not read $gone: ")
+    context.close()?
+}
+
+@tag("chrome")
+test "a script from a file runs before the scripts of every document, for a page and for a context" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        bloodwright.expect_ok(try early_scripts_from_files())?
+    }
+}

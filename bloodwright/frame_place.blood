@@ -1,0 +1,102 @@
+// Where a frame of another site is in the window of its page, and what a locator does when the way
+// into one is gone or covered.
+//
+// Scripts see only the frames of their own site. What they say of places counts from the outermost of
+// these. Commands from the outside give the rest of the way.
+
+namespace bloodwright
+
+/// Whether a session name is that of a frame.
+priv fn is_in_frame(session: str) -> bool { index_of(session, "/").is_some() }
+
+/// The frame `id` of the page behind `page`.
+priv fn known_frame(frames: Vec<FrameState>, id: str) -> FrameState fails { Error } {
+    for state in frames { if state.id == id { return state.clone() } }
+    fail cdp_context_lost()
+}
+
+/// The session of a frame, which for the main one is that of the page.
+priv fn session_of(page: str, state: FrameState) -> str { if state.parent.is_empty() { page.clone() } else { frame_session(page, state.id) } }
+
+/// The frames around the document of `session` that have to be asked for their place, from the inside to
+/// the outside: each with the session of the document around it. Empty for the page itself.
+priv fn frames_around(session: str) -> Vec<(str, str)> needs { Browser } fails { Error } {
+    let (page, frame) = split_session(session)
+    if frame.is_empty() { return [] }
+    let frames = Browser.frames(page)
+    let main = known_frame(frames, frame)?
+    // How many frames up the scripts there can look.
+    let steps = try { std.json.decode<u64>(cdp_evaluate(session, CLIMB_JS, COMMAND_TIMEOUT_MS)? ?? "0")? } catch {
+        std.json.Bad { .. } => 0,
+        other => fail other,
+    }
+    for _ in 0..steps { main = known_frame(frames, main.parent)? }
+    let way: Vec<(str, str)> = []
+    while !main.parent.is_empty() {
+        let around = known_frame(frames, main.parent)?
+        let holder = session_of(page, around)
+        way.push((holder.clone(), main.id.clone()))
+        // The place counts from the outermost frame in the same process.
+        let .Some((process, _)) = Browser.scope(holder) else { fail cdp_context_lost() }
+        while !around.parent.is_empty() {
+            let above = known_frame(frames, around.parent)?
+            let name = session_of(page, above)
+            let .Some((other, _)) = Browser.scope(name) else { fail cdp_context_lost() }
+            if other != process { break }
+            around = above
+        }
+        main = around
+    }
+    way
+}
+
+/// How many frames up the scripts of a document can look.
+priv const CLIMB_JS: str = "(() => { let steps = 0, view = window; for (; view.frameElement; steps++) view = view.parent; return steps })()"
+
+/// Where the places start that a look in `session` tells, in the window of the page. Does not scroll.
+priv fn window_corner(session: str) -> (f64, f64) needs { Browser } fails { Error } {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    for (holder, frame) in frames_around(session)? {
+        let (dx, dy) = cdp_frame_corner(holder, frame)?
+        x += dx
+        y += dy
+    }
+    (x, y)
+}
+
+/// Scrolls the frames around `session` until a point of it can be seen in the window.
+priv fn show_in_window(session: str, x: f64, y: f64) needs { Browser } fails { Error } {
+    let at_x = x
+    let at_y = y
+    for (holder, frame) in frames_around(session)? {
+        cdp_show_in_frame(holder, frame, at_x, at_y)?
+        let (dx, dy) = cdp_frame_corner(holder, frame)?
+        at_x += dx
+        at_y += dy
+    }
+}
+
+/// After a failure of the mouse at the place of `found`: waits for the next look when the locator leads
+/// into a frame of another site, and that one went away or stayed covered. All else fails.
+priv fn retry_in_frame(mut w: Wait, l: Locator, found: Probe, e: Error) needs { Browser } fails { Error } {
+    if found.session != l.session {
+        if e is .Protocol { detail, .. } && detail == FRAME_COVERED { return wait_retry(mut w, "another element of the page covered the frame")? }
+        if is_context_lost(e) || is_detached_error(e) { return wait_retry(mut w, "the frame was going to another document")? }
+    }
+    fail during(w, e, NO_REPLY)
+}
+
+/// The part `rect` of the document of a frame, in the document of its page. Scrolls to it first.
+priv fn shown_part(session: str, rect: Rect) -> Rect needs { Browser } fails { Error } {
+    let (left, top) = cdp_scrolled(session)?
+    let x = rect.x - left
+    let y = rect.y - top
+    // Both corners, because the edge of the window cuts off what is beyond.
+    show_in_window(session, x + rect.width, y + rect.height)?
+    show_in_window(session, x, y)?
+    let (dx, dy) = window_corner(session)?
+    let (page_left, page_top) = cdp_scrolled(split_session(session).0)?
+    // The place of a frame can be between two pixels, and a picture cannot start there.
+    Rect { x: (x + dx + page_left).round(), y: (y + dy + page_top).round(), ..rect }
+}

@@ -337,11 +337,15 @@ pub fn Page.emulate_media(p: Page, media: Media) needs { Browser } fails { Error
 /// The document that is open now does not run it, and `set_content` opens no new document. Scripts
 /// run in the order they were added. One that is not valid JavaScript is `Error.Script` at once.
 pub fn Page.add_init_script(p: Page, script: str) needs { Browser } fails { Error } {
+    check_init_script(p, script)?
+    cdp_add_init_script(p.session, script)?
+}
+
+priv fn check_init_script(p: Page, script: str) needs { Browser } fails { Error } {
     // Chrome would drop it in silence at every navigation. This compiles it and does not run it.
     try { cdp_run(p.session, "new Function(${json_string(script)}), undefined", COMMAND_TIMEOUT_MS)? } catch {
         e => fail timed_out(e, "add_init_script", "", COMMAND_TIMEOUT_MS, SCRIPT_RUNNING),
     }
-    cdp_add_init_script(p.session, script)?
 }
 
 /// Waits this long and does nothing else.

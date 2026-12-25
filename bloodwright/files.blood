@@ -25,11 +25,11 @@ pub fn Locator.set_input_files(l: Locator, paths: Vec<str>) needs { Browser, std
     let probe = wait_ready(mut wait, l.session, chain_js(l, .One, "$FILE_INPUT_JS($KEEP_INPUT)", "${choice.paths.len()}"))?
     check_choice(locator_target(l), choice, probe.value == .Some(FOLDER_INPUT))?
     if !choice.folder {
-        try { cdp_set_files(l.session, KEPT_INPUT_JS, choice.paths, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
+        try { cdp_set_files(probe.session, KEPT_INPUT_JS, choice.paths, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
         return
     }
-    let input = cdp_evaluate_remote(l.session, KEPT_INPUT_JS)?
-    try { choose_folder(l.session, input.object, choice.paths, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
+    let input = cdp_evaluate_remote(probe.session, KEPT_INPUT_JS)?
+    try { choose_folder(probe.session, input.object, choice.paths, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
 }
 
 /// Chooses files that are not on the disk. Otherwise as `set_input_files`.

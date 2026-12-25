@@ -215,7 +215,7 @@ test "a frame that cannot be looked into fails at once, and one that is late is 
         let context = bloodwright.new_context()?
         let page = context.new_page()?
         page.set_content("<iframe id=far src='data:text/html,<p>Far</p>'></iframe><iframe srcdoc=a></iframe><div id=x></div>")?
-        assert message(try page.frame_locator("#far").locator("p").text()) == r##"frame_locator("#far").locator("p"): <iframe#far> is a frame from another origin, and a locator cannot look into it"##
+        assert page.frame_locator("#far").locator("p").text()? == "Far"
         assert message(try page.frame_locator("#x").locator("p").text()) == r##"frame_locator("#x").locator("p"): <div#x> is not a frame"##
         assert message(try page.frame_locator("iframe").locator("p").text()) == r#"frame_locator("iframe").locator("p"): "iframe" matched 2 frames; add .nth(i) or a narrower selector"#
         page.run("setTimeout(() => { document.body.innerHTML = '<iframe id=late srcdoc=\"<p>Here</p>\"></iframe>' }, 150)")?

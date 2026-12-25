@@ -35,14 +35,41 @@ priv fn wait_ready(mut w: Wait, session: str, js: str) -> Probe needs { Browser 
 priv fn wait_answer(mut w: Wait, session: str, js: str) -> Probe needs { Browser } fails { Error } {
     loop {
         w.checks += 1
-        let r = try cdp_evaluate(session, js, answer_time(w))
+        let r = try look_across(w, session, js)
         let unanswered = match move r {
-            .Ok(json) => return read_probe(w, json ?? "null")?,
+            .Ok(probe) => return probe.clone(),
             .Err(.Timeout { .. }) => if w.seen.is_empty() { "the page did not answer" } else { "${w.seen}, and then the page did not answer" },
             .Err(e) => if is_context_lost(e) { "the page was navigating" } else { fail during(w, e, "") },
         }
         wait_retry(mut w, unanswered)?
     }
+}
+
+/// Runs the probe `js` once. When the steps of its locator lead into a frame of another site, goes on in
+/// that one, at any depth. Every look takes the whole way again, because a frame can be replaced.
+priv fn look_across(w: Wait, session: str, js: str) -> Probe needs { Browser } fails { Error } {
+    let probe = read_probe(w, cdp_evaluate(session, js, answer_time(w))? ?? "null")?
+    probe.session = session.clone()
+    while probe.state == "another site" {
+        let frame = match try cdp_frame_of(probe.session, KEPT_FRAME_JS, answer_time(w)) {
+            .Ok(id) => id.clone(),
+            .Err(e) => fail if probe.session != session && is_detached_error(e) { cdp_context_lost() } else { e.clone() },
+        }
+        if frame.is_empty() {
+            // An `<iframe>` shows nothing once it is out of the page. Of an `<object>` that is normal.
+            fail if probe.element.starts_with("<iframe") || probe.element.starts_with("<frame") { cdp_context_lost() }
+                else { Error.Selector { target: w.target.clone(), detail: "${probe.element} is not a frame" } }
+        }
+        let inside = frame_session(split_session(session).0, frame)
+        let next = match try cdp_evaluate(inside, steps_from(js, probe.detail), answer_time(w)) {
+            .Ok(json) => read_probe(w, json ?? "null")?,
+            // It was taken out of the page, or no event has told of it yet.
+            .Err(e) => fail if is_detached_error(e) { cdp_context_lost() } else { e.clone() },
+        }
+        probe = next
+        probe.session = inside
+    }
+    probe
 }
 
 /// How long the page gets for the next answer.

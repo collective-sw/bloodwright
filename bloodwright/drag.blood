@@ -52,36 +52,51 @@ pub fn Locator.drag_to(l: Locator, target: Locator, options: DragOptions = DragO
 }
 
 /// Takes hold at `from` and lets go where the probe `to_js` says.
+///
+/// Either end can be in a frame of another site. So all points here are those of the window, which is
+/// also where a drag goes on when it leaves a frame.
 priv fn drag_from(l: Locator, wait: Wait, mut to_wait: Wait, from: Probe, to_js: str, steps: u64, far: bool) needs { Browser } fails { Error } {
+    let page = split_session(l.session).0
+    let hand = if from.session == l.session && !is_in_frame(l.session) { l.session.clone() } else { page.clone() }
     let held = MouseAt { x: from.x ?? 0.0, y: from.y ?? 0.0, button: .Left, held: 0 }
     let data: Option<str> = .None
     try {
-        let _ = Browser.take_events(l.session)
-        cdp_mouse_move(l.session, held.x, held.y)?
-        mouse_button(wait, l.session, held, true, 1)?
-        if far { carry(l.session, wait, mut data, held.x + 6.0, held.y + 6.0)? }
+        let _ = Browser.take_events(page)
+        if is_in_frame(from.session) {
+            // This scrolls to the frame first.
+            mouse_to(wait, from.session, held.x, held.y, 0)?
+            let (dx, dy) = window_corner(from.session)?
+            held.x += dx
+            held.y += dy
+        } else { cdp_mouse_move(hand, held.x, held.y)? }
+        mouse_button(wait, hand, held, true, 1)?
+        if far { carry(hand, from.session, wait, mut data, held.x + 6.0, held.y + 6.0)? }
     } catch { e => fail during(wait, e, NO_REPLY) }
     // A failure must not leave the button down.
-    let r = try wait_ready(mut to_wait, l.session, to_js)
-    let to = match move r {
-        .Ok(probe) => probe,
-        .Err(e) => { release_quietly(wait, l.session, held); fail e },
+    let r = try {
+        let to = wait_ready(mut to_wait, l.session, to_js)?
+        if is_in_frame(to.session) { show_in_window(to.session, to.x ?? 0.0, to.y ?? 0.0)? }
+        let (dx, dy) = window_corner(to.session)?
+        MouseAt { x: (to.x ?? 0.0) + dx, y: (to.y ?? 0.0) + dy, ..held }
     }
-    let over = MouseAt { x: to.x ?? 0.0, y: to.y ?? 0.0, ..held }
-    let moved = try carry_and_drop(l.session, wait, move data, held, over, std.num.max(steps, 1))
+    let over = match move r {
+        .Ok(place) => place,
+        .Err(e) => { release_quietly(wait, hand, held); fail e },
+    }
+    let moved = try carry_and_drop(hand, from.session, wait, move data, held, over, std.num.max(steps, 1))
     match move moved {
         .Ok(_) => {},
-        .Err(e) => { release_quietly(wait, l.session, over); fail during(wait, e, NO_REPLY) },
+        .Err(e) => { release_quietly(wait, hand, over); fail during(wait, e, NO_REPLY) },
     }
 }
 
 priv fn release_quietly(w: Wait, session: str, mouse: MouseAt) needs { Browser } { mouse_button(w, session, mouse, false, 1) ?? return }
 
-/// Moves what is held from one point to the other and lets go.
-priv fn carry_and_drop(session: str, w: Wait, move data: Option<str>, from: MouseAt, to: MouseAt, steps: u64) needs { Browser } fails { Error } {
+/// Moves what is held from one point to the other and lets go. `source` is where it came from.
+priv fn carry_and_drop(session: str, source: str, w: Wait, move data: Option<str>, from: MouseAt, to: MouseAt, steps: u64) needs { Browser } fails { Error } {
     for i in 1..=steps {
         let part = i.to_f64() / steps.to_f64()
-        carry(session, w, mut data, from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part)?
+        carry(session, source, w, mut data, from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part)?
     }
     let .Some(dragged) = data else { return last_event(try mouse_button(w, session, to, false, 1))? }
     // A page allows a drop when it hears that the mouse is over the place.
@@ -94,10 +109,10 @@ priv fn carry_and_drop(session: str, w: Wait, move data: Option<str>, from: Mous
 ///
 /// When the page makes an HTML drag of it, Chrome hands that to us instead of the system, and it
 /// becomes `data`. From then on we send drag events, because mouse events would not arrive.
-priv fn carry(session: str, w: Wait, mut data: Option<str>, x: f64, y: f64) needs { Browser } fails { Error } {
+priv fn carry(session: str, source: str, w: Wait, mut data: Option<str>, x: f64, y: f64) needs { Browser } fails { Error } {
     if data is .Some(dragged) { return cdp_drag_event(session, "dragOver", x, y, dragged, answer_time(w))? }
     mouse_to(w, session, x, y, 0)?
-    if cdp_evaluate(session, DRAG_STARTED_JS, answer_time(w))? != .Some("true") { return }
+    if cdp_evaluate(source, DRAG_STARTED_JS, answer_time(w))? != .Some("true") { return }
     let dragged = drag_data(session, w)?
     cdp_drag_event(session, "dragEnter", x, y, dragged, answer_time(w))?
     data = .Some(dragged)
@@ -169,16 +184,23 @@ pub fn Locator.tap(l: Locator, options: TapOptions = TapOptions {}) needs { Brow
     let wait = watching_wait(l, "tap")
     if options.force { wait.heeds = false }
     let look = "$NEEDS_TOUCH_JS($LOOK_ACTIONABLE)"
-    let found = wait_ready(mut wait, l.session, chain_js(l, .One, look, plan_js("look", options.position, options.force)))?
-    if options.trial { return touch_modifiers(wait, l.session, options.modifiers, found)? }
+    loop {
+        let found = wait_ready(mut wait, l.session, chain_js(l, .One, look, plan_js("look", options.position, options.force)))?
+        if options.trial { return touch_modifiers(wait, l.session, options.modifiers, found)? }
+        match try tap_found(wait, found.session, found, options) {
+            .Ok(_) => return,
+            .Err(e) => retry_in_frame(mut wait, l, found, e)?,
+        }
+    }
+}
+
+priv fn tap_found(w: Wait, session: str, found: Probe, options: TapOptions) needs { Browser } fails { Error } {
     let own = held_bits(options.modifiers, found)
-    try {
-        hold_modifiers(wait, l.session, own)?
-        let tapped = try tap_at(l.session, wait, found.x ?? 0.0, found.y ?? 0.0, if own > 0 { own } else { keys_down(l.session) })
-        let freed = try free_modifiers(wait, l.session, own)
-        tapped?
-        freed?
-    } catch { e => fail during(wait, e, NO_REPLY) }
+    hold_modifiers(w, session, own)?
+    let tapped = try tap_at(session, w, found.x ?? 0.0, found.y ?? 0.0, if own > 0 { own } else { keys_down(session) })
+    let freed = try free_modifiers(w, session, own)
+    tapped?
+    freed?
 }
 
 /// Taps at a point of the window, whatever is there. The page must have a touch screen, from

@@ -509,11 +509,12 @@ priv fn mux_due(mut m: Mux, now_ms: u64) -> Due {
             hold_noted(mut page.traffic, held.case.paused.network, false)
             page.expired.push(held.case.paused.id.clone())
             page.expired.push(held.case.paused.url.clone())
-            due.answers.push((page.session.clone(), .Request { id: held.case.paused.id.clone(), verdict: .Refuse(.TimedOut) }))
+            due.answers.push((told_by(held.case.paused.raw, page.session), .Request { id: held.case.paused.id.clone(), verdict: .Refuse(.TimedOut) }))
         }
     }
     for (session, case) in move again {
-        if mux_rule(mut m, session, case, now_ms) is .Some(answer) { due.answers.push((session.clone(), answer.clone())) }
+        let home = told_by(case.paused.raw, session)
+        if mux_rule(mut m, session, case, now_ms) is .Some(answer) { due.answers.push((home.clone(), answer.clone())) }
     }
     due
 }
@@ -539,6 +540,8 @@ pub struct PausedRoute {
     /// As the page has sent it, with the changes of the routes that it fell through.
     pub request: Request,
     priv session: str,
+    /// Where it is held: the session of the page, or that of a frame of another site.
+    priv home: str,
     priv id: str,
     priv timeout_ms: u64,
 }
@@ -553,7 +556,11 @@ pub fn Page.next_route(p: Page) -> PausedRoute needs { Browser } fails { Error }
     loop {
         Browser.change_page(p.session, .HeldTold)
         let state = Browser.page_state(p.session)
-        if state.next_held is .Some(request) { return PausedRoute { id: state.next_held_id.clone(), session: p.session.clone(), timeout_ms: p.timeout_ms, request: request.clone() } }
+        if state.next_held is .Some(request) {
+            let home = p.session.clone()
+            for held in state.paused { if held.case.paused.id == state.next_held_id { home = told_by(held.case.paused.raw, home) } }
+            return PausedRoute { id: state.next_held_id.clone(), session: p.session.clone(), home, timeout_ms: p.timeout_ms, request: request.clone() }
+        }
         if Browser.now_ms() >= deadline {
             let all = state.routes.clone()
             for route in context_state(state).routes { all.push(route.clone()) }
@@ -650,7 +657,7 @@ pub fn PausedRoute.fetch(r: PausedRoute, changes: Overrides = Overrides {}) -> F
     let deadline = Browser.now_ms().saturating_add(r.timeout_ms)
     if held.answer.is_empty() {
         held.case.changes = merged(held.case.changes, changes)
-        cdp_answer_request(r.session, r.id, pass(held.case, true))?
+        cdp_answer_request(r.home, r.id, pass(held.case, true))?
     }
     while held.answer.is_empty() {
         if Browser.now_ms() >= deadline { fail .Timeout { action: "route.fetch", target: "${r.request.method} ${quoted(r.request.url)}", waited_ms: r.timeout_ms, last: "there was no answer yet" } }
@@ -660,7 +667,7 @@ pub fn PausedRoute.fetch(r: PausedRoute, changes: Overrides = Overrides {}) -> F
     let answer = try { read_answer(held.answer)? } catch { std.json.Bad { .. } => fail .Protocol { method: "route.fetch", detail: "Chrome sent an answer that cannot be read" } }
     if answer.status == 0 { fail .Protocol { method: "route.fetch", detail: "${r.request.method} ${quoted(r.request.url)} got no answer: ${kept_text(held.answer, "responseErrorReason") ?? "Failed"}" } }
     // Chrome has no body of a redirect.
-    if answer.status < 300 || answer.status > 399 { answer.body = cdp_paused_body(r.session, r.id)? }
+    if answer.status < 300 || answer.status > 399 { answer.body = cdp_paused_body(r.home, r.id)? }
     answer
 }
 
@@ -682,7 +689,7 @@ priv fn read_answer(raw: str) -> Fulfillment fails { std.json.Bad } {
 /// Tells Chrome what becomes of the request. When Chrome refuses that, the request still waits.
 priv fn settle_paused(r: PausedRoute, verdict: Verdict) needs { Browser } fails { Error } {
     note_given(r, verdict)
-    cdp_answer_request(r.session, r.id, verdict)?
+    cdp_answer_request(r.home, r.id, verdict)?
     Browser.change_page(r.session, .LetGo(r.id.clone()))
 }
 

@@ -53,3 +53,15 @@ priv const INSERT_TAG_JS: str = r#"((what, text, address, kind) => new Promise((
   (document.head ?? document.documentElement).appendChild(tag);
   if (!address) done(tag);
 }))"#
+
+/// As `add_init_script`, with the JavaScript of the file at `path`. Errors in it name the file.
+///
+/// Playwright also takes an argument for the script. Write it into the text, as JSON.
+pub fn Page.add_init_script_file(p: Page, path: str) needs { Browser, std.sys.Fs } fails { Error } {
+    p.add_init_script("${tag_file("add_init_script_file", path)?}\n//# sourceURL=${one_line(path)}")?
+}
+
+/// As `Context.add_init_script`, with the JavaScript of the file at `path`.
+pub fn Context.add_init_script_file(c: Context, path: str) needs { Browser, std.sys.Fs } fails { Error } {
+    c.add_init_script("${tag_file("add_init_script_file", path)?}\n//# sourceURL=${one_line(path)}")?
+}

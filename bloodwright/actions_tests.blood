@@ -149,7 +149,8 @@ test "fill makes the element ready and then types the text over it" {
             test_page().by_test_id("q").fill(text)?
             let sent = Wire.FakeControl.sent()
             assert sent.len() == 2
-            assert sent[0].contains(json_string("$LOOK_EDITABLE, ${json_string(text)})").strip_prefix("\"") ?? "nothing")
+            // The look is wrapped, so that a label stands for its field.
+            assert sent[0].contains(json_string("$LOOK_EDITABLE), ${json_string(text)})").strip_prefix("\"") ?? "nothing")
             assert sent[1] == "{\"id\":2,\"method\":\"Input.insertText\",\"sessionId\":\"S1\",\"params\":{\"text\":${json_string(text)}}}"
             assert Browser.now_ms() == 0
         }

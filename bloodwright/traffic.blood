@@ -189,7 +189,7 @@ pub fn Request.post_data_bytes(r: Request) -> Option<Vec<u8>> needs { Browser } 
         return .Some(all)
     }
     let has = try { let params = kept(r.record.sent)?; params.field("request")?.bool_or("hasPostData", false)? } catch { std.json.Bad { .. } => false }
-    if has { return cdp_request_body(r.record.session, r.record.id)? }
+    if has { return cdp_request_body(told_by(r.record.sent, r.record.session), r.record.id)? }
     if r.post_data is .Some(text) { .Some(std.bytes.of_str(text)) } else { .None }
 }
 
@@ -228,6 +228,54 @@ pub fn Request.is_navigation(r: Request) -> bool {
 
 /// Chrome's id of the frame that sent it. Empty when it has none.
 pub fn Request.frame_id(r: Request) -> str { kept_text(r.record.sent, "frameId") ?? "" }
+
+/// The frame that sent it. For a request of a web worker, the main frame.
+///
+/// When the frame is gone by now, `is_detached` of it is true. Fails for a request of a service
+/// worker, which has no frame, and once the page is closed.
+pub fn Request.frame(r: Request) -> Frame needs { Browser } fails { Error } { frame_of_record(r.record, "request.frame", "${r.method} ${r.url}")? }
+
+/// The service worker that sent it. `None` for a request of a page.
+pub fn Request.service_worker(r: Request) -> Option<Worker> needs { Browser } { service_worker_of(r.record) }
+
+priv fn service_worker_of(record: Record) -> Option<Worker> needs { Browser } {
+    for one in Browser.contexts() {
+        for worker in Browser.workers(.Context(one.context.id.clone())) {
+            if worker.session == record.session { return .Some(Worker { timeout_ms: record.timeout_ms, ..worker.clone() }) }
+        }
+    }
+    .None
+}
+
+priv fn frame_of_record(record: Record, call: str, what: str) -> Frame needs { Browser } fails { Error } {
+    let session = split_session(record.session).0
+    let (context, _) = Browser.origin(session)
+    for page in Browser.pages(context) {
+        if page.session != session { continue }
+        let main = Page { timeout_ms: record.timeout_ms, ..page.clone() }.main_frame()
+        let id = kept_text(record.sent, "frameId") ?? ""
+        if id.is_empty() || id == main.id { return main }
+        for state in Browser.frames(session) { if state.id == id { return frame_value(main.page, state) } }
+        return Frame { id, ..main }
+    }
+    fail .Protocol { method: call.clone(), detail: if service_worker_of(record).is_some() { "$what was sent by a service worker, which has no frame" } else { "the page that sent $what is closed" } }
+}
+
+/// The session that an event came from. A frame of another site has its own, and Chrome answers
+/// questions about a request only there.
+priv fn told_by(event: str, page: str) -> str { std.json.Cursor.new(event).str_or("sessionId", page) ?? page.clone() }
+
+/// Every request so far that the service workers of the context have sent and that fits `pattern`, as in
+/// `Page.requests`. Does not wait for more. A worker that has ended takes its requests with it.
+pub fn Context.service_worker_requests(c: Context, pattern: str) -> Vec<Request> needs { Browser } fails { Error } {
+    let wanted = read_pattern("service_worker_requests", pattern)?
+    let found: Vec<Request> = []
+    for worker in c.service_workers()? {
+        settle_session(worker.session)?
+        for one in Browser.exchanges(worker.session, .Every(wanted.clone())) { found.push(request_in(worker.session, c.timeout_ms, one)) }
+    }
+    found
+}
 
 /// The request that the server answered with a redirect to this one.
 pub fn Request.redirected_from(r: Request) -> Option<Request> needs { Browser } fails { Error } { step_beside(r, false)? }
@@ -409,7 +457,9 @@ pub fn Response.body(r: Response) -> Vec<u8> needs { Browser } fails { Error } {
         fail .Protocol { method: "response.body", detail: "${r.url} answered ${r.status}, a redirect, and Chrome keeps no body of those" }
     }
     if r.finished()? is .Some(why) { fail .Protocol { method: "response.body", detail: "the answer from ${r.url} broke off: $why" } }
-    cdp_response_body(r.record.session, r.record.id, r.url)?
+    // The document of a frame of another site begins in the process around it and ends in its own.
+    let ended = if exchange_now(r.record) is .Some(Exchange { end: .Finished { raw }, .. }) && !raw.is_empty() { raw.clone() } else { r.record.answer.clone() }
+    cdp_response_body(told_by(ended, r.record.session), r.record.id, r.url)?
 }
 
 /// The body as text. Bytes that are not UTF-8 are `Error.Decode`; `body` gives those.
@@ -438,6 +488,9 @@ pub fn Response.from_service_worker(r: Response) -> bool { try { let params = ke
 
 /// Chrome's id of the frame that asked for it. Empty when it has none.
 pub fn Response.frame_id(r: Response) -> str { kept_text(r.record.sent, "frameId") ?? "" }
+
+/// The frame that asked for it, as `Request.frame`.
+pub fn Response.frame(r: Response) -> Frame needs { Browser } fails { Error } { frame_of_record(r.record, "response.frame", "the request for ${r.url}")? }
 
 /// The certificate of an https answer, and the protocol. Times are in seconds since 1970.
 @derive(Eq, Show)

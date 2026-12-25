@@ -42,17 +42,12 @@ priv fn fill_as(l: Locator, action: str, text: str, options: ForceOptions) needs
     let wait = locator_wait(l, action)
     if options.force { wait.heeds = false }
     let look = if options.force { "$FORCED_JS($LOOK_EDITABLE)" } else { LOOK_EDITABLE }
-    let _ = wait_ready(mut wait, l.session, at_field(chain_js(l, .One, look, text)))?
+    let _ = wait_ready(mut wait, l.session, chain_js(l, .One, of_field(look), text))?
     try { cdp_insert_text(l.session, text, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
 }
 
-/// A call of `PROBE_JS` that looks at the field of a `<label>`, when the element is one or is in one and
-/// is no field or button itself.
-priv fn at_field(call: str) -> str {
-    "((kind, want, index, every, look, ...rest) => $PROBE_JS(kind, want, index, every, $OF_FIELD_JS(look), ...rest))${call.strip_prefix(PROBE_JS) ?? return call.clone()}"
-}
-
-/// The same for a look.
+/// A look at the field of a `<label>`, when the element is one or is in one and is no field or button
+/// itself. It wraps the look and not the whole probe, so that the probe can still go on in a frame.
 priv fn of_field(look: str) -> str { "$OF_FIELD_JS($look)" }
 
 priv const OF_FIELD_JS: str = r#"(look => (el, arg, tools) => look(el.isContentEditable || el.matches("a, input, textarea, button, select, [role=link], [role=button], [role=checkbox], [role=radio]") ? el : el.closest("label")?.control ?? el, arg, tools))"#
@@ -274,7 +269,7 @@ priv fn select_as(l: Locator, action: str, choices: Vec<OptionChoice>, options: 
     let wait = watching_wait(l, action)
     if options.force { wait.heeds = false }
     let arg = "{\"force\":${options.force},\"choices\":[${std.text.join(wanted, ",")}]}"
-    wait_ready(mut wait, l.session, at_field(chain_js(l, .One, LOOK_SELECT, arg)))?.texts
+    wait_ready(mut wait, l.session, chain_js(l, .One, of_field(LOOK_SELECT), arg))?.texts
 }
 
 /// Makes sure that a checkbox, a radio button or a switch is checked, and clicks it if it is not.
@@ -315,19 +310,26 @@ pub fn Locator.hover(l: Locator, options: HoverOptions = HoverOptions {}) needs 
     let wait = watching_wait(l, "hover")
     if options.force { wait.heeds = false }
     let arg = if options.position.is_none() && !options.force { "point" } else { plan_js("point", options.position, options.force) }
-    let found = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_ACTIONABLE, arg))?
-    if options.trial { return touch_modifiers(wait, l.session, options.modifiers, found)? }
-    let own = held_bits(options.modifiers, found)
-    let held = if own > 0 { own } else { keys_down(l.session) }
-    try {
-        hold_modifiers(wait, l.session, own)?
-        let moved = try {
-            move_mouse(wait, l.session, found, options.steps, held, true)?
+    loop {
+        let found = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_ACTIONABLE, arg))?
+        if options.trial { return touch_modifiers(wait, l.session, options.modifiers, found)? }
+        match try hover_at(wait, found.session, found, options) {
+            .Ok(_) => return,
+            .Err(e) => retry_in_frame(mut wait, l, found, e)?,
         }
-        let freed = try free_modifiers(wait, l.session, own)
-        moved?
-        freed?
-    } catch { e => fail during(wait, e, NO_REPLY) }
+    }
+}
+
+priv fn hover_at(w: Wait, session: str, found: Probe, options: HoverOptions) needs { Browser } fails { Error } {
+    let own = held_bits(options.modifiers, found)
+    let held = if own > 0 { own } else { keys_down(session) }
+    hold_modifiers(w, session, own)?
+    let moved = try {
+        move_mouse(w, session, found, options.steps, held, true)?
+    }
+    let freed = try free_modifiers(w, session, own)
+    moved?
+    freed?
 }
 
 /// Gives the element the focus, without the mouse. Waits until it takes it.

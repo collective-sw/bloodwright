@@ -2,7 +2,7 @@
 
 ## After 0.1.0 (unreleased)
 
-The aim of this work is to cover as much of Playwright's API for Chrome as Blood allows. `docs/playwright-coverage.md` lists all 530 members: 314 are done, 107 partly, 21 are planned and 88 will not be built.
+The aim of this work is to cover as much of Playwright's API for Chrome as Blood allows. `docs/playwright-coverage.md` lists all 530 members: 368 are done, 74 partly, and 88 will not be built.
 
 ### New
 
@@ -18,6 +18,12 @@ The aim of this work is to cover as much of Playwright's API for Chrome as Blood
 - **Launching.** Channel, environment, proxy, slow motion, a folder for downloads, a kept profile.
 - **Chrome features.** JavaScript and CSS coverage, a session for raw protocol commands, Chrome's trace.
 - **Workers, handles and bindings.** Workers and service workers, `JsHandle`, and functions that the page calls and the test answers.
+- **Frames of any site.** Locators, actions, checks and element pictures go through frames of other sites at any depth. Every selector call of a page is also on `Frame`. `Request.frame`, `Response.frame`, `Request.service_worker`, `Context.add_init_script`, and init scripts from a file.
+- **File choosers.** `page.catch_file_choosers()`, `wait_for_file_chooser()`, and folders for `webkitdirectory` inputs.
+- **Overlays.** `page.add_locator_handler(overlay, action)` clears what gets in the way before an action or a check.
+- **Pictures.** JPEG, clip, full page, scale, mask color, style, clear background, and `expect_not_screenshot`. Aria snapshots from files.
+- **HAR recording.** `ContextOptions.record_har`, `context.close_and_save()`, and `update` for `route_from_har`.
+- **Storage.** IndexedDB in a saved login, on request.
 - `bloodwright.expect_ok(try { ... })?` prints the message of an error that ends a test.
 
 ### Changed
@@ -28,6 +34,10 @@ The aim of this work is to cover as much of Playwright's API for Chrome as Blood
 - `hover` and the other pointer actions leave the mouse where it is for the raw mouse calls that follow.
 - The calls on a page that take a selector use the first match, as in Playwright. `strict: true` makes several matches an error.
 - Finders enter open shadow roots.
+- A locator into a frame of another origin no longer fails. It goes on in that frame.
+- `fill`, `clear`, `select_text`, `set_value` and `select_option` take a `<label>` for its field.
+- A `webkitdirectory` input refuses plain files. Chrome used to ignore them without a word.
+- Routes and response bodies work for requests made inside frames of other sites.
 - `ContextOptions` is no longer `Copy`.
 - Some calls need `std.sys.Fs`: snapshot baselines, saved logins, downloads and files for a file input. They say so in their `needs`.
 

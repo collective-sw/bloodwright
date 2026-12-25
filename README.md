@@ -4,7 +4,7 @@ Bloodwright is a browser automation library for the [Blood](https://github.com/a
 
 This is the development version after 0.1.0. It is not released yet.
 
-It has 314 of the 530 members of Playwright's API for Chrome, and 107 more in part. [docs/playwright-coverage.md](docs/playwright-coverage.md) lists every member with its Bloodwright call, and says which ones will not be built and why. This page explains the base of the library. The guides below explain the rest.
+It has 368 of the 530 members of Playwright's API for Chrome, and 74 more in part. [docs/playwright-coverage.md](docs/playwright-coverage.md) lists every member with its Bloodwright call, and says which ones will not be built and why. This page explains the base of the library. The guides below explain the rest.
 
 ## Guides
 
@@ -17,6 +17,8 @@ It has 314 of the 530 members of Playwright's API for Chrome, and 107 more in pa
 | [The network](docs/0.3-network.md) | Full requests and responses, routes that decide in code, settings of a context, HAR files, API requests without a page |
 | [Contexts, storage, clocks and launching](docs/0.3-context.md) | Devices, language, time zone, place, permissions, saved logins, a clock for tests, launch options, PDF, coverage |
 | [Events, pages and frames](docs/0.3-events-frames.md) | The log of events, console messages, pop ups, frames of any site, workers, functions the test answers, WebSockets |
+| [Frames](docs/0.4-frames.md) | Locators through frames of any site at any depth, every selector call on a `Frame`, the frame of a request, init scripts of a context |
+| [Files, overlays, pictures and recordings](docs/0.4-files-shots.md) | File choosers, handlers for overlays, JPEG and picture options, HAR recording, labels that stand for their fields, IndexedDB in saved logins |
 | [Snapshots](docs/0.2-snapshots.md) | Pictures and texts compared with a stored baseline |
 
 ## Requirements
@@ -478,12 +480,13 @@ A web app with 176 Playwright tests was ported to Bloodwright test for test. Bot
 
 ## Limits
 
-- Blood cannot keep a function for later, so nothing takes a callback. Events are read from a log (`page.events`, `page.wait_for_event`), and a route answers with a fixed reply, is held for the test (`route_manual`), or asks a `RouteHandler` service.
+- Blood cannot keep a function for later, so nothing takes a callback. Events are read from a log (`page.events`, `page.wait_for_event`), and a route answers with a fixed reply, is held for the test (`route_manual`), or asks a `RouteHandler` service. A handler for an overlay does a fixed action: a click, a key or a script.
 - Chrome only. There is no Firefox and no Safari.
 - No video, no Playwright trace files and no code recorder. Chrome's own trace can be recorded.
 - There are no element handles. A locator does what they did.
 - A closed shadow root cannot be reached, and XPath does not enter shadow roots.
-- `frame_locator` reaches frames of the same site. For a frame of another site use `page.frame(name)` or `page.frame_by_url(pattern)`, then `frame.document()`.
+- Locators go through frames of any site. Between two sites there is no HTML drag and drop, and a frame that is rotated or skewed is not supported.
+- A HAR recording is written by `context.close_and_save()`, not by `close()`. It holds cookies and tokens, so look at it before you commit it. There are no `.zip` recordings.
 - When a test run shares one browser (`BLOODWRIGHT_ENDPOINT`), a pop up is not held at its start, so the routes of its context can come too late for its first requests. A test that needs them should launch its own browser with `Wire.Launch`.
 - A second session on the same page (`page.new_cdp_session`) makes Chrome drop the emulated media of that page at its next navigation to another site.
 - API requests without a page always check certificates, and use HTTP/1.1.
