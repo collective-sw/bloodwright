@@ -83,6 +83,8 @@ if part "run"; then
     run -g "writes a failed"
     has "expected the total <5> & got \"4\"" "the error that the test helpers wrote is shown"
     has "the title is wrong" "and the soft failures"
+    run -g 'adds$'
+    is "$(find test-results -name result.json)" "" "a run deletes the files of the run before it"
     printf 'test "talks" { provide { std.sys.Host } { for i in 0..20000 { std.sys.Stdio.write_out("line $i of a lot of text\\n")? }; assert false } }\n' >>shop_tests.blood
     run -g talks
     has "line 19999 of a lot" "much output does not block the run"
@@ -138,6 +140,8 @@ if part "projects"; then
     exits 1 "a set-up project that fails"
     has "1 did not run" "keeps the projects after it from running"
     has "[clean] " "but the tear-down project runs"
+    run -x
+    has "[clean] " "also when -x has stopped the run"
     config '{"projects": [{"name": "a", "dependencies": ["b"]}, {"name": "b", "dependencies": ["a"]}]}'
     run
     exits 1 "projects that depend on each other are refused"
@@ -248,9 +252,14 @@ fi
 
 # A web server that notes its own process id. Port 0 is not possible: the config needs the number.
 cat >"$work/server.py" <<'E'
-import http.server, os, socketserver, sys, time
+import http.server, os, signal, socketserver, sys, time
 port, state, wait = int(sys.argv[1]), sys.argv[2], float(sys.argv[3])
 open(state + "/server.pid", "w").write(str(os.getpid()))
+def stop(number, frame):
+    open(state + "/signal", "w").write(signal.Signals(number).name)
+    os._exit(0)
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
 time.sleep(wait)
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -272,9 +281,19 @@ if part "server"; then
     exits 0 "a web server, a set-up and a tear-down"
     has "serving" "what the server prints is shown"
     gone "$(cat "$work/state/server.pid")" "the server is stopped after the tests"
+    is "$(cat "$work/state/signal")" "SIGTERM" "with a signal, and not by force"
     is "$(grep '^SHOP_TOKEN=' "$work/state/env-")" "SHOP_TOKEN=abc" "the set-up hands a variable to the tests"
     is "$(cat "$work/state/teardown")" "done" "the tear-down ran"
+    config "{\"webServer\": {\"command\": \"python3 -I '$work/server.py' $port '$work/state' 0\", \"port\": $port, \"gracefulShutdown\": {\"signal\": \"SIGINT\"}}}"
+    run "sees its"
+    is "$(cat "$work/state/signal")" "SIGINT" "gracefulShutdown chooses the signal"
+    has_base=$(grep '^BLOODWRIGHT_PROJECT_OPTIONS=' "$work/state/env-")
+    is "$has_base" "BLOODWRIGHT_PROJECT_OPTIONS={\"baseURL\":\"http://localhost:$port\"}" "the port of the server is the base of addresses"
+    config "{\"webServer\": {\"command\": \"python3 -I '$work/server.py' $port '$work/state' 0\", \"url\": \"http://127.0.0.1:$port/\", \"timeout\": 1500}}"
+    run "sees its"
+    exits 1 "a server that only answers with errors is not ready"
     # One that is there already.
+    config "{\"webServer\": {\"command\": \"$serve\", \"url\": \"http://127.0.0.1:$port/ready\"}}"
     python3 -I "$work/server.py" "$port" "$work/state" 0 >/dev/null 2>&1 &
     mine=$!
     for _ in $(seq 100); do python3 -I -c "import socket; socket.create_connection(('127.0.0.1',$port),1)" 2>/dev/null && break; sleep 0.1; done

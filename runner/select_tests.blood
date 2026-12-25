@@ -42,6 +42,14 @@ test "tests are found in a source with their lines and tags" {
     assert found[0].tags.is_empty()
 }
 
+test "tests are in the order of their names, whatever the order of the answer" {
+    let v = std.json.decode<Verdict>(r#"{"choices": [{"name": "c", "limit_ms": 5, "observation": null}, {"name": "a", "limit_ms": 9, "observation": null}], "exclusions": [{"name": "b", "why": "later"}]}"#)?
+    let tests = listed_tests(v)
+    assert [t.name.clone() for t in tests] == ["a", "b", "c"]
+    assert tests[1].skip_reason == .Some("later")
+    assert tests[2].timeout_ms == 5
+}
+
 test "filters are parts of a path or a name" {
     assert picked("{}", Args {}, Narrowing {})? == "a b c d e"
     assert picked("{}", Args { filters: ["shop.b", "p.d"] }, Narrowing {})? == "b d"
