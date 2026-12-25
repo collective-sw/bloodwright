@@ -1,0 +1,155 @@
+// What only Chrome has: PDF, coverage, sessions of one's own, traces. And the attribute for test ids.
+
+namespace e2e
+
+/// Counts the pages of a PDF, which Chrome writes with plain objects.
+fn pdf_pages(pdf: bloodwright.Pdf) -> u64 { std.text.from_utf8_lossy(pdf.bytes).split("/Type /Page\n").len() - 1 }
+
+@tag("chrome")
+test "a page prints to a PDF, on the paper and the pages asked for" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<!DOCTYPE html><title>Bill</title><style>div { break-after: page; height: 10px }</style><h1>Bill</h1><div>1</div><div>2</div><p>3</p>")?
+        let plain = page.pdf()?
+        let text = std.text.from_utf8_lossy(plain.bytes)
+        assert text.starts_with("%PDF-") && text.contains("/MediaBox [0 0 612 792]")
+        assert pdf_pages(plain) == 3
+        let some = page.pdf_with(bloodwright.PdfOptions { paper: .A4, landscape: true, pages: "2-3", outline: true, header: .Some("<b class=title></b>"), margins: bloodwright.Margins { top: 1.0 } })?
+        let printed = std.text.from_utf8_lossy(some.bytes)
+        assert pdf_pages(some) == 2
+        assert printed.contains("/MediaBox [0 0 841.") || printed.contains("/MediaBox [0 0 842")
+        assert printed.contains("/StructTreeRoot") && !text.contains("/StructTreeRoot")
+        assert refusal(try page.pdf_with(bloodwright.PdfOptions { pages: "9" })) == "pdf failed: Page range exceeds page count"
+        assert refusal(try page.pdf_with(bloodwright.PdfOptions { scale: 3.0 })) == "pdf failed: a scale of 3.0 is not from 0.1 to 2"
+        assert refusal(try page.pdf_with(bloodwright.PdfOptions { margins: bloodwright.Margins { left: 5.0, right: 5.0 } })) == "pdf failed: invalid print parameters: content area is empty"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "coverage says what ran and which rules were used" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.start_js_coverage()?
+            page.start_css_coverage()?
+            assert refusal(try page.start_js_coverage()) == "start_js_coverage failed: it is running already"
+            page.goto("http://127.0.0.1:$port/")?
+            page.goto("http://127.0.0.1:$port/covered")?
+            page.eval<u64>("used() + used()")?
+            let scripts = page.stop_js_coverage()?
+            assert [script.url.clone() for script in scripts] == ["http://127.0.0.1:$port/covered"]
+            let script = scripts[0].clone()
+            for f in script.functions {
+                let whole = f.ranges[0]
+                let code = script.source[whole.start..whole.end].clone()
+                if f.name == "used" { assert whole.count == 2 && code == "function used() { return 'Zoë 🧪'.length > 0 ? 1 : 2 }" }
+                if f.name == "unused" { assert whole.count == 0 && code == "function unused() { return 'é' }" }
+            }
+            assert [f.name.clone() for f in script.functions] == ["", "used", "unused"]
+
+            let sheets = page.stop_css_coverage()?
+            assert sheets.len() == 1
+            assert [sheets[0].text[from..to].clone() for (from, to) in sheets[0].used] == ["p { color: red }", "b { color: green }"]
+            assert sheets[0].text.contains(".none") && sheets[0].url == "http://127.0.0.1:$port/covered"
+            assert refusal(try page.stop_css_coverage()) == "stop_css_coverage failed: start_css_coverage was not called on this page"
+            assert refusal(try page.stop_js_coverage()) == "stop_js_coverage failed: start_js_coverage was not called on this page"
+
+            // Those that `eval` runs have no address.
+            page.start_js_coverage(bloodwright.JsCoverageOptions { report_anonymous: true })?
+            page.eval<u64>("(function mine() { return 5 })()")?
+            assert [s.url.clone() for s in page.stop_js_coverage()? if s.source.contains("function mine()")] == [""]
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a session of one's own sends commands and keeps its events to itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let session = page.new_cdp_session()?
+        assert session.send("Runtime.evaluate", r#"{"expression":"6 * 7"}"#)?.contains("\"value\":42")
+        session.send("Network.enable")?
+        session.send("Page.enable")?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/")?
+            let asked = session.wait_for_event("Network.requestWillBeSent")?
+            assert asked.method == "Network.requestWillBeSent" && asked.params.contains("http://127.0.0.1:$port/")
+            // Those after it are still there, once.
+            let rest = session.events()
+            assert [e.method.clone() for e in rest].contains("Network.responseReceived")
+            assert session.events().is_empty()
+            // A dialog is answered once, and by the page.
+            page.on_dialog(.Accept)?
+            assert page.eval<bool>("confirm('a')")?
+            assert page.dialogs()?.len() == 1
+            session.wait_for_event("Page.javascriptDialogOpening")?
+            // What it stops stands still until it lets it go.
+            session.send("Fetch.enable", r#"{"patterns":[{"urlPattern":"*/deep/*"}]}"#)?
+            page.run("window.got = 0; fetch('/deep/a').then(() => { got = 1 }); undefined")?
+            let stopped = session.wait_for_event("Fetch.requestPaused")?
+            assert page.eval<u64>("got")? == 0
+            let id = std.json.Cursor.new(stopped.params).field("requestId")?.as_str()?
+            session.send("Fetch.continueRequest", "{\"requestId\":\"$id\"}")?
+            page.wait_for_function("got === 1")?
+        }?
+        assert refusal(try session.send("Foo.bar")) == "Foo.bar failed: 'Foo.bar' wasn't found"
+        assert refusal(try session.send("Page.enable", "1")) == "Page.enable failed: the params \"1\" are not a JSON object"
+        let impatient = page.new_cdp_session()?.with_timeout(40)
+        assert refusal(try impatient.wait_for_event("Page.nothing")) == "wait_for_event \"Page.nothing\": timed out after 40ms; no such event came"
+        impatient.detach()?
+        let twin = page.new_cdp_session()?
+        twin.detach()?
+        page.close()?
+        assert refusal(try session.send("Page.enable")) == "Page.enable failed: the session is closed"
+
+        let browser = bloodwright.new_browser_cdp_session()?
+        assert browser.send("Browser.getVersion")?.contains("Chrome/")
+        browser.detach()?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a trace has what the browser did meanwhile" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let trace = bloodwright.start_tracing()?
+        assert refusal(try bloodwright.start_tracing()).starts_with("Tracing.start failed: ")
+        page.run("performance.mark('bloodwright was here')")?
+        let json = trace.stop()?
+        assert json.contains("\"traceEvents\"") && json.contains("bloodwright was here")
+        // Another one can follow.
+        let small = bloodwright.start_tracing(bloodwright.TracingOptions { categories: ["blink.console"] })?
+        page.run("performance.mark('not this one')")?
+        assert !small.stop()?.contains("not this one")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "test ids can have another attribute" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { test_id_attribute: "data-pw" })?
+        let page = context.new_page()?
+        page.set_content("<p data-pw=a>mine</p><p data-testid=a>usual</p>")?
+        assert page.by_test_id("a").text()? == "mine"
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/")?
+            page.run("out.setAttribute('data-pw', 'b')")?
+            assert page.locator("body").by_test_id("b").text()? == "script"
+        }?
+        context.close()?
+        let usual = bloodwright.new_context()?
+        let other = usual.new_page()?
+        other.set_content("<p data-pw=a>mine</p><p data-testid=a>usual</p>")?
+        assert other.by_test_id("a").text()? == "usual"
+        usual.close()?
+        assert refusal(try bloodwright.new_context_with(bloodwright.ContextOptions { test_id_attribute: "a b" })) == "new_context_with failed: the test_id_attribute \"a b\" is not the name of an attribute"
+    }
+}

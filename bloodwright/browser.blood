@@ -129,6 +129,13 @@ priv fn live_pause(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ms: u64) needs { W
 /// answered if the page stands still until then, and buffered unless that is all it is for. Returns the session that it ended,
 /// if any. `now` is the time on the clock.
 priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, frame: str, now: u64) -> Option<SessionEnd> needs { Wire } fails { Error } {
+    // What a user's own session hears, our session of the same page hears too.
+    let raw = std.sync.Shared.with_mutex(mux) { mut m => mux_keep_raw(mut m, session, frame) }
+    if raw {
+        let ended = session_end(session, method, frame)
+        if ended is .Some(end) { std.sync.Shared.with_mutex(mux) { mut m => mux_end_session(mut m, end) } }
+        return ended
+    }
     let news = cdp_news(method, frame)
     let now_ms = now / NS_PER_MS
     let answer = std.sync.Shared.with_mutex(mux) { mut m => mux_hear(mut m, session, news.clone(), now_ms) }

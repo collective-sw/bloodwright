@@ -11,7 +11,13 @@ priv struct BufferedEvent { session: str, frame: str }
 
 /// The changing state of one connection: the last command id, the events nobody has read yet, the
 /// sessions of open pages that have crashed, and what is remembered of each page.
-priv struct Mux { last_id: u64, last_told_id: u64 = 1_000_000_000, events: Vec<BufferedEvent>, crashed: Vec<str>, pages: Vec<PageState> }
+priv struct Mux { last_id: u64, last_told_id: u64 = 1_000_000_000, events: Vec<BufferedEvent>, crashed: Vec<str>, pages: Vec<PageState>, raw: Vec<RawEvents> = [] }
+
+/// The unread events of a session that belongs to the user, as in `CdpSession`.
+priv struct RawEvents { session: str, frames: Vec<str> }
+
+/// How many of them are kept for each session.
+priv const MAX_RAW_EVENTS: u64 = 10_000
 
 /// What an incoming frame means to the caller that waits for the reply to one command.
 @derive(Eq, Show)
@@ -49,8 +55,35 @@ priv fn mux_keep_event(mut m: Mux, move session: str, move frame: str) {
     m.events.push(BufferedEvent { session: move session, frame: move frame })
 }
 
+/// Keeps an event of a session that belongs to the user. `false`: it is none.
+priv fn mux_keep_raw(mut m: Mux, session: str, frame: str) -> bool {
+    for i in 0..m.raw.len() { if m.raw[i].session == session { return push_raw(mut m.raw[i], frame) } }
+    false
+}
+
+priv fn push_raw(mut r: RawEvents, frame: str) -> bool {
+    if r.frames.len() >= MAX_RAW_EVENTS { let _ = r.frames.remove(0) ?? return true }
+    r.frames.push(frame.clone())
+    true
+}
+
+priv fn mux_change_raw(mut m: Mux, session: str, open: bool) {
+    m.raw.retain({ kept => kept.session != session })
+    if open { m.raw.push(RawEvents { session: session.clone(), frames: [] }) }
+}
+
+priv fn mux_give_back(mut m: Mux, session: str, move frames: Vec<str>) {
+    for i in 0..m.raw.len() {
+        if m.raw[i].session != session { continue }
+        for frame in move std.mem.take(mut m.raw[i].frames) { frames.push(frame) }
+        m.raw[i].frames = frames
+        return
+    }
+}
+
 /// Removes and returns the events of `session`, oldest first. Other sessions keep theirs.
 priv fn mux_take_events(mut m: Mux, session: str) -> Vec<str> {
+    for i in 0..m.raw.len() { if m.raw[i].session == session { return std.mem.take(mut m.raw[i].frames) } }
     let taken: Vec<str> = []
     let kept: Vec<BufferedEvent> = []
     for event in move std.mem.take(mut m.events) {
@@ -63,6 +96,7 @@ priv fn mux_take_events(mut m: Mux, session: str) -> Vec<str> {
 /// Notes that a session is over. A closed page needs no memory, because Chrome refuses commands to
 /// it. To a crashed one it never replies.
 priv fn mux_end_session(mut m: Mux, end: SessionEnd) {
+    m.raw.retain({ kept => kept.session != end.session })
     m.crashed = [session.clone() for session in m.crashed if session != end.session]
     if end.why == PAGE_CRASHED { m.crashed.push(end.session.clone()) } else { m.pages.retain({ page => page.session != end.session }) }
 }
@@ -98,6 +132,8 @@ priv fn mux_touch(mut m: Mux, session: str, now_ms: u64) {
 }
 
 priv fn mux_change_page(mut m: Mux, session: str, move change: PageChange) {
+    if change is .RawSession(open) { return mux_change_raw(mut m, session, open) }
+    if change is .RawBack(frames) { return mux_give_back(mut m, session, frames.clone()) }
     if change is .ContextClosed { return m.pages.retain({ page => page.session != session }) }
     let i = page_index(mut m, session)
     change_state(mut m.pages[i], move change)

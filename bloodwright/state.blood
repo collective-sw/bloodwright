@@ -48,6 +48,7 @@ pub struct PageState {
     priv device: Option<Device> = .None,
     /// Those that `wait_for_download_start` has returned.
     priv taken_downloads: Vec<Loading> = [],
+    priv coverage: Vec<CoverageRun> = [],
     /// When this is the state of a context and not of a page.
     priv context: ContextState = ContextState {},
 }
@@ -75,6 +76,13 @@ pub enum PageChange {
     DownloadTaken,
     /// A button that is not the left one, by its bit.
     OtherButton { bit: u64, down: bool },
+    CoverageRuns(CoverageRun),
+    CoverageOver { css: bool },
+    /// From now on the session is one of a user, whose events are all kept and never answered. `false`:
+    /// it is over.
+    RawSession(bool),
+    /// Puts events back that were taken from such a session, before those that came since.
+    RawBack(Vec<str>),
 }
 
 /// What an event says that changes the state of its page.
@@ -137,8 +145,10 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
             if !down && is_down { s.other_buttons -= bit }
         },
         .DownloadTaken => s.taken_downloads.push(s.downloads.remove(0) ?? return),
-        // `mux_change_page` drops the whole state.
-        .ContextClosed => {},
+        .CoverageRuns(run) => s.coverage.push(run),
+        .CoverageOver { css } => s.coverage.retain({ run => run.css != css }),
+        // `mux_change_page` takes care of these.
+        .ContextClosed | .RawSession(_) | .RawBack(_) => {},
     }
 }
 

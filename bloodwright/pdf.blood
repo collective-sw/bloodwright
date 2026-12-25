@@ -1,0 +1,89 @@
+// Printing a page to PDF.
+
+namespace bloodwright
+
+/// A sheet of paper, upright. `Inches` is any other one.
+@derive(Copy, Eq, Show)
+pub enum Paper { Letter, Legal, Tabloid, Ledger, A0, A1, A2, A3, A4, A5, A6, Inches { width: f64, height: f64 } }
+
+/// In inches.
+@derive(Copy, Eq, Show)
+pub struct Margins { pub top: f64 = 0.0, pub right: f64 = 0.0, pub bottom: f64 = 0.0, pub left: f64 = 0.0 }
+
+/// How `Page.pdf_with` prints.
+pub struct PdfOptions {
+    pub paper: Paper = .Letter,
+    pub landscape: bool = false,
+    pub margins: Margins = Margins {},
+    /// From 0.1 to 2.
+    pub scale: f64 = 1.0,
+    /// Colors and pictures behind the text.
+    pub background: bool = false,
+    /// Such as "1-5, 8". Empty: all pages.
+    pub pages: str = "",
+    /// HTML for the top of every page. Elements of the classes `date`, `title`, `url`, `pageNumber` and
+    /// `totalPages` are filled in. It needs a margin to be seen, and a font size of its own.
+    pub header: Option<str> = .None,
+    /// As `header`, for the bottom.
+    pub footer: Option<str> = .None,
+    /// Whether a size that the page asks for in `@page` counts more than `paper`.
+    pub prefer_page_size: bool = false,
+    /// Whether the headings become an outline.
+    pub outline: bool = false,
+    /// Whether the structure of the page goes along, for screen readers.
+    pub tagged: bool = false,
+}
+
+/// A PDF, as bytes ready to be written to a file.
+pub struct Pdf { pub bytes: Vec<u8> }
+
+/// The page as it is printed: with its styles for `print`, on Letter paper without margins.
+///
+/// `Page.emulate_media` with `.Screen` prints what the screen shows. Only a headless browser prints.
+pub fn Page.pdf(p: Page) -> Pdf needs { Browser } fails { Error } { p.pdf_with(PdfOptions {})? }
+
+/// Prints the page as `pdf` does, set up by `options`.
+pub fn Page.pdf_with(p: Page, options: PdfOptions) -> Pdf needs { Browser } fails { Error } {
+    if !(options.scale >= 0.1 && options.scale <= 2.0) { fail .Protocol { method: "pdf", detail: "a scale of ${options.scale} is not from 0.1 to 2" } }
+    let bytes = try { cdp_print(p.session, pdf_params(options))? } catch {
+        // Chrome's words, under the name of our call.
+        Error.Protocol { detail, .. } => fail .Protocol { method: "pdf", detail },
+        e => fail e,
+    }
+    Pdf { bytes }
+}
+
+/// Width and height in inches.
+priv fn paper_size(paper: Paper) -> (f64, f64) {
+    match paper {
+        .Letter => (8.5, 11.0),
+        .Legal => (8.5, 14.0),
+        .Tabloid => (11.0, 17.0),
+        .Ledger => (17.0, 11.0),
+        // ISO 216, in millimeters.
+        .A0 => (841.0 / 25.4, 1189.0 / 25.4),
+        .A1 => (594.0 / 25.4, 841.0 / 25.4),
+        .A2 => (420.0 / 25.4, 594.0 / 25.4),
+        .A3 => (297.0 / 25.4, 420.0 / 25.4),
+        .A4 => (210.0 / 25.4, 297.0 / 25.4),
+        .A5 => (148.0 / 25.4, 210.0 / 25.4),
+        .A6 => (105.0 / 25.4, 148.0 / 25.4),
+        .Inches { width, height } => (width, height),
+    }
+}
+
+/// Chrome puts words of its own where a template is empty.
+priv const NO_TEMPLATE: str = "<span></span>"
+
+priv fn pdf_params(o: PdfOptions) -> str {
+    let (width, height) = paper_size(o.paper)
+    let parts: Vec<str> = [
+        "\"paperWidth\":$width,\"paperHeight\":$height,\"landscape\":${o.landscape},\"scale\":${o.scale},\"printBackground\":${o.background}",
+        "\"marginTop\":${o.margins.top},\"marginRight\":${o.margins.right},\"marginBottom\":${o.margins.bottom},\"marginLeft\":${o.margins.left}",
+        "\"pageRanges\":${json_string(o.pages)},\"preferCSSPageSize\":${o.prefer_page_size},\"generateDocumentOutline\":${o.outline},\"generateTaggedPDF\":${o.tagged || o.outline}",
+    ]
+    if o.header.is_some() || o.footer.is_some() {
+        parts.push("\"displayHeaderFooter\":true,\"headerTemplate\":${json_string(o.header ?? NO_TEMPLATE)},\"footerTemplate\":${json_string(o.footer ?? NO_TEMPLATE)}")
+    }
+    "{${std.text.join(parts, ",")}}"
+}

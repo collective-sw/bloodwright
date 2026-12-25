@@ -55,6 +55,11 @@ priv fn check_options(options: ContextOptions) fails { Error } {
     if options.proxy is .Some(proxy) {
         if proxy_mistake(proxy) is .Some(why) { fail .Protocol { method: call, detail: why } }
     }
+    for i in 0..options.test_id_attribute.len() {
+        let c = options.test_id_attribute.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if !letter && (i == 0 || !((c >= '0' && c <= '9') || c == '-')) { fail .Protocol { method: call, detail: "the test_id_attribute ${json_string(quoted(options.test_id_attribute))} is not the name of an attribute" } }
+    }
     if !options.downloads_dir.is_empty() && !options.accept_downloads { fail .Protocol { method: call, detail: "downloads_dir needs accept_downloads: true" } }
     if !options.downloads_dir.is_empty() && !options.downloads_dir.starts_with("/") { fail .Protocol { method: call, detail: "the downloads_dir ${json_string(options.downloads_dir)} must start at the root, with /" } }
 }
@@ -80,6 +85,7 @@ priv fn set_up_page(session: str, context: str, options: ContextOptions) needs {
     if !options.locale.is_empty() { set_locale(session, options.locale)? }
     if !options.timezone.is_empty() { set_timezone(session, options.timezone)? }
     if options.media != (Media {}) { set_media(session, options.media)? }
+    if !options.test_id_attribute.is_empty() { cdp_add_script_now(session, "globalThis.__bloodwrightTestId = ${json_string(options.test_id_attribute)}")? }
     if !options.java_script { cdp_disable_scripts(session)? }
     // The default context of a browser has no name here, and nothing is remembered of it.
     if context.is_empty() {

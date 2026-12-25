@@ -139,7 +139,7 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
   };
   const FIND = {
     "css": byCss,
-    "test id": (scopes, id) => byCss(scopes, `[data-testid="${CSS.escape(id)}"]`),
+    "test id": (scopes, id) => byCss(scopes, `[${globalThis.__bloodwrightTestId ?? "data-testid"}="${CSS.escape(id)}"]`),
     "text": (scopes, text) => { const wanted = text.trim().toLowerCase(); return byText(scopes, text => text.toLowerCase().includes(wanted)); },
     "words": (scopes, words) => byText(scopes, matcher(words), words[0] === "exact" ? matcher(["part", words[1]]) : text => text !== ""),
     "label": (scopes, words) => {

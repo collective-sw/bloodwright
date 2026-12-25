@@ -17,6 +17,10 @@ const VISITS: str = "<!DOCTYPE html><title>Visits</title><script>localStorage.vi
 /// A service worker that answers every page with one that counts.
 const WORKER: str = "onfetch = e => e.respondWith(new Response('<script>localStorage.visits = 1000</script>', { headers: { 'Content-Type': 'text/html' } })); oninstall = () => skipWaiting(); onactivate = e => e.waitUntil(clients.claim())"
 
+/// With code and rules that are used and some that are not.
+const HALF_USED: str = r#"<!DOCTYPE html><title>é</title><style>/* é */ p { color: red } .none { color: blue } b { color: green }</style>
+<p>one <b>two</b></p><script>function used() { return 'Zoë 🧪'.length > 0 ? 1 : 2 } function unused() { return 'é' }</script>"#
+
 /// Beside the pages of `Site`, a site for the tests of contexts.
 layer LabSite: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -26,6 +30,7 @@ layer LabSite: http.App {
         b.add(.Get, "/visits", 3)?
         b.add(.Get, "/worker.js", 4)?
         b.add(.Get, "/frame/{port}", 5)?
+        b.add(.Get, "/covered", 6)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -34,6 +39,7 @@ layer LabSite: http.App {
             0 | 2 => html(200, LAB_PAGE),
             3 => html(200, VISITS).with_header("Set-Cookie", "visited=yes; Path=/; HttpOnly"),
             4 => http.Response.text(200, WORKER.clone()).with_content_type("text/javascript"),
+            6 => html(200, HALF_USED),
             5 => html(200, "<title>Outer</title><iframe src=\"http://frames.app.localhost:${req.param(0) ?? ""}/visits\"></iframe>"),
             _ => http.Response.json(200, SeenHeaders {
                 language: req.header("Accept-Language") ?? "",
