@@ -8,6 +8,9 @@ pub struct TracingOptions {
     pub screenshots: bool = false,
     /// Chrome's names for what is recorded. Empty: what the Performance panel shows.
     pub categories: Vec<str> = [],
+    /// The page that the trace is about: the panel opens with it, and pictures are of it. Chrome still
+    /// records the other pages. `None`: the whole browser.
+    pub page: Option<Page> = .None,
 }
 
 /// A trace that is being recorded.
@@ -17,7 +20,7 @@ pub struct Trace { priv session: str }
 ///
 /// This is `Browser.startTracing` of Playwright, and not its trace viewer.
 pub fn start_tracing(options: TracingOptions = TracingOptions {}) -> Trace needs { Browser } fails { Error } {
-    let session = cdp_attach_browser()?
+    let session = if options.page is .Some(page) { cdp_attach(page.target)? } else { cdp_attach_browser()? }
     errdefer detach_quietly(session)
     Browser.change_page(session, .RawSession(true))
     cdp_start_tracing(session, options.categories, options.screenshots)?

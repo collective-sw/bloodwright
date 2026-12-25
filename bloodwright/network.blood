@@ -400,7 +400,6 @@ priv fn wait_idle(wait: Wait, p: Page) needs { Browser } fails { Error } {
 // ---- Downloads -----------------------------------------------------------------------------------
 
 /// A file that the page has made the browser download.
-@derive(Eq, Show)
 pub struct Download {
     /// The name that the page or the server gave it. It is their text: do not use it as a path.
     pub suggested_name: str,
@@ -409,6 +408,17 @@ pub struct Download {
     pub path: str,
     /// Where it came from. Empty when Chrome does not say.
     pub url: str = "",
+    /// Leave it out of a `Download` of your own.
+    pub from: Option<Page> = .None,
+}
+
+/// The page that it came from does not count.
+impl std.Eq for Download {
+    fn eq(a: Self, b: Self) -> bool { a.suggested_name == b.suggested_name && a.path == b.path && a.url == b.url }
+}
+
+impl std.Show for Download {
+    fn show(d: Self, mut out: str) { out.push("Download { suggested_name: ${d.suggested_name}, path: ${d.path}, url: ${d.url} }") }
 }
 
 /// A download that has begun. `end` is known once it is over: its path, or `None` when it failed.
@@ -427,7 +437,7 @@ pub fn Page.wait_for_download(p: Page) -> Download needs { Browser } fails { Err
         if first_of(state.downloads) is .Some(Loading { name, end: .Some(end), url, .. }) {
             Browser.change_page(p.session, .DownloadTold)
             let .Some(path) = end else { fail broken_off("wait_for_download", name) }
-            return Download { suggested_name: name.clone(), path: path.clone(), url: url.clone() }
+            return Download { suggested_name: name.clone(), path: path.clone(), url: url.clone(), from: .Some(p.clone()) }
         }
         if Browser.now_ms() >= deadline {
             let last = if first_of(state.downloads) is .Some(begun) { "${json_string(quoted(begun.name))} was still loading" }

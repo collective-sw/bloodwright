@@ -82,15 +82,32 @@ pub struct CookieFilter {
     /// As `Context.cookies` tells it, with the leading dot if it has one.
     pub domain: Option<str> = .None,
     pub path: Option<str> = .None,
+    /// Regular expressions that fit when they are found anywhere in the text, as with those of JavaScript:
+    /// "^session" or "\\.shop\\.test$". Those of `regex.compile_pcre`. Empty: any.
+    pub name_pattern: str = "",
+    pub domain_pattern: str = "",
+    pub path_pattern: str = "",
+}
+
+/// Whether `text` has something in it that `pattern` fits. An empty one fits everything.
+priv fn cookie_fits(pattern: Option<regex.PcreMatcher>, text: str) -> bool { if pattern is .Some(own) { own.find(text).is_some() } else { true } }
+
+priv fn cookie_pattern(pattern: str) -> Option<regex.PcreMatcher> fails { Error } {
+    if pattern.is_empty() { return .None }
+    let ready = try { regex.compile_pcre(pattern)? } catch {
+        regex.Refused { why, .. } => fail .Protocol { method: "clear_cookies_where", detail: "${json_string(quoted(pattern))} is not a pattern: $why" },
+    }
+    .Some(ready)
 }
 
 /// Deletes the cookies of the context that fit `filter`, and leaves the others alone.
 pub fn Context.clear_cookies_where(c: Context, filter: CookieFilter) needs { Browser } fails { Error } {
+    let (name, domain, path) = (cookie_pattern(filter.name_pattern)?, cookie_pattern(filter.domain_pattern)?, cookie_pattern(filter.path_pattern)?)
     tape_context_call(c.id, "clear_cookies")
     tape_over(try {
         for cookie in c.cookies()? {
             let fits = (filter.name ?? cookie.name) == cookie.name && (filter.domain ?? cookie.domain) == cookie.domain && (filter.path ?? cookie.path) == cookie.path
-            if fits { cdp_expire_cookie(c.id, cookie)? }
+            if fits && cookie_fits(name, cookie.name) && cookie_fits(domain, cookie.domain) && cookie_fits(path, cookie.path) { cdp_expire_cookie(c.id, cookie)? }
         }
     })?
 }

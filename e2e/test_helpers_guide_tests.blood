@@ -2,7 +2,7 @@
 
 namespace e2e
 
-const COUNTER: str = r#"<!DOCTYPE html><title>Counter</title><style>#clock { color: gray }</style>
+const SOUP_PAGE: str = r#"<!DOCTYPE html><title>Counter</title><style>#clock { color: gray }</style>
 <h1>Soup</h1><p id="clock">12:00</p><ul><li>Tomato<li>Leek</ul>
 <button onclick="this.after(' Ordered')">Order</button>"#
 
@@ -10,7 +10,7 @@ const COUNTER: str = r#"<!DOCTYPE html><title>Counter</title><style>#clock { col
 test "guide > a soup is ordered" {
     provide { bloodwright.ChromeTest } {
         bloodwright.page_test("guide > a soup is ordered", bloodwright.TestOptions { file: "e2e/test_helpers_guide_tests.blood" }) { page => try {
-            page.set_content(COUNTER)?
+            page.set_content(SOUP_PAGE)?
             bloodwright.step("look at the menu") {
                 let soups = page.locator("li").all_texts()?
                 bloodwright.expect_item("the soups", soups, "Leek")?

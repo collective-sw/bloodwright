@@ -1,0 +1,394 @@
+// One request over one connection: HTTP/1.1, over TLS for https, and through a proxy if there is one.
+//
+// It is written here, on top of the parts of the official packages, because their client keeps
+// neither the words of the server beside the status nor a method of its own, and knows no proxy.
+
+namespace bloodwright
+
+/// What is special about the way of a request to its server.
+@derive(Eq, Show)
+pub struct HttpWay {
+    pub proxy: Option<Proxy> = .None,
+    /// Whether any certificate of the server will do.
+    pub any_certificate: bool = false,
+    /// What the client shows to a server that asks for a certificate.
+    pub certificate: Option<ClientCertificate> = .None,
+}
+
+/// A connection with its deadline, in nanoseconds of the clock.
+priv struct Line { fd: std.os.Fd, poll: std.sys.Poller, deadline: u64 }
+
+/// How much is read at a time.
+priv const LINE_READ_BYTES: u64 = 256 * 1024
+
+priv fn http_send(request: HttpRequest) -> HttpAnswer needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HttpFailure } {
+    let url = try { http.parse_url(request.url)? } catch { _ => fail .Refused { detail: "${json_string(quoted(request.url))} is not a URL that can be asked" } }
+    let deadline = std.sys.Clock.now().saturating_add(request.timeout_ms.saturating_mul(NS_PER_MS))
+    let secure = url.scheme is .Https
+    let port = if url.port == 0 { if secure { 443u16 } else { 80 } } else { url.port }
+    let proxy = proxy_for(request.way.proxy, url.host)
+    let (next, next_port) = if proxy is .Some(p) { proxy_place(p)? } else { (url.host.clone(), port) }
+    let packs = value_of(request.headers, "accept-encoding").is_none() && value_of(request.headers, "range").is_none() && request.method != "HEAD"
+    let reply = HttpInbox { head_only: request.method == "HEAD" }
+    let bytes = request_bytes(request, url, if secure || (proxy is .Some(p) && is_socks(p)) { .None } else { proxy.clone() }, packs)?
+    provide { http.DnsLookup, NearLookup } {
+        let line = open_line(next, next_port, deadline)?
+        defer close_line(move line)
+        if proxy is .Some(p) {
+            if is_socks(p) { open_socks(mut line, p, url.host, port)? } else if secure { open_tunnel(mut line, p, url.host, port)? }
+        }
+        if !secure { plain_exchange(mut line, bytes, mut reply)? }
+        else if request.way.any_certificate || request.way.certificate.is_some() { own_exchange(mut line, url.host, request.way, bytes, mut reply)? }
+        else { safe_exchange(mut line, url.host, bytes, mut reply)? }
+    }
+    let answer = reply.answer()
+    if packs { unpacked(answer)? } else { answer }
+}
+
+// ---- The proxy -----------------------------------------------------------------------------------
+
+/// The proxy to ask for `host`, unless its `bypass` names that.
+priv fn proxy_for(proxy: Option<Proxy>, host: str) -> Option<Proxy> {
+    let .Some(own) = proxy else { return .None }
+    let name = std.text.ascii_lower_str(host)
+    for one in own.bypass {
+        let rule = std.text.ascii_lower_str(one).trim()
+        if rule.starts_with("*.") { rule = rule[1..rule.len()].clone() }
+        if rule == "*" || rule == name || (rule.starts_with(".") && name.ends_with(rule)) { return .None }
+    }
+    .Some(own.clone())
+}
+
+priv fn proxy_place(proxy: Proxy) -> (str, u16) fails { HttpFailure } {
+    let whole = if proxy.server.contains("://") { proxy.server.clone() } else { "http://${proxy.server}" }
+    let small = std.text.ascii_lower_str(whole)
+    let socks = is_socks(proxy)
+    if !socks && !small.starts_with("http://") { fail .Refused { detail: "API requests go through a proxy with http:// or socks5://, and not ${json_string(quoted(proxy.server))}" } }
+    let url = try { http.parse_url(if socks { "http${whole[6..whole.len()]}" } else { whole })? } catch { _ => fail .Refused { detail: "${json_string(quoted(proxy.server))} is not a proxy server" } }
+    (url.host.clone(), if url.port != 0 { url.port } else if socks { 1080 } else { 80 })
+}
+
+priv fn is_socks(proxy: Proxy) -> bool { std.text.ascii_lower_str(proxy.server).starts_with("socks5://") }
+
+/// Asks a SOCKS proxy (RFC 1928) for a connection to the server, which the proxy looks up itself.
+priv fn open_socks(mut line: Line, proxy: Proxy, host: str, port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpFailure } {
+    let named = !proxy.username.is_empty()
+    if host.len() > 255 || proxy.username.len() > 255 || proxy.password.len() > 255 { fail .Refused { detail: "a name is too long for a SOCKS proxy" } }
+    let rx = std.bytes.Bytes.new()
+    line_send(mut line, if named { [5, 2, 0, 2] } else { [5, 1, 0] })?
+    let chosen = line_take(mut line, mut rx, 2)?
+    if chosen[0] != 5 { fail .Refused { detail: "the proxy does not speak SOCKS 5" } }
+    if named && chosen[1] == 2 {
+        let login: Vec<u8> = [1]
+        login.push_bytes(own_list(1, std.bytes.of_str(proxy.username)))
+        login.push_bytes(own_list(1, std.bytes.of_str(proxy.password)))
+        line_send(mut line, login)?
+        if line_take(mut line, mut rx, 2)?[1] != 0 { fail .Refused { detail: "the proxy does not take the name and the password" } }
+    } else if chosen[1] != 0 { fail .Refused { detail: "the proxy asks for a login that was not given" } }
+    let ask: Vec<u8> = [5, 1, 0, 3]
+    ask.push_bytes(own_list(1, std.bytes.of_str(host)))
+    ask.push_bytes(number_bytes(port.to_u64(), 2))
+    line_send(mut line, ask)?
+    let told = line_take(mut line, mut rx, 5)?
+    if told[1] != 0 { fail .Refused { detail: "the proxy could not connect to the server (SOCKS code ${told[1]})" } }
+    // The rest is the address that the proxy goes out from.
+    let size: u64 = match told[3] { 1 => 3, 4 => 15, _ => told[4].to_u64() }
+    let _ = line_take(mut line, mut rx, size + 2)?
+}
+
+/// The next `count` bytes.
+priv fn line_take(mut line: Line, mut rx: std.bytes.Bytes, count: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpFailure } {
+    while rx.len() < count {
+        if !line_read(mut line, mut rx)? { fail .Refused { detail: "the proxy hung up" } }
+    }
+    let taken = rx.view_of()[0..count].to_vec()
+    rx.consume(count)
+    taken
+}
+
+priv fn proxy_login_line(proxy: Proxy) -> str {
+    if proxy.username.is_empty() { "" } else { "Proxy-Authorization: Basic ${std.enc.base64_str(std.bytes.of_str("${proxy.username}:${proxy.password}"), .Standard)}\r\n" }
+}
+
+/// Asks the proxy for a connection to the server. What is sent then goes to that.
+priv fn open_tunnel(mut line: Line, proxy: Proxy, host: str, port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpFailure } {
+    line_send(mut line, std.bytes.of_str("CONNECT $host:$port HTTP/1.1\r\nHost: $host:$port\r\n${proxy_login_line(proxy)}\r\n"))?
+    let reply = HttpInbox { head_only: true }
+    while !reply.done {
+        if line_read(mut line, mut reply.raw)? { inbox_take(mut reply)? } else { inbox_over(mut reply)? }
+    }
+    if reply.status < 200 || reply.status > 299 { fail .Refused { detail: "the proxy answered ${reply.status} ${quoted(reply.words)}" } }
+}
+
+// ---- The connection ------------------------------------------------------------------------------
+
+priv fn line_failure(e: std.sys.IoError) -> HttpFailure { .Broken { detail: std.text.ascii_lower_str(e.kind.message()) } }
+
+/// Connects to the first address of `host` that answers.
+priv fn open_line(host: str, port: u16, deadline: u64) -> Line needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpFailure } {
+    let places = try { http.HostLookup.resolve(host)? } catch { _ => fail .Refused { detail: "no address for ${json_string(host)}" } }
+    let why: HttpFailure = .Refused { detail: "no address for ${json_string(host)} that can be reached" }
+    for i in 0..places.len() {
+        let .Some(http.Ip.V4 { addr }) = http.parse_ip(places[i]) else { continue }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .TimedOut }
+        // One address that says nothing leaves time for the others.
+        let left = (deadline - now) / (places.len() - i)
+        let r = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port), .Some(std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }))
+        match move r {
+            .Ok(fd) => return watched(move fd, deadline)?,
+            .Err(e) => why = if e.kind is .TimedOut { .TimedOut } else { .Refused { detail: std.text.ascii_lower_str(e.kind.message()) } },
+        }
+    }
+    fail why
+}
+
+priv fn watched(move fd: std.os.Fd, deadline: u64) -> Line needs { std.sys.Net, std.sys.Poll } fails { HttpFailure } {
+    errdefer close_fd(move fd)
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => fail line_failure(e) }
+    let poll = try { std.sys.Poll.open()? } catch { e => fail line_failure(e) }
+    errdefer std.sys.Poll.close(mut poll) ?? ()
+    try { std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { e => fail line_failure(e) }
+    Line { fd: move fd, poll, deadline }
+}
+
+priv fn close_fd(move fd: std.os.Fd) needs { std.sys.Net } { std.sys.Net.close(move fd) ?? () }
+
+priv fn close_line(move line: Line) needs { std.sys.Net, std.sys.Poll } {
+    let Line { fd, poll, .. } = move line
+    std.sys.Poll.close(mut poll) ?? ()
+    close_fd(move fd)
+}
+
+/// Waits until the connection can be read or written.
+priv fn line_wait(mut line: Line, want: std.sys.Interest) needs { std.sys.Poll, std.sys.Clock } fails { HttpFailure } {
+    let events: Vec<std.sys.PollEvent> = []
+    let waited = try {
+        std.sys.Poll.modify_fd(mut line.poll, line.fd.borrow(), std.sys.Token { raw: 1 }, want)?
+        http.poll.wait_until(mut line.poll, mut events, .Some(line.deadline))?
+    } catch { e => fail line_failure(e) }
+    match waited {
+        .Ready => {},
+        .TimedOut => fail .TimedOut,
+        .Cancelled => fail .Refused { detail: "the test was stopped" },
+    }
+}
+
+priv fn line_send(mut line: Line, bytes: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpFailure } {
+    let all = std.bytes.Bytes.from_vec(bytes.clone())
+    let sent: u64 = 0
+    while sent < all.len() {
+        let r = try std.sys.Net.send_from(line.fd, all, sent)
+        match move r {
+            .Ok(n) => sent += n,
+            .Err(e) if e.kind is .WouldBlock => line_wait(mut line, std.sys.Interest.of(.Writable))?,
+            .Err(e) => fail line_failure(e),
+        }
+    }
+}
+
+/// Reads what is there onto the end of `into`, and waits for it. `false` when the server has hung up.
+priv fn line_read(mut line: Line, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpFailure } {
+    loop {
+        let r = try std.sys.Net.recv_upto(line.fd, mut into, LINE_READ_BYTES)
+        match move r {
+            .Ok(n) => return n > 0,
+            .Err(e) if e.kind is .WouldBlock => line_wait(mut line, std.sys.Interest.of(.Readable))?,
+            .Err(e) => fail line_failure(e),
+        }
+    }
+}
+
+priv fn plain_exchange(mut line: Line, bytes: Vec<u8>, mut reply: HttpInbox) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpFailure } {
+    line_send(mut line, bytes)?
+    while !reply.done {
+        if line_read(mut line, mut reply.raw)? { inbox_take(mut reply)? } else { inbox_over(mut reply)? }
+    }
+}
+
+// ---- TLS that checks ------------------------------------------------------------------------------
+
+priv fn tls_failure(e: tls.Error) -> HttpFailure { .Refused { detail: "the secure connection failed: $e" } }
+
+/// The exchange over the TLS of the official package, which checks the certificate of the server.
+priv fn safe_exchange(mut line: Line, host: str, bytes: Vec<u8>, mut reply: HttpInbox) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HttpFailure } {
+    let server_name = try { tls.ServerName.parse(host)? } catch { _ => fail .Refused { detail: "${json_string(quoted(host))} is not the name of a server" } }
+    let roots = try { tls.TrustStore.system()? } catch { e => fail tls_failure(e) }
+    let start = tls.TlsHandshake.client(tls.ClientConfig { server_name, roots, alpn: ["http/1.1"] }, random_32()?, std.sys.Clock.wall())
+    let rx = std.bytes.Bytes.new()
+    let session = safe_session(mut line, move start, mut rx)?
+    let done = try safe_talk(mut line, mut session, mut rx, bytes, mut reply)
+    let bye = std.bytes.Bytes.new()
+    session.close_notify(mut bye)
+    // The answer is there. Whether the server hears the end of it does not matter.
+    let _ = std.sys.Net.send_from(line.fd, bye, 0) ?? 0
+    match move done { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+priv fn random_32() -> [u8; 32] needs { std.sys.Random } fails { HttpFailure } {
+    let bytes = try { std.sys.Random.bytes(32)? } catch { e => fail .Refused { detail: "no random numbers: ${e.message()}" } }
+    tls.array32(bytes)
+}
+
+priv fn safe_session(mut line: Line, move start: tls.TlsHandshake, mut rx: std.bytes.Bytes) -> tls.Session needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpFailure } {
+    loop (hs: tls.TlsHandshake = start) {
+        let tx = std.bytes.Bytes.new()
+        let step = try hs.step(mut rx, mut tx)
+        // Also after a failure: then it says to the server what was wrong.
+        let sent = try line_send(mut line, tx.into_vec())
+        match move step {
+            .Err(e) => fail tls_failure(e),
+            .Ok(.Established { session, .. }) => break session,
+            .Ok(.NeedMore { hs: next }) => {
+                let read: Result<bool, HttpFailure> = match move sent { .Ok(_) => try line_read(mut line, mut rx), .Err(e) => .Err(e) }
+                match move read {
+                    .Ok(true) => continue(next),
+                    .Ok(false) => { let _ = next.abort(); fail .Refused { detail: "the server hung up while the secure connection was made" } },
+                    .Err(e) => { let _ = next.abort(); fail e.clone() },
+                }
+            },
+        }
+    }
+}
+
+priv fn safe_talk(mut line: Line, mut session: tls.Session, mut rx: std.bytes.Bytes, bytes: Vec<u8>, mut reply: HttpInbox) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpFailure } {
+    let tx = std.bytes.Bytes.with_capacity(tls.sealed_len(bytes.len()))
+    match session.seal(bytes, mut tx) { .Ok(_) => {}, .Err(e) => fail tls_failure(e) }
+    line_send(mut line, tx.into_vec())?
+    while !reply.done {
+        let back = std.bytes.Bytes.new()
+        let opened = try { session.open(mut rx, mut reply.raw, mut back)? } catch { e => fail tls_failure(e) }
+        if !back.is_empty() { line_send(mut line, back.into_vec())? }
+        match opened {
+            .NeedMore => if !line_read(mut line, mut rx)? { fail .Broken { detail: "the server hung up before the answer was complete" } },
+            .PeerClosed => inbox_over(mut reply)?,
+            _ => inbox_take(mut reply)?,
+        }
+    }
+}
+
+// ---- What goes over it ----------------------------------------------------------------------------
+
+/// The bytes of a request. `proxy` is one that gets the request itself, for a server without TLS.
+priv fn request_bytes(request: HttpRequest, url: http.Url, proxy: Option<Proxy>, packs: bool) -> Vec<u8> fails { HttpFailure } {
+    if !is_token(request.method) { fail .Refused { detail: "${json_string(quoted(request.method))} is not a method that can be sent" } }
+    let site = http.origin(url)
+    let host = site[(index_of(site, "://") ?? 0) + 3..site.len()].clone()
+    let out = "${request.method} ${if proxy.is_some() { http.url_text(url) } else { url.target.clone() }} HTTP/1.1\r\n"
+    if value_of(request.headers, "host").is_none() { out.push("Host: $host\r\n") }
+    if proxy is .Some(p) { out.push(proxy_login_line(p)) }
+    for (name, value) in request.headers {
+        let small = std.text.ascii_lower_str(name)
+        if !is_token(name) || !is_line(value) || small == "content-length" || small == "transfer-encoding" || small == "connection" { fail .Refused { detail: "the header ${json_string(quoted(name))} cannot be sent" } }
+        out.push("$name: $value\r\n")
+    }
+    if packs { out.push("Accept-Encoding: gzip, deflate, zstd\r\n") }
+    if !request.body.is_empty() || request.method == "POST" || request.method == "PUT" || request.method == "PATCH" { out.push("Content-Length: ${request.body.len()}\r\n") }
+    out.push("Connection: close\r\n\r\n")
+    let all = std.bytes.of_str(out)
+    all.push_bytes(request.body)
+    all
+}
+
+priv fn is_line(text: str) -> bool {
+    for i in 0..text.len() { if (text.byte(i) < 32 && text.byte(i) != 9) || text.byte(i) == 127 { return false } }
+    true
+}
+
+/// An answer while it comes in. `raw` is what the server has sent and `take` has not used yet.
+priv struct HttpInbox {
+    head_only: bool = false,
+    raw: std.bytes.Bytes = std.bytes.Bytes.new(),
+    has_head: bool = false,
+    status: u64 = 0,
+    words: str = "",
+    headers: Vec<(str, str)> = [],
+    framing: http.BodyFraming = http.BodyFraming.Empty,
+    chunks: http.ChunkedDecoder = http.ChunkedDecoder.new(),
+    body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    done: bool = false,
+}
+
+priv fn not_http() -> HttpFailure { .Broken { detail: "the answer is not HTTP" } }
+priv fn too_long() -> HttpFailure { .Refused { detail: "the answer has more than $MAX_ANSWER_BYTES bytes" } }
+
+/// Uses what has come in.
+priv fn inbox_take(mut r: HttpInbox) fails { HttpFailure } {
+    while !r.has_head {
+        let from: u64 = 0
+        let r0 = try http.scan_head(r.raw.view_of(), mut from)
+        let end = match move r0 { .Ok(end) => end, .Err(_) => { if r.raw.len() > http.MAX_REPLY_HEAD { fail not_http() }; return } }
+        let head = r.raw.view_of()[0..end].to_vec()
+        let span = try { http.parse_reply_head_span(head, r.head_only)? } catch { _ => fail not_http() }
+        r.raw.consume(end)
+        // One such as 103 comes before the answer.
+        if span.status < 200 && span.status != 101 { continue }
+        r.has_head = true
+        r.status = span.status.to_u64()
+        r.framing = span.framing
+        let rows = header_text(head).split("\r\n")
+        // "HTTP/1.1 404 Not Found"
+        let first = rows[0].clone()
+        r.words = if first.len() > 13 { first[13..first.len()].clone() } else { "" }
+        for i in 1..rows.len() {
+            if index_of(rows[i], ":") is .Some(at) { r.headers.push((rows[i][0..at].clone(), rows[i][at + 1..rows[i].len()].trim())) }
+        }
+    }
+    match r.framing {
+        .Empty => r.done = true,
+        .Sized { len } => {
+            if len > MAX_ANSWER_BYTES { fail too_long() }
+            r.keep(len - r.body.len())
+            r.done = r.body.len() == len
+        },
+        .Chunked => {
+            let used = try { r.chunks.feed_bounded(r.raw.view_of(), mut r.body, MAX_ANSWER_BYTES)? } catch {
+                http.BodyTooLarge { .. } => fail too_long(),
+                _ => fail not_http(),
+            }
+            r.raw.consume(used)
+            r.done = r.chunks.is_done()
+        },
+        .UntilClose => {
+            r.keep(r.raw.len())
+            if r.body.len() > MAX_ANSWER_BYTES { fail too_long() }
+        },
+    }
+}
+
+/// Moves up to `most` bytes from `raw` to the body.
+priv fn HttpInbox.keep(mut r: HttpInbox, most: u64) {
+    let n = if r.raw.len() < most { r.raw.len() } else { most }
+    r.body.push_bytes(r.raw.view_of()[0..n])
+    r.raw.consume(n)
+}
+
+/// The server has ended the connection, which only some answers end with.
+priv fn inbox_over(mut r: HttpInbox) fails { HttpFailure } {
+    if !r.has_head || !(r.framing is .UntilClose) { fail .Broken { detail: "the server hung up before the answer was complete" } }
+    r.done = true
+}
+
+/// Text that is UTF-8, or else Latin-1.
+priv fn header_text(bytes: Vec<u8>) -> str { std.text.from_utf8_slice(bytes) ?? latin(bytes) }
+
+priv fn HttpInbox.answer(r: HttpInbox) -> HttpAnswer { HttpAnswer { status: r.status, headers: r.headers.clone(), body: r.body.view_of().to_vec(), words: .Some(r.words.clone()) } }
+
+/// The answer with its body unpacked. The official client does that, with an answer that is there already.
+priv fn unpacked(answer: HttpAnswer) -> HttpAnswer fails { HttpFailure } {
+    if value_of(answer.headers, "content-encoding").is_none() || answer.body.is_empty() { return answer.clone() }
+    let headers = http.ClientHeaders.new()
+    for name in ["Content-Encoding", "ETag"] {
+        if value_of(answer.headers, name) is .Some(value) { try { headers.append(name, value)? } catch { _ => fail not_http() } }
+    }
+    let whole = http.ClientStubConfig { default_reply: .Some(http.StubReply.Ok { status: 200, headers, body: answer.body.clone() }) }
+    provide { http.Client.Stub(move whole), http.Client.Decompress(MAX_ANSWER_BYTES) } {
+        let done = try { http.Client.execute(http.ClientRequest.new(.Get, "http://localhost/").with_max_response_bytes(MAX_ANSWER_BYTES))? } catch { e => fail http_failure(e) }
+        // What it could not unpack is as it was, with the header that says so.
+        let packed = done.headers.contains("Content-Encoding")
+        HttpAnswer {
+            status: answer.status, words: answer.words.clone(), body: done.body.clone(),
+            headers: [(name.clone(), value.clone()) for (name, value) in answer.headers if packed || (std.text.ascii_lower_str(name) != "content-encoding" && std.text.ascii_lower_str(name) != "content-length")],
+        }
+    }
+}

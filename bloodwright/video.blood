@@ -1,6 +1,17 @@
-// Videos of pages. The pictures come as `film.blood` says, and `movie.blood` makes them a file.
+// Videos of pages. The pictures come as `film.blood` says, and `webm.blood` or `movie.blood` makes them a file.
 
 namespace bloodwright
+
+/// What kind of file a video is.
+@derive(Copy, Eq, Show)
+pub enum VideoFormat {
+    /// What Playwright writes, and what browsers play. The browser of the test encodes it, as VP9, when
+    /// the file is written.
+    WebM,
+    /// Every picture as Chrome has sent it, in a QuickTime file (`.mov`). It is written at once, is much
+    /// larger, and plays in ffmpeg, VLC and QuickTime Player, but not in a browser.
+    MotionJpeg,
+}
 
 /// Records every page of a context as a video, for `ContextOptions.record_video`.
 @derive(Eq, Show)
@@ -9,13 +20,11 @@ pub struct VideoRecording {
     pub dir: str,
     /// How large the pictures may be. They keep the shape of the page. `None`: 800 by 800.
     pub size: Option<Viewport> = .None,
+    pub format: VideoFormat = .WebM,
 }
 
 /// The video of a page.
-///
-/// It is Motion JPEG in a QuickTime file (`.mov`), and not WebM as Playwright's is. ffmpeg, VLC and
-/// QuickTime Player open it, and a browser does not. `ffmpeg -i a.mov a.webm` makes one that it opens.
-pub struct Video { priv owner: str, priv target: str, priv file: str }
+pub struct Video { priv owner: str, priv target: str, priv file: str, priv format: VideoFormat = .WebM }
 
 /// What a context records as videos, when this is the state of its settings.
 @derive(Eq, Show)
@@ -24,6 +33,7 @@ priv struct VideoState {
     dir: str,
     width: u64,
     height: u64,
+    format: VideoFormat = .WebM,
 }
 
 /// The pictures of one page so far. They stay in memory until they are written.
@@ -47,14 +57,14 @@ priv const VIDEO_SIDE: u64 = 800
 /// Starts what `ContextOptions.record_video` asks for.
 priv fn record_videos(c: Context, wanted: VideoRecording) needs { Browser } fails { Error } {
     if wanted.dir.is_empty() { fail .Protocol { method: "record_video", detail: "dir is empty; name a folder for the videos" } }
-    film_context(c, wanted.size, wanted.dir)?
+    film_context(c, wanted)?
 }
 
 /// Films every page of a context. Without `dir`, closing the context does not write the videos.
-priv fn film_context(c: Context, wanted: Option<Viewport>, dir: str) needs { Browser } fails { Error } {
-    let size = wanted ?? Viewport { width: VIDEO_SIDE, height: VIDEO_SIDE }
+priv fn film_context(c: Context, wanted: VideoRecording) needs { Browser } fails { Error } {
+    let size = wanted.size ?? Viewport { width: VIDEO_SIDE, height: VIDEO_SIDE }
     check_viewport("record_video", size)?
-    Browser.change_page(settings_key(c), .Filmed(.Some(VideoState { dir: dir.clone(), width: size.width, height: size.height })))
+    Browser.change_page(settings_key(c), .Filmed(.Some(VideoState { dir: wanted.dir.clone(), width: size.width, height: size.height, format: wanted.format })))
     for session in Browser.page_state(settings_key(c)).members { Browser.tape(.ReelBegun { owner: settings_key(c), session: session.clone() }) }
     film_pages(c)?
 }
@@ -66,10 +76,12 @@ pub fn Page.video(p: Page) -> Option<Video> needs { Browser } {
     let owner = Browser.page_state(p.session).joined
     if owner.is_empty() { return .None }
     let .Some(state) = Browser.page_state(owner).filmed else { return .None }
-    .Some(Video { owner, target: p.target.clone(), file: video_path(state.dir, p.target) })
+    .Some(Video { owner, target: p.target.clone(), file: video_path(state, p.target), format: state.format })
 }
 
-priv fn video_path(dir: str, target: str) -> str { if dir.is_empty() { "" } else { std.path.join(dir, "$target.mov") } }
+priv fn video_path(state: VideoState, target: str) -> str { if state.dir.is_empty() { "" } else { std.path.join(state.dir, "$target.${video_ending(state.format)}") } }
+
+priv fn video_ending(format: VideoFormat) -> str { match format { .WebM => "webm", .MotionJpeg => "mov" } }
 
 /// Where `Context.close_and_save` writes the video. Empty when `Context.start_recordings` has started it,
 /// because `TestRecordings.finish` names the file.
@@ -87,7 +99,7 @@ pub fn Video.save_as(v: Video, path: str) needs { Browser, std.sys.Fs } fails { 
         let bytes = try { std.sys.Fs.read(v.file)? } catch { std.sys.IoError { .. } => fail .Protocol { method: "video.save_as", detail: "there is no video of the page: it was deleted, or the context was closed without close_and_save" } }
         return write_video("video.save_as", path, bytes)?
     }
-    let .Some(bytes) = reel_file(reels[0]) else { fail .Protocol { method: "video.save_as", detail: "there is no video of the page yet: Chrome has not drawn it" } }
+    let .Some(bytes) = film_file(v.format, reels[0])? else { fail .Protocol { method: "video.save_as", detail: "there is no video of the page yet: Chrome has not drawn it" } }
     write_video("video.save_as", path, bytes)?
 }
 
@@ -125,7 +137,7 @@ priv fn unsaved_videos(c: Context) -> Vec<str> needs { Browser } {
     let key = settings_key(c)
     let .Some(state) = Browser.page_state(key).filmed else { return [] }
     if state.dir.is_empty() { return [] }
-    [video_path(state.dir, target) for target in Browser.reel_names(key)]
+    [video_path(state, target) for target in Browser.reel_names(key)]
 }
 
 /// Writes the videos of a context, each under its name. A page that Chrome never drew has none.
@@ -133,17 +145,45 @@ priv fn save_videos(c: Context) needs { Browser, std.sys.Fs } fails { Error } {
     let key = settings_key(c)
     let .Some(state) = Browser.page_state(key).filmed else { return }
     if state.dir.is_empty() { return }
+    let reels: Vec<Reel> = []
     for target in Browser.reel_names(key) {
         await_picture(key, target)?
-        for reel in Browser.reels(key, target, false) { if reel_file(reel) is .Some(bytes) { write_video("close_and_save", video_path(state.dir, target), bytes)? } }
+        reels.append_move(Browser.reels(key, target, false))
     }
+    for (target, bytes) in film_files(state.format, reels)? { write_video("close_and_save", video_path(state, target), bytes)? }
 }
 
-/// The film of a page. `over` is when the last picture was still to be seen.
-priv fn reel_file(reel: Reel) -> Option<Vec<u8>> {
-    let pictures: Vec<MoviePicture> = []
+/// The files of films, with the pages that they are of. A page that Chrome never drew has none.
+priv fn film_files(format: VideoFormat, reels: Vec<Reel>) -> Vec<(str, Vec<u8>)> needs { Browser } fails { Error } {
+    let files: Vec<(str, Vec<u8>)> = []
+    if format == .MotionJpeg {
+        for reel in reels { if reel_file(reel) is .Some(bytes) { files.push((reel.target.clone(), bytes)) } }
+        return files
+    }
+    if !reels.any({ reel => !reel.frames.is_empty() }) { return files }
+    let encoder = open_encoder()?
+    let encoded = try {
+        for reel in reels {
+            let data = [frame.data.clone() for frame in reel.frames]
+            if encode_webm(encoder, data, reel_times(reel))? is .Some(bytes) { files.push((reel.target.clone(), bytes)) }
+        }
+    }
+    close_encoder(encoder)
+    encoded?
+    files
+}
+
+priv fn film_file(format: VideoFormat, reel: Reel) -> Option<Vec<u8>> needs { Browser } fails { Error } {
+    for (_, bytes) in film_files(format, [reel.clone()])? { return .Some(bytes.clone()) }
+    .None
+}
+
+/// How long each picture of a film is shown, in milliseconds. `over` is when the last one was still to be
+/// seen.
+priv fn reel_times(reel: Reel) -> Vec<u64> {
+    let times: Vec<u64> = []
     let n = reel.frames.len()
-    if n == 0 { return .None }
+    if n == 0 { return times }
     // From the first picture on, so that no error adds up.
     let start = reel.frames[0].at
     let end = reel.frames[n - 1].at + std.num.max(reel.over - reel.heard, 0.0) / 1000.0
@@ -153,9 +193,15 @@ priv fn reel_file(reel: Reel) -> Option<Vec<u8>> {
         // Chrome can send two of the same moment.
         let ms = std.num.max(std.num.max(until, 0.0).round().to_u64().saturating_sub(shown), 1)
         shown += ms
-        pictures.push(MoviePicture { jpeg: std.enc.base64_decode_vec(reel.frames[i].data, .Standard) ?? [], ms })
+        times.push(ms)
     }
-    movie_file(pictures)
+    times
+}
+
+/// The film of a page as Motion JPEG.
+priv fn reel_file(reel: Reel) -> Option<Vec<u8>> {
+    let times = reel_times(reel)
+    movie_file([MoviePicture { jpeg: std.enc.base64_decode_vec(reel.frames[i].data, .Standard) ?? [], ms: times[i] } for i in 0..times.len()])
 }
 
 // ---- In the state of the connection ----------------------------------------------------------------

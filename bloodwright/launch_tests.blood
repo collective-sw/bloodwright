@@ -203,7 +203,7 @@ test "a proxy becomes two flags, or is refused" {
     for (server, why) in [
         ("", "\"\" is not a proxy server; write it as in \"http://127.0.0.1:3128\""),
         ("http=a;https=b", "\"http=a;https=b\" is not a proxy server; write it as in \"http://127.0.0.1:3128\""),
-        ("http://ada:pw@proxy.test:1", "a proxy server with a name and a password is not supported"),
+        ("http://ada:pw@proxy.test:1", "a proxy server with a name and a password in it is not supported; use the fields username and password"),
     ] {
         assert launch_mistake(LaunchOptions { proxy: .Some(Proxy { server: server.clone() }) }) == "could not start Chrome: $why"
         assert message(try check_options(ContextOptions { proxy: .Some(Proxy { server: server.clone() }) })) == "new_context_with failed: $why"

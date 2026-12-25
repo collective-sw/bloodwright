@@ -30,6 +30,7 @@ pub struct RecordingPlan {
     pub title: str = "",
     /// How large the pictures of a video may be. See `VideoRecording.size`.
     pub video_size: Option<Viewport> = .None,
+    pub video_format: VideoFormat = .WebM,
 }
 
 /// How a test went, and so what to do with its recordings.
@@ -60,13 +61,13 @@ pub fn Context.start_recordings(c: Context, plan: RecordingPlan) -> TestRecordin
     if trace != .Off && owner.taped.is_some() { fail .Protocol { method: "start_recordings", detail: "the context is recorded already; stop its tracing first" } }
     if video != .Off && owner.filmed.is_some() { fail .Protocol { method: "start_recordings", detail: "the context has videos already, from record_video" } }
     // The size is looked at before anything runs.
-    if video != .Off { film_context(c, plan.video_size, "")? }
+    if video != .Off { film_context(c, VideoRecording { dir: "", size: plan.video_size, format: plan.video_format })? }
     if trace != .Off { c.tracing().start(TraceRecording { screenshots: true, snapshots: true, title: plan.title.clone() })? }
     TestRecordings { context: c.clone(), trace, video }
 }
 
-/// Ends the recordings and returns the files that were written: "trace.zip", and "video.mov" for the
-/// first page, "video-2.mov" for the second.
+/// Ends the recordings and returns the files that were written: "trace.zip", and "video.webm" for the
+/// first page, "video-2.webm" for the second.
 ///
 /// Call it before the context is closed. What is dropped is never written, and then this does not fail.
 /// The recordings are over also when a file cannot be written. Only their owner can read the files.
@@ -108,26 +109,27 @@ priv fn end_both(r: TestRecordings, folder: str, trace: bool, video: bool) -> Ve
 /// Ends the videos of a context, and writes them if they are wanted.
 priv fn end_film(c: Context, folder: str, wanted: bool) -> Vec<RecordedFile> needs { Browser, std.sys.Fs } fails { Error } {
     let key = settings_key(c)
-    if Browser.page_state(key).filmed.is_none() { fail .Protocol { method: "recordings.finish", detail: "the videos are gone, because the context was closed before" } }
-    let written: Result<Vec<RecordedFile>, Error> = if wanted { try write_films(key, folder) } else { .Ok([]) }
+    let .Some(state) = Browser.page_state(key).filmed else { fail .Protocol { method: "recordings.finish", detail: "the videos are gone, because the context was closed before" } }
+    let written: Result<Vec<RecordedFile>, Error> = if wanted { try write_films(key, state.format, folder) } else { .Ok([]) }
     Browser.change_page(key, .Filmed(.None))
     Browser.tape(.ReelsOver(key.clone()))
     rest_film(c)?
     written?
 }
 
-priv fn write_films(key: str, folder: str) -> Vec<RecordedFile> needs { Browser, std.sys.Fs } fails { Error } {
+priv fn write_films(key: str, format: VideoFormat, folder: str) -> Vec<RecordedFile> needs { Browser, std.sys.Fs } fails { Error } {
     let files: Vec<RecordedFile> = []
+    let reels: Vec<Reel> = []
     for target in Browser.reel_names(key) {
         await_picture(key, target)?
-        for reel in Browser.reels(key, target, false) {
-            // Chrome never drew this page.
-            let .Some(bytes) = reel_file(reel) else { continue }
-            let name = if files.is_empty() { "video" } else { "video-${files.len() + 1}" }
-            let path = std.path.join(folder, "$name.mov")
-            write_video("recordings.finish", path, bytes)?
-            files.push(RecordedFile { name, path, content_type: "video/quicktime" })
-        }
+        reels.append_move(Browser.reels(key, target, false))
+    }
+    let kind = if format == .WebM { "video/webm" } else { "video/quicktime" }
+    for (_, bytes) in film_files(format, reels)? {
+        let name = if files.is_empty() { "video" } else { "video-${files.len() + 1}" }
+        let path = std.path.join(folder, "$name.${video_ending(format)}")
+        write_video("recordings.finish", path, bytes)?
+        files.push(RecordedFile { name, path, content_type: kind.clone() })
     }
     files
 }

@@ -55,3 +55,28 @@ priv const ENGINE_JS: str = r#"((name, make) => {
   if (typeof engine?.queryAll !== "function" && typeof engine?.query !== "function") throw new Error("the script gives no object with queryAll or query");
   (globalThis[Symbol.for("bloodwright.engines")] ??= new Map()).set(name, engine);
 })"#
+
+/// Under this name the attribute of `set_test_id_attribute` is kept. No engine can have it.
+priv const TEST_ID_KEY: str = " test id"
+
+/// The attribute that `by_test_id` looks for from now on, in every page of this connection: those that are
+/// open, and those to come. A context with a `test_id_attribute` of its own keeps that.
+///
+/// A page of a context with `java_script: false` still looks for `data-testid`.
+pub fn set_test_id_attribute(name: str) needs { Browser } fails { Error } {
+    if name.is_empty() { fail .Protocol { method: "set_test_id_attribute", detail: "the name of the attribute is empty" } }
+    check_attribute("set_test_id_attribute", name)?
+    Browser.change_life(.EngineAdded { name: TEST_ID_KEY, script: name.clone() })
+    let own = [one.context.id.clone() for one in Browser.contexts() if !one.context.options.test_id_attribute.is_empty()]
+    let places = [one.context.id.clone() for one in Browser.contexts()]
+    // Pages of the bare `new_page` have no context.
+    places.push("")
+    for context in places {
+        if own.contains(context) { continue }
+        for page in Browser.pages(context) { unless_gone(try send_test_id(page.session, name))? }
+    }
+}
+
+priv fn send_test_id(session: str, name: str) needs { Browser } fails { Error } { cdp_add_script_now(session, test_id_script(name))? }
+
+priv fn test_id_script(name: str) -> str { "globalThis.__bloodwrightTestId = ${json_string(name)}" }

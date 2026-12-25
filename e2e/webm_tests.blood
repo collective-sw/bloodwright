@@ -1,0 +1,120 @@
+// Videos of pages as WebM. A page of the headless browser plays them, so no test needs ffmpeg.
+
+namespace e2e
+
+/// Loads a film and gives its length, its size, and a function that tells the color at a place and a moment.
+const PLAYER: str = r#"async data => {
+    const film = document.body.appendChild(document.createElement('video'))
+    film.muted = true
+    const until = (name, start) => new Promise((done, failed) => {
+        film.addEventListener(name, done, { once: true })
+        film.addEventListener('error', () => failed(new Error(film.error.message)), { once: true })
+        start()
+    })
+    await until('loadeddata', () => { film.src = 'data:video/webm;base64,' + data })
+    const pen = new OffscreenCanvas(film.videoWidth, film.videoHeight).getContext('2d', { willReadFrequently: true })
+    window.film = film
+    window.color = async (seconds, x, y) => {
+        await until('seeked', () => { film.currentTime = seconds })
+        const near = value => Math.round(value / 51) * 51
+        for (let tries = 0; ; tries++) {
+            pen.clearRect(0, 0, film.videoWidth, film.videoHeight)
+            pen.drawImage(film, 0, 0)
+            const [red, green, blue, solid] = pen.getImageData(x, y, 1, 1).data
+            // The picture can come a moment after the event, and until then nothing is drawn.
+            if (solid || tries === 100) return [red, green, blue].map(near).join()
+            await new Promise(done => setTimeout(done, 10))
+        }
+    }
+    return [film.duration * 1000, film.videoWidth, film.videoHeight]
+}"#
+
+/// The length in milliseconds, the width and the height.
+fn load_film(player: bloodwright.Page, path: str) -> Vec<f64> needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    let bytes = std.sys.Fs.read(path) ?? fail bloodwright.Error.Decode { detail: "there is no file $path" }
+    player.eval<Vec<f64>>("($PLAYER)('${std.enc.base64_str(bytes, .Standard)}')")?
+}
+
+fn webm_options(dir: str, size: Option<bloodwright.Viewport>) -> bloodwright.ContextOptions {
+    bloodwright.ContextOptions { viewport: .Some(bloodwright.Viewport { width: 800, height: 400 }), record_video: .Some(bloodwright.VideoRecording { dir: dir.clone(), size }) }
+}
+
+@tag("chrome")
+test "a video is a WebM file that a browser plays, with the real times and its last picture" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let context = bloodwright.new_context_with(webm_options("${folder.path()}/videos", .None))?
+        let page = context.new_page()?
+        let .Some(video) = page.video() else { assert "a video" == ""; return }
+        assert video.path().ends_with(".webm")
+        page.set_content("<style>html { background: #0f0 }</style>")?
+        // The video begins with the first picture, so this waits for it.
+        video.save_as("${folder.path()}/first.webm")?
+        page.run("document.documentElement.style.background = '#f00'")?
+        let red = std.sys.Clock.now()
+        // Nothing changes for longer than the encoder leaves out pictures.
+        page.wait_ms(1_600)?
+        page.run("document.documentElement.style.background = '#00f'")?
+        let blue = std.sys.Clock.now()
+        page.wait_ms(400)?
+        page.close()?
+        let end = std.sys.Clock.now()
+        context.close_and_save()?
+        assert bloodwright.contexts().is_empty()
+
+        let player = bloodwright.new_context()?.new_page()?
+        let shape = load_film(player, video.path())?
+        assert shape[1] == 800.0 && shape[2] == 400.0
+        let whole = (end - red).to_f64() / 1_000_000.0
+        assert shape[0] >= whole - 100.0
+        // From the end back, since only the end is the same moment on both clocks.
+        let last_blue = shape[0] / 1000.0 - 0.02
+        let colors = player.eval<Vec<str>>("(async () => { const all = []; for (let at = film.duration - 0.02; at > 0; at -= 0.1) all.push(await color(at, 400, 200)); return all })()")?
+        assert last_blue > 0.0 && colors[0] == "0,0,255" && colors.contains("255,0,0")
+        let blues = [one.clone() for one in colors if one == "0,0,255"].len().to_f64() * 100.0
+        let reds = [one.clone() for one in colors if one == "255,0,0"].len().to_f64() * 100.0
+        let (blue_ms, red_ms) = ((end - blue).to_f64() / 1_000_000.0, (blue - red).to_f64() / 1_000_000.0)
+        assert (blues - blue_ms).abs() <= 250.0 && (reds - red_ms).abs() <= 250.0
+        // It also runs to its end by itself.
+        assert player.eval<bool>("(async () => { film.currentTime = film.duration - 0.3; const over = new Promise(done => film.onended = () => done(true)); await film.play(); return over })()")?
+    }
+}
+
+@tag("chrome")
+test "a WebM video has room for every size of its page, and each page has its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let context = bloodwright.new_context_with(webm_options("${folder.path()}/videos", .Some(bloodwright.Viewport { width: 401, height: 401 })))?
+        let page = context.new_page()?
+        page.set_content("<style>html { background: #f00 }</style>")?
+        let .Some(video) = page.video() else { assert "a video" == ""; return }
+        video.save_as("${folder.path()}/wide.webm")?
+        page.set_viewport(200, 400)?
+        page.wait_ms(300)?
+        page.run("window.kid = open('about:blank')")?
+        let kid = page.wait_for_popup()?
+        kid.set_content("<style>html { background: #00f }</style>")?
+        let .Some(of_kid) = kid.video() else { assert "a video of the pop up" == ""; return }
+        of_kid.save_as("${folder.path()}/kid.webm")?
+        // While a pop up is being set up, Chrome darkens the page that opens it. That is in the video too.
+        page.wait_ms(200)?
+        context.close_and_save()?
+
+        let player = bloodwright.new_context()?.new_page()?
+        let wide = load_film(player, "${folder.path()}/wide.webm")?
+        // Even numbers, because the encoder takes no others.
+        assert wide[1] == 400.0 && wide[2] == 200.0
+        let both = load_film(player, video.path())?
+        assert both[1] == 400.0 && both[2] == 400.0
+        // The second size fills half of the picture, from the top left. The rest is grey.
+        assert player.eval<str>("color(film.duration - 0.02, 50, 390)")? == "255,0,0"
+        assert player.eval<str>("color(film.duration - 0.02, 350, 50)")? == "153,153,153"
+        // The first picture can be of the page before it was red.
+        assert player.eval<str>("color(0, 350, 50)")? != "153,153,153"
+        let _ = load_film(player, of_kid.path())?
+        assert player.eval<str>("color(film.duration - 0.02, 50, 50)")? == "0,0,255"
+        assert std.sys.Fs.stat(of_kid.path())?.mode % 512 == 384
+    }
+}

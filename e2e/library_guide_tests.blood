@@ -1,0 +1,46 @@
+// The example of docs/0.6-library.md.
+
+namespace e2e
+
+const COUNTER: str = r#"<!DOCTYPE html><title>Counter</title>
+<ul><li data-qa="seat">A1</li><li data-qa="seat">A2</li></ul>
+<a data-qa="list" download="seats.csv" href="data:text/csv,seat;price%0AA1;12%0AA2;12%0A">Seats</a>
+<button onclick="if (confirm('Close the counter?')) document.title = 'Closed'">Close</button>"#
+
+@tag("chrome")
+test "a counter with strict selectors, a file in parts and a trace with a name" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        bloodwright.set_test_id_attribute("data-qa")?
+
+        // This context has the browser to itself, and closing it closes the browser.
+        let context = bloodwright.persistent_context(bloodwright.ContextOptions { strict_selectors: true, accept_downloads: true })?
+        let page = context.new_page()?
+        page.route("https://counter.test/", .Fulfill { status: 200, content_type: "text/html", body: COUNTER })?
+        context.tracing().start(bloodwright.TraceRecording { snapshots: true, name: "counter" })?
+        page.goto("https://counter.test/")?
+
+        // Two elements fit, and in this context that is an error.
+        assert (try page.text("li")).is_err()
+        assert page.by_test_id("seat").count()? == 2
+
+        // The first line of the file, without the rest of it.
+        page.by_test_id("list").click()?
+        let file = page.wait_for_download()?
+        assert std.text.from_utf8_lossy(file.read_part(0, 10)?) == "seat;price"
+
+        // The answer to the question is a step of the trace.
+        page.on_dialog(.Accept)?
+        page.by_role("button").click()?
+        page.expect(.Title("Closed"))?
+
+        // Only the cookies of one kind.
+        context.add_cookies([bloodwright.Cookie { name: "visit_1", value: "a", domain: "counter.test" }, bloodwright.Cookie { name: "theme", value: "dark", domain: "counter.test" }])?
+        context.clear_cookies_where(bloodwright.CookieFilter { name_pattern: "^visit_[0-9]+$" })?
+        assert [cookie.name.clone() for cookie in context.cookies()?] == ["theme"]
+
+        context.tracing().stop("${folder.path()}/counter.zip")?
+        context.close()?
+    }
+}

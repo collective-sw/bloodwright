@@ -27,15 +27,26 @@ pub struct LaunchOptions {
     pub proxy: Option<Proxy> = .None,
     /// Waits so long before each mouse and key event and each navigation, to watch what a test does.
     pub slow_mo_ms: u64 = 0,
+    /// Opens the developer tools with every tab. Needs a window: `headless: false`.
+    pub devtools: bool = false,
 }
 
-/// A proxy server. One that asks for a name and a password is not supported.
-@derive(Eq, Show)
+/// A proxy server.
+@derive(Eq)
 pub struct Proxy {
     /// Such as "http://127.0.0.1:3128", "socks5://127.0.0.1:1080" or "127.0.0.1:3128".
     pub server: str,
     /// The hosts to ask without it, such as "localhost" and ".shop.test".
     pub bypass: Vec<str> = [],
+    /// What it is told when it asks for a name and a password. Empty: nothing. Chrome does this only with
+    /// a proxy that speaks HTTP.
+    pub username: str = "",
+    pub password: str = "",
+}
+
+/// Without the password.
+impl std.Show for Proxy {
+    fn show(p: Self, mut out: str) { out.push("Proxy { server: ${json_string(p.server)}, bypass: ${p.bypass}, username: ${json_string(p.username)} }") }
 }
 
 /// What is wrong with `proxy`, if anything. Chrome would go without it and not say so.
@@ -44,7 +55,7 @@ priv fn proxy_mistake(proxy: Proxy) -> Option<str> {
     if proxy.server.is_empty() || proxy.server.contains(" ") || proxy.server.contains(",") || proxy.server.contains(";") {
         return .Some("$shown is not a proxy server; write it as in \"http://127.0.0.1:3128\"")
     }
-    if proxy.server.contains("@") { return .Some("a proxy server with a name and a password is not supported") }
+    if proxy.server.contains("@") { return .Some("a proxy server with a name and a password in it is not supported; use the fields username and password") }
     for host in proxy.bypass {
         if host.is_empty() || host.contains(",") || host.contains(";") { return .Some("${json_string(quoted(host))} in the bypass of a proxy is not one host") }
     }
@@ -111,7 +122,7 @@ done"#
 priv struct Chrome { child: std.sys.IoChild, endpoint: str }
 
 /// Starts Chrome and waits until it listens. On failure nothing is left running.
-priv fn start_chrome(options: LaunchOptions) -> Chrome
+priv fn start_chrome(options: LaunchOptions, port: u16 = 0) -> Chrome
     needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Error }
 {
     check_launch(options)?
@@ -121,7 +132,7 @@ priv fn start_chrome(options: LaunchOptions) -> Chrome
 
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", WATCHDOG, executable.clone()]
-    for flag in move chrome_flags(options, profile) { cmd.args.push(flag) }
+    for flag in move chrome_flags(options, profile, port) { cmd.args.push(flag) }
     cmd.env = .Some(watchdog_env(temp_profile, options.env))
     let streams = std.sys.SpawnOptions.piped()
     streams.stdout = .Null
@@ -129,7 +140,7 @@ priv fn start_chrome(options: LaunchOptions) -> Chrome
         std.sys.IoError { kind, path } => fail .Launch { detail: "$path: ${kind.message()}" },
     }
     errdefer stop_child(move child)
-    let endpoint = await_endpoint(mut child, executable, options.start_timeout_ms)?
+    let endpoint = await_endpoint(mut child, executable, options.start_timeout_ms, port)?
     Chrome { child: move child, endpoint }
 }
 
@@ -221,18 +232,19 @@ priv fn check_launch(options: LaunchOptions) fails { Error } {
     for (name, _) in options.env {
         if name.is_empty() || name.contains("=") || name == TEMP_PROFILE_VAR { fail .Launch { detail: "${json_string(quoted(name))} cannot be a name in env" } }
     }
+    if options.devtools && options.headless { fail .Launch { detail: "devtools needs a window; set headless: false" } }
     if options.proxy is .Some(proxy) {
         if proxy_mistake(proxy) is .Some(why) { fail .Launch { detail: why } }
     }
 }
 
 /// Chrome's command line. The user's own arguments come last, so they win.
-priv fn chrome_flags(options: LaunchOptions, profile: str) -> Vec<str> {
+priv fn chrome_flags(options: LaunchOptions, profile: str, port: u16 = 0) -> Vec<str> {
     let flags: Vec<str> = [
         "--user-data-dir=$profile",
-        // Only this machine can connect, on a port the system picks.
+        // Only this machine can connect. 0: on a port the system picks.
         "--remote-debugging-address=127.0.0.1",
-        "--remote-debugging-port=0",
+        "--remote-debugging-port=$port",
         "--no-first-run",
         "--no-default-browser-check",
         // Without these macOS asks for the keychain password on every launch.
@@ -243,6 +255,7 @@ priv fn chrome_flags(options: LaunchOptions, profile: str) -> Vec<str> {
         "--disable-component-update",
     ]
     if options.headless { flags.push("--headless=new") }
+    if options.devtools { flags.push("--auto-open-devtools-for-tabs") }
     if options.proxy is .Some(proxy) {
         flags.push("--proxy-server=${proxy.server}")
         flags.push("--proxy-bypass-list=${bypass_list(proxy)}")
@@ -278,7 +291,7 @@ priv fn watchdog_env(temp_profile: str, more: Vec<(str, str)> = []) -> Vec<str> 
 }
 
 /// Reads Chrome's stderr until it prints its address.
-priv fn await_endpoint(mut child: std.sys.IoChild, executable: str, timeout_ms: u64) -> str needs { std.sys.Clock } fails { Error } {
+priv fn await_endpoint(mut child: std.sys.IoChild, executable: str, timeout_ms: u64, port: u16) -> str needs { std.sys.Clock } fails { Error } {
     let log = std.bytes.Bytes.new()
     let deadline = deadline_after(timeout_ms)
     loop {
@@ -287,7 +300,13 @@ priv fn await_endpoint(mut child: std.sys.IoChild, executable: str, timeout_ms: 
             fail .Launch { detail: "$executable did not report a DevTools address within ${timeout_ms}ms${log_tail(log.view_of())}" }
         }
         let got = try child.read_stderr_within(mut log, deadline - now)
-        if devtools_endpoint(std.text.from_utf8_lossy(log.view_of())) is .Some(endpoint) { return endpoint }
+        if devtools_endpoint(std.text.from_utf8_lossy(log.view_of())) is .Some(endpoint) {
+            // When the port is taken, Chrome looks for the same one of [::1].
+            if port == 0 || endpoint.starts_with("ws://127.0.0.1:$port/") { return endpoint }
+            fail .Launch { detail: "the port $port is in use by another program" }
+        }
+        // It runs on without one.
+        if std.text.from_utf8_lossy(log.view_of()).contains("Cannot start http server for devtools") { fail .Launch { detail: "the port $port is in use by another program" } }
         match got {
             .Ok(0) => fail .Launch { detail: "$executable exited before it was ready${log_tail(log.view_of())}" },
             .Ok(_) | .Err(std.sys.IoError { kind: .TimedOut, .. }) => {},

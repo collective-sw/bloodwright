@@ -205,7 +205,7 @@ test "every context of a test is recorded, and what is kept shows at the end" {
             } }
             std.r#test.assert_eq_str("error", all.error, "")
             // The third had no page, so there is no video of it.
-            std.r#test.assert_eq_str("files", attached(all), "trace=trace.zip video=video.mov video-2=video-2.mov trace-2=trace-2.zip video-3=video-3.mov trace-3=trace-3.zip")
+            std.r#test.assert_eq_str("files", attached(all), "trace=trace.zip video=video.webm video-2=video-2.webm trace-2=trace-2.zip video-3=video-3.webm trace-3=trace-3.zip")
             for one in all.attachments { assert std.sys.Fs.exists("${all.folder}/${one.path}")? }
             assert !std.sys.Fs.exists("${all.folder}/recordings")?
             std.r#test.assert_eq_str("the first", trace_tree("${all.folder}/trace.zip")?, "BrowserContext.newPage\nFrame.setContent\nBrowserContext.newPage\nFrame.setContent")
@@ -313,7 +313,7 @@ test "a test records one of its contexts by itself" {
                 other.close()?
             } }
             assert result.soft_failures == ["start_recordings failed: the context is recorded already; stop its tracing first"]
-            std.r#test.assert_eq_str("files", attached(result), "trace=trace.zip video=video.mov")
+            std.r#test.assert_eq_str("files", attached(result), "trace=trace.zip video=video.webm")
             assert result.folder == "${temp.path()}/one"
         }
         provide { bloodwright.ChromeTest } {

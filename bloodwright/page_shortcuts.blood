@@ -1,7 +1,8 @@
 // The calls of a locator on the page itself: `page.click("#go")` is `page.locator("#go").click()`.
 // Each takes any selector that `Page.locator` takes, and does and fails exactly as that call.
 //
-// When several elements match, they take the first, as in Playwright. With `strict: true` that is an
+// When several elements match, they take the first, as in Playwright. With `strict: true`, and in a
+// context with `strict_selectors`, that is an
 // error, as it is for a locator.
 //
 // `Page.press` was there first and presses a key wherever the focus is, so the call that presses a
@@ -16,7 +17,7 @@ pub struct StrictOptions {
     pub strict: bool = false,
 }
 
-priv fn one_of(p: Page, selector: str, strict: bool) -> Locator { if strict { p.locator(selector) } else { p.locator(selector).first() } }
+priv fn one_of(p: Page, selector: str, strict: bool) -> Locator { if strict || p.strict { p.locator(selector) } else { p.locator(selector).first() } }
 
 /// `Locator.click` on what `selector` finds.
 pub fn Page.click(p: Page, selector: str, options: ClickOptions = ClickOptions {}) needs { Browser } fails { Error } { one_of(p, selector, options.strict).click(options)? }

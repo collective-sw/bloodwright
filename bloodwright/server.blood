@@ -9,12 +9,13 @@ pub struct BrowserServer { priv chrome: Chrome }
 /// Starts a Chrome as `Wire.Launch` does, for more than one `provide` block or for other programs on this
 /// machine. Each of them connects with `Wire.Connect(server.ws_endpoint())`.
 ///
-/// Its address is one of 127.0.0.1, with a port that the system picks. It speaks the DevTools protocol of
+/// Its address is one of 127.0.0.1, never of another host, with `port`. 0: one that the system picks. The
+/// path of the address is Chrome's own. It speaks the DevTools protocol of
 /// Chrome, and not that of Playwright's own server. Whoever knows the address controls the browser.
-pub fn launch_server(options: LaunchOptions = LaunchOptions {}) -> BrowserServer
+pub fn launch_server(options: LaunchOptions = LaunchOptions {}, port: u16 = 0) -> BrowserServer
     needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Error }
 {
-    BrowserServer { chrome: start_chrome(options)? }
+    BrowserServer { chrome: start_chrome(options, port)? }
 }
 
 /// Where it listens, such as "ws://127.0.0.1:51664/devtools/browser/dce52d31".

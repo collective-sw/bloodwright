@@ -1975,3 +1975,42 @@ priv fn cdp_place_window(window: u64, bounds: WindowBounds) needs { Browser } fa
     let params = "{\"windowId\":$window,\"bounds\":{\"left\":${bounds.left},\"top\":${bounds.top},\"width\":${bounds.width},\"height\":${bounds.height},\"windowState\":\"normal\"}}"
     let _ = cdp_call("", "Browser.setWindowBounds", params, COMMAND_TIMEOUT_MS)?
 }
+
+// ---- The page that encodes videos (0.6) ----------------------------------------------------------
+
+/// Opens an empty page that no window shows, also in a browser that has windows.
+priv fn cdp_create_hidden_target(context: str) -> str needs { Browser } fails { Error } {
+    cdp_command<TargetReply>("", "Target.createTarget", "{\"url\":\"about:blank\",\"hidden\":true,\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?.targetId
+}
+
+// ---- The end of a browser (0.6) ------------------------------------------------------------------
+
+/// Closes the browser. It hangs up, perhaps before it answers.
+priv fn cdp_close_browser() needs { Browser } fails { Error } {
+    let r = try cdp_call("", "Browser.close", "{}", COMMAND_TIMEOUT_MS)
+    match move r {
+        .Ok(_) | .Err(.Closed { .. }) => {},
+        .Err(e) => fail e,
+    }
+}
+
+// ---- Looks at the frames of a page, for recordings (0.6) -------------------------------------------
+
+/// Asks for the object of the `<iframe>` that the reply to `cdp_frame_owner_command` names.
+priv fn cdp_node_command(session: str, owner: str) -> Option<Command> {
+    try {
+        let node = std.json.Cursor.new(owner).field("backendNodeId")?.as_u64()?
+        .Some(Command { session: session.clone(), method: "DOM.resolveNode", params: "{\"backendNodeId\":$node}" })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Tells the object that the reply to `cdp_node_command` names which frame it shows, and then lets go of it.
+priv fn cdp_name_frame_commands(session: str, found: str, frame: str) -> Option<(Command, Command)> {
+    try {
+        let id = json_string(std.json.Cursor.new(found).field("object")?.field("objectId")?.as_str()?)
+        .Some((
+            Command { session: session.clone(), method: "Runtime.callFunctionOn", params: "{\"functionDeclaration\":${json_string(NAME_FRAME_JS)},\"objectId\":$id,\"arguments\":[{\"value\":${json_string(frame)}}],\"returnByValue\":true}" },
+            Command { session: session.clone(), method: "Runtime.releaseObject", params: "{\"objectId\":$id}" },
+        ))
+    } catch { std.json.Bad { .. } => .None }
+}

@@ -56,5 +56,7 @@ priv fn page_check_time(p: Page) -> u64 needs { Browser } { if p.chosen { p.time
 /// The wait of a check, as `locator_wait` with the time of checks.
 priv fn check_wait(l: Locator, action: str) -> Wait needs { Browser } {
     let ms = if l.chosen { l.timeout_ms } else { time_or(Browser.times(l.session).check_ms, l.timeout_ms) }
-    Wait { heeds: heeds_overlays(l.session, action), ..wait_start(action, locator_target(l), ms) }
+    let wait = Wait { heeds: heeds_overlays(l.session, action), ..wait_start(action, locator_target(l), ms) }
+    tape_handle(l, action)
+    wait
 }

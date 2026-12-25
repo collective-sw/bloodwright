@@ -1,0 +1,39 @@
+// The browser as a value, for code that is written the way Playwright's is. The calls of the library need
+// none: a test has one browser, and `bloodwright.version()` asks that.
+
+namespace bloodwright
+
+/// The browser of this connection.
+@derive(Copy, Eq, Show)
+pub struct BrowserObject {}
+
+/// The kind of the browser.
+@derive(Copy, Eq, Show)
+pub struct BrowserType {}
+
+/// The browser that the context is in.
+pub fn Context.browser(_c: Context) -> BrowserObject { BrowserObject {} }
+
+/// The kind of the browser that Bloodwright drives.
+pub fn browser_type() -> BrowserType { BrowserType {} }
+
+/// As `bloodwright.version`.
+pub fn BrowserObject.version(_b: BrowserObject) -> str needs { Browser } fails { Error } { version()? }
+
+/// As `bloodwright.contexts`.
+pub fn BrowserObject.contexts(_b: BrowserObject) -> Vec<Context> needs { Browser } { contexts() }
+
+/// As `bloodwright.is_connected`.
+pub fn BrowserObject.is_connected(_b: BrowserObject) -> bool needs { Browser } fails { Error } { is_connected()? }
+
+/// As `bloodwright.new_context_with`.
+pub fn BrowserObject.new_context(_b: BrowserObject, options: ContextOptions = ContextOptions {}) -> Context needs { Browser } fails { Error } { new_context_with(options)? }
+
+/// The kind of this browser.
+pub fn BrowserObject.browser_type(_b: BrowserObject) -> BrowserType { BrowserType {} }
+
+/// "chromium".
+pub fn BrowserType.name(_t: BrowserType) -> str { browser_name() }
+
+/// As `bloodwright.chrome_path`: the program that a launch with these options starts.
+pub fn BrowserType.executable_path(_t: BrowserType, options: LaunchOptions = LaunchOptions {}) -> str needs { std.sys.Process, std.sys.Env } fails { Error } { chrome_path(options)? }

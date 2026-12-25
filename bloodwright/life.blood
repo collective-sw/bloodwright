@@ -395,7 +395,11 @@ priv fn life_change(mut l: Life, move change: LifeChange) {
         },
         .Stepping(inspector) => l.stepping = inspector,
         .ForgetEvents { page, kind } => l.log.retain({ entry => entry.page != page || entry.kind != kind }),
-        .EngineAdded { name, script } => l.engines.push((name, script)),
+        .EngineAdded { name, script } => {
+            // Only the attribute of test ids can be given again.
+            l.engines.retain({ one => one.0 != name })
+            l.engines.push((name, script))
+        },
         .TimesSet { key, times } => {
             for (known, old) in mut l.times {
                 if known != key { continue }
@@ -481,6 +485,9 @@ priv fn target_attached(mut l: Life, from: str, session: str, target: Target, wa
                 }
                 for command in one.recorder { if !first.contains(command) { first.push(command.clone()) } }
             } }
+            // The attribute of test ids can be younger than the opener.
+            let own = l.contexts.any({ one => one.context.id == context && !one.context.options.test_id_attribute.is_empty() })
+            if !own && life_engine(l, TEST_ID_KEY) is .Some(name) { first.push(cdp_init_command(test_id_script(name))) }
             // What the context has said about requests since the opener was opened: routes, headers,
             // offline.
             for one in opener.setup {

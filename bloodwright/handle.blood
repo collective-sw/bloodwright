@@ -40,7 +40,7 @@ pub fn JsHandle.eval_handle(h: JsHandle, function: str) -> JsHandle needs { Brow
 
 /// Only objects have an id. Any other value goes along as JSON.
 priv fn handle_call(h: JsHandle, function: str, by_value: bool) -> RemoteValue needs { Browser } fails { Error } {
-    tape_step(h.session, "handle_eval(expression)", function)
+    tape_step(h.session, if by_value { "handle_eval(expression)" } else { "handle_eval_handle(expression)" }, function)
     if h.value.object.is_empty() {
         let plain = if h.value.kind == "undefined" || h.value.kind == "number" || h.value.kind == "bigint" { h.value.text.clone() } else { h.value.json.clone() ?? "null" }
         let code = "($function)($plain)"

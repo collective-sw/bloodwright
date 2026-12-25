@@ -20,7 +20,7 @@ priv const EVENT_WAIT_MS: u64 = 1
 ///
 /// A plain value: it can be cloned, and it does not close the tab when it is dropped. `chosen` and
 /// `chosen_load`: `with_timeout` and `with_navigation_timeout` have set its times, so that no setting counts.
-pub struct Page { priv session: str, priv target: str, priv timeout_ms: u64, priv downloads: bool = false, priv base_url: str = "", priv context: str = "", priv navigation_ms: u64 = GOTO_TIMEOUT_MS, priv chosen: bool = false, priv chosen_load: bool = false }
+pub struct Page { priv session: str, priv target: str, priv timeout_ms: u64, priv downloads: bool = false, priv base_url: str = "", priv context: str = "", priv navigation_ms: u64 = GOTO_TIMEOUT_MS, priv chosen: bool = false, priv chosen_load: bool = false, priv strict: bool = false }
 
 /// Image bytes of a PNG screenshot.
 pub struct Png { pub bytes: Vec<u8> }
@@ -30,7 +30,7 @@ priv fn open_page(context: str, timeout_ms: u64, options: ContextOptions) -> Pag
     let target = cdp_create_target(context)?
     errdefer close_target_quietly(target)
     let session = cdp_attach(target)?
-    let page = Page { session: session.clone(), target: target.clone(), timeout_ms, downloads: options.accept_downloads, navigation_ms: options.navigation_timeout_ms, base_url: options.base_url.clone(), context: context.clone() }
+    let page = Page { session: session.clone(), target: target.clone(), timeout_ms, downloads: options.accept_downloads, navigation_ms: options.navigation_timeout_ms, base_url: options.base_url.clone(), context: context.clone(), strict: options.strict_selectors }
     Browser.change_life(.PageOpening { page: page.clone(), context: context.clone() })
     cdp_enable_page_events(session)?
     cdp_enable_network(session)?
@@ -350,7 +350,7 @@ pub struct Media {
     pub media_type: Option<MediaType> = .None,
     /// `forced-colors`: `active` for `true`, `none` for `false`.
     pub forced_colors: Option<bool> = .None,
-    /// `prefers-contrast`: `more` for `true`, `no-preference` for `false`.
+    /// `prefers-contrast`: `more` for `true`, `no-preference` for `false`. Playwright has no other values.
     pub more_contrast: Option<bool> = .None,
 }
 

@@ -195,7 +195,8 @@ test "what cannot be asked" {
     provide { std.sys.Clock.Test, Http.Fake([]) } {
         let api = new_api_context()?
         assert failed_with(try api.get("/x")) == "api.get failed: \"/x\" is not a URL with http:// or https://, and there is no base URL"
-        assert failed_with(try api.fetch("get", "http://h/")) == "api.fetch failed: \"get\" is not GET, POST, PUT, PATCH, DELETE, HEAD or OPTIONS"
+        assert failed_with(try api.fetch("G T", "http://h/")) == "api.fetch failed: \"G T\" is not a method that can be sent"
+        assert failed_with(try api.fetch("connect", "http://h/")) == "api.fetch failed: \"connect\" is not a method that can be sent"
         assert failed_with(try api.get("http://h/", ApiCall { headers: [("X\r\nY", "1")] })).starts_with("api.get failed: ")
         assert failed_with(try api.get("http://h/", ApiCall { headers: [("X", "1\r\nY: 2")] })).starts_with("api.get failed: ")
         assert Http.FakeControl.requests().is_empty()

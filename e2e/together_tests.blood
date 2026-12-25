@@ -188,11 +188,11 @@ test "a wrapped test keeps a trace and a video as its modes say, with the steps 
                 button.dispose()?
             } }
             std.r#test.assert_eq_str("how it went", "${std.text.show(passed.status)} ${passed.error}", "TestStatus.Passed ")
-            std.r#test.assert_eq_str("what a passed test attached", attached(passed), "trace=trace.zip video=video.mov")
-            assert std.sys.Fs.exists("${passed.folder}/video.mov")?
+            std.r#test.assert_eq_str("what a passed test attached", attached(passed), "trace=trace.zip video=video.webm")
+            assert std.sys.Fs.exists("${passed.folder}/video.webm")?
             let calls = std.text.join([step.call.clone() for step in trace_steps(unzipped("${passed.folder}/trace.zip")?)?], " ")
             // What a handle does is in the trace too, under the names that the viewer knows.
-            std.r#test.assert_eq_str("the steps of the trace", calls, "BrowserContext.newPage Frame.setContent Frame.click Bloodwright.query Frame.click")
+            std.r#test.assert_eq_str("the steps of the trace", calls, "BrowserContext.newPage Frame.setContent Frame.click Frame.querySelector ElementHandle.click")
             assert bloodwright.contexts().is_empty()
             // The project's mode keeps the trace of a failure only.
             let fine = bloodwright.attempt_page_test("fine") { page => try { page.set_content("<p>x</p>")? } }

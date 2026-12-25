@@ -36,14 +36,15 @@ pub fn Downloading.page(d: Downloading) -> Page { d.page.clone() }
 /// Waits until all of the file is there. Fails when the download was broken off.
 pub fn Downloading.finish(d: Downloading) -> Download needs { Browser } fails { Error } {
     let .Some(path) = download_end(d, "finish")? else { fail broken_off("finish", d.suggested_name) }
-    Download { suggested_name: d.suggested_name.clone(), path, url: d.url.clone() }
+    Download { suggested_name: d.suggested_name.clone(), path, url: d.url.clone(), from: .Some(d.page.clone()) }
 }
 
 /// Waits until the download is over. "canceled" when it was broken off: Chrome does not say more.
 /// `None` when all of the file is there.
 ///
-/// When the server hangs up too early, Chrome asks it again some times and does not say that it has
-/// given up, so this times out.
+/// When the server hangs up too early, Chrome asks it again up to five times, and then breaks the
+/// download off. It waits as long as such an answer takes to begin, so a server that lets it wait needs a
+/// page with more time.
 pub fn Downloading.failure(d: Downloading) -> Option<str> needs { Browser } fails { Error } {
     if download_end(d, "failure")?.is_some() { .None } else { .Some("canceled") }
 }
@@ -82,6 +83,34 @@ pub fn Download.read(d: Download) -> Vec<u8> needs { std.sys.Fs } fails { Error 
     try { std.sys.Fs.read(d.path)? } catch {
         std.sys.IoError { kind, .. } => fail .Protocol { method: "read", detail: "could not read the download ${json_string(quoted(d.suggested_name))}: ${kind.message()}" },
     }
+}
+
+/// A part of the file: at most `count` bytes, from the byte `at` on. Empty at the end of it. For files that
+/// are too large for `read`:
+///
+/// ```blood
+/// let at: u64 = 0
+/// loop {
+///     let part = download.read_part(at, 65_536)?
+///     if part.is_empty() { break }
+///     at += part.len()
+/// }
+/// ```
+pub fn Download.read_part(d: Download, at: u64, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try {
+        let file = std.sys.Fs.open(d.path, .Read)?
+        defer { std.sys.Fs.close(move file) ?? () }
+        let part = std.bytes.Bytes.new()
+        while part.len() < count && std.sys.Fs.read_at(file, at + part.len(), count - part.len(), mut part)? > 0 {}
+        part.into_vec()
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Protocol { method: "read_part", detail: "could not read the download ${json_string(quoted(d.suggested_name))}: ${kind.message()}" },
+    }
+}
+
+/// The page that it came from.
+pub fn Download.page(d: Download) -> Page fails { Error } {
+    d.from.clone() ?? fail .Protocol { method: "download.page", detail: "the browser has not given this download, so it has no page" }
 }
 
 /// Deletes the file before the browser does. What `save_as` has made stays.

@@ -98,6 +98,8 @@ pub layer Browser.InTest: Browser needs { Browser, Test, std.sys.Fs } {
     fn context_apart(id: str) { Test.change(.Apart(id.clone())) }
     fn is_stepping() -> bool { Browser.is_stepping() }
     fn stepping() -> Option<Inspector> { Browser.stepping() }
+    fn owns_browser() -> bool { Browser.owns_browser() }
+    fn launch_proxy() -> Option<Proxy> { Browser.launch_proxy() }
     fn is_taping() -> bool { Browser.is_taping() }
     fn tape(move note: TapeNote) {
         tell_steps()
@@ -107,6 +109,7 @@ pub layer Browser.InTest: Browser needs { Browser, Test, std.sys.Fs } {
     }
     fn context_opened(c: Context) fails { Error } { record_opened(c)? }
     fn context_closing(c: Context) { end_closing(c) }
+    fn look_at(page: str, target: str) fails { Error } { Browser.look_at(page, target)? }
     fn take_tape(context: str) -> Option<Tape> { Browser.take_tape(context) }
     fn reels(owner: str, target: str, keep: bool) -> Vec<Reel> { Browser.reels(owner, target, keep) }
     fn reel_names(owner: str) -> Vec<str> { Browser.reel_names(owner) }
@@ -567,7 +570,7 @@ pub struct TestOptions {
     /// `None`: what the project says, or else never. Every context that the test opens gets one, and the
     /// second is "trace-2.zip". `Context.keep_recordings` is for a single context.
     pub trace: Option<RecordingMode> = .None,
-    /// The same for a video of every page of those contexts, as "video.mov".
+    /// The same for a video of every page of those contexts, as "video.webm".
     pub video: Option<RecordingMode> = .None,
     /// How large the pictures of a video may be. See `VideoRecording.size`.
     pub video_size: Option<Viewport> = .None,

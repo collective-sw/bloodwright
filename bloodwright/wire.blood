@@ -13,6 +13,8 @@ pub service Wire {
     fn recv(deadline_ns: u64) -> Option<str> fails { Error }
     /// Whether the browser at the other end was started for this connection and has no other user.
     fn owns_browser() -> bool { false }
+    /// The proxy that this browser was started with.
+    fn launch_proxy() -> Option<Proxy> { .None }
 }
 
 /// One scripted answer of the fake connection, used up by the first command named `method`.
@@ -253,6 +255,7 @@ pub layer Wire.Launch(move options: LaunchOptions): Wire
         std.sync.Shared.with_mutex(cell) { mut browser => ws_recv(mut browser.ws, deadline_ns)? }
     }
     fn owns_browser() -> bool { true }
+    fn launch_proxy() -> Option<Proxy> { options.proxy.clone() }
 }
 
 /// The fast default for tests: connects to the browser named by `$BLOODWRIGHT_ENDPOINT` when
@@ -273,5 +276,9 @@ pub layer Wire.Auto(move options: LaunchOptions): Wire
     }
     fn owns_browser() -> bool {
         std.sync.Shared.with_mutex(cell) { mut browser => browser.chrome.is_some() }
+    }
+    fn launch_proxy() -> Option<Proxy> {
+        let own = std.sync.Shared.with_mutex(cell) { mut browser => browser.chrome.is_some() }
+        if own { options.proxy.clone() } else { .None }
     }
 }

@@ -63,6 +63,10 @@ test "pictures that come too fast take the place of the last one, page by page" 
     let all: Vec<(str, f64)> = [("A", 1.0), ("A", 1.01), ("B", 1.011), ("A", 1.02), ("A", 1.03), ("A", 1.05), ("B", 1.06), ("A", 2.0)]
     for (target, at) in all { keep_picture(mut film, a_picture(target, at)) }
     assert ["${one.target} ${one.at}" for one in film] == ["A 1.0", "B 1.011", "A 1.05", "B 1.06", "A 2.0"]
+    // One that came at once and then stood still for long is not lost to the next.
+    let still: Vec<FilmFrame> = []
+    for at in [1.0f64, 1.01, 3.0] { keep_picture(mut still, a_picture("A", at)) }
+    assert [one.at for one in still] == [1.0, 1.01, 3.0]
 }
 
 @tag("unit")
@@ -98,4 +102,37 @@ test "nobody is asked for anything while nothing is recorded, and pages of other
     assert film_plan(PageState { session: "x" }).is_none()
     assert film_plan(PageState { session: "x", taped: .Some(TapeState { options: TraceRecording {}, chunk: true }) }).is_none()
     assert film_plan(PageState { session: "x", taped: .Some(TapeState { options: TraceRecording { screenshots: true }, chunk: true }) }) == .Some(FilmPlan { width: 800, height: 600, quality: 80 })
+}
+
+@tag("unit")
+test "a call of an element handle has the class of handles" {
+    let names = [("click", "click"), ("clear", "fill"), ("eval", "evaluateExpression"), ("run", "evaluateExpression"), ("eval_on", "evalOnSelector"), ("eval_all", "evalOnSelectorAll"), ("eval_handle", "evaluateExpressionHandle"),
+        ("scroll_into_view", "scrollIntoViewIfNeeded"), ("select_text", "selectText"), ("wait_for_state(Hidden)", "waitForElementState"), ("wait_for_selector", "waitForSelector"), ("text", "innerText"), ("press_sequentially", "type")]
+    for (ours, theirs) in names { assert handle_call_name(ours) == "ElementHandle.$theirs" }
+    // A call that Playwright has no name for keeps its own.
+    assert handle_call_name("highlight") == "Bloodwright.highlight"
+    let step = handle_step(wait_step("wait_for_state(Hidden)", "query(\"b\")"), "wait_for_state(Hidden)", true)
+    assert step == TapeStep { call: "ElementHandle.waitForElementState", params: [("element", "\"query(\\\"b\\\")\""), ("state", "\"Hidden\"")] }
+    assert handle_step(wait_step("query", "x"), "query", false).params == [("selector", "\"x\"")]
+}
+
+@tag("unit")
+test "an event has the name that Playwright gives it" {
+    for (kind, word) in [(EventKind.Console, "console"), (.PageError, "pageerror"), (.RequestFinished, "requestfinished"), (.FileChooser, "filechooser"), (.WebSocket, "websocket"), (.WorkerClose, "close"), (.FrameNavigated, "framenavigated")] {
+        assert event_word(kind) == word
+    }
+}
+
+@tag("unit")
+test "a look says what it saw, and which frames must be asked themselves" {
+    assert read_look("{\"a\":1}\n{\"b\":2}\nF1\n?") == FrameLook { lines: ["{\"a\":1}", "{\"b\":2}"], others: ["F1"], nameless: true }
+    assert read_look("") == FrameLook {}
+}
+
+@tag("unit")
+test "steps are written in the order in which they began" {
+    let context = Context { id: "C1", timeout_ms: 5000, options: ContextOptions {} }
+    let tape = Tape { steps: [TapeStep { call: "Dialog.accept", number: 2 }, TapeStep { call: "Frame.click", number: 1 }], ..a_tape(TraceRecording {}) }
+    let text = trace_text(context, tape)
+    assert (index_of(text, "Frame") ?? 0) < (index_of(text, "Dialog") ?? 0) && text.contains("Dialog")
 }
