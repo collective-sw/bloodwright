@@ -234,6 +234,18 @@ test "a key goes to a button whose middle is covered" {
 }
 
 @tag("chrome")
+test "force picks an option of a list that is hidden and disabled" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content("<select id=s hidden disabled><option>one<option>two</select>")?
+        let list = page.locator("#s")
+        assert before_count(message(try list.clone().with_timeout(60).select_option("two"))) == "select_option locator(\"#s\"): timed out after 60ms; element was hidden: <select#s> is not displayed"
+        list.select_option("two", force: true)?
+        assert list.value()? == "two"
+    }
+}
+
+@tag("chrome")
 test "scrolling needs a place in the page and nobody who can see it" {
     provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
         let page = bloodwright.new_context()?.new_page()?
@@ -426,5 +438,33 @@ test "expect_ok gives the value of the steps" {
             page.title()?
         })?
         assert title == "Hello"
+    }
+}
+
+const HAND_PAGE: str = r#"
+    <div id=card style="width: 50px; height: 20px">card</div><div id=done style="width: 200px; height: 50px">done</div>
+    <p id=status style="text-transform: uppercase"></p><button>Undo</button>
+    <script>
+      let held = false;
+      card.onmousedown = () => { held = true; };
+      done.onmouseup = () => { if (held) document.getElementById("status").textContent = "Moved to done"; };
+    </script>"#
+
+// The worked example of docs/0.3-parity.md.
+@tag("chrome")
+test "a card is dragged by hand and the status says so" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        bloodwright.expect_ok(try {
+            let page = bloodwright.new_context()?.new_page()?
+            page.set_content(HAND_PAGE)?
+            page.locator("#card").hover()?
+            page.mouse_down()?
+            page.locator("#done").hover()?
+            page.mouse_up()?
+            // The style shows "MOVED TO DONE".
+            page.locator("#status").expect(.Text("Moved to done"))?
+            page.locator("#status").expect(.Text("MOVED TO DONE"), use_inner_text: true)?
+            page.click("button", strict: true)?
+        })?
     }
 }
