@@ -303,16 +303,14 @@ test "a key with nothing focused goes to the page" {
 }
 
 @tag("chrome")
-test "press waits as click does, and needs an element that can have the focus" {
+test "press waits until the element takes the focus, covered or not" {
     provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
         let context = bloodwright.new_context()?
         let page = context.new_page()?
         page.set_content("<input id=q disabled><p id=text>x</p><div id=modal style='position: fixed; inset: 0'></div>")?
         let q = page.locator("#q")
         assert message(try q.clone().with_timeout(60).press("a")).starts_with("press locator(\"#q\"): timed out after 60ms; element was disabled (checked ")
-        page.run("q.disabled = false")?
-        assert message(try q.clone().with_timeout(60).press("a")).contains("; element was covered by <div#modal> (checked ")
-        page.run("setTimeout(() => modal.remove(), 100)")?
+        page.run("setTimeout(() => { q.disabled = false }, 100)")?
         q.press("a")?
         assert q.value()? == "a"
         assert message(try page.locator("#text").press("b")) == "locator(\"#text\"): <p#text> cannot take the focus"

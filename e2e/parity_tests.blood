@@ -1,0 +1,472 @@
+namespace e2e
+
+// Where a ported suite showed that Bloodwright did something else than Playwright.
+
+const PARITY_PAGE: str = r#"<!DOCTYPE html><body style="margin:0">
+    <style>button, .cover { position: fixed; width: 100px; height: 50px; margin: 0 }</style>
+    <button id="a" style="left:0;top:0">A</button><button id="b" style="left:200px;top:200px">B</button>
+    <button id="under" style="left:400px;top:0">Under</button><div class="cover" style="left:420px;top:10px;width:60px;height:30px;background:red"></div>
+    <div id="card" draggable="true" style="position:fixed;left:0;top:400px;width:50px;height:50px">card</div>
+    <div id="box" style="position:fixed;left:200px;top:400px;width:50px;height:50px">box</div>
+    <h3 style="position:fixed;left:0;top:300px;text-transform:uppercase">Unassigned</h3>
+    <script>
+      window.log = []; window.moves = [];
+      for (const kind of ["mousedown", "mouseup"]) addEventListener(kind, e => log.push(kind + " " + (e.target.id || e.target.localName) + "@" + e.clientX + "," + e.clientY));
+      addEventListener("mousemove", e => moves.push(e.clientX + "," + e.clientY + "," + e.buttons));
+      under.onkeydown = e => log.push("key " + e.key);
+      box.ondragover = e => e.preventDefault();
+      window.told = list => { const text = list.join(" "); list.length = 0; return text; };
+    </script>"#
+
+@tag("chrome")
+test "the mouse is where the last action left it, for raw presses" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content(PARITY_PAGE)?
+        let a = page.locator("#a")
+        let b = page.locator("#b")
+        let shift = bloodwright.HoverOptions { modifiers: [.Shift] }
+        a.click()?
+        b.hover()?
+        page.mouse_down()?
+        page.mouse_up()?
+        assert page.eval<str>("told(log)")? == "mousedown a@50,25 mouseup a@50,25 mousedown b@250,225 mouseup b@250,225"
+        // Each action in turn, with the other button as the place before.
+        a.hover(shift)?
+        page.mouse_down()?
+        page.mouse_up()?
+        assert page.eval<str>("told(log)")? == "mousedown a@50,25 mouseup a@50,25"
+        b.click(bloodwright.ClickOptions { position: .Some(bloodwright.Point { x: 3.0, y: 4.0 }), modifiers: [.Shift], steps: 3 })?
+        page.run("log.length = 0")?
+        page.mouse_down()?
+        page.mouse_up()?
+        assert page.eval<str>("told(log)")? == "mousedown b@205,206 mouseup b@205,206"
+        a.dblclick()?
+        page.run("log.length = 0")?
+        page.mouse_down()?
+        page.mouse_up()?
+        assert page.eval<str>("told(log)")? == "mousedown a@50,25 mouseup a@50,25"
+        // Scrolling and a finger do not move the mouse, and neither does a trial.
+        b.scroll_into_view()?
+        b.hover(bloodwright.HoverOptions { trial: true })?
+        b.click(bloodwright.ClickOptions { trial: true })?
+        page.mouse_down()?
+        page.mouse_up()?
+        assert page.eval<str>("told(log)")? == "mousedown a@50,25 mouseup a@50,25"
+    }
+}
+
+@tag("chrome")
+test "a drag leaves the mouse on its target, and lets go of the button" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content(PARITY_PAGE)?
+        // An HTML drag, and then one that only the mouse makes.
+        page.locator("#card").drag_to(page.locator("#box"))?
+        page.run("log.length = 0")?
+        page.mouse_down()?
+        page.mouse_up()?
+        assert page.eval<str>("told(log)")? == "mousedown box@225,425 mouseup box@225,425"
+        page.locator("#a").drag_to(page.locator("#b"))?
+        page.run("log.length = moves.length = 0")?
+        page.mouse_move(260.0, 230.0)?
+        assert page.eval<str>("told(moves)")? == "260,230,0"
+        page.mouse_down()?
+        page.mouse_up()?
+        assert page.eval<str>("told(log)")? == "mousedown b@260,230 mouseup b@260,230"
+    }
+}
+
+@tag("chrome")
+test "an action goes on from where raw moves left the mouse, with the button that is held" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content(PARITY_PAGE)?
+        page.mouse_move(150.0, 125.0)?
+        page.run("moves.length = 0")?
+        page.locator("#b").hover(bloodwright.HoverOptions { steps: 2 })?
+        assert page.eval<str>("told(moves)")? == "200,175,0 250,225,0"
+        page.mouse_move(150.0, 125.0)?
+        page.run("moves.length = 0")?
+        page.locator("#b").click(bloodwright.ClickOptions { steps: 2 })?
+        assert page.eval<str>("moves.slice(0, 2).join(' ')")? == "200,175,0 250,225,0"
+        // Dragging by hand, as the guide of Playwright shows it.
+        page.locator("#a").hover()?
+        page.mouse_down()?
+        page.run("moves.length = log.length = 0")?
+        page.locator("#b").hover()?
+        page.mouse_up()?
+        assert page.eval<str>("told(moves) + ' ' + told(log)")? == "250,225,1 mouseup b@250,225"
+    }
+}
+
+const CHECKS_PAGE: str = r#"<!DOCTYPE html>
+    <style>
+      body > * { position: fixed; width: 100px; height: 20px; margin: 0; padding: 0; border: 0; left: 20px }
+      .moving { animation: go 3s linear infinite } @keyframes go { to { transform: translateX(300px) } }
+      #cover { inset: 0; width: auto; height: auto; z-index: 1 } .above { z-index: 2; left: 500px }
+    </style>
+    <input id=field style="top: 20px"><input id=date type=date style="top: 50px"><input id=file type=file style="top: 80px">
+    <select id=choice style="top: 110px"><option>one<option>two</select>
+    <input id=box type=checkbox style="top: 140px"><input id=on type=checkbox style="top: 170px">
+    <div id=from class=above style="top: 20px">from</div><div id=to class=above style="top: 50px">to</div>
+    <script>
+      const all = [field, date, file, choice, box, on];
+      window.be = state => {
+        document.getElementById("cover")?.remove();
+        if (state === "covered") { const cover = document.createElement("div"); cover.id = "cover"; document.body.append(cover); }
+        for (const el of all) {
+          el.style.visibility = state === "hidden" ? "hidden" : "";
+          el.className = state === "moving" ? "moving" : "";
+          el.disabled = state === "disabled";
+          el.readOnly = state === "readonly";
+          el.blur();
+        }
+        box.checked = false;
+        on.checked = true;
+      };
+    </script>"#
+
+fn do_action(p: bloodwright.Page, name: str) needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    let field = p.locator("#field")
+    match name {
+        "click" => field.click()?,
+        "dblclick" => field.dblclick()?,
+        "hover" => field.hover()?,
+        "tap" => field.tap()?,
+        "check" => p.locator("#box").check()?,
+        "uncheck" => p.locator("#on").uncheck()?,
+        "set_checked" => p.locator("#box").set_checked(true)?,
+        "drag_to, from it" => field.drag_to(p.locator("#to"))?,
+        "drag_to, onto it" => p.locator("#from").drag_to(field)?,
+        "screenshot" => { let _ = field.screenshot()? },
+        "fill" => field.fill("x")?,
+        "clear" => field.clear()?,
+        "set_value" => p.locator("#date").set_value("2026-12-24")?,
+        "select_option" => p.locator("#choice").select_option("two")?,
+        "select_text" => field.select_text()?,
+        "scroll_into_view" => field.scroll_into_view()?,
+        "press" => field.press("a")?,
+        "press_sequentially" => field.press_sequentially("a")?,
+        "focus" => field.focus()?,
+        "blur" => field.blur()?,
+        "dispatch_event" => field.dispatch_event("party")?,
+        "set_input_files" => p.locator("#file").set_input_files(["e2e/pages/plain.html"])?,
+        _ => { assert false },
+    }
+}
+
+/// What each action waits for, as in the table of Playwright's guide. A key needs the focus, which
+/// Chrome does not give to an element that is hidden or disabled.
+fn checks_of_actions() -> Vec<(str, str)> {
+    [
+        ("click", "hidden moving covered disabled"),
+        ("dblclick", "hidden moving covered disabled"),
+        ("tap", "hidden moving covered disabled"),
+        ("check", "hidden moving covered disabled"),
+        ("uncheck", "hidden moving covered disabled"),
+        ("set_checked", "hidden moving covered disabled"),
+        ("hover", "hidden moving covered"),
+        ("drag_to, from it", "hidden moving covered"),
+        ("drag_to, onto it", "hidden moving covered"),
+        ("screenshot", "hidden moving"),
+        ("fill", "hidden disabled readonly"),
+        ("clear", "hidden disabled readonly"),
+        ("set_value", "hidden disabled readonly"),
+        ("select_option", "hidden disabled"),
+        ("select_text", "hidden"),
+        ("scroll_into_view", "moving"),
+        ("press", "hidden disabled"),
+        ("press_sequentially", "hidden disabled"),
+        ("focus", "hidden disabled"),
+        ("blur", ""),
+        ("dispatch_event", ""),
+        ("set_input_files", ""),
+    ]
+}
+
+@tag("chrome")
+test "each action waits for what it waits for in Playwright, and for nothing else" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_touch(true)?
+        page.set_content(CHECKS_PAGE)?
+        let quick = page.clone().with_timeout(40)
+        let wrong = ""
+        for (action, needs_not) in move checks_of_actions() {
+            let blocked: Vec<str> = []
+            for state in ["hidden", "moving", "covered", "disabled", "readonly"] {
+                page.run("be('$state')")?
+                let r = try do_action(quick, action)
+                match move r {
+                    .Ok(_) => {},
+                    .Err(.Timeout { .. }) => blocked.push(state.clone()),
+                    .Err(e) => wrong.push("$action $state: ${e.message()}\n"),
+                }
+            }
+            let seen = std.text.join(blocked, " ")
+            if seen != needs_not { wrong.push("$action: \"$seen\", not \"$needs_not\"\n") }
+        }
+        assert wrong == ""
+    }
+}
+
+@tag("chrome")
+test "a key goes to a button whose middle is covered" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content(PARITY_PAGE)?
+        let quick = page.clone().with_timeout(60)
+        let under = page.locator("#under")
+        under.press("ArrowRight")?
+        under.press_sequentially("xy")?
+        assert page.eval<str>("told(log)")? == "key ArrowRight key x key y"
+        assert before_count(message(try quick.locator("#under").click())) == "click locator(\"#under\"): timed out after 60ms; element was covered by <div.cover>"
+        // `aria-disabled` stops a click but not a key, and `aria-readonly` counts where there is a role.
+        page.run("under.setAttribute('aria-disabled', 'true')")?
+        under.press("z")?
+        assert page.eval<str>("told(log)")? == "key z"
+        page.set_content("<div id=rich contenteditable role=textbox aria-readonly=true>old</div><input id=plain aria-readonly=true>")?
+        assert before_count(message(try quick.locator("#rich").fill("new"))) == "fill locator(\"#rich\"): timed out after 60ms; element was readonly"
+        page.locator("#plain").fill("new")?
+        assert page.locator("#plain").is_editable()? && !page.locator("#rich").is_editable()?
+    }
+}
+
+@tag("chrome")
+test "force picks an option of a list that is hidden and disabled" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content("<select id=s hidden disabled><option>one<option>two</select>")?
+        let list = page.locator("#s")
+        assert before_count(message(try list.clone().with_timeout(60).select_option("two"))) == "select_option locator(\"#s\"): timed out after 60ms; element was hidden: <select#s> is not displayed"
+        list.select_option("two", force: true)?
+        assert list.value()? == "two"
+    }
+}
+
+@tag("chrome")
+test "scrolling needs a place in the page and nobody who can see it" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content("<div style='height: 3000px'></div><p id=unseen style='visibility: hidden'>x</p><p id=empty style='height: 0'></p><p id=gone style='display: none'>x</p>")?
+        page.locator("#unseen").scroll_into_view()?
+        assert page.eval<bool>("scrollY > 1000")?
+        page.run("scrollTo(0, 0)")?
+        page.locator("#empty").scroll_into_view()?
+        assert page.eval<bool>("scrollY > 1000")?
+        assert before_count(message(try page.locator("#gone").with_timeout(60).scroll_into_view())) == "scroll_into_view locator(\"#gone\"): timed out after 60ms; element was hidden: <p#gone> is not displayed"
+    }
+}
+
+@tag("chrome")
+test "a trial presses and releases the modifiers, and does nothing else" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_touch(true)?
+        page.set_content(PARITY_PAGE)?
+        page.run("window.keys = []; for (const kind of ['keydown', 'keyup', 'touchstart']) addEventListener(kind, e => keys.push(kind + ' ' + e.key))")?
+        let a = page.locator("#a")
+        let click = bloodwright.ClickOptions { trial: true, modifiers: [.Shift, .Alt] }
+        let all = "keydown Alt keydown Shift keyup Alt keyup Shift"
+        a.click(click)?
+        assert page.eval<str>("told(keys)")? == all
+        a.dblclick(click)?
+        assert page.eval<str>("told(keys)")? == all
+        a.hover(bloodwright.HoverOptions { trial: true, modifiers: [.Shift] })?
+        assert page.eval<str>("told(keys)")? == "keydown Shift keyup Shift"
+        a.tap(bloodwright.TapOptions { trial: true, modifiers: [.Shift] })?
+        assert page.eval<str>("told(keys)")? == "keydown Shift keyup Shift"
+        assert page.eval<str>("told(log) + told(moves)")? == ""
+        // Not before the element is ready.
+        assert before_count(message(try page.locator("#under").with_timeout(60).click(click))) == "click locator(\"#under\"): timed out after 60ms; element was covered by <div.cover>"
+        assert page.eval<str>("told(keys)")? == ""
+    }
+}
+
+const TEXTS_PAGE: str = r#"<!DOCTYPE html><title>Save</title><div id=root>
+    <h3 id=up style="text-transform: uppercase">Unassigned</h3><p id=hid style="display: none">Save</p><p id=p>Save <b id=b>now</b></p>
+    <input type=submit id=sub value="Save it"><button id=nl>
+      Spaced   out
+    </button><p id=br>one<br>two</p><div id=o><span id=s><i id=i>Deep</i></span></div><script id=sc>var Save</script>
+    <label id=l style="text-transform: uppercase">Country <span hidden>secret</span><select id=sel><option>Aa</select></label>
+    <p id=zw>zero&#x200b;width soft&shy;hyphen</p><p id=mix>Mixed <b id=x>x</b></p></div>
+    <my-card id=card>light</my-card>
+    <script>card.attachShadow({ mode: "open" }).innerHTML = "<style>.Shade {}</style><p id=in>Shade</p>"</script>"#
+
+// What each of these finds was asked of Playwright 1.58.2 itself.
+@tag("chrome")
+test "text is read as Playwright reads it" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content(TEXTS_PAGE)?
+        // Hidden text counts, and so does the value of a button. The title and the script do not.
+        assert ids(page.by_text("save"))? == "hid p sub"
+        assert ids(page.by_text("save").filter_visible())? == "p sub"
+        assert ids(page.by_text_exact("Save now"))? == "p"
+        // The document has it in small letters, whatever the style makes of it.
+        assert ids(page.by_text_exact("Unassigned"))? == "up" && ids(page.by_text_exact("UNASSIGNED"))? == ""
+        assert ids(page.locator("h3").filter_text_matching("Unassigned"))? == "up" && ids(page.locator("h3").filter_text_exact("Unassigned"))? == "up"
+        assert ids(page.locator("p").filter_text("save"))? == "hid p" && ids(page.locator("p").filter_not_text("save"))? == "br zw mix in"
+        assert ids(page.by_text("onetwo"))? == "br" && ids(page.by_text_matching("^one"))? == "br"
+        assert ids(page.by_text("spaced out"))? == "nl"
+        assert ids(page.by_text("zerowidth softhyphen"))? == "zw"
+        // The smallest element, which can be the one that the search starts from.
+        assert ids(page.locator("#i").by_text("Deep"))? == "i" && ids(page.locator("#o, #s").by_text("Deep"))? == "i" && ids(page.by_text_matching("^Deep$$"))? == "i"
+        // In quotes, a text that is directly in the element.
+        assert ids(page.locator("text=\"Mixed\""))? == "mix" && ids(page.locator("text=\"Mixed x\""))? == "" && ids(page.locator("text='Save it'"))? == "sub"
+        assert ids(page.locator("#mix").locator("text='Mixed'"))? == "mix"
+        assert ids(page.locator("text=/^mixed/i"))? == "mix"
+        // A label is all its text too.
+        assert ids(page.by_label("secret"))? == "sel" && ids(page.by_label("Country"))? == "sel" && ids(page.by_label_exact("Country"))? == ""
+        page.run("l.insertAdjacentHTML('afterend', '<span id=ref>Town <i hidden>old</i></span><input id=town aria-labelledby=ref>')")?
+        assert ids(page.by_label("Town old"))? == "town"
+        assert ids(page.by_text("shade"))? == "in" && ids(page.locator("my-card").filter_text_exact("lightShade"))? == "card"
+    }
+}
+
+@tag("chrome")
+test "the checks of text compare all the text in the element" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content(TEXTS_PAGE)?
+        let shown = bloodwright.ExpectOptions { use_inner_text: true }
+        let up = page.locator("#up")
+        up.expect(.Text("Unassigned"))?
+        up.expect(.Text("UNASSIGNED"), shown)?
+        up.wait_for_text("Unass")?
+        up.wait_for_text_exact("Unassigned")?
+        up.wait_for_text_matching("^Unassigned$$")?
+        page.locator("#sub").expect(.Text("Save it"))?
+        page.locator("#hid").expect(.Text("Save"))?
+        page.locator("#br").expect(.Text("onetwo"))?
+        page.locator("#br").expect(.Text("one two"), shown)?
+        page.locator("#nl").wait_for_text("Spaced out")?
+        page.locator("#card").expect(.Text("lightShade"))?
+        page.locator("#card").expect(.Text("Shade"), shown)?
+        page.locator("#root").expect_not(.ContainsText("var"))?
+        page.locator("#l").expect(.ContainsText("secret"))?
+        page.locator("#l").expect_not(.ContainsText("SECRET"), shown)?
+        page.locator("#root > p").expect(.Texts(["Save", "Save now", "onetwo", "zerowidth softhyphen", "Mixed x"]))?
+        page.locator("#up, #hid").expect(.ContainsTexts(["Unassigned", "Save"]))?
+        page.locator("#up").expect(.Texts(["UNASSIGNED"]), shown)?
+        // Reading stays what a person sees, or what the document has.
+        assert up.text()? == "UNASSIGNED" && up.text_content()? == "Unassigned"
+        assert before_count(message(try up.clone().with_timeout(0).expect(.Text("UNASSIGNED")))) == "expect(Text(\"UNASSIGNED\")) locator(\"#up\"): timed out after 0ms; element text was \"Unassigned\", not \"UNASSIGNED\""
+        assert before_count(message(try up.clone().with_timeout(0).wait_for_text("UNASS"))) == "wait_for_text locator(\"#up\"): timed out after 0ms; element text was \"Unassigned\", not \"UNASS\""
+    }
+}
+
+const TWICE_PAGE: str = r#"
+    <p hidden>no</p><p>yes</p>
+    <input class=t value=1><input class=t value=2 disabled><input class=c type=checkbox><input class=c type=checkbox checked>
+    <select><option>a<option>b</select><select disabled></select><input class=f type=file><input class=f type=file>
+    <button class=b title=one>1</button><button class=b title=two>2</button><div class=d>from</div><div class=d>x</div><div class=e>to</div><div class=e>y</div>
+    <script>
+      window.got = [];
+      for (const kind of ["click", "dblclick", "mouseover", "touchstart", "party", "mouseup", "keydown"]) addEventListener(kind, e => got.push(kind + " " + e.target.textContent));
+      window.had = what => { const yes = got.includes(what); got.length = 0; return yes; };
+    </script>"#
+
+@tag("chrome")
+test "the calls on the page take the first match, or are strict when asked" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_touch(true)?
+        page.set_content(TWICE_PAGE)?
+        page.click(".b")?
+        assert page.eval<bool>("had('click 1')")?
+        page.dblclick(".b")?
+        assert page.eval<bool>("had('dblclick 1')")?
+        page.hover(".d")?
+        page.run("got.length = 0")?
+        page.hover(".b")?
+        assert page.eval<bool>("had('mouseover 1')")?
+        page.tap(".b")?
+        assert page.eval<bool>("had('touchstart 1')")?
+        page.dispatch_event(".b", "party")?
+        assert page.eval<bool>("had('party 1')")?
+        page.press_on(".b", "a")?
+        assert page.eval<bool>("had('keydown 1')")?
+        page.drag_and_drop(".d", ".e")?
+        assert page.eval<bool>("had('mouseup to')")?
+        page.focus(".t")?
+        page.fill(".t", "x")?
+        assert page.value(".t")? == "x"
+        page.clear(".t")?
+        assert page.locator(".t").eval_all<str>("els.map(el => el.value).join()")? == ",2"
+        page.check(".c")?
+        assert page.is_checked(".c")?
+        page.uncheck(".c")?
+        page.set_checked(".c", true)?
+        page.set_checked(".c", false)?
+        assert !page.is_checked(".c")?
+        page.select_option("select", "b")?
+        assert page.select_options("select", [.Index(0)])? == ["a"]
+        page.set_input_files(".f", ["e2e/pages/plain.html"])?
+        assert page.locator(".f").eval_all<str>("els.map(el => el.files.length).join()")? == "1,0"
+        assert page.text("p")? == "no" && page.text_content("p")? == "no" && page.inner_html("p")? == "no" && page.attr(".b", "title")? == .Some("one")
+        assert !page.is_visible("p")? && page.is_hidden("p")? && page.is_enabled(".t")? && !page.is_disabled(".t")? && page.is_editable(".t")?
+        assert page.count("p")? == 2
+        // Every one of them can be strict.
+        let several = "locator(\".b\"): matched 2 elements; add .nth(i) or a narrower selector"
+        assert message(try page.click(".b", bloodwright.ClickOptions { strict: true })) == several && message(try page.click(".b", strict: true)) == several
+        assert message(try page.dblclick(".b", strict: true)) == several && message(try page.hover(".b", strict: true)) == several
+        assert message(try page.tap(".b", strict: true)) == several && message(try page.fill(".b", "x", strict: true)) == several
+        assert message(try page.clear(".b", strict: true)) == several && message(try page.check(".b", strict: true)) == several
+        assert message(try page.uncheck(".b", strict: true)) == several && message(try page.set_checked(".b", true, strict: true)) == several
+        assert message(try page.select_option(".b", "x", strict: true)) == several && message(try page.select_options(".b", [], strict: true)) == several
+        assert message(try page.set_input_files(".b", [], strict: true)) == several && message(try page.focus(".b", strict: true)) == several
+        assert message(try page.dispatch_event(".b", "party", "{}", strict: true)) == several && message(try page.text(".b", strict: true)) == several
+        assert message(try page.text_content(".b", strict: true)) == several && message(try page.inner_html(".b", strict: true)) == several
+        assert message(try page.value(".b", strict: true)) == several && message(try page.attr(".b", "title", strict: true)) == several
+        assert message(try page.is_visible(".b", strict: true)) == several && message(try page.is_hidden(".b", strict: true)) == several
+        assert message(try page.is_enabled(".b", strict: true)) == several && message(try page.is_disabled(".b", strict: true)) == several
+        assert message(try page.is_editable(".b", strict: true)) == several && message(try page.is_checked(".b", strict: true)) == several
+        assert message(try page.press_on(".b", "a", strict: true)) == several && message(try page.drag_and_drop(".b", ".e", strict: true)) == several
+        // Both ends of a drag.
+        assert message(try page.drag_and_drop("p:not([hidden])", ".b", strict: true)) == several
+        // A locator is always strict.
+        assert message(try page.locator(".b").click()) == several
+    }
+}
+
+@tag("chrome")
+test "expect_ok gives the value of the steps" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let title = bloodwright.expect_ok(try {
+            let page = bloodwright.new_context()?.new_page()?
+            page.set_content("<title>Hello</title>")?
+            page.title()?
+        })?
+        assert title == "Hello"
+    }
+}
+
+const HAND_PAGE: str = r#"
+    <div id=card style="width: 50px; height: 20px">card</div><div id=done style="width: 200px; height: 50px">done</div>
+    <p id=status style="text-transform: uppercase"></p><button>Undo</button>
+    <script>
+      let held = false;
+      card.onmousedown = () => { held = true; };
+      done.onmouseup = () => { if (held) document.getElementById("status").textContent = "Moved to done"; };
+    </script>"#
+
+// The worked example of docs/0.3-parity.md.
+@tag("chrome")
+test "a card is dragged by hand and the status says so" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        bloodwright.expect_ok(try {
+            let page = bloodwright.new_context()?.new_page()?
+            page.set_content(HAND_PAGE)?
+            page.locator("#card").hover()?
+            page.mouse_down()?
+            page.locator("#done").hover()?
+            page.mouse_up()?
+            // The style shows "MOVED TO DONE".
+            page.locator("#status").expect(.Text("Moved to done"))?
+            page.locator("#status").expect(.Text("MOVED TO DONE"), use_inner_text: true)?
+            page.click("button", strict: true)?
+        })?
+    }
+}

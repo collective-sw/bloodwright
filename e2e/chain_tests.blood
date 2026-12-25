@@ -85,10 +85,11 @@ test "exact text and patterns find the smallest element" {
         assert page.by_text_matching("(?i)^upload csv$").eval<str>("el.localName")? == "button"
         assert page.by_text_matching("^upload csv$").count()? == 0
         assert page.by_text_matching("(?i)not found|error|failed").count()? == 0
-        // The hidden and the unseen are not text.
+        // A script is not text. What is hidden is.
         page.set_content("<p hidden>Loading</p><script>'Loading'</script><p><b>Loading</b></p>")?
-        assert page.by_text_exact("Loading").eval<str>("el.localName")? == "b"
-        assert page.by_text_matching("Load").eval<str>("el.localName")? == "b"
+        assert page.by_text_exact("Loading").eval_all<Vec<str>>("els.map(el => el.localName)")? == ["p", "b"]
+        assert page.by_text_matching("Load").eval_all<Vec<str>>("els.map(el => el.localName)")? == ["p", "b"]
+        assert page.by_text_exact("Loading").filter_visible().eval<str>("el.localName")? == "b"
         context.close()?
     }
 }

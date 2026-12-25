@@ -40,8 +40,8 @@ priv struct Probe {
 /// filters that. A step of the kind `frame` goes on in the documents of the frames it found.
 /// Steps that ask for a role, a name or a label need `ROLES_JS` as `roles`.
 ///
-/// `text` searches from the body down and only follows elements that show the text. So it never
-/// meets what is not displayed, such as scripts and styles, and it ends at the smallest elements.
+/// `text` and `words` read what the document says and not what the page shows, as Playwright does: CSS
+/// changes nothing about it, and hidden text counts. They end at the smallest elements.
 ///
 /// Every search but XPath goes into open shadow roots. What a page with none of them pays for that
 /// is one look at each of its elements.
@@ -49,7 +49,8 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
   class Stop { constructor(answer) { this.answer = answer; } }
   const stop = answer => { throw new Stop(answer); };
   const cut = (text, max) => Array.from(text.slice(0, 2 * max)).slice(0, max).join("");
-  const squeeze = text => text.replace(/\s+/g, " ").trim();
+  // Without the characters that nobody sees: a soft hyphen and a space of no width.
+  const squeeze = text => text.replace(/[\u200b\u00ad]/g, "").trim().replace(/\s+/g, " ");
   // Open shadow roots. An element in one has no parent there, only a host around it.
   const shadowed = new Map();
   const hasShadows = doc => {
@@ -127,6 +128,38 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
     for (const unseen of copy.querySelectorAll("script, style, title, desc, metadata")) unseen.remove();
     return copy.textContent.trim();
   };
+  // Scripts, styles and the head are no text, and the text of a button is its value.
+  const unread = el => ["script", "noscript", "style", "head"].includes(el.localName) || el.ownerDocument.head?.contains(el);
+  const isButton = el => el.localName === "input" && ["submit", "button"].includes(el.type);
+  // Every element whose `textContent` is something else, for what is somewhere in it.
+  const mixed = new Map();
+  const isMixed = el => {
+    const doc = el.ownerDocument;
+    if (!mixed.has(doc)) {
+      const all = new Set(), mark = el => { for (let at = el; at && !all.has(at); at = above(at)) all.add(at); };
+      for (const root of rootsOf(doc)) {
+        if (root.host) mark(root.host);
+        for (const el of root.querySelectorAll("script, noscript, style, head, input[type=submit], input[type=button]")) mark(el);
+      }
+      mixed.set(doc, all);
+    }
+    return mixed.get(doc).has(el);
+  };
+  // All the text in an element, seen or not, and after it the text in its shadow root.
+  const textsKnown = new Map();
+  const fullText = el => {
+    if (!isMixed(el)) return el.textContent;
+    if (!textsKnown.has(el)) textsKnown.set(el, unread(el) ? "" : isButton(el) ? el.value : joined(el) + (el.shadowRoot ? joined(el.shadowRoot) : ""));
+    return textsKnown.get(el);
+  };
+  const joined = parent => [...parent.childNodes].map(node => node.nodeType === Node.TEXT_NODE ? node.data : node.nodeType === Node.ELEMENT_NODE ? fullText(node) : "").join("");
+  // The texts that are directly in an element, between the elements in it.
+  const ownTexts = el => {
+    const texts = [""];
+    if (isButton(el)) return [el.value];
+    for (const node of el.childNodes) if (node.nodeType === Node.TEXT_NODE) texts[texts.length - 1] += node.data; else if (node.nodeType === Node.ELEMENT_NODE) texts.push("");
+    return texts;
+  };
   const nameOf = el => {
     const id = el.getAttribute("id"), first = el.classList[0];
     return cut(`<${el.localName}${id ? `#${id}` : first ? `.${first}` : ""}`, 59) + ">";
@@ -190,26 +223,29 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
     try { pattern = new RegExp(want, flags); } catch (e) { stop({ state: "invalid", detail: `not a valid pattern: ${e.message}` }); }
     return text => squeeze(text).search(pattern) >= 0;
   };
-  // The smallest elements that pass `test`, among those that pass `leads` with all they are in.
+  // The smallest elements whose text passes `test`, the scopes themselves among them. Nothing in an
+  // element whose text does not pass `leads` can pass `test`.
   const byText = (scopes, test, leads = test) => {
     const found = [];
     const visit = el => {
-      if (!el.checkVisibility() && getComputedStyle(el).display !== "contents") return false;
-      const text = textOf(el);
-      if (!leads(text)) return false;
+      const text = unread(el) ? null : fullText(el), place = found.length;
+      if (text === null || !leads(text)) return false;
       let deeper = false;
-      const filled = el.localName === "slot" && el.assignedNodes().length > 0;
-      for (const child of el.shadowRoot ? el.shadowRoot.children : filled ? el.assignedElements() : el.children) if (visit(child)) deeper = true;
+      for (const child of [...el.shadowRoot?.children ?? [], ...el.children]) if (visit(child)) deeper = true;
       // A slot has no box, so the text in it belongs to the element around it.
-      if (deeper || el.localName === "slot") return deeper;
-      if (test(text)) found.push(el);
-      return test(text);
+      if (el.localName === "slot") return deeper;
+      const passes = test(text);
+      if (passes && !deeper) found.splice(place, 0, el);
+      return passes;
     };
-    for (const scope of scopes) {
-      const top = scope.nodeType === Node.DOCUMENT_NODE ? [scope.body] : scope.shadowRoot ? [...scope.shadowRoot.children, ...scope.children] : scope.children;
-      for (const el of top) if (el) visit(el);
-    }
+    for (const scope of scopes) visit(scope.nodeType === Node.DOCUMENT_NODE ? scope.documentElement : scope);
     return found;
+  };
+  // What `text="Save"` finds: every element with this text directly in it.
+  const byOwnText = (scopes, want) => {
+    const wanted = squeeze(want);
+    const has = el => !unread(el) && ownTexts(el).some(text => squeeze(text) === wanted);
+    return [...scopes.filter(scope => scope.nodeType === Node.ELEMENT_NODE && has(scope)), ...byCss(scopes, "*", has)];
   };
   // A selector as lists of `[combinator, compound]`, one list for each part between commas.
   const partsOf = css => {
@@ -267,18 +303,21 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
     }
     return found;
   };
-  // What `text=` is followed by: a part of the text, the whole text in quotes, or `/a pattern/i`.
-  const textWords = text => {
+  // What `text=` is followed by: a part of the text, a whole text in quotes, or `/a pattern/i`.
+  const byTextSelector = (scopes, text) => {
     const [, source, flags] = /^\/(.*)\/([a-z]*)$/s.exec(text) ?? [];
-    if (source !== undefined) return ["pattern", source, flags];
-    return text.length > 1 && /^["']/.test(text) && text.endsWith(text[0]) ? ["exact", text.slice(1, -1)] : ["part", text];
+    if (source !== undefined) return byWords(scopes, ["pattern", source, flags]);
+    return text.length > 1 && /^["']/.test(text) && text.endsWith(text[0]) ? byOwnText(scopes, text.slice(1, -1)) : byWords(scopes, ["part", text]);
   };
-  const byWords = (scopes, words) => byText(scopes, matcher(words), words[0] === "exact" ? matcher(["part", words[1]]) : text => text !== "");
+  const byWords = (scopes, words) => {
+    const test = matcher(words);
+    return byText(scopes, test, words[0] === "exact" ? matcher(["has", words[1]]) : words[0] === "part" ? test : () => true);
+  };
   const bySelector = (scopes, selector) => {
     const text = selector.trim();
     if (/^(\(*\/\/|\.\.)/.test(text)) return byPath(scopes, text);
     if (text.startsWith("xpath=")) return byPath(scopes, text.slice(6).trim());
-    if (text.startsWith("text=")) return byWords(scopes, textWords(text.slice(5).trim()));
+    if (text.startsWith("text=")) return byTextSelector(scopes, text.slice(5).trim());
     return byCss(scopes, text.startsWith("css=") ? text.slice(4) : selector);
   };
   const enter = frame => {
@@ -295,18 +334,18 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
   const FIND = {
     "css": bySelector,
     "test id": (scopes, id) => byCss(scopes, `[${globalThis.__bloodwrightTestId ?? "data-testid"}="${CSS.escape(id)}"]`),
-    "text": (scopes, text) => { const wanted = text.trim().toLowerCase(); return byText(scopes, text => text.toLowerCase().includes(wanted)); },
+    "text": (scopes, text) => byWords(scopes, ["part", text]),
     "words": byWords,
     "label": (scopes, words) => {
       const test = matcher(words);
-      return byCss(scopes, `[aria-label], [aria-labelledby], ${about.LABELABLE}`, el => about.labelsOf(el).some(test));
+      return byCss(scopes, `[aria-label], [aria-labelledby], ${about.LABELABLE}`, el => about.labelsOf(el, fullText).some(test));
     },
     "attribute": (scopes, [name, words]) => { const test = matcher(words); return byCss(scopes, `[${name}]`, el => test(el.getAttribute(name))); },
     "role": (scopes, name) => byRole(scopes, name, false),
     "any role": (scopes, name) => byRole(scopes, name, true),
     "frame": bySelector,
   };
-  const keepText = (found, words, want) => { const test = matcher(words); return found.filter(el => test(textOf(el)) === want); };
+  const keepText = (found, words, want) => { const test = matcher(words); return found.filter(el => test(fullText(el)) === want); };
   // A locator in a locator is searched in the documents where we are, unless it goes into frames.
   const others = (steps, docs) => resolve(steps, steps.some(([kind]) => kind === "frame" || kind === "enter") ? [document] : docs).found;
   const FILTER = {
@@ -351,7 +390,7 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
   try {
     const done = resolve(steps, [document]), { found, nothingAt } = done;
     count = done.count;
-    const tools = { cut, squeeze, textOf, nameOf, hiddenWhy, isDisabled, placesOf, boxOf, ratioOf, matcher, within, around, focusedIn, stop, about };
+    const tools = { cut, squeeze, textOf, fullText, nameOf, hiddenWhy, isDisabled, placesOf, boxOf, ratioOf, matcher, within, around, focusedIn, stop, about };
     if (every) return { count, state: "ready", ...await look(found, arg, tools) };
     if (found.length === 0) return { count, state: "missing", detail: nothingAt ? `nothing matched step ${nothingAt} of ${steps.length}` : "" };
     if (found.length > 1) return { count, state: "ambiguous" };
@@ -376,13 +415,13 @@ priv const LOOK_VISIBLE: str = r#"(el, _, { hiddenWhy }) => {
 }"#
 
 /// One character more than a message quotes, so that `quoted` can tell that there was more.
-priv const LOOK_FOR_TEXT: str = r#"(el, want, { textOf, cut }) => {
-  const text = textOf(el);
-  return text.includes(want) ? {} : { state: "other text", detail: cut(text, 201), value: want };
+priv const LOOK_FOR_TEXT: str = r#"(el, want, { fullText, squeeze, cut }) => {
+  const text = squeeze(fullText(el));
+  return text.includes(squeeze(want)) ? {} : { state: "other text", detail: cut(text, 201), value: want };
 }"#
 
-/// Whether the element is ready for the mouse, which takes two frames. Then it gets ready for what
-/// `act` says: `press` gives it the focus, `click` sets a guard, and `point` only tells where it is.
+/// Whether the element is ready for the mouse, which takes two frames. `act` says for what: `click` sets
+/// a guard, `look` only tells where the element is, and so does `point`, which also takes a disabled one.
 ///
 /// The guard sees the next press and release of the mouse before the page does. When one of them
 /// lands on another element, the guard keeps it and the rest of the click from the page.
@@ -392,11 +431,11 @@ priv const LOOK_FOR_TEXT: str = r#"(el, want, { textOf, cut }) => {
 ///
 /// The point to click is the middle of the element. When its text runs over several lines, that
 /// can be beside it, so there it is the middle of its largest part.
-priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisabled, placesOf, boxOf, within, around, focusedIn }) => {
+priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisabled, placesOf, boxOf, within, around }) => {
   const plan = act.startsWith("{") ? JSON.parse(act) : { act };
   const unready = () => {
     const detail = hiddenWhy(el);
-    return detail ? { state: "hidden", detail } : isDisabled(el) && !plan.force ? { state: "disabled" } : null;
+    return detail ? { state: "hidden", detail } : isDisabled(el) && !plan.force && plan.act !== "point" ? { state: "disabled" } : null;
   };
   const middle = () => {
     if (plan.at) {
@@ -457,13 +496,8 @@ priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisa
     if (other) return { state: "covered", detail: other };
   }
 
-  if (plan.act === "press") {
-    el.focus();
-    return within(el, focusedIn(el)) ? {} : { state: "unusable", detail: "cannot take the focus" };
-  }
-  const [x, y] = middle(), mouse = Symbol.for("bloodwright.mouse"), from = window[mouse] ?? [0, 0];
-  const answer = { x, y, rect: { x: from[0], y: from[1], width: 0, height: 0 }, what: /Mac/.test(navigator.platform) ? "mac" : "" };
-  if (plan.act !== "look") window[mouse] = [x, y];
+  const [x, y] = middle();
+  const answer = { x, y, what: /Mac/.test(navigator.platform) ? "mac" : "" };
   if (plan.act !== "click" || plan.force) return answer;
   const steps = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "contextmenu"];
   // Every window that could get the click has its guard: the one of the element, and those around it.
@@ -531,7 +565,8 @@ priv const LOOK_EDITABLE: str = r#"(el, text, { hiddenWhy, isDisabled, within, f
   const detail = hiddenWhy(el);
   if (detail) return { state: "hidden", detail };
   if (isDisabled(el)) return { state: "disabled" };
-  if (field && el.readOnly && !force) return { state: "readonly" };
+  const readonly = field ? el.readOnly : el.hasAttribute("role") && el.getAttribute("aria-readonly") === "true";
+  if (readonly && !force) return { state: "readonly" };
   el.focus();
   const focused = focusedIn(el);
   if (focused !== el && (field || !focused || !within(focused, el))) return { state: "not taking the focus" };
@@ -559,10 +594,10 @@ priv const LOOK_HIDDEN: str = r#"(found, _, { hiddenWhy, nameOf }) => {
 /// For all matches.
 priv const LOOK_COUNT: str = r#"(found, want) => found.length === Number(want) ? { what: "count", detail: want, plain: true } : { state: "other count", detail: String(found.length), value: want }"#
 
-/// The argument is what `words_js` gives. A fourth member `content` asks for all the text in the
-/// element, seen or not.
-priv const LOOK_FOR_WORDS: str = r#"(el, words, { textOf, squeeze, cut, matcher }) => {
-  const [how, want, flags = "", source] = JSON.parse(words), text = source === "content" ? el.textContent : textOf(el);
+/// The argument is what `words_js` gives. A fourth member `shown` asks for the text that the page shows,
+/// and not for all that is in the element.
+priv const LOOK_FOR_WORDS: str = r#"(el, words, { textOf, fullText, squeeze, cut, matcher }) => {
+  const [how, want, flags = "", source] = JSON.parse(words), text = source === "shown" ? textOf(el) : fullText(el);
   const what = "element text", detail = cut(squeeze(text), 201);
   if (matcher([how, want, flags])(text)) return { what, detail };
   if (how === "pattern") return { state: "no match", detail, value: `/${want}/${flags}` };
@@ -626,29 +661,45 @@ priv const LOOK_FOCUS: str = r#"(el, _, { within, focusedIn }) => {
   return within(el, focusedIn(el)) ? {} : { state: "not taking the focus" };
 }"#
 
-/// Scrolls only when a part of the element is outside the window, and then to the middle.
-priv const LOOK_SCROLL: str = r#"async (el, _, { hiddenWhy, ratioOf }) => {
+/// Gives the element the focus for a key. One that does not take it can still do so once it is visible
+/// and enabled. If it is both, it never will.
+priv const LOOK_PRESS: str = r#"(el, _, { hiddenWhy, isDisabled, within, focusedIn }) => {
+  el.focus();
+  if (within(el, focusedIn(el))) return {};
   const detail = hiddenWhy(el);
   if (detail) return { state: "hidden", detail };
+  return isDisabled(el) ? { state: "disabled" } : { state: "unusable", detail: "cannot take the focus" };
+}"#
+
+/// Scrolls only when a part of the element is outside the window, and then to the middle. The element
+/// must be at rest and have a place in the page. Nobody needs to see it.
+priv const LOOK_SCROLL: str = r#"async (el, _, { boxOf, ratioOf }) => {
+  if (el.getClientRects().length === 0) return { state: "hidden", detail: "is not displayed" };
+  const frame = () => new Promise(done => requestAnimationFrame(done)), box = () => Object.values(boxOf(el)).join(" ");
+  await frame();
+  const before = box(), then = document.timeline.currentTime;
+  // As in `LOOK_ACTIONABLE`, two frames can be of one moment.
+  do await frame(); while (document.timeline.currentTime === then);
+  if (!el.isConnected || !el.ownerDocument.defaultView) return { state: "removed" };
+  if (box() !== before) return { state: "moving" };
   if (await ratioOf(el) < 1) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
   return {};
 }"#
 
-/// Picks options of a `select` that is ready for the mouse, and tells the page as a choice by a
-/// person does. The argument is JSON: whether to `force`, and the choices as `[by, what]`. One that
+/// Picks options of a `select` that is visible and enabled, and tells the page as a choice by a person
+/// does. The argument is JSON: whether to `force`, and the choices as `[by, what]`. One that
 /// is by `either` is the option with this value, or else the one with this label.
-priv fn look_select() -> str { "$SELECT_JS($LOOK_ACTIONABLE)" }
-
-priv const SELECT_JS: str = r#"(ready => async (el, arg, tools) => {
+priv const LOOK_SELECT: str = r#"(el, arg, { hiddenWhy, isDisabled, squeeze }) => {
   const { force, choices } = JSON.parse(arg);
   if (el.localName !== "select") return { state: "unusable", detail: "is not a <select>" };
   if (choices.length > 1 && !el.multiple) return { state: "unusable", detail: "takes only one option, because it is not a <select multiple>" };
-  const early = await ready(el, JSON.stringify({ act: "look", force }), tools);
-  if (early.state) return early;
+  const detail = force ? "" : hiddenWhy(el);
+  if (detail) return { state: "hidden", detail };
+  if (isDisabled(el) && !force) return { state: "disabled" };
   const options = [...el.options], picked = new Set();
   for (const [by, want] of choices) {
-    const label = tools.squeeze(String(want)), value = by === "either" ? want : `${by} ${want}`;
-    const byValue = option => option.value === want, byLabel = option => tools.squeeze(option.label) === label;
+    const label = squeeze(String(want)), value = by === "either" ? want : `${by} ${want}`;
+    const byValue = option => option.value === want, byLabel = option => squeeze(option.label) === label;
     const option = by === "index" ? options[want] : by === "value" ? options.find(byValue) : by === "label" ? options.find(byLabel) : options.find(byValue) ?? options.find(byLabel);
     if (!option) return { state: "no option", value };
     if ((option.disabled || option.closest("optgroup")?.disabled) && !force) return { state: "option disabled", value };
@@ -661,7 +712,7 @@ priv const SELECT_JS: str = r#"(ready => async (el, arg, tools) => {
   el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
   el.dispatchEvent(new Event("change", { bubbles: true }));
   return { texts: [...el.selectedOptions].map(option => option.value) };
-})"#
+}"#
 
 /// Whether a checkbox, radio button or switch is checked, or `undefined` for anything else. A label
 /// stands for its control.

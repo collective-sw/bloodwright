@@ -61,3 +61,16 @@ pub fn Error.message(e: Error) -> str {
         .Snapshot { name, detail } => "snapshot $name: $detail",
     }
 }
+
+/// Gives back what a test has done, or ends the test with the message of the error.
+///
+/// `blood test` prints only the type of an error that leaves a test, not what it says. Put the steps
+/// of the test in here to read it: `bloodwright.expect_ok(try { page.click("#go")? })?`. The value of
+/// the block comes out. The test ends at once, as with an `assert` that fails: no `defer` runs, and
+/// the watchdog of the browser closes it.
+pub fn expect_ok<T>(move r: Result<T, Error>) -> T needs { std.r#test.Asserts } fails { Error } {
+    match move r {
+        .Ok(value) => value,
+        .Err(e) => { std.r#test.fail_msg(e.message()); fail e },
+    }
+}

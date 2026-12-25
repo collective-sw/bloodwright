@@ -203,7 +203,7 @@ test "a locator is focused before its key is pressed" {
     for answer in move events_done("Key", 2) { script.push(answer) }
     provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
         test_page().locator("#q").press("a")?
-        assert Wire.FakeControl.sent()[1].contains(r##", \"press\")"##)
+        assert Wire.FakeControl.sent()[1].contains("el.focus()")
         assert input_sent().len() == 2
         assert Browser.now_ms() == 20
     }

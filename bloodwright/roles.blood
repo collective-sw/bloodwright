@@ -7,7 +7,7 @@
 
 namespace bloodwright
 
-/// Gives `roleOf(el)`, `nameOf(el)`, `levelOf(el)`, `labelsOf(el)`, `inTree(el)`, `descriptionOf(el)`,
+/// Gives `roleOf(el)`, `nameOf(el)`, `levelOf(el)`, `labelsOf(el, read)`, `inTree(el)`, `descriptionOf(el)`,
 /// `errorOf(el)` and `stateOf(el, state)`, and `known(role)`: the role itself, or an empty text when there is no such role.
 priv const ROLES_JS: str = r#"(() => {
   const KNOWN = new Set(("alert alertdialog application article banner blockquote button caption cell checkbox code columnheader combobox " +
@@ -184,12 +184,13 @@ priv const ROLES_JS: str = r#"(() => {
   const nameOf = el => tidy(textFor(el, { seen: new Set(), top: true, named: false }));
 
   const levelOf = el => Number(attr(el, "aria-level")) || Number(/^h([1-6])$/.exec(el.localName)?.[1]) || (roleOf(el) === "heading" ? 2 : 0);
-  // Each text that labels the element. The labels are tried one by one, not as one long name.
-  const labelsOf = el => {
+  // Each text that labels the element, where `read` gives the text of one label. The labels are tried
+  // one by one, not as one long name.
+  const labelsOf = (el, read) => {
     const refs = refsOf(el, "aria-labelledby");
-    if (refs.length) return refs.map(ref => labelText(ref, el, []));
+    if (refs.length) return refs.map(read);
     const label = attr(el, "aria-label");
-    return label ? [label] : [...el.labels ?? []].map(label => labelText(label, el, []));
+    return label ? [label] : [...el.labels ?? []].map(read);
   };
 
   const told = refs => tidy(refs.map(ref => textFor(ref, { seen: new Set(), named: true, unseen: !inTree(ref) })).join(" "));

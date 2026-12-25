@@ -51,7 +51,7 @@ test "filters look into each match: what it has, has not, and whether it is visi
         assert ids(cards.filter_has(page.locator(".card")))?.is_empty()
         assert ids(cards.filter_has(page.locator("body h3")))? == "a b c"
         assert ids(cards.filter_not_text("SOLD"))? == "a c"
-        assert ids(cards.filter_not_text_exact("Apple Buy"))? == "b c"
+        assert ids(cards.filter_not_text_exact("AppleBuy"))? == "b c"
         assert ids(cards.filter_not_text_matching("^(Apple|Pear)"))? == "c"
         assert ids(cards.filter_visible())? == "a b"
         assert ids(cards.filter_hidden())? == "c"
@@ -120,7 +120,7 @@ test "selectors can be XPath or text, and one that only Playwright has says so" 
         assert ids(page.locator("css=.sold"))? == "b"
         assert page.locator("text=sold OUT").text()? == "sold out"
         assert page.locator("text='Pear'").count()? == 1 && page.locator("text='pear'").count()? == 0 && page.locator("text=\"Pea\"").count()? == 0
-        assert page.locator("text=/^p/i").text()? == "Pear"
+        assert page.locator("text=/^p/i").all_texts()? == ["Pear", "Plum"]
         assert message(try page.locator("//[").count()) == "locator(\"//[\"): \"//[\" is not a valid XPath that finds elements"
         assert message(try page.locator_xpath("count(//h3)").count()) == "locator(\"xpath=count(//h3)\"): \"count(//h3)\" is not a valid XPath that finds elements"
         for selector in ["button:has-text(\"Buy\")", "section >> h3", "role=button", "button:visible"] {
