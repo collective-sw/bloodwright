@@ -3,7 +3,7 @@
 # point `Wire.Auto` at it. The browser keeps running until it is stopped:
 #
 #   export BLOODWRIGHT_CHROME=/path/to/chrome
-#   eval "$(tools/start-browser.sh)"
+#   eval "$(tools/start-browser.sh)"            # more Chrome flags may follow, such as --window-size=1280,720
 #   blood test --tag chrome
 #   tools/stop-browser.sh
 #
@@ -30,6 +30,7 @@ nohup "$BLOODWRIGHT_CHROME" \
     --disable-background-networking \
     --disable-component-update \
     --headless=new \
+    "$@" \
     about:blank </dev/null >/dev/null 2>"$log" &
 pid=$!
 
