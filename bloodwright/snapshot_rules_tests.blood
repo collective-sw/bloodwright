@@ -213,12 +213,12 @@ test "the times of the project are those of poll and to_pass, and those of the c
             soft(try poll_equal(2u64) { 1 })
             soft(try poll_equal(2u64, PollOptions { timeout_ms: .Some(90) }) { 1 })
             soft(try to_pass() { try { fail_check("no")? } })
-            soft(try to_pass(PollOptions { timeout_ms: .Some(20), intervals_ms: [10] }) { try { fail_check("no")? } })
+            soft(try to_pass(PollOptions { timeout_ms: .Some(20), intervals_ms: [4] }) { try { fail_check("no")? } })
             let _ = poll<u64>({ n => n > 1 }) { 1 }?
         } }
         assert result.soft_failures == [
             "poll_equal: timed out after 300ms; the value was 1, not 2 (tried 3 times)", "poll_equal: timed out after 90ms; the value was 1, not 2 (tried 2 times)",
-            "to_pass: timed out after 40ms; no (tried 4 times)", "to_pass: timed out after 20ms; no (tried 3 times)",
+            "to_pass: timed out after 40ms; no (tried 4 times)", "to_pass: timed out after 20ms; no (tried 6 times)",
         ]
         assert result.error.starts_with("poll: timed out after 300ms;")
         assert attempt_test("t", TestOptions { expect_timeout_ms: .Some(70) }) { => try { poll_equal(2u64) { 1 }? } }.error.starts_with("poll_equal: timed out after 70ms;")

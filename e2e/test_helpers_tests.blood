@@ -149,6 +149,9 @@ test "a watched test pauses at its start and at its failure, and goes on when so
             // One that passes has only the pause at its start, and leaves no inspector behind.
             let passed = bloodwright.attempt_page_test("passes", options) { page => try { page.set_content("<p>x</p>")? } }
             assert passed.status == .Passed && bloodwright.contexts().is_empty() && !bloodwright.Browser.is_stepping()
+            // There is no next step after a failure, so Step stays there until Resume.
+            let twice = pressing(port, "nothing").replace("waiting.includes('nothing')", "(waiting.includes('the test failed') && window.stayed) || (window.stayed = waiting.includes('the test failed'), false)")
+            let _ = bloodwright.attempt_page_test("stays", bloodwright.TestOptions { debug: .Some(true), pause: bloodwright.PauseOptions { headless: true, script: twice } }) { _ => try { bloodwright.fail_check("no")? } }
             // Without a window and without `headless`, nobody could go on, so nothing stops.
             let alone = bloodwright.attempt_page_test("alone", bloodwright.TestOptions { debug: .Some(true) }) { _ => try { bloodwright.fail_check("no")? } }
             assert alone.message == "alone: no\n  page 1: about:blank"
@@ -157,7 +160,7 @@ test "a watched test pauses at its start and at its failure, and goes on when so
             page.goto("http://127.0.0.1:$port/said")?
             let said = page.locator("body").text()?
             context.close()?
-            assert difference(said, "page.pause()\nclick locator(\"p\")\nexpect(Visible) locator(\"h1\")\nthe test failed: ${failed.error}\npage.pause()") == ""
+            assert difference(said, "page.pause()\nclick locator(\"p\")\nexpect(Visible) locator(\"h1\")\nthe test failed: ${failed.error}\npage.pause()\npage.pause()\nthe test failed: no\nthe test failed: no") == ""
         }?
     }
 }
@@ -224,6 +227,33 @@ test "every context of a test is recorded, and what is kept shows at the end" {
     }
 }
 
+/// When the first step with this title began, or the first without one.
+fn start_of(path: str, title: str) -> f64 needs { std.sys.Fs } fails { std.sys.IoError, zip.Error, std.Malformed, std.json.Bad } {
+    for step in trace_steps(unzipped(path)?)? { if (step.before.title ?? "") == title { return step.before.startTime ?? 0.0 } }
+    0.0
+}
+
+@tag("chrome")
+test "a trace that the test starts in a step has that step and the next" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = "${temp.path()}/mine.zip"
+        provide { bloodwright.ChromeTest } {
+            bloodwright.page_test("own trace") { page => try {
+                let tracing = page.context().tracing()
+                bloodwright.step("one") {
+                    tracing.start()?
+                    page.set_content("<p>x</p>")?
+                }?
+                bloodwright.step("two") { page.locator("p").click()? }?
+                bloodwright.must("the trace", try tracing.stop(file))?
+            } }?
+        }
+        std.r#test.assert_eq_str("the trace", trace_tree(file)?, "one\none > Frame.setContent\ntwo\ntwo > Frame.click")
+    }
+}
+
 @tag("chrome")
 test "the steps of a test are groups in its traces" {
     provide { std.sys.Host } {
@@ -243,6 +273,7 @@ test "the steps of a test are groups in its traces" {
                 bloodwright.step("clean") { page.context().tracing().group_end()?; page.context().clear_cookies()? }?
                 bloodwright.step_if(false, "never") { page.locator("p").click()? }?
                 bloodwright.step("late") {
+                    page.wait_ms(5)?
                     let other = bloodwright.new_context()?
                     other.new_page()?.set_content("<p>y</p>")?
                 }?
@@ -251,9 +282,11 @@ test "the steps of a test are groups in its traces" {
             } }
             assert result.status == .Failed
             let why = result.error.split(";")[0].clone()
-            std.r#test.assert_eq_str("the first trace", trace_tree("${result.folder}/trace.zip")?, "BrowserContext.newPage\nfill in\nfill in > Frame.setContent\nfill in > look\nfill in > look > Frame.click\nfill in > mine\nfill in > mine > Frame.hover\nclean\nclean > BrowserContext.clearCookies\nlate\nFrame.hover\nbreak ($why)\nbreak > Frame.click ($why)")
+            std.r#test.assert_eq_str("the first trace", trace_tree("${result.folder}/trace.zip")?, "BrowserContext.newPage\nfill in\nfill in > Frame.setContent\nfill in > look\nfill in > look > Frame.click\nfill in > mine\nfill in > mine > Frame.hover\nclean\nclean > BrowserContext.clearCookies\nlate\nlate > Frame.waitForTimeout\nFrame.hover\nbreak ($why)\nbreak > Frame.click ($why)")
             // A trace that begins in a step begins with the step.
             std.r#test.assert_eq_str("the second trace", trace_tree("${result.folder}/trace-2.zip")?, "late\nlate > BrowserContext.newPage\nlate > Frame.setContent\nbreak ($why)")
+            let (early, late) = (start_of("${result.folder}/trace.zip", "late")?, start_of("${result.folder}/trace-2.zip", "late")?)
+            assert early > 0.0 && late >= early + 5.0 && late <= start_of("${result.folder}/trace-2.zip", "")?
             for step in trace_steps(unzipped("${result.folder}/trace.zip")?)? { assert (step.after.endTime ?? 0.0) >= (step.before.startTime ?? 0.0) }
             let placed = [(step.before.title ?? "").clone() for step in trace_steps(unzipped("${result.folder}/trace.zip")?)? if step.before.stack is .Some(places) && !places.is_empty()]
             assert placed.contains("fill in")
