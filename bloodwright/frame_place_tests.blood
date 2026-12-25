@@ -52,3 +52,25 @@ test "where a frame starts in the window is asked of the document around it" {
         ]
     }
 }
+
+@tag("unit")
+test "a frame that goes away on the way is looked for again" {
+    let away = ("Runtime.evaluate", told(r#"{"count":1,"state":"another site","element":"<iframe>","detail":"1"}"#))
+    let kept = ("Runtime.evaluate", r#"{"result":{"type":"object","objectId":"O1"}}"#)
+    let free = ("Runtime.releaseObject", "{}")
+    // It shows nothing any more.
+    let script = open_browser(far_frame(), [away.clone(), kept.clone(), ("DOM.describeNode", r#"{"node":{"nodeId":0}}"#), free.clone(), away.clone(), kept.clone()])
+    // Its document is gone with the element.
+    script.push(Canned { method: "DOM.describeNode", events: [refused(12, "Could not find node with given id")], result: "" })
+    // The frame is not known yet. And then all is well.
+    for one in answers([
+        free.clone(), away.clone(), kept.clone(), ("DOM.describeNode", r#"{"node":{"nodeId":0,"frameId":"F9"}}"#), free.clone(),
+        away.clone(), kept.clone(), ("DOM.describeNode", r#"{"node":{"nodeId":0,"frameId":"F1"}}"#), free.clone(),
+        ("Runtime.evaluate", told(r#"{"count":1,"state":"ready","value":"x"}"#)),
+    ]) { script.push(one.clone()) }
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = new_context()?.new_page()?
+        let _ = next_batch()?
+        assert (try page.frame_locator("iframe").locator("p").text()) == .Ok("x")
+    }
+}

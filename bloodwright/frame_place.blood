@@ -92,7 +92,9 @@ priv fn shown_part(session: str, rect: Rect) -> Rect needs { Browser } fails { E
     let (left, top) = cdp_scrolled(session)?
     let x = rect.x - left
     let y = rect.y - top
-    show_in_window(session, x + rect.width / 2.0, y + rect.height / 2.0)?
+    // Both corners, because the edge of the window cuts off what is beyond.
+    show_in_window(session, x + rect.width, y + rect.height)?
+    show_in_window(session, x, y)?
     let (dx, dy) = window_corner(session)?
     let (page_left, page_top) = cdp_scrolled(split_session(session).0)?
     // The place of a frame can be between two pixels, and a picture cannot start there.

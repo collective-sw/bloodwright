@@ -25,6 +25,7 @@ fn go_across(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error 
     // The document itself, and the way back.
     assert kid.locator(":root").count()? == 1 && kid.owner().attr("name")? == .Some("kid")
     assert page.locator("iframe").content_frame().owner().attr("name")? == .Some("kid")
+    assert page.frame_locator("iframe").eval<str>("el.localName + el.ownerDocument.title")? == "htmlForm"
     assert kid.locator("#b").eval<str>("el.ownerDocument.title")? == "Form"
     kid.locator("#b2").expect(.Text("Stop"))?
     kid.locator("#b").expect_not(.Text("Stop"))?
@@ -89,6 +90,12 @@ fn go_deep(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } 
     assert inner.eval<bool>("had('click b2')")?
     deep.locator("#t").fill("deep")?
     assert inner.value("#t")? == "deep"
+    // Its place is that in the window: both frames, their borders, and how far each document is scrolled.
+    let box = deep.locator("#b2").bounding_box()?
+    let outer = page.eval<Vec<f64>>("(b => [b.x + 7, b.y + 7])(document.querySelector('iframe').getBoundingClientRect())")?
+    let middle = frame_of(page, "kid")?.eval<Vec<f64>>("(b => [b.x + 3, b.y + 3])(document.querySelector('#inner').getBoundingClientRect())")?
+    let own = inner.eval<Vec<f64>>("(b => [b.x, b.y])(b2.getBoundingClientRect())")?
+    assert (box.x - outer[0] - middle[0] - own[0]).abs() < 0.1 && (box.y - outer[1] - middle[1] - own[1]).abs() < 0.1
     // From the frame in the middle on, it is one step.
     assert frame_of(page, "kid")?.frame_locator("#inner").locator("#b2").text()? == "Stop"
     assert deep.owner().attr("id")? == .Some("inner")
@@ -148,6 +155,15 @@ fn drag_across(port: u16, apart: bool) needs { bloodwright.Browser } fails { blo
     kid.locator("#y").drag_to(page.locator("#a"))?
     // Inside one process, Chrome gives the mouse to the frame where the button went down until it is up.
     assert page.eval<u64>("ups")? == if apart { 1 } else { 0 }
+    // An HTML drag begins all the same.
+    page.run("a.draggable = true; a.ondragstart = e => { e.dataTransfer.setData('text/plain', 'a'); window.began = true }")?
+    page.locator("#a").drag_to(kid.locator("#y"))?
+    assert page.eval<bool>("window.began === true")?
+    // Both ends can be far apart.
+    page.run("a.draggable = false; document.querySelector('iframe').style.marginTop = '2000px'")?
+    frame.run("document.title = 'none'")?
+    page.locator("#a").drag_to(kid.locator("#y"))?
+    assert frame.title()? == "y"
     // The mouse is up again after a drag that found no place to go to.
     let failure = refusal(try kid.locator("#y").with_timeout(300).drag_to(kid.locator("#none")))
     assert before_count(failure) == "drag_to, dropping on frame_locator(\"iframe\").locator(\"#none\"): timed out after 300ms; element was missing"
@@ -185,7 +201,10 @@ fn cover_across(port: u16) needs { bloodwright.Browser } fails { bloodwright.Err
     let page = nest_page(port, "<body style='margin:0'><iframe src='FAR/hello' style='width:300px; height:200px'></iframe><div id=over style='position:fixed; inset:0; background:white'></div>")?
     let hello = page.frame_locator("iframe").locator("button")
     hello.expect(.Text("Hello"))?
+    let begun = page.eval<f64>("performance.now()")?
     let failure = refusal(try hello.clone().with_timeout(300).click())
+    // In that time, and not in that of the page, which is 5 seconds.
+    assert page.eval<f64>("performance.now()")? - begun < 3000.0
     assert before_count(failure) == "click frame_locator(\"iframe\").locator(\"button\"): timed out after 300ms; another element of the page covered the frame"
     page.run("setTimeout(() => over.remove(), 150)")?
     hello.click()?
@@ -204,6 +223,7 @@ fn refuse_across(port: u16) needs { bloodwright.Browser } fails { bloodwright.Er
     assert refusal(try page.frame_locator("#o").locator("b").text()) == "frame_locator(\"#o\").locator(\"b\"): <object#o> is not a frame"
     page.frame_locator("iframe").nth(1).locator("#b2").expect(.Text("Stop"))?
     assert refusal(try page.frame_locator("iframe").locator("#b2").text()).contains("matched 2")
+    assert refusal(try page.frame_locator("iframe").text()).contains("matched 2")
     assert refusal(try page.frame_locator("#p").locator("b").text()) == "frame_locator(\"#p\").locator(\"b\"): <p#p> is not a frame"
     let first = page.frame_locator("iframe").first()
     assert refusal(try page.locator("body").filter_has(page.frame_locator("iframe").first().locator("#b")).text()).contains("is a frame from another site, and a locator inside another cannot look into it")
@@ -216,6 +236,39 @@ fn refuse_across(port: u16) needs { bloodwright.Browser } fails { bloodwright.Er
 test "what a locator cannot do with a frame of another site is told" {
     provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
         with_site() { port => bloodwright.expect_ok(try refuse_across(port))? }?
+    }
+}
+
+// Chrome draws no frame of another site that is outside the window, and gives it no animation frames.
+fn below_across(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = nest_page(port, "<body style='margin:0'><div style='height:3000px'>tall</div><iframe name=kid src='FAR/hello' style='width:300px; height:200px'></iframe>")?
+    let hello = page.frame_locator("iframe").locator("button")
+    hello.expect_not(.InViewport)?
+    // It is in full view for the scripts of its frame.
+    hello.click()?
+    hello.expect(.Text("done"))?
+    hello.expect(.InViewport)?
+    page.run("scrollTo(0, 0)")?
+    hello.scroll_into_view()?
+    hello.expect(.InViewport)?
+    page.run("scrollTo(0, 0)")?
+    // Away from the button, which looks different below the mouse.
+    page.mouse_move(1.0, 1.0)?
+    let shown = hello.screenshot()?
+    page.run("scrollTo(0, 0)")?
+    assert hello.screenshot()?.bytes == shown.bytes
+    page.run("scrollTo(0, 0)")?
+    frame_of(page, "kid")?.locator("button").hover()?
+    // One that is never drawn ends in time, also when the clock of the page stands still.
+    frame_of(page, "kid")?.run("performance.now = () => 0")?
+    page.run("document.querySelector('iframe').style.cssText = 'position:fixed; left:-900px; width:300px; height:200px'")?
+    assert before_count(refusal(try hello.with_timeout(1_500).click())) == "click frame_locator(\"iframe\").locator(\"button\"): timed out after 1500ms; element was outside the window"
+}
+
+@tag("chrome")
+test "a frame of another site below the window is scrolled to" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try below_across(port))? }?
     }
 }
 
@@ -280,6 +333,7 @@ fn stay_in_one(port: u16) needs { bloodwright.Browser, std.sys.Fs } fails { bloo
     drag_across(port, false)?
     wait_across(port)?
     cover_across(port)?
+    below_across(port)?
 }
 
 @tag("chrome")

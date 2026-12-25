@@ -137,6 +137,8 @@ test "a frame is tapped on a page with a touch screen" {
             let frame = frame_of(page, "kid")?
             bloodwright.expect_ok(try frame.tap("button"))?
             assert frame.eval<bool>("had('touchstart b')")?
+            bloodwright.expect_ok(try page.frame_locator("iframe").locator("#b2").tap())?
+            assert frame.eval<bool>("had('touchstart b2')")?
             assert refusal(try frame.tap("button", strict: true)).contains("matched 2 elements")
         }?
     }

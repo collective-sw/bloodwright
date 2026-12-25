@@ -65,6 +65,7 @@ fn start_context(port: u16) needs { bloodwright.Browser } fails { bloodwright.Er
     let context = bloodwright.new_context()?
     let old = context.new_page()?
     old.goto("http://127.0.0.1:$port/early")?
+    let other = bloodwright.new_context()?
     context.add_init_script("window.INIT = (window.INIT ?? '') + 'a'")?
     // Again, which changes nothing.
     context.add_init_script("window.INIT = (window.INIT ?? '') + 'a'")?
@@ -85,7 +86,6 @@ fn start_context(port: u16) needs { bloodwright.Browser } fails { bloodwright.Er
     page.frame_locator("iframe").locator("a").wait_for()?
     assert frame_of(page, "kid")?.eval<str>("early")? == "ab"
     // Other contexts do not have it.
-    let other = bloodwright.new_context()?
     let stranger = other.new_page()?
     stranger.goto("http://127.0.0.1:$port/early")?
     assert stranger.eval<str>("early")? == "none"

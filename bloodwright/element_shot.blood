@@ -83,16 +83,14 @@ priv fn unmask_quietly(session: str) needs { Browser } { cdp_run(session, UNMASK
 
 /// Scrolls the element into the window, waits until it is at rest, and tells its box in whole pixels
 /// of the document. `what` is `beyond` when it does not fit in the window.
-priv const LOOK_SHOT: str = r#"async (el, _, { hiddenWhy, ratioOf, boxOf }) => {
+priv const LOOK_SHOT: str = r#"async (el, _, { hiddenWhy, ratioOf, boxOf, drawn }) => {
   const unready = () => { const detail = hiddenWhy(el); return detail && { state: "hidden", detail }; };
   const early = unready();
   if (early) return early;
   if (await ratioOf(el) < 1) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-  const frame = () => new Promise(done => requestAnimationFrame(done));
-  await frame();
+  if (!await drawn(el)) return { state: "outside the window" };
   const before = JSON.stringify(boxOf(el));
-  await frame();
-  await frame();
+  if (!await drawn(el) || !await drawn(el)) return { state: "outside the window" };
   if (!el.isConnected) return { state: "removed" };
   const late = unready();
   if (late) return late;

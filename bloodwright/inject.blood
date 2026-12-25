@@ -215,6 +215,28 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
     });
     observer.observe(el);
   });
+  // Waits until the browser draws the document of the element. False when that does not happen.
+  //
+  // Outside the window of the page, Chrome draws no frame of another site, and such a frame cannot see
+  // that it is there. So this scrolls to the element until it is drawn, also what is around the frame.
+  const drawn = el => new Promise(done => {
+    let over = false;
+    // The time of an event is real, also when the clock of the page stands still.
+    const now = () => new Event("now").timeStamp, begun = now();
+    const end = good => { over = true; done(good); };
+    (globalThis.__bloodwrightClock?.frame ?? requestAnimationFrame)(() => end(true));
+    let view = el.ownerDocument.defaultView;
+    while (view?.frameElement) view = view.parent;
+    if (!view || view === view.parent) return;
+    const show = () => {
+      if (over) return;
+      // Chrome can let the timers there wait for a second.
+      if (now() - begun > 400) return end(false);
+      el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      scheduler.postTask(show, { delay: 100 });
+    };
+    show();
+  });
   // Whether a text is the one that `how` and `want` ask for.
   const matcher = ([how, want, flags]) => {
     const wanted = squeeze(want);
@@ -417,7 +439,7 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
   try {
     const done = resolve(steps, start(), from, true), { found, nothingAt } = done;
     count = done.count;
-    const tools = { cut, squeeze, textOf, fullText, nameOf, hiddenWhy, isDisabled, placesOf, boxOf, ratioOf, matcher, within, around, focusedIn, stop, about };
+    const tools = { cut, squeeze, textOf, fullText, nameOf, hiddenWhy, isDisabled, placesOf, boxOf, ratioOf, drawn, matcher, within, around, focusedIn, stop, about };
     if (every) return { count, state: "ready", ...await look(found, arg, tools) };
     if (found.length === 0) return { count, state: "missing", detail: nothingAt ? `nothing matched step ${nothingAt} of ${steps.length}` : "" };
     if (found.length > 1) return { count, state: "ambiguous" };
@@ -458,7 +480,7 @@ priv const LOOK_FOR_TEXT: str = r#"(el, want, { fullText, squeeze, cut }) => {
 ///
 /// The point to click is the middle of the element. When its text runs over several lines, that
 /// can be beside it, so there it is the middle of its largest part.
-priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisabled, placesOf, boxOf, within, around }) => {
+priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisabled, placesOf, boxOf, drawn, within, around }) => {
   const plan = act.startsWith("{") ? JSON.parse(act) : { act };
   const unready = () => {
     const detail = hiddenWhy(el);
@@ -492,7 +514,6 @@ priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisa
     }
     return "";
   };
-  const frame = () => new Promise(done => (globalThis.__bloodwrightClock?.frame ?? requestAnimationFrame)(done));
   const box = () => Object.values(boxOf(el)).join(" ");
   // An animation that began after the first look has not shown yet that it moves the element. On a
   // busy machine, one that is new can stand at its start for some frames.
@@ -508,11 +529,11 @@ priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisa
     const [x, y] = middle();
     scrollBy({ left: x - innerWidth / 2, top: y - innerHeight / 2, behavior: "instant" });
   }
-  await frame();
+  if (!await drawn(el)) return { state: "outside the window" };
   const before = box(), then = document.timeline.currentTime;
   const thens = placesOf(el).map(({ node }) => ({ node, then: node.ownerDocument.timeline.currentTime }));
   // A browser that has just started can run two frames for one moment, and nothing moves in those.
-  do await frame(); while (document.timeline.currentTime === then);
+  do if (!await drawn(el)) return { state: "outside the window" }; while (document.timeline.currentTime === then);
   if (!el.isConnected || !el.ownerDocument.defaultView) return { state: "removed" };
   const late = unready();
   if (late) return late;
@@ -700,13 +721,13 @@ priv const LOOK_PRESS: str = r#"(el, _, { hiddenWhy, isDisabled, within, focused
 
 /// Scrolls only when a part of the element is outside the window, and then to the middle. The element
 /// must be at rest and have a place in the page. Nobody needs to see it.
-priv const LOOK_SCROLL: str = r#"async (el, _, { boxOf, ratioOf }) => {
+priv const LOOK_SCROLL: str = r#"async (el, _, { boxOf, ratioOf, drawn }) => {
   if (el.getClientRects().length === 0) return { state: "hidden", detail: "is not displayed" };
-  const frame = () => new Promise(done => requestAnimationFrame(done)), box = () => Object.values(boxOf(el)).join(" ");
-  await frame();
+  const box = () => Object.values(boxOf(el)).join(" ");
+  if (!await drawn(el)) return { state: "outside the window" };
   const before = box(), then = document.timeline.currentTime;
   // As in `LOOK_ACTIONABLE`, two frames can be of one moment.
-  do await frame(); while (document.timeline.currentTime === then);
+  do if (!await drawn(el)) return { state: "outside the window" }; while (document.timeline.currentTime === then);
   if (!el.isConnected || !el.ownerDocument.defaultView) return { state: "removed" };
   if (box() !== before) return { state: "moving" };
   if (await ratioOf(el) < 1) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
