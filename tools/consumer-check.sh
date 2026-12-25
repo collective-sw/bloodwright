@@ -50,7 +50,7 @@ test "a page is opened and checked" {
 
 test "a test without a browser runs" {
     provide { bloodwright.ApiTest } {
-        bloodwright.run_test("a test without a browser runs") { => try { bloodwright.expect_equal("two", 1 + 1, 2)? } }?
+        bloodwright.run_test("a test without a browser runs") { => try { bloodwright.expect_equal("two", 1u64 + 1u64, 2u64)? } }?
     }
 }
 EOF
