@@ -562,6 +562,7 @@ if part "helpers"; then
     run --retries 1 "helped > a" "helped > b"
     exits 0 "a retry with a program"
     is "$(wc -l <"$state/helper.pid" | tr -d ' ')" "2" "has a new one"
+    is "$(notes both)" "" "after the old one has stopped"
     for pid in $(notes helper.pid); do gone "$pid" "and none is left"; done
     for how in x time INT TERM KILL; do
         fresh

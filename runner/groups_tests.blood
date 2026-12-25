@@ -54,6 +54,10 @@ test "a tag speaks for its group and the groups in it, and the inner one wins" {
     assert wraps.unit == "a_tests.blood > cart" && wraps.timeout_ms == .Some(1500) && wraps.retries == .Some(2)
     let sorts = plans.lookup("shop.sorts") ?? GroupPlan {}
     assert sorts.groups == ["list"] && sorts.mode.is_none() && sorts.unit == "" && sorts.skip == "skip"
+    // The order in the source does not count.
+    for source in ["@tag(\"describe-retries-1\") test \"g > x\" {}\n@tag(\"describe-retries-3\") test \"g > h > y\" {}\n", "@tag(\"describe-retries-3\") test \"g > h > y\" {}\n@tag(\"describe-retries-1\") test \"g > x\" {}\n"] {
+        assert (plans_of("namespace a\n$source")?.lookup("a.g > h > y") ?? GroupPlan {}).retries == .Some(3)
+    }
     let parallel = plans_of("namespace a\n@tag(\"describe-serial\") test \"x\" {}\n@tag(\"describe-parallel\") test \"g > y\" {}\n@tag(\"describe-default\") test \"h > z\" {}\n")?
     assert (parallel.lookup("a.x") ?? GroupPlan {}).unit == "a_tests.blood"
     assert (parallel.lookup("a.g > y") ?? GroupPlan {}).unit == ""

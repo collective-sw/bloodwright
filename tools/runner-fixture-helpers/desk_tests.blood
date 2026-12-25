@@ -55,10 +55,12 @@ test "steps > sweeps up" {
 }
 
 /// Signs in once for the group, and notes what the test got.
-fn use_login(name: str) -> Result<(), bloodwright.Error> needs { bloodwright.Browser, bloodwright.Test, std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn use_login(name: str) -> Result<(), bloodwright.Error> needs { bloodwright.Browser, bloodwright.Test, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     try {
         let login = bloodwright.once("sign in") { => try {
             note("signed-in", "x") ?? ()
+            // Long enough for the other tests to come and ask too.
+            std.sys.Clock.sleep(std.time.millis(300))
             if is_there("no-login") { fail bloodwright.Error.Check { detail: "the door is shut" } }
             "login of ${std.sys.Process.pid()}"
         } }?
@@ -86,7 +88,7 @@ test "shared > signs out" {
 /// Asks for a program that lives as long as the group.
 fn use_helper(name: str) -> Result<(), bloodwright.Error> needs { bloodwright.Browser, bloodwright.Test, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     try {
-        bloodwright.start_helper("mail", "echo $$$$ >>\"$$SHOP_STATE/helper.pid\"; sleep 300")?
+        bloodwright.start_helper("mail", "cd \"$$SHOP_STATE\"; [ ! -s helper.pid ] || ! kill -0 $$(tail -1 helper.pid) || echo two >both; echo $$$$ >>helper.pid; sleep 300")?
         wait_for("helper.pid")
         note("helped", name) ?? ()
         if is_there("hold") { wait_for("go") }

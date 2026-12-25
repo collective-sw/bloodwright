@@ -24,9 +24,24 @@ test "a result is told once, when the test has ended" {
         put_result("/o/b", "b", "passed", 7)?
         assert look_for_results(mut live, cases) == ([], [])
         assert live.files.len() == 2
+        // A test that calls itself by its name twice is still told once.
+        live.told.insert(0, .Failed)
+        put_result("/o/again", "g > a", "passed", 7)?
+        assert look_for_results(mut live, cases).1.is_empty()
         std.sys.write_text("/o/a/result.json", "{\"na")?
         assert look_for_results(mut live, cases).1.is_empty()
     }
+}
+
+test "a name that two tests give themselves belongs to neither" {
+    let index_of: Map<str, u64> = Map.new()
+    index_of.insert("s.a", 0)
+    index_of.insert("s.b", 1)
+    let f = TestFile { folder: "/o/x", name: "page", status: "passed", duration_ms: .Some(3), error: "", soft_failures: [], steps: [], attachments: [], annotations: [] }
+    let cases: Vec<Case> = [Case { id: "1", project: "", name: "s.a", title: "a", helper: "page" }, Case { id: "2", project: "", name: "s.b", title: "b", helper: "page" }]
+    assert own_result([f.clone()], cases, 0, index_of).is_none() && own_result([f.clone()], cases, 1, index_of).is_none()
+    cases[1].helper = "other"
+    assert own_result([f], cases, 0, index_of).is_some()
 }
 
 test "a live attempt has what the test wrote" {

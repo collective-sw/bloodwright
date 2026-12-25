@@ -89,7 +89,14 @@ test "a seat keeps its worker while tests end well, and gets a new one for a ret
         put_run_file()?
         assert found_by("a", "0").worker == 0
         assert found_by("b", "0").worker == 0
-        // A process that did not come to its end leaves no worker behind.
+        // While a test runs, nothing says that its worker is good. So one that is killed leaves none behind.
+        let words = RunnerWords { info: "/run/run.json", repeat: "0" }
+        let cell: std.sync.Shared<std.sync.Mutex<SeatCell>> = std.sync.Shared.new_mutex(SeatCell { words, seats: std.Vec.new_linear() })
+        let state = state_in("b", "0")
+        std.sync.Shared.with_mutex(cell) { mut c => sit_down(mut c, state) }
+        assert (std.sys.Fs.read_text("/run/seats/0.worker") ?? "none") == "none"
+        free_seat_cell(move cell)
+        assert std.sys.Fs.read_text("/run/seats/0.worker")? == "0"
         std.sys.Fs.remove("/run/seats/0.worker")?
         assert found_by("b", "0").worker == 1
         let again = found_by("b", "1")
@@ -135,7 +142,14 @@ test "a set-up that fails fails every test that asks, until a retry" {
 test "a set-up that was cut off says so" {
     provide { std.sys.MemFs } {
         put_run_file()?
-        assert once_in("b", "0", .Ok("one")) == "one"
+        let during = ""
+        let made = try once_for(state_in("b", "0"), found_by("b", "0"), "sign in", .Group) { =>
+            for one in std.sys.Fs.list("/run/once") ?? [] { during = std.sys.Fs.read_text("/run/once/${one.name}/0.json") ?? "nothing" }
+            .Ok("one")
+        }
+        assert made is .Ok(_)
+        // What stays there if the process ends now.
+        assert during.contains("\"done\":false")
         let folder = "/run/once/${std.sys.Fs.list("/run/once")?[0].name}"
         std.sys.write_text("$folder/0.json", "{\"retry\":0}")?
         assert once_in("b", "0", .Ok("two")) == "once(\"sign in\") has failed in another test: that test ended in the middle of it"
