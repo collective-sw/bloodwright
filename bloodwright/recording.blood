@@ -46,7 +46,11 @@ priv struct Recording {
 priv struct SeenPage { session: str, title: str, content_ms: f64, load_ms: f64 }
 
 /// What a context has recorded.
-priv struct Recorder { runs: Vec<Recording> = [], log: Traffic = Traffic { limit: MAX_RECORDED }, pages: Vec<SeenPage> = [], bodies: Vec<(u64, Vec<u8>)> = [] }
+priv struct Recorder { runs: Vec<Recording> = [], log: Traffic = Traffic { limit: MAX_RECORDED }, pages: Vec<SeenPage> = [], bodies: Vec<(u64, Vec<u8>)> = [], given: Vec<GivenBody> = [] }
+
+/// The body that a route gave as the answer to the request `id` of `session`. While a context records, Chrome
+/// asks the network for bodies, which never saw this one.
+priv struct GivenBody { session: str, id: str, bytes: Vec<u8> }
 
 /// So many requests are more than any test makes.
 priv const MAX_RECORDED: u64 = 1_000_000
@@ -56,6 +60,7 @@ priv enum RecorderChange {
     Started(Recording),
     PageClosing(SeenPage),
     Body { number: u64, bytes: Vec<u8> },
+    Given(GivenBody),
     Over,
 }
 
@@ -67,6 +72,7 @@ priv fn change_recorder(mut r: Recorder, move change: RecorderChange) {
         },
         .PageClosing(page) => r.pages.push(page),
         .Body { number, bytes } => r.bodies.push((number, bytes)),
+        .Given(body) => r.given.push(body),
         .Over => { r = Recorder {} },
     }
 }
@@ -92,6 +98,41 @@ priv fn record_news(mut pages: Vec<PageState>, i: u64, news: News, now_ms: u64) 
         }
         return
     }
+}
+
+/// Keeps what a route answers to a request of the page at `at`, if its context records.
+priv fn record_given(mut pages: Vec<PageState>, at: u64, id: str, verdict: Verdict) {
+    if pages[at].joined.is_empty() { return }
+    let context = pages[at].joined.clone()
+    let session = pages[at].session.clone()
+    for owner in mut pages { if owner.session == context && !owner.recorder.runs.is_empty() && given_by(session, id, verdict) is .Some(body) { owner.recorder.given.push(body) } }
+}
+
+/// The same for an answer that the test gives to a request that it held.
+priv fn note_given(r: PausedRoute, verdict: Verdict) needs { Browser } {
+    let context = Browser.page_state(r.session).joined
+    if context.is_empty() { return }
+    if Browser.page_state(context).recorder.runs.is_empty() { return }
+    if given_by(r.session, r.request.record.id, verdict) is .Some(body) { Browser.change_page(context, .Recorder(.Given(body))) }
+}
+
+/// A redirect has no body, and the request that follows it has the same id.
+priv fn given_by(session: str, id: str, verdict: Verdict) -> Option<GivenBody> {
+    let .Give { status, body, .. } = verdict else { return .None }
+    if id.is_empty() || (status >= 300 && status < 400) { return .None }
+    .Some(GivenBody { session: session.clone(), id: id.clone(), bytes: body.clone() })
+}
+
+/// What a route gave as the body of a request of a context that records.
+priv fn given_body(session: str, id: str) -> Option<Vec<u8>> needs { Browser } {
+    let context = Browser.page_state(session).joined
+    if context.is_empty() { return .None }
+    given_in(Browser.page_state(context).recorder, session, id)
+}
+
+priv fn given_in(r: Recorder, session: str, id: str) -> Option<Vec<u8>> {
+    for body in r.given { if body.session == session && body.id == id { return .Some(body.bytes.clone()) } }
+    .None
 }
 
 // ---- Starting ------------------------------------------------------------------------------------
@@ -147,7 +188,7 @@ priv fn before_page_closes(session: str) needs { Browser } fails { Error } {
     // a member until its last event is here.
     if owner.members.any({ other => !owner.recorder.pages.any({ closing => closing.session == other }) }) { return }
     for one in Browser.exchanges(context, .Recorded) {
-        if wants_body(owner.recorder.runs, one) && body_from([session.clone()], one)? is .Some(bytes) {
+        if wants_body(owner.recorder.runs, one) && body_from(owner.recorder, [session.clone()], one)? is .Some(bytes) {
             Browser.change_page(context, .Recorder(.Body { number: one.request.record.number, bytes }))
         }
     }
@@ -195,7 +236,7 @@ priv fn save_recordings(c: Context) needs { Browser, std.sys.Fs } fails { Error 
     for one in log {
         let number = one.request.record.number
         if !wants_body(owner.recorder.runs, one) || bodies.any({ body => body.0 == number }) { continue }
-        if body_from(owner.members, one)? is .Some(bytes) { bodies.push((number, bytes)) }
+        if body_from(owner.recorder, owner.members, one)? is .Some(bytes) { bodies.push((number, bytes)) }
     }
     let product = cdp_version()?
     for run in owner.recorder.runs {
@@ -207,8 +248,9 @@ priv fn save_recordings(c: Context) needs { Browser, std.sys.Fs } fails { Error 
 }
 
 /// The body of an answer, from the first page that can tell it. `None` when Chrome does not have it.
-priv fn body_from(sessions: Vec<str>, one: Exchange) -> Option<Vec<u8>> needs { Browser } fails { Error } {
+priv fn body_from(recorder: Recorder, sessions: Vec<str>, one: Exchange) -> Option<Vec<u8>> needs { Browser } fails { Error } {
     if !(one.end is .Finished { .. }) || one.status.is_none() || led_on(one) { return .None }
+    if given_in(recorder, one.request.record.session, one.id) is .Some(bytes) { return .Some(bytes) }
     for session in sessions {
         let body = try cdp_response_body(session, one.id, one.request.url)
         match move body {
@@ -287,7 +329,7 @@ priv fn har_entry_text(run: Recording, one: Exchange, page: str, body: Option<Ve
     // Playwright writes -1 for what it was told to leave out, and so does this.
     let (head_size_sent, body_size_sent, head_size_got, body_size_got, whole): (i64, i64, i64, i64, i64) = (-1, -1, -1, -1, -1)
     if !run.minimal {
-        head_size_sent = head_size("${request.method} ${path_of(request.url)} HTTP/1.1", sent).to_i64()
+        head_size_sent = head_size("${request.method} ${path_of(cut(request.url, "#").0)} HTTP/1.1", sent).to_i64()
         body_size_sent = if posted is .Some(bytes) { bytes.len().to_i64() } else { 0 }
         if one.status.is_some() {
             let raw = if one.answer_headers is .Got(raw) { kept_text(raw, "headersText") ?? "" } else { "" }
@@ -457,7 +499,7 @@ priv fn har_timings(t: Timing) -> str {
     "{\"dns\":${all[0]},\"connect\":${all[1]},\"ssl\":${all[2]},\"send\":0,\"wait\":${all[3]},\"receive\":${all[4]}}"
 }
 
-priv fn thousandths(ms: f64) -> str { if ms < 0.0 { "-1" } else { std.json.encode((ms * 1000.0).to_u64().to_f64() / 1000.0) } }
+priv fn thousandths(ms: f64) -> str { if ms < 0.0 { "-1" } else { std.json.encode((ms * 1000.0 + 0.5).to_u64().to_f64() / 1000.0) } }
 
 /// Milliseconds since 1970 as "2026-01-31T12:00:00.123Z".
 priv fn iso_time(ms: f64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: std.num.max(ms, 0.0).to_i64() * 1_000_000 }) }

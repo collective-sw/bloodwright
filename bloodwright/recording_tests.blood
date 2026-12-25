@@ -1,0 +1,88 @@
+// The text of a HAR file, and what a recording asks of Chrome.
+
+namespace bloodwright
+
+fn recording(content: HarContent, minimal: bool) -> Recording {
+    Recording { path: "/a.har", pattern: RequestPattern { text: "**", method: .None, globs: [[.Any]] }, content, minimal, only: "" }
+}
+
+/// An exchange of S1 whose events were these.
+fn exchange(number: u64, sent: str, answer: str, over: str) -> Exchange {
+    let record = Record { session: "S1", id: "R$number", number, sent: "{\"params\":$sent}" }
+    Exchange {
+        id: "R$number", request: Request { url: "http://h/a?b=c+d#e", method: "GET", post_data: .None, record }, status: .Some(200),
+        answer: "{\"params\":{\"response\":$answer}}", end: .Finished { raw: "{\"params\":$over}" },
+    }
+}
+
+const ASKED: str = r#"{"wallTime":1800000000.5,"timestamp":100.0,"request":{"method":"GET","headers":{"X-One":"1"}}}"#
+
+const SAID: str = r#"{"status":200,"statusText":"OK","protocol":"h2","headers":{"Content-Type":"text/plain"},"remoteIPAddress":"::1","remotePort":81,"securityDetails":{"protocol":"TLS 1.3","subjectName":"h","issuer":"i","validFrom":1,"validTo":2},"timing":{"requestTime":100.0,"dnsStart":0,"dnsEnd":2,"connectStart":2,"connectEnd":10,"sslStart":5,"sslEnd":10,"sendStart":10,"sendEnd":11,"receiveHeadersStart":30.5}}"#
+
+const OVER: str = r#"{"timestamp":100.05,"encodedDataLength":60}"#
+
+@tag("unit")
+test "an entry is written in full" {
+    let (text, files) = write_har(recording(.Embed, false), [exchange(1, ASKED, SAID, OVER)], [SeenPage { session: "S1", title: "T", content_ms: 1_800_000_000_700.0, load_ms: 0.0 }], [(1, std.bytes.of_str("hé"))], "HeadlessChrome/159.0")
+    assert files.is_empty()
+    assert text == r#"{"log":{"version":"1.2","creator":{"name":"Bloodwright","version":"0.4"},"browser":{"name":"chromium","version":"159.0"},"pages":[{"startedDateTime":"2027-01-15T08:00:00.5Z","id":"page_1","title":"T","pageTimings":{"onContentLoad":200.0,"onLoad":-1}}],"entries":[
+{"pageref":"page_1","startedDateTime":"2027-01-15T08:00:00.5Z","time":50.0,"request":{"method":"GET","url":"http://h/a?b=c+d#e","httpVersion":"HTTP/2.0","cookies":[],"headers":[{"name":"X-One","value":"1"}],"queryString":[{"name":"b","value":"c d"}],"headersSize":35,"bodySize":0},"response":{"status":200,"statusText":"OK","httpVersion":"HTTP/2.0","cookies":[],"headers":[{"name":"Content-Type","value":"text/plain"}],"content":{"size":3,"mimeType":"text/plain","compression":0,"text":"hé"},"headersSize":45,"bodySize":15,"redirectURL":"","_transferSize":60},"cache":{},"timings":{"dns":2.0,"connect":8.0,"ssl":5.0,"send":0,"wait":20.5,"receive":19.5},"serverIPAddress":"::1","_serverPort":81,"_securityDetails":{"protocol":"TLS 1.3","subjectName":"h","issuer":"i","validFrom":1.0,"validTo":2.0}}
+]}}
+"#
+}
+
+@tag("unit")
+test "a body is text only by its type and its bytes, and a file is written once" {
+    let files: Vec<(str, Vec<u8>)> = []
+    let word = std.bytes.of_str("hi")
+    for (kind, text) in [("text/html; charset=utf-8", true), ("application/ld+json", true), ("image/svg+xml", true), ("Application/JSON", true), ("application/xml", true), ("image/png", false), ("font/woff", false), ("x-unknown", false)] {
+        assert content_members(.Embed, kind, word, mut files) == if text { r#","text":"hi""# } else { r#","text":"aGk=","encoding":"base64""# }
+    }
+    assert content_members(.Embed, "text/plain", [0xFF], mut files) == r#","text":"/w==","encoding":"base64""#
+    assert content_members(.Omit, "text/plain", word, mut files) == "" && files.is_empty()
+    let name = content_members(.Attach, "text/css; charset=utf-8", word, mut files)
+    assert name == r#","_file":"c22b5f9178342609428d6f51b2c5af4c0bde6a42.css""#
+    assert content_members(.Attach, "text/css", word, mut files) == name && files.len() == 1 && files[0].1 == word
+}
+
+@tag("unit")
+test "cookies of an answer keep what the server said" {
+    assert set_cookies([("Set-Cookie", "a=b=c; Path=/x; Secure; HttpOnly; Expires=Fri, 15 Jan 2027 08:00:00 GMT"), ("X", "y"), ("set-cookie", "bare; Domain=h; SameSite=None")])
+        == r#"[{"name":"a","value":"b=c","path":"/x","secure":true,"httpOnly":true,"expires":"2027-01-15T08:00:00Z"},{"name":"bare","value":"","domain":"h","sameSite":"None"}]"#
+    assert sent_cookies([("Cookie", "a=1; b=2")]) == r#"[{"name":"a","value":"1"},{"name":"b","value":"2"}]"#
+}
+
+@tag("unit")
+test "pages that are open begin to keep their bodies with the first recording, and only then" {
+    let context = Context { id: "C1", timeout_ms: 5000, options: ContextOptions {} }
+    provide { std.sys.Clock.Test, Wire.Fake(plain_answers(["Network.configureDurableMessages"])), Browser.Live } {
+        Browser.change_page("S1", .Joined(settings_key(context)))
+        assert unsaved_recordings(context).is_empty()
+        record_context(context, HarRecording { path: "/a.har" })?
+        record_context(context, HarRecording { path: "/b.har" })?
+        assert unsaved_recordings(context) == ["/a.har", "/b.har"]
+        assert Wire.FakeControl.sent() == [r#"{"id":1,"method":"Network.configureDurableMessages","sessionId":"S1","params":{"maxTotalBufferSize":500000000,"maxResourceBufferSize":100000000}}"#]
+        assert message(try record_context(context, HarRecording { path: "/c.har", url: "" })) != ""
+    }
+}
+
+fn form_body(mark: str, text: str) -> Vec<u8> { std.bytes.of_str("--$mark\r\nname=a\r\n\r\n$text\r\n--$mark--") }
+
+@tag("unit")
+test "the body of a form is the same with another mark, and not with another text" {
+    let kind = "multipart/form-data; boundary="
+    let entry = Recorded { method: "POST", url: "", headers: [("Content-Type", "${kind}one")], post_data: .Some(form_body("one", "x")), answer: Fulfillment {} }
+    assert same_body(entry, .Some(form_body("two", "x")), [("content-type", "${kind}two")])
+    assert !same_body(entry, .Some(form_body("two", "y")), [("content-type", "${kind}two")])
+    assert !same_body(entry, .Some(form_body("two", "x")), [("content-type", "text/plain")])
+    assert same_body(entry, .None, [])
+}
+
+fn given_with(status: u64) -> Verdict { .Give { status, headers: [], body: [1] } }
+
+@tag("unit")
+test "a route gives a body to one request, and none with a redirect" {
+    assert given_by("S1", "R", given_with(200)).is_some() && given_by("S1", "R", given_with(404)).is_some()
+    for status in [301u64, 302, 304] { assert given_by("S1", "R", given_with(status)).is_none() }
+    assert given_by("S1", "", given_with(200)).is_none() && given_by("S1", "R", .Refuse(.Failed)).is_none()
+}

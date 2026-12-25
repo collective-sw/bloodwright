@@ -310,3 +310,37 @@ test "a form is found again, though its mark is another one" {
         later.close()?
     }
 }
+
+@tag("chrome")
+test "what routes answer is recorded, and can be read meanwhile" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = "${folder.path()}/routed.har"
+        let context = bloodwright.new_context_with(recorded(path))?
+        let page = context.new_page()?
+        context.route("http://routed.test/**", .Fulfill { status: 200, content_type: "text/html", body: "<title>Routed</title>" })?
+        page.route("**/json", .Json("{\"a\":1}"))?
+        page.route_manual("**/held")?
+        page.goto("http://routed.test/page")?
+        assert page.wait_for_response("**/page")?.text()? == "<title>Routed</title>"
+        page.run("window.got = []; for (const path of ['json', 'held']) fetch(path).then(r => r.text()).then(text => got.push(text)); null")?
+        let held = page.next_route()?
+        held.fulfill(bloodwright.Fulfillment { content_type: "image/x-dot", body: dot() })?
+        page.wait_for_function("got.length === 2")?
+        // Chrome alone could not tell them, now that the network keeps the bodies.
+        assert page.wait_for_response("**/json")?.text()? == "{\"a\":1}"
+        assert page.wait_for_response("**/held")?.body()? == dot()
+        page.close()?
+        context.close_and_save()?
+
+        let later = bloodwright.new_context()?
+        later.route_from_har(path)?
+        let again = later.new_page()?
+        again.goto("http://routed.test/page")?
+        assert again.title()? == "Routed"
+        assert again.eval<str>("fetch('json').then(r => r.text())")? == "{\"a\":1}"
+        assert again.eval<Vec<u8>>("fetch('held').then(r => r.arrayBuffer()).then(b => [...new Uint8Array(b)])")? == dot()
+        later.close()?
+    }
+}
