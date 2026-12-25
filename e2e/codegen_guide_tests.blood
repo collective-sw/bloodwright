@@ -1,0 +1,29 @@
+// The examples of docs/0.5-codegen.md, as they are there.
+
+namespace e2e
+
+@tag("chrome")
+test "stops before the order" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content("<button>Order</button>")?
+        page.pause()?
+        page.by_role("button").click()?
+    }
+}
+
+@tag("chrome")
+test "the visit becomes code" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<button>Buy</button>")?
+
+        let recorder = context.record()?
+        page.by_text("Buy").click()?
+        recorder.watch(100)?
+        recorder.stop()?
+
+        assert bloodwright.recorded_steps(recorder.actions()) == ["page.by_role(\"button\").named(\"Buy\").click()?"]
+    }
+}

@@ -1,0 +1,418 @@
+// The other way around: from an element to the locator that a person would write for it, and from the
+// text of a locator to the locator.
+//
+// `PICK_JS` runs inside `PROBE_JS`, so a locator that it proposes was found by the rules that will look
+// for it later: its `resolve` has said that it matches this element and no other.
+
+namespace bloodwright
+
+/// `(tools => pick)`, where `tools` are those that `PROBE_JS` gives to a look. `ROLES_JS` must be there.
+///
+/// - `pick.own(el, plain)` gives the steps for `el` in its document, as `PROBE_JS` takes them. With `plain`
+///   they do not use the text of the element, for a check of that text.
+/// - `pick.frames(doc)` gives the steps that lead into `doc`: `steps`, `up` for how many frames they go
+///   through, and `rest` when a frame of another site is around the outermost.
+/// - `pick.into(frame)` gives the steps that lead into the document of an `<iframe>`.
+/// - `pick.code(steps)` writes steps as the calls of a locator in Blood.
+/// - `pick.quote(text)` writes a text as a literal in Blood.
+///
+/// The order: test id, role and name, label, placeholder, alt text, title, text, role, CSS by id or name.
+/// The first that matches only this element is it. Then the same in something around it, then the first
+/// with its place among the matches, and at last a path of CSS.
+priv const PICK_JS: str = r#"(({ cut, squeeze, fullText, around, resolve, about }) => {
+  const testId = globalThis.__bloodwrightTestId ?? "data-testid";
+  const above = el => el.parentElement ?? el.getRootNode().host ?? null;
+  const known = new Map();
+  // What `steps` find in the whole document. Those of one look are remembered.
+  const find = (steps, doc) => {
+    if (!known.has(doc)) known.set(doc, new Map());
+    const memory = known.get(doc), key = JSON.stringify(steps);
+    if (!memory.has(key)) {
+      const scopes = steps.length > 1 ? find(steps.slice(0, -1), doc) : [doc];
+      let found = [];
+      if (scopes.length) try { found = resolve(steps.slice(-1), scopes).found; } catch {}
+      memory.set(key, found);
+    }
+    return memory.get(key);
+  };
+  const isOnly = (steps, el) => { const found = find(steps, el.ownerDocument); return found.length === 1 && found[0] === el; };
+  const shorten = (text, max) => {
+    const start = cut(text, max);
+    if (start === text) return text;
+    const end = start.lastIndexOf(" ");
+    return end > max / 2 ? start.slice(0, end) : start;
+  };
+  // A part of the text in any case is easier to read. The whole text tells more apart.
+  const wordsFor = text => text === shorten(text, 80) ? [["part", text], ["exact", text]] : [["part", shorten(text, 80)]];
+  const textOf = el => squeeze(fullText(el) ?? "");
+  const isEditable = el => el.isContentEditable || ["textarea", "select"].includes(el.localName) || el.localName === "input" && !["submit", "button"].includes(el.type);
+  // By what a person sees or hears of the element, the best first.
+  const names = (el, plain) => {
+    const list = [], own = textOf(el), role = about.inTree(el) ? about.roleOf(el) : "";
+    const fits = text => text && !(plain && own && (own.includes(text) || text.includes(own)));
+    const id = el.getAttribute(testId);
+    if (id) list.push([["test id", id, null]]);
+    const name = role ? squeeze(about.nameOf(el)) : "";
+    if (fits(name)) for (const words of wordsFor(name)) list.push([["role", role, null], ["name", words, null]]);
+    if (el.matches(`[aria-label], [aria-labelledby], ${about.LABELABLE}`)) {
+      for (const label of about.labelsOf(el, fullText).map(squeeze).filter(fits)) for (const words of wordsFor(label)) list.push([["label", words, null]]);
+    }
+    for (const attribute of ["placeholder", "alt", "title"]) {
+      const text = squeeze(el.getAttribute(attribute) ?? "");
+      if (fits(text)) for (const words of wordsFor(text)) list.push([["attribute", [attribute, words], null]]);
+    }
+    if (!plain && own && own.length <= 400 && !isEditable(el)) for (const words of wordsFor(own)) list.push([words[0] === "part" ? ["text", words[1], null] : ["words", words, null]]);
+    if (role) list.push([["role", role, null]]);
+    return list;
+  };
+  // An id with many digits in it is made by a program, and another one next time.
+  const idCss = el => {
+    const id = el.getAttribute("id") ?? "";
+    return /^[A-Za-z_][\w-]*$/.test(id) && !/\d{3}|(?=[a-f]*\d)[0-9a-f]{6}/i.test(id) ? `#${id}` : "";
+  };
+  const attributeCss = (el, name) => {
+    const value = el.getAttribute(name);
+    return value && !/[\n\r\f]/.test(value) ? `${CSS.escape(el.localName)}[${name}="${value.replace(/["\\]/g, "\\$&")}"]` : "";
+  };
+  const marks = el => [idCss(el), ["button", "form", "input", "select", "textarea"].includes(el.localName) ? attributeCss(el, "name") : ""].filter(Boolean).map(css => [["css", css, null]]);
+  // What an element around the one that is meant is known by.
+  const places = (el, plain, inner) => {
+    const list = names(el, plain).filter(([[kind], name]) => ["test id", "label"].includes(kind) || kind === "role" && name);
+    const role = about.inTree(el) ? about.roleOf(el) : "";
+    if (["article", "gridcell", "group", "listitem", "row"].includes(role)) {
+      const heading = [...el.querySelectorAll("h1, h2, h3, h4, h5, h6, th, td, strong, b, label, a[href]")].find(one => textOf(one) && !one.contains(inner) && !inner.contains(one));
+      const own = textOf(inner), whole = textOf(el);
+      for (const text of [heading ? textOf(heading) : "", whole.length <= 200 ? whole : ""]) {
+        if (text && !(plain && own && text.includes(own))) list.push([["role", role, null], ["has text", ["part", shorten(text, 50)], null]]);
+      }
+    }
+    return list;
+  };
+  const path = el => {
+    const parts = [];
+    for (let at = el; at; at = above(at)) {
+      const same = [...at.parentNode?.children ?? []].filter(one => one.localName === at.localName);
+      parts.unshift(idCss(at) || CSS.escape(at.localName) + (same.length > 1 ? `:nth-of-type(${same.indexOf(at) + 1})` : ""));
+      const steps = [["css", parts.join(" > "), null]];
+      if (isOnly(steps, el)) return steps;
+    }
+    return [["css", "*", find([["css", "*", null]], el.ownerDocument).indexOf(el)]];
+  };
+  const own = (el, plain = false) => {
+    const first = names(el, plain);
+    for (const steps of [...first, ...marks(el)]) if (isOnly(steps, el)) return steps;
+    const outer = [];
+    for (let at = around(el); at && at !== el.ownerDocument.documentElement && outer.length < 12; at = around(at)) if (at.localName !== "body") outer.push(at);
+    for (const placesOf of [at => places(at, plain, el), marks]) {
+      for (const at of outer) for (const place of placesOf(at)) {
+        if (find(place, el.ownerDocument).length > 20) continue;
+        for (const steps of first) if (isOnly([...place, ...steps], el)) return [...place, ...steps];
+      }
+    }
+    for (const steps of first) {
+      const index = find(steps, el.ownerDocument).indexOf(el);
+      if (index >= 0) return [...steps.slice(0, -1), [...steps.at(-1).slice(0, 2), index]];
+    }
+    return path(el);
+  };
+  const frameSteps = frame => {
+    for (const css of [attributeCss(frame, "name"), attributeCss(frame, "title"), idCss(frame), attributeCss(frame, testId), frame.localName, attributeCss(frame, "src")]) {
+      if (css && isOnly([["css", css, null]], frame)) return [["frame", css, null]];
+    }
+    const [[, css, index]] = path(frame);
+    return index === null ? [["frame", css, null]] : [["css", css, index], ["enter", null, null]];
+  };
+  const frames = doc => {
+    const steps = [];
+    let up = 0, view = doc.defaultView;
+    for (;;) {
+      let frame = null;
+      try { frame = view?.frameElement; } catch {}
+      if (!frame) return { steps, up, rest: !!view && view.parent !== view };
+      steps.unshift(...frameSteps(frame));
+      up++;
+      view = frame.ownerDocument.defaultView;
+    }
+  };
+  const quote = text => `"${text.toWellFormed().replace(/["\\]/g, "\\$&").replace(/\$/g, "$$$$").replace(/[\x00-\x1f\x7f]/g, c => ({ "\n": "\\n", "\r": "\\r", "\t": "\\t" })[c] ?? `\\u{${c.codePointAt(0).toString(16)}}`)}"`;
+  const call = (name, [how, text]) => `${name}${how === "exact" ? "_exact" : ""}(${quote(text)})`;
+  const CALLS = {
+    "css": css => `locator(${quote(css)})`,
+    "frame": css => `frame_locator(${quote(css)})`,
+    "enter": () => "content_frame()",
+    "test id": id => `by_test_id(${quote(id)})`,
+    "role": role => `by_role(${quote(role)})`,
+    "name": words => call("named", words),
+    "label": words => call("by_label", words),
+    "attribute": ([name, words]) => call(name === "alt" ? "by_alt_text" : `by_${name}`, words),
+    "text": text => `by_text(${quote(text)})`,
+    "words": words => call("by_text", words),
+    "has text": words => call("filter_text", words),
+  };
+  const code = steps => steps.map(([kind, want, index]) => CALLS[kind](want) + (index === null ? "" : `.nth(${index})`)).join(".");
+  return { own, frames, into: frameSteps, code, quote };
+})"#
+
+/// The look that gives the locator of an element. The argument is `plain` for one without its text.
+priv fn look_pick() -> str {
+    "(el, how, tools) => { const pick = $PICK_JS(tools), { steps, up, rest } = pick.frames(el.ownerDocument); return { value: pick.code([...steps, ...pick.own(el, how === \"plain\")]), count: up, detail: rest ? \"rest\" : \"\" }; }"
+}
+
+/// For the `<iframe>` of a frame of another site: the steps that lead into it.
+priv fn pick_frame_js() -> str {
+    "async frame => { let answer; const { state } = await $PROBE_JS(\"steps\", [], null, true, (_, arg, tools) => { const pick = $PICK_JS(tools), { steps, up, rest } = pick.frames(frame.ownerDocument); answer = { code: pick.code([...steps, ...pick.into(frame)]), up, rest }; return {}; }, \"\", $ROLES_JS); return answer; }"
+}
+
+/// Where a document is, as far as the scripts of its own site can tell.
+@derive(std.Json)
+priv struct FramePlace { code: str, up: u64, rest: bool }
+
+/// The locator that a person would write for this element, as the calls that make it:
+/// `by_role("button").named("Save")`.
+///
+/// It is the best one that matches only this element, now, on this page. In order: test id, role and
+/// name, label, placeholder, alternative text, title, text, role, and an id or name in CSS. When none of them is enough, it is
+/// one of them inside something else, then one with `nth`, and at last a path in CSS. For an element in a
+/// frame it starts with `frame_locator`, whatever site the frame is of. `Page.locator_from_code` makes a
+/// locator of it again.
+pub fn Locator.suggest(l: Locator) -> str needs { Browser } fails { Error } {
+    let wait = locator_wait(l, "suggest")
+    let found = wait_ready(mut wait, l.session, chain_with_roles_js(l, .One, look_pick(), "", true))?
+    let code = found.value ?? ""
+    if found.detail != "rest" { return code }
+    let frame = split_session(found.session).1
+    "${code_into(l.owner, frame, found.count)?}.$code"
+}
+
+/// The steps that lead to a document whose scripts cannot see the frame around them. `up` frames above
+/// `frame` is the outermost one that they can see.
+priv fn code_into(p: Page, frame: str, up: u64) -> str needs { Browser } fails { Error } {
+    let page = split_session(p.session).0
+    let parts: Vec<str> = []
+    let place = FramePlace { code: "", up, rest: true }
+    let at = frame.clone()
+    while place.rest {
+        let outermost = frame_above(page, at, place.up)
+        let parent = frame_above(page, outermost, 1)
+        if parent.is_empty() { fail cdp_context_lost() }
+        let holder = frame_session(page, parent)
+        let object = cdp_frame_element(holder, outermost)?
+        let answer = try cdp_call_on(holder, object, pick_frame_js(), true)
+        cdp_release(holder, object)?
+        let said = (answer?).json ?? "null"
+        place = try { std.json.decode<FramePlace>(said)? } catch { bad => fail .Decode { detail: bad.format() } }
+        parts.push(place.code.clone())
+        at = parent
+    }
+    parts.reverse()
+    std.text.join(parts, ".")
+}
+
+/// The frame `up` steps above `frame`. Empty when there is none.
+priv fn frame_above(page: str, frame: str, up: u64) -> str needs { Browser } {
+    let all = Browser.frames(page)
+    let found = frame.clone()
+    for _ in 0..up {
+        let parent = ""
+        for one in all { if one.id == found { parent = one.parent.clone() } }
+        found = parent
+    }
+    found
+}
+
+// ---- From the text of a locator to the locator -------------------------------------------------
+
+/// The locator that `code` writes, as `Locator.suggest` gives it and as it stands in a test:
+/// `by_role("button").named("Save")`, or with `page.` before it.
+///
+/// It knows the calls that make a locator, and texts, numbers, `true` and `false` as their arguments. Anything
+/// else is `Error.Selector`, which says where the code stops making sense.
+pub fn Page.locator_from_code(p: Page, code: str) -> Locator fails { Error } {
+    let reader = CodeReader { text: code.trim(), at: 0 }
+    let found = read_locator(mut reader, p)?
+    skip_space(mut reader)
+    if reader.at < reader.text.len() { fail reader_error(reader, "expected a dot and another call") }
+    found
+}
+
+priv struct CodeReader { text: str, at: u64 }
+
+priv fn reader_error(r: CodeReader, why: str) -> Error { .Selector { target: json_string(r.text), detail: "$why at character ${r.at + 1}" } }
+
+priv fn peek(r: CodeReader) -> u8 { if r.at < r.text.len() { r.text.byte(r.at) } else { 0 } }
+
+priv fn skip_space(mut r: CodeReader) { while peek(r) is ' ' | '\n' | '\t' | '\r' { r.at += 1 } }
+
+priv fn is_name_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+priv fn read_name(mut r: CodeReader) -> str {
+    skip_space(mut r)
+    let start = r.at
+    while is_name_byte(peek(r)) { r.at += 1 }
+    r.text[start..r.at].clone()
+}
+
+priv fn read_byte(mut r: CodeReader, want: u8, name: str) fails { Error } {
+    skip_space(mut r)
+    if peek(r) != want { fail reader_error(r, "expected $name") }
+    r.at += 1
+}
+
+priv fn read_locator(mut r: CodeReader, p: Page) -> Locator fails { Error } {
+    let found: Option<Locator> = .None
+    loop {
+        let name = read_name(mut r)
+        if name.is_empty() { fail reader_error(r, "expected a call such as by_role(\"button\")") }
+        skip_space(mut r)
+        // The name of the page.
+        if found.is_none() && peek(r) == '.' { r.at += 1; continue }
+        read_byte(mut r, '(', "(")?
+        let next = read_step(mut r, p, name, found)?
+        read_byte(mut r, ')', ")")?
+        found = .Some(move next)
+        skip_space(mut r)
+        if peek(r) != '.' { break }
+        r.at += 1
+    }
+    found ?? fail reader_error(r, "expected a locator")
+}
+
+/// One call, up to its closing bracket.
+priv fn read_step(mut r: CodeReader, p: Page, name: str, before: Option<Locator>) -> Locator fails { Error } {
+    if read_finder(mut r, name)? is .Some(by) {
+        return match before { .Some(l) => then_by(l, by), .None => locate(p, by) }
+    }
+    let .Some(l) = before else { fail reader_error(r, "$name is not a call that a locator starts with,") }
+    match name {
+        "nth" => l.clone().nth(read_number(mut r)?),
+        "first" => l.first(),
+        "last" => l.last(),
+        "parent" => l.parent(),
+        "content_frame" => l.content_frame(),
+        "owner" => l.owner(),
+        "filter_visible" => l.filter_visible(),
+        "filter_hidden" => l.filter_hidden(),
+        "level" => l.level(read_number(mut r)?),
+        "checked" => l.checked(read_bool(mut r)?),
+        "disabled" => l.disabled(read_bool(mut r)?),
+        "expanded" => l.expanded(read_bool(mut r)?),
+        "pressed" => l.pressed(read_bool(mut r)?),
+        "selected" => l.selected(read_bool(mut r)?),
+        "filter_has" => l.filter_has(read_locator(mut r, p)?),
+        "filter_has_not" => l.filter_has_not(read_locator(mut r, p)?),
+        "and" => l.and(read_locator(mut r, p)?),
+        "or" => l.or(read_locator(mut r, p)?),
+        "describe" => l.describe(read_text(mut r)?),
+        _ => {
+            let (kind, how) = split_how(name)
+            if !(kind is "named" | "filter_text" | "filter_not_text") { fail reader_error(r, "a locator has no call $name,") }
+            let words = words_of(how, read_text(mut r)?)
+            then_by(l, match kind { "named" => .Name(words), "filter_text" => .HasText(words), _ => .HasNoText(words) })
+        },
+    }
+}
+
+/// The calls that a page has too.
+priv fn read_finder(mut r: CodeReader, name: str) -> Option<By> fails { Error } {
+    match name {
+        "locator" => return .Some(.Css(read_text(mut r)?)),
+        "locator_xpath" => return .Some(.Css("xpath=${read_text(mut r)?}")),
+        "frame_locator" => return .Some(.Frame(read_text(mut r)?)),
+        "by_test_id" => return .Some(.TestId(read_text(mut r)?)),
+        "by_role" => return .Some(.Role(read_text(mut r)?)),
+        "by_role_or_hidden" => return .Some(.AnyRole(read_text(mut r)?)),
+        "by_text" => return .Some(.Text(read_text(mut r)?)),
+        _ => {},
+    }
+    let (kind, how) = split_how(name)
+    if !(kind is "by_text" | "by_label" | "by_alt_text" | "by_placeholder" | "by_title") { return .None }
+    let words = words_of(how, read_text(mut r)?)
+    .Some(match kind { "by_text" => .Words(words), "by_label" => .Label(words), "by_alt_text" => .Alt(words), "by_placeholder" => .Placeholder(words), _ => .Title(words) })
+}
+
+/// `by_label_exact` is `by_label` and `exact`.
+priv fn split_how(name: str) -> (str, str) {
+    for how in ["exact", "matching"] {
+        if name.ends_with("_$how") { return (name[0..name.len() - how.len() - 1].clone(), how.clone()) }
+    }
+    (name.clone(), "")
+}
+
+priv fn words_of(how: str, text: str) -> Words {
+    match how { "exact" => .Exact(text.clone()), "matching" => .Pattern(text.clone()), _ => .Part(text.clone()) }
+}
+
+priv fn read_number(mut r: CodeReader) -> u64 fails { Error } {
+    let digits = read_name(mut r)
+    std.num.parse_u64(digits) ?? fail reader_error(r, "expected a number")
+}
+
+priv fn read_bool(mut r: CodeReader) -> bool fails { Error } {
+    match read_name(mut r) { "true" => true, "false" => false, _ => fail reader_error(r, "expected true or false") }
+}
+
+/// A text between quotes, or a raw one.
+priv fn read_text(mut r: CodeReader) -> str fails { Error } {
+    skip_space(mut r)
+    if peek(r) == 'r' { return read_raw_text(mut r)? }
+    if peek(r) != '"' { fail reader_error(r, "expected a text in quotes") }
+    r.at += 1
+    let parts: Vec<str> = []
+    let start = r.at
+    loop {
+        let c = peek(r)
+        if r.at >= r.text.len() { fail reader_error(r, "expected the quote that ends the text") }
+        if c == '"' { break }
+        if c != '\\' && c != '$' { r.at += 1; continue }
+        parts.push(r.text[start..r.at].clone())
+        r.at += 1
+        let next = peek(r)
+        if c == '$' {
+            if next == '{' || (is_name_byte(next) && !(next >= '0' && next <= '9')) { fail reader_error(r, "a locator here cannot use a variable; write $$$$ for a dollar sign") }
+            parts.push("$$")
+            if next == '$' { r.at += 1 }
+        } else { parts.push(read_escape(mut r)?) }
+        start = r.at
+    }
+    parts.push(r.text[start..r.at].clone())
+    r.at += 1
+    std.text.join(parts, "")
+}
+
+/// What comes after a backslash.
+priv fn read_escape(mut r: CodeReader) -> str fails { Error } {
+    let c = peek(r)
+    r.at += 1
+    match c {
+        'n' => "\n",
+        'r' => "\r",
+        't' => "\t",
+        '0' => "\0",
+        '"' => "\"",
+        '\\' => "\\",
+        'u' => {
+            read_byte(mut r, '{', "{")?
+            let start = r.at
+            while is_name_byte(peek(r)) { r.at += 1 }
+            let code = std.num.parse_u64_radix(r.text[start..r.at], 16) ?? fail reader_error(r, "expected a character in hexadecimal")
+            read_byte(mut r, '}', "}")?
+            if code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { fail reader_error(r, "expected a character in hexadecimal") }
+            std.text.from_scalar(code.to_u32())
+        },
+        _ => { r.at -= 1; fail reader_error(r, "a text has no such escape") },
+    }
+}
+
+priv fn read_raw_text(mut r: CodeReader) -> str fails { Error } {
+    r.at += 1
+    let marks: u64 = 0
+    while peek(r) == '#' { marks += 1; r.at += 1 }
+    if peek(r) != '"' { fail reader_error(r, "expected a text in quotes") }
+    r.at += 1
+    let end = "\""
+    for _ in 0..marks { end = "$end#" }
+    let rest = r.text[r.at..r.text.len()].clone()
+    let length = index_of(rest, end) ?? fail reader_error(r, "expected the quote that ends the text")
+    r.at += length + end.len()
+    rest[0..length].clone()
+}

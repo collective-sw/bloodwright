@@ -1,0 +1,57 @@
+namespace bloodwright
+
+fn code_again(code: str) -> str {
+    match try test_page().locator_from_code(code) { .Ok(l) => l.to_string(), .Err(e) => e.message() }
+}
+
+@tag("unit")
+test "every call that makes a locator is read from its text" {
+    for code in [
+        r#"locator(".row").nth(2).by_text("Save")"#,
+        r#"by_role("button").named_exact("Save").first()"#,
+        r#"by_role_or_hidden("link").named_matching("(?i)^save").named("x")"#,
+        r#"by_label("City").by_label_exact("City").by_label_matching("^C")"#,
+        r#"by_text_exact("a").by_text_matching("b")"#,
+        r#"by_alt_text("a").by_alt_text_exact("b").by_alt_text_matching("c")"#,
+        r#"by_placeholder("a").by_placeholder_exact("b").by_placeholder_matching("c")"#,
+        r#"by_title("a").by_title_exact("b").by_title_matching("c")"#,
+        r#"by_test_id("row").filter_text("a").filter_text_exact("b").filter_text_matching("c")"#,
+        r#"by_test_id("row").filter_not_text("a").filter_not_text_exact("b").filter_not_text_matching("c")"#,
+        r#"by_role("row").filter_has(by_role("cell").nth(1)).filter_has_not(by_text("x"))"#,
+        r#"by_role("row").and(by_title("x")).or(locator("a"))"#,
+        r#"by_role("row").checked(true).disabled(false).expanded(true).pressed(false).selected(true)"#,
+        r#"by_role("heading").level(2).filter_visible().filter_hidden().parent().last()"#,
+        r#"frame_locator("iframe").locator("frame").content_frame().by_text("x").owner()"#,
+    ] {
+        assert code_again(code) == code.replace(".first()", ".nth(0)")
+    }
+    assert code_again("page1 . by_role( \"button\" )\n  .named(\"Go\")  ") == r#"by_role("button").named("Go")"#
+    assert code_again("page.by_role(\"row\").filter_has(page.by_text(\"x\"))") == r#"by_role("row").filter_has(by_text("x"))"#
+    assert code_again("locator_xpath(\"//a\")") == r#"locator("xpath=//a")"#
+    assert code_again("by_text(\"a\").describe(\"The a\")") == r#"by_text("a") (The a)"#
+}
+
+@tag("unit")
+test "a text in the code of a locator is read as Blood reads it" {
+    let page = test_page()
+    let text = page.locator_from_code(r#"by_text("a \"b\" \\ \n\t $$x $5 \u{e9} 東")"#)?
+    assert text.by is .Text(read) && read == "a \"b\" \\ \n\t $$x $$5 \u{e9} 東"
+    let raw = page.locator_from_code("by_text(r#\"a \"b\" \\n $$x\"#)")?
+    assert raw.by is .Text(read) && read == "a \"b\" \\n $$x"
+}
+
+@tag("unit")
+test "code that is no locator says where it stops" {
+    assert code_again("") == r#""": expected a call such as by_role("button") at character 1"#
+    assert code_again("by_role(\"button\"") == r#""by_role(\"button\"": expected ) at character 17"#
+    assert code_again("by_role(\"button") == r#""by_role(\"button": expected the quote that ends the text at character 16"#
+    assert code_again("by_role(button)") == r#""by_role(button)": expected a text in quotes at character 9"#
+    assert code_again("nth(1)") == r#""nth(1)": nth is not a call that a locator starts with, at character 5"#
+    assert code_again("by_text(\"a\").click()") == r#""by_text(\"a\").click()": a locator has no call click, at character 20"#
+    assert code_again("by_text(\"a\").nth(x)") == r#""by_text(\"a\").nth(x)": expected a number at character 19"#
+    assert code_again("by_text(\"a\").checked(1)") == r#""by_text(\"a\").checked(1)": expected true or false at character 23"#
+    assert code_again("by_text(\"a\") x") == r#""by_text(\"a\") x": expected a dot and another call at character 14"#
+    assert code_again("by_text(\"$${x}\")") == "\"by_text(\\\"$${x}\\\")\": a locator here cannot use a variable; write $$$$ for a dollar sign at character 11"
+    assert code_again("by_text(\"\\q\")") == r#""by_text(\"\\q\")": a text has no such escape at character 11"#
+    assert code_again("by_text(\"\\u{d800}\")") == r#""by_text(\"\\u{d800}\")": expected a character in hexadecimal at character 18"#
+}

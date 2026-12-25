@@ -50,6 +50,9 @@ pub service Browser {
     fn times(key: str) -> Times
     /// The script of a selector engine.
     fn engine(name: str) -> Option<str>
+    /// Whether an inspector is asked before each action, and which.
+    fn is_stepping() -> bool { false }
+    fn stepping() -> Option<Inspector> { .None }
 }
 
 priv fn shared_mux() -> std.sync.Shared<std.sync.Mutex<Mux>> { std.sync.Shared.new_mutex(mux_new()) }
@@ -121,6 +124,12 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     }
     fn engine(name: str) -> Option<str> {
         std.sync.Shared.with_mutex(mux) { mut m => life_engine(m.life, name) }
+    }
+    fn is_stepping() -> bool {
+        std.sync.Shared.with_mutex(mux) { mut m => m.life.stepping.is_some() }
+    }
+    fn stepping() -> Option<Inspector> {
+        std.sync.Shared.with_mutex(mux) { mut m => m.life.stepping.clone() }
     }
 }
 

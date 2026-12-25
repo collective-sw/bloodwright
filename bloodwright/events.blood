@@ -52,6 +52,8 @@ pub enum EventKind {
     RequestFinished,
     /// A request got no answer, or it broke off.
     RequestFailed,
+    /// What the recorder reads. It is no event of its own.
+    Recorded,
 }
 
 /// Something that has happened, with what there is to know about it.
@@ -253,7 +255,7 @@ pub fn Page.forget_events(p: Page, kind: EventKind) needs { Browser } fails { Er
 }
 
 priv fn is_page_kind(kind: EventKind) -> bool {
-    !(kind is .Page | .ServiceWorker | .FrameSent | .FrameReceived | .SocketError | .SocketClose | .RoutedSocket)
+    !(kind is .Page | .ServiceWorker | .FrameSent | .FrameReceived | .SocketError | .SocketClose | .RoutedSocket | .Recorded)
 }
 
 priv fn check_kind(call: str, kind: EventKind, fits: bool, owner: str) fails { Error } {

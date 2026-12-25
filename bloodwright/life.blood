@@ -84,6 +84,8 @@ priv struct Logged {
     told_worker: bool = false,
     /// Counts up over the whole log.
     serial: u64 = 0,
+    /// Whether the recorder has read it.
+    told_recorder: bool = false,
 }
 
 /// What all pages of a context get, also those that are opened later.
@@ -93,6 +95,10 @@ pub struct ContextLife {
     priv scripts: Vec<str> = [],
     /// Those of `Context.add_init_script`.
     priv inits: Vec<str> = [],
+    /// What puts the recorder into a page.
+    priv recorder: Vec<Command> = [],
+    /// Whether a page that nobody has opened from a page is one of ours too.
+    priv tabs: bool = false,
 }
 
 priv struct Life {
@@ -110,6 +116,8 @@ priv struct Life {
     times: Vec<(str, Times)> = [],
     /// The names and scripts of `register_selector`.
     engines: Vec<(str, str)> = [],
+    /// The inspector that is asked before each action, after `Page.pause`.
+    stepping: Option<Inspector> = .None,
 }
 
 /// The default times of a page or of a context, as far as a test has set them.
@@ -177,6 +185,10 @@ pub enum LifeChange {
     /// Sets those that are there, for the page or the context with this name.
     TimesSet { key: str, times: Times },
     EngineAdded { name: str, script: str },
+    /// These commands put the recorder into each page of the context.
+    Recording { context: str, commands: Vec<Command>, tabs: bool },
+    /// Whether this inspector is asked before each action.
+    Stepping(Option<Inspector>),
 }
 
 /// Whose events are asked for.
@@ -294,6 +306,11 @@ priv fn log_page(mut l: Life, i: u64, about: str, kind: EventKind, move event: E
 }
 
 priv fn is_asked(entry: Logged, query: EventQuery) -> bool {
+    // The recorder reads what a person did and what came of it as one story.
+    if query.kind == .Recorded {
+        let told = entry.kind == .Recorded || entry.kind == .Popup || entry.kind == .Dialog
+        return told && query.source is .Context(id) && entry.context == id
+    }
     if entry.kind != query.kind { return false }
     let mine = match query.source {
         .Page(session) => entry.page == session,
@@ -315,8 +332,9 @@ priv fn life_events(l: Life, query: EventQuery) -> Vec<Event> { [entry.event.clo
 /// The oldest that no wait of the same page or context has returned.
 priv fn life_next_event(mut l: Life, query: EventQuery) -> Option<Event> {
     for i in 0..l.log.len() {
-        if was_told(l.log[i], query.source) || !is_asked(l.log[i], query) { continue }
-        tell_entry(mut l.log[i], query.source)
+        let told = if query.kind == .Recorded { l.log[i].told_recorder } else { was_told(l.log[i], query.source) }
+        if told || !is_asked(l.log[i], query) { continue }
+        if query.kind == .Recorded { l.log[i].told_recorder = true } else { tell_entry(mut l.log[i], query.source) }
         return .Some(l.log[i].event.clone())
     }
     .None
@@ -367,6 +385,10 @@ priv fn life_change(mut l: Life, move change: LifeChange) {
         .InitAdded { context, script } => {
             for one in mut l.contexts { if one.context.id == context && !one.inits.contains(script) { one.inits.push(script.clone()) } }
         },
+        .Recording { context, commands, tabs } => {
+            for one in mut l.contexts { if one.context.id == context { one.recorder = commands.clone(); one.tabs = tabs } }
+        },
+        .Stepping(inspector) => l.stepping = inspector,
         .ForgetEvents { page, kind } => l.log.retain({ entry => entry.page != page || entry.kind != kind }),
         .EngineAdded { name, script } => l.engines.push((name, script)),
         .TimesSet { key, times } => {
@@ -419,9 +441,14 @@ priv fn is_worker(l: Life, session: str) -> bool { l.kids.any({ kid => kid.sessi
 
 priv fn is_our_context(l: Life, context: str) -> bool { l.contexts.any({ one => one.context.id == context }) }
 
-/// The page of ours that opened `target`.
+/// The page of ours that opened `target`. For a tab that a person has opened while the recorder follows
+/// those, a page of the same context.
 priv fn opener_of(l: Life, target: Target) -> Option<u64> {
-    if target.opener.is_empty() { return .None }
+    if target.opener.is_empty() {
+        if !l.contexts.any({ one => one.tabs && one.context.id == target.context }) { return .None }
+        for i in 0..l.pages.len() { if l.pages[i].context == target.context { return .Some(i) } }
+        return .None
+    }
     for i in 0..l.pages.len() { if l.pages[i].page.target == target.opener { return .Some(i) } }
     .None
 }
@@ -446,6 +473,7 @@ priv fn target_attached(mut l: Life, from: str, session: str, target: Target, wa
                     let command = cdp_init_command(script)
                     if !first.contains(command) { first.push(move command) }
                 }
+                for command in one.recorder { if !first.contains(command) { first.push(command.clone()) } }
             } }
             // What the context has said about requests since the opener was opened: routes, headers,
             // offline.
@@ -454,10 +482,10 @@ priv fn target_attached(mut l: Life, from: str, session: str, target: Target, wa
                 if !cdp_adds_up(one.method) { first.retain({ old => old.method != one.method }) }
                 first.push(one.clone())
             }
-            let by = opener.page.session.clone()
+            let by: Option<str> = if target.opener.is_empty() { .None } else { .Some(opener.page.session.clone()) }
             // Without a loader, this is where it is going.
             let main = FrameState { id: target.id.clone(), url: opener.asked_for.clone() }
-            l.pages.push(PageLife { page, context, opener: .Some(by), setup: first.clone(), first_setup: first.clone(), frames: [main] })
+            l.pages.push(PageLife { page, context, opener: by, setup: first.clone(), first_setup: first.clone(), frames: [main] })
             let commands = readdress(first, session)
             commands.append_move(move go)
             // It was not stopped, so its first document can be here already, and no event tells.
@@ -594,7 +622,10 @@ priv fn page_saw(mut l: Life, i: u64, from: str, worker: str, move seen: Seen) {
         .Called { payload, scope } => {
             if read_call(page, from, scope, payload) is .Some(call) {
                 let name = call.name.clone()
-                let kind: EventKind = if is_route_call(name) { .RoutedSocket } else { .BindingCall }
+                let of_page = l.pages[i].scopes.any({ one => one.session == from && one.id == scope })
+                // Only the world of the recorder can say this. The scripts of the page cannot.
+                if name == RECORDER_CALL && of_page { return }
+                let kind: EventKind = if name == RECORDER_CALL { .Recorded } else if is_route_call(name) { .RoutedSocket } else { .BindingCall }
                 log_page(mut l, i, name, kind, .BindingCall(call))
             }
         },

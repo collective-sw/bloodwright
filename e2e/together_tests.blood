@@ -138,3 +138,33 @@ test "in a wrapped test, default times are settings, handles act, and a closure 
         } }?
     }
 }
+
+/// Presses Step in the inspector for each action that waits, and Resume at the first `expect`.
+const STEP_UNTIL_EXPECT: str = r#"let seen = "";
+const look = () => {
+  const waiting = document.getElementById("waiting").textContent;
+  if (waiting === seen) return;
+  seen = waiting;
+  if (!waiting) return;
+  document.getElementById(waiting.includes("expect") ? "resume" : "step").click();
+};
+new MutationObserver(look).observe(document.getElementById("waiting"), { childList: true });"#
+
+@tag("chrome")
+test "in a wrapped test a pause steps on through handles and highlights until Resume" {
+    provide { bloodwright.ChromeTest } {
+        bloodwright.page_test("together > a pause in a wrapped test") { page => try {
+            page.set_content("<button onclick=\"this.textContent = 'done'\">Go</button>")?
+            page.pause(bloodwright.PauseOptions { headless: true, script: STEP_UNTIL_EXPECT })?
+            // Step was pressed, so the next actions are asked about too, also inside the wrapper.
+            bloodwright.expect_true(bloodwright.Browser.is_stepping(), "stepping goes on after Step")?
+            let button = bloodwright.must("the button", page.query("button")?.ok_or("no button"))?
+            button.click()?
+            page.locator("button").highlight()?
+            page.locator("button").expect(.Text("done"))?
+            bloodwright.expect_true(!bloodwright.Browser.is_stepping(), "Resume ends the steps")?
+            page.hide_highlight()?
+            button.dispose()?
+        } }?
+    }
+}

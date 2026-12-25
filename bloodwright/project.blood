@@ -41,7 +41,7 @@ priv fn read_settings(json: str) -> ProjectSettings fails { Error, std.json.Bad 
     let s = ProjectSettings {}
     // A device comes first, wherever it is written, so that the others can change it.
     let first = std.json.Cursor.new(json)
-    if first.opt_str("device")? is .Some(name) { s.context = device_named(name)? }
+    if first.opt_str("device")? is .Some(name) { s.context = project_device(name)? }
     let all = std.json.Cursor.new(json)
     while all.next_field()? is .Some(member) {
         let key = std.text.from_utf8_lossy(member.key_raw)
@@ -114,16 +114,8 @@ priv fn mode_named(name: str) -> ArtifactMode fails { Error } {
 }
 
 /// The device that Playwright calls `name`, of those in `bloodwright.devices`.
-priv fn device_named(name: str) -> ContextOptions fails { Error } {
-    let (upright, turned) = if name.ends_with(" landscape") { (name[0..name.len() - 10].clone(), true) } else { (name.clone(), false) }
-    let device = match plain_name(upright) {
-        "iphone13" => bloodwright.devices.iphone_13(),
-        "pixel7" => bloodwright.devices.pixel_7(),
-        "ipad10" | "ipad(gen10)" => bloodwright.devices.ipad_10(),
-        "desktopchrome" => bloodwright.devices.desktop_chrome(),
-        _ => fail bad_project("there is no device ${json_string(quoted(name))}; there are iPhone 13, Pixel 7, iPad 10 and Desktop Chrome, and the first three with landscape after the name"),
-    }
-    if turned { bloodwright.devices.landscape(device) } else { device }
+priv fn project_device(name: str) -> ContextOptions fails { Error } {
+    device_named(name) ?? fail bad_project("there is no device ${json_string(quoted(name))}; there are iPhone 13, Pixel 7, iPad 10 and Desktop Chrome, and the first three with landscape after the name")
 }
 
 /// The permission that Playwright calls `name`.

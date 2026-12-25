@@ -1861,3 +1861,32 @@ priv fn cdp_kept_text(frame: str) -> Option<(str, str)> {
 }
 
 priv fn cdp_kept_rules(frame: str) -> Vec<RuleRow> { (std.json.decode<KeptRules>(frame) ?? return []).reply.result.coverage.clone() }
+
+// ---- The recorder (0.5) ------------------------------------------------------------------------
+
+/// The object of the `<iframe>` that shows `frame`, in the document `holder` around it.
+priv fn cdp_frame_element(holder: str, frame: str) -> str needs { Browser } fails { Error } {
+    let ask = cdp_frame_owner_command(holder, frame)
+    let owner = cdp_call(holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
+    let node = try { std.json.Cursor.new(owner).field("backendNodeId")?.as_u64()? } catch { bad => fail unexpected_reply(ask.method, bad) }
+    cdp_resolve_node(holder, node)?.object
+}
+
+/// What puts a script into a world of its own in every document of a page, now and later, with a way to
+/// call the test. Only that world has the function `name`.
+priv fn cdp_recorder_commands(name: str, world: str, script: str) -> Vec<Command> {
+    [
+        Command { session: "", method: "Runtime.addBinding", params: "{\"name\":${json_string(name)},\"executionContextName\":${json_string(world)}}" },
+        Command { session: "", method: "Page.addScriptToEvaluateOnNewDocument", params: "{\"source\":${json_string(script)},\"worldName\":${json_string(world)},\"runImmediately\":true}" },
+    ]
+}
+
+/// The id of the frame that shows the document `scope`.
+priv fn cdp_frame_in(session: str, scope: u64) -> str needs { Browser } fails { Error } {
+    let reply = cdp_call(session, "Runtime.evaluate", "{\"expression\":\"document.documentElement\",\"contextId\":$scope}", COMMAND_TIMEOUT_MS)?
+    let found = std.json.decode<ObjectReply>(reply) ?? fail cdp_context_lost()
+    let id = json_string(found.result.objectId)
+    let described = try cdp_command<NodeReply>(session, "DOM.describeNode", "{\"objectId\":$id}", COMMAND_TIMEOUT_MS)
+    Browser.tell(session, "Runtime.releaseObject", "{\"objectId\":$id}")?
+    (described?).node.frameId ?? fail cdp_context_lost()
+}

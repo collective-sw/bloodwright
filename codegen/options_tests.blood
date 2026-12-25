@@ -1,0 +1,58 @@
+namespace codegen
+
+fn read(line: str) -> Options fails { Misused } { read_options(line.split("|"))? }
+
+/// Why the words, with a bar between each two, are refused.
+fn why(line: str) -> str { match try read(line) { .Ok(o) => "taken: $o", .Err(e) => e.why.clone() } }
+
+test "every option is read, with its value after it or joined to it" {
+    let o = read("-o|out.blood|--package|shop.tests|--name=signs in|--device|pixel 7|--viewport-size|1280, 720|--color-scheme=dark|--geolocation|52.5,-13.25|--lang|en-GB|--timezone|Europe/Rome|--user-agent|A=B|--load-storage|in.json|--save-storage|out.json|--test-id-attribute|data-pw|--channel|chrome|localhost:3000")?
+    assert o == Options {
+        url: "localhost:3000", output: "out.blood", package: "shop.tests", name: "signs in", device: "pixel 7",
+        viewport: .Some(bloodwright.Viewport { width: 1280, height: 720 }), color_scheme: .Some(.Dark),
+        geolocation: .Some(bloodwright.Geolocation { latitude: 52.5, longitude: -13.25 }), lang: "en-GB", timezone: "Europe/Rome", user_agent: "A=B",
+        load_storage: "in.json", save_storage: "out.json", test_id_attribute: "data-pw", channel: "chrome",
+    }
+    assert read("--output|x|--executable|/bin/chrome")? == Options { output: "x", executable: "/bin/chrome" }
+    assert read("--headless|--events|e.json")? == Options { headless: true, events: "e.json" }
+    assert read("--help")?.help
+    assert read_options([])? == Options {}
+}
+
+test "what cannot be meant is refused with the reason" {
+    assert why("--speed") == "there is no option --speed"
+    assert why("a|b") == "there is more than one address: a and b"
+    assert why("--output") == "--output needs a value"
+    assert why("--lang=") == "--lang needs a value"
+    assert why("--package|Shop") == "Shop cannot be the name of a package"
+    assert why("--package|a..b") == "a..b cannot be the name of a package"
+    assert why("--device|Fridge") == "there is no device Fridge; the known ones are iPhone 13, Pixel 7, iPad (gen 10), Desktop Chrome, each also with \" landscape\""
+    for size in ["800", "800,0", "800,600,1", "a,b"] { assert why("--viewport-size|$size") == "$size is not a size; write it as in --viewport-size \"800,600\"" }
+    for place in ["here", "1", "1,x", "1,2,3"] { assert why("--geolocation|$place") == "$place is not a place; write it as in --geolocation \"37.819722,-122.478611\"" }
+    assert why("--color-scheme|red") == "red is not a color scheme; use light or dark"
+    assert why("--channel|chrome|--executable|/x") == "--channel and --executable both name a browser"
+    assert why("--events|x") == "--events needs --headless"
+}
+
+test "a person gets a browser with a window, and nothing that weakens it" {
+    let o = launch_options(read("--channel|chrome-beta")?)
+    assert !o.headless
+    assert o.channel == "chrome-beta"
+    assert o.args == ["--no-startup-window"]
+    assert o.ignore_default_args.is_empty()
+    assert o.profile_dir == ""
+    assert launch_options(read("--headless")?).headless
+}
+
+test "the options of the command are laid over those of the device" {
+    let c = context_options(read("--device|iPhone 13|--viewport-size|400,300|--geolocation|1,2")?)
+    assert c.viewport == .Some(bloodwright.Viewport { width: 400, height: 300 })
+    assert c.is_mobile
+    assert c.permissions == [.Geolocation]
+    assert context_options(Options {}) == bloodwright.ContextOptions {}
+}
+
+test "an address without a scheme is that of a server" {
+    assert full_address("localhost:3000/a") == "http://localhost:3000/a"
+    for whole in ["https://a.test", "http://a.test", "file:///a", "about:blank", "data:text/html,a"] { assert full_address(whole) == whole }
+}

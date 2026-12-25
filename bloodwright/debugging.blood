@@ -53,32 +53,3 @@ priv const LOOK_HIGHLIGHT: str = r##"(found, label) => {
   frame(follow);
   return {};
 }"##
-
-/// Stops the test here, for a person to look at the page.
-///
-/// In a browser without a window this returns at once and does nothing, as in Playwright: nobody could go on.
-/// With a window (`LaunchOptions.headless: false`) it waits, without a limit, until `bloodwright.resume()` is
-/// called in the console of the page. There is no inspector. When the page is closed, this fails.
-pub fn Page.pause(p: Page) needs { Browser } fails { Error } {
-    // Both kinds of headless Chrome say so here, and `Browser.getVersion` does not for one of them.
-    if cdp_user_agent()?.contains("Headless") { return }
-    loop {
-        match try cdp_evaluate(split_session(p.session).0, PAUSE_JS, COMMAND_TIMEOUT_MS) {
-            .Ok(state) => if state == .Some("true") { return },
-            // The next document can be asked too.
-            .Err(e) => if !is_context_lost(e) { fail e },
-        }
-        Browser.pause(PAUSE_LOOK_MS)?
-    }
-}
-
-/// How long to wait between two looks whether the test may go on.
-priv const PAUSE_LOOK_MS: u64 = 100
-
-/// Whether `resume` was called. Then it goes, for the next pause.
-priv const PAUSE_JS: str = r#"(() => {
-  const own = globalThis.bloodwright ??= {};
-  if (own.resumed) { delete globalThis.bloodwright; return true; }
-  own.resume ??= () => { own.resumed = true; };
-  return false;
-})()"#

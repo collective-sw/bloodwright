@@ -1,0 +1,77 @@
+// `Page.pause`, and the steps after it. While a test steps, `step_before` runs before each action: it shows
+// the action in the inspector and waits for a button. Without a pause it looks at one flag and nothing more.
+
+namespace bloodwright
+
+/// How `Page.pause` goes about it.
+@derive(Eq, Show)
+pub struct PauseOptions {
+    /// Pauses also when the browser has no window, where nobody can press a button.
+    pub headless: bool = false,
+    /// JavaScript to run in the inspector when it opens. A test of a pause can press the buttons with it.
+    pub script: str = "",
+}
+
+/// How often a pause looks for something new.
+priv const PAUSE_LOOK_MS: u64 = 20
+
+/// Stops the test here and opens the inspector, until somebody presses Resume or closes the inspector.
+///
+/// Step lets one action go on and stops before the next, whatever page it is on. The inspector shows that
+/// action. Meanwhile the pages can be used by hand, locators can be picked, and what is done can be recorded.
+/// The time that an action has starts after the pause.
+///
+/// As in Playwright, this needs a browser with a window. Without one, as on a server, it returns at once.
+pub fn Page.pause(p: Page, options: PauseOptions = PauseOptions {}) needs { Browser } fails { Error } {
+    if !options.headless && cdp_user_agent()?.contains("Headless") { return }
+    let i = match Browser.stepping() {
+        .Some(open) => {
+            Browser.change_life(.Stepping(.None))
+            open
+        },
+        .None => {
+            let context = p.context()
+            let i = open_inspector(context.record(RecorderOptions { tool: .Off })?, CodeOptions {}, false)?
+            if !options.script.is_empty() { i.page.run(options.script)? }
+            i
+        },
+    }
+    hold(move i, "page.pause()")?
+}
+
+/// Every action calls this before it starts. It cannot fail: a pause that breaks is over.
+@inline
+priv fn step_before(action: str, target: str) needs { Browser } { if Browser.is_stepping() { step_now(action, target) } }
+
+priv fn step_now(action: str, target: str) needs { Browser } {
+    let .Some(i) = Browser.stepping() else { return }
+    // What the inspector does itself is no step.
+    Browser.change_life(.Stepping(.None))
+    // The browser or the inspector is gone. The action finds out about the browser by itself.
+    hold(move i, waiting_text(action, target)) ?? return
+}
+
+/// The action as it is told in errors: `click by_role("button")`, `goto http://localhost/`.
+priv fn waiting_text(action: str, target: str) -> str { if target.is_empty() { action.clone() } else { "$action $target" } }
+
+/// Shows `waiting` until a button is pressed.
+priv fn hold(move i: Inspector, waiting: str) needs { Browser } fails { Error } {
+    i.waiting = .Some(waiting.clone())
+    i.choice = .None
+    i.recorder.use_tool(i.resting)?
+    while i.update()? {
+        if i.choice is .Some(choice) {
+            if choice == .Resume { break }
+            i.waiting = .None
+            // What the test does now is not done by a person.
+            i.resting = i.recorder.resting
+            i.recorder.use_tool(.Off)?
+            for page in i.recorder.pages() { clear_marks(page) }
+            show_view(mut i)?
+            Browser.change_life(.Stepping(.Some(i)))
+            return
+        }
+        Browser.pause(PAUSE_LOOK_MS)?
+    }
+    i.close()?
+}

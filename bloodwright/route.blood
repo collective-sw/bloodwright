@@ -767,4 +767,10 @@ pub layer Browser.Answering: Browser needs { Wire, std.sys.Clock, RouteHandler }
     fn engine(name: str) -> Option<str> {
         std.sync.Shared.with_mutex(mux) { mut m => life_engine(m.life, name) }
     }
+    fn is_stepping() -> bool {
+        std.sync.Shared.with_mutex(mux) { mut m => m.life.stepping.is_some() }
+    }
+    fn stepping() -> Option<Inspector> {
+        std.sync.Shared.with_mutex(mux) { mut m => m.life.stepping.clone() }
+    }
 }

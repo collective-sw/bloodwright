@@ -1,0 +1,47 @@
+namespace bloodwright
+
+test "without a window a pause asks what the browser is, and is over" {
+    let answer = Canned { method: "Browser.getVersion", events: [], result: r#"{"userAgent":"Mozilla/5.0 HeadlessChrome/159.0.0.0"}"# }
+    provide { std.sys.Clock.Test, Wire.Fake([answer]), Browser.Live } {
+        test_page().pause()?
+        assert !Browser.is_stepping()
+        // Nothing before an action either.
+        step_before("click", "it")
+        assert Wire.FakeControl.sent() == [r#"{"id":1,"method":"Browser.getVersion","params":{}}"#]
+    }
+}
+
+test "the recorder goes into each document, in a world of its own" {
+    let commands = cdp_recorder_commands("call", "world", "run()")
+    assert commands == [
+        Command { session: "", method: "Runtime.addBinding", params: r#"{"name":"call","executionContextName":"world"}"# },
+        Command { session: "", method: "Page.addScriptToEvaluateOnNewDocument", params: r#"{"source":"run()","worldName":"world","runImmediately":true}"# },
+    ]
+}
+
+test "a document counts as caused by what came shortly before it" {
+    assert !is_caused(5000.0, 0.0)
+    assert is_caused(5000.0, 4000.0)
+    // The clocks of two documents are not quite the same.
+    assert is_caused(5000.0, 5050.0)
+    assert !is_caused(5000.0, 5200.0)
+    assert !is_caused(5000.0, 2900.0)
+}
+
+test "an action is told as in the errors" {
+    assert waiting_text("click", "by_text(\"Go\")") == "click by_text(\"Go\")"
+    assert waiting_text("reload", "") == "reload"
+}
+
+test "after the end new pages of the context get no recorder, and tabs are not followed" {
+    provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        let context = Context { id: "C1", timeout_ms: 1_000 }
+        Browser.change_life(.ContextOpened(context.clone()))
+        let r = context.record(RecorderOptions { follow_tabs: true })?
+        let during = Browser.contexts()[0].clone()
+        assert during.recorder.len() == 2 && during.tabs
+        r.stop()?
+        let after = Browser.contexts()[0].clone()
+        assert after.recorder.is_empty() && !after.tabs
+    }
+}

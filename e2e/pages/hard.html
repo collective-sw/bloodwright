@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Hard to name</title>
+<!-- Elements that a locator generator gets wrong: the same names, quotes, dollar signs, shadow roots, frames. -->
+<h1>Orders</h1>
+<nav aria-label="Main"><a href="#a">Home</a><a href="#b">Orders</a></nav>
+<nav aria-label="Footer"><a href="#c">Home</a><a href="#d">Orders</a></nav>
+<button>Save</button><button>Save all</button><button>save</button>
+<button data-testid="go">Go</button><button data-testid="twin">Twin</button><button data-testid="twin">Twin</button>
+<button>Cost: $5 {x} ${y} "now" \ 'then'</button>
+<button aria-label="Tab	and
+line">?</button>
+<button>Émile 東京 🦀</button>
+<button><svg width="9" height="9"><circle cx="4" cy="4" r="3"/></svg></button>
+<button><svg width="9" height="9"><circle cx="4" cy="4" r="3"/></svg></button>
+<table>
+  <tr><th>Name</th><th>Do</th></tr>
+  <tr><td>Ann</td><td><button>Delete</button> <a href="#1">Open</a></td></tr>
+  <tr><td>Bob</td><td><button>Delete</button> <a href="#2">Open</a></td></tr>
+</table>
+<ul>
+  <li><b>Milk</b> <button>Add</button><input type="checkbox"></li>
+  <li><b>Bread</b> <button>Add</button><input type="checkbox"></li>
+  <li><b>Milk</b> <button>Add</button><input type="checkbox"></li>
+</ul>
+<form>
+  <label>First name <input name="first"></label>
+  <label for="last-1">Last name</label><input id="last-1">
+  <input placeholder="Search"><input placeholder="Search orders">
+  <input name="bare"><input id="a1b2c3d4e5"><input id=":r1:"><input>
+  <select name="size"><option>S</option><option>M</option></select>
+  <textarea title="Notes"></textarea>
+  <input type="submit" value="Send">
+</form>
+<img src="data:," alt="Logo"><img src="data:," alt="Logo small"><img src="data:,">
+<div><div><div></div></div><div></div></div>
+<p>This paragraph is long. It goes on and on, so that nobody would write all of it into a test, and it ends in one word that differs: apple</p>
+<p>This paragraph is long. It goes on and on, so that nobody would write all of it into a test, and it ends in one word that differs: pears</p>
+<div hidden><span>Unseen</span><button>Unseen button</button></div>
+<div contenteditable>Type here</div>
+<x-card id="one"></x-card><x-card id="two"></x-card>
+<iframe name="inner" srcdoc="<button>Save</button><iframe srcdoc='<p>Deep</p><p>Down</p>'></iframe>"></iframe>
+<iframe srcdoc="<button>Left</button>"></iframe><iframe srcdoc="<button>Right</button>"></iframe>
+<script>
+  customElements.define("x-card", class extends HTMLElement {
+    connectedCallback() {
+      this.attachShadow({ mode: "open" }).innerHTML = `<h2>Card</h2><button>Buy ${this.id}</button><button>Hide</button><div><i></i><i></i></div><x-price></x-price>`
+    }
+  })
+  customElements.define("x-price", class extends HTMLElement {
+    connectedCallback() { this.attachShadow({ mode: "open" }).innerHTML = "<span>9</span><em></em>" }
+  })
+</script>
+</html>
