@@ -555,6 +555,12 @@ priv fn life_workers(l: Life, source: EventSource) -> Vec<Worker> {
     found
 }
 
+/// Whether `frame` is `outer` or somewhere in it.
+priv fn life_is_within(l: Life, session: str, frame: str, outer: str) -> bool {
+    let .Some(i) = life_page(l, session) else { return false }
+    frame == outer || frames_under(l.pages[i], outer).contains(frame)
+}
+
 /// The frame that `steps` steps up from `frame` lead to. Empty for the main frame.
 priv fn life_above(l: Life, session: str, frame: str, steps: u64) -> str {
     let .Some(i) = life_page(l, session) else { return "" }

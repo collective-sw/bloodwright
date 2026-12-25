@@ -801,6 +801,32 @@ priv fn cdp_aim(params: str) -> (f64, f64) {
     } catch { std.json.Bad { .. } => (0.0, 0.0) }
 }
 
+/// Whether this brings the mouse, with no button down, or a finger to its place.
+priv fn cdp_is_approach(params: str) -> bool {
+    try {
+        let event = std.json.Cursor.new(params)
+        let kind = event.str_or("type", "")?
+        kind == "touchStart" || (kind == "mouseMoved" && event.u64_or("buttons", 0)? == 0)
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn cdp_metrics_command(session: str) -> Command { Command { session: session.clone(), method: "Page.getLayoutMetrics", params: "{}" } }
+
+/// Asks what is at a point of the window. Chrome counts from the start of the document, so this needs
+/// the reply to `cdp_metrics_command`.
+priv fn cdp_hit_command(session: str, metrics: str, x: f64, y: f64) -> Command fails { std.json.Bad } {
+    let view = std.json.Cursor.new(metrics).field("cssVisualViewport")?
+    let (left, top) = ((x + view.f64_or("pageX", 0.0)?).floor(), (y + view.f64_or("pageY", 0.0)?).floor())
+    Command { session: session.clone(), method: "DOM.getNodeForLocation", params: "{\"x\":${left.to_i64()},\"y\":${top.to_i64()}}" }
+}
+
+/// Whether that is the `<iframe>` of the reply to `cdp_frame_owner_command`, and the frame it is in.
+priv fn cdp_read_hit(found: str, owner: str) -> (bool, str) fails { std.json.Bad } {
+    let hit = std.json.Cursor.new(found)
+    let node = std.json.Cursor.new(owner).field("backendNodeId")?.as_u64()?
+    (hit.u64_or("backendNodeId", 0)? == node, hit.str_or("frameId", "")?)
+}
+
 /// Asks to scroll until a point of the document in an `<iframe>` can be seen.
 priv fn cdp_show_command(session: str, owner: str, box: str, x: f64, y: f64) -> Command fails { std.json.Bad } {
     let node = std.json.Cursor.new(owner).field("backendNodeId")?.as_u64()?

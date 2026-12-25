@@ -55,6 +55,13 @@ fn use_frames(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error
     kid.locator("#name").press("A")?
     assert kid.eval<str>("name.value || document.getElementById('name').value")? == "A"
 
+    // Under something of the page around it, which goes away.
+    page.run("{ const d = document.createElement('div'); d.id = 'cover'; d.style = 'position:fixed; inset:0'; d.onclick = () => window.stolen = 1; document.body.append(d); setTimeout(() => d.remove(), 150) }")?
+    kid.run("window.taps = 0; go.addEventListener('click', () => window.taps++)")?
+    kid.locator("#go").click()?
+    assert kid.eval<u64>("taps")? == 1
+    assert page.eval<bool>("window.stolen === undefined && !document.querySelector('#cover')")?
+
     // Waiting.
     kid.run("setTimeout(() => window.ready = 1, 60)")?
     kid.wait_for_function("window.ready === 1")?
@@ -139,6 +146,22 @@ test "requests of a frame in another process are seen and can be answered" {
             page.eval<bool>("(async () => { const f = document.createElement('iframe'); f.name = 'late'; f.src = document.querySelector('iframe').src; document.body.append(f); await new Promise(done => f.onload = done); return true })()")?
             let late = frame_of(page, "late")?
             assert refusal(try late.eval<str>("fetch('/data').then(r => r.text())")).contains("Failed to fetch")
+        }?
+    }
+}
+
+@tag("chrome")
+test "a frame that stays covered gets no click" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        // The page as it was opened says how long to wait for that.
+        let page = bloodwright.new_context()?.with_timeout(700).new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/top")?
+            let kid = frame_of(page, "kid")?.with_timeout(700)
+            page.run("{ const d = document.createElement('div'); d.style = 'position:fixed; inset:0'; d.onclick = () => window.stolen = 1; document.body.append(d) }")?
+            assert refusal(try kid.locator("#go").click()) == "Input.dispatchMouseEvent failed: another element of the page covers the frame"
+            assert page.eval<bool>("window.stolen === undefined")?
+            assert kid.locator("#go").text()? == "Go"
         }?
     }
 }
