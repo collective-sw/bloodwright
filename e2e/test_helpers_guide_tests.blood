@@ -35,7 +35,7 @@ fn expect_even(what: str, n: u64) fails { bloodwright.Error } {
 }
 
 @derive(std.Eq, std.Show)
-struct Bill { total: u64, tip: u64 }
+struct Bill { total: u64, guest: str }
 
 @tag("chrome")
 test "guide > a check of your own is like any other" {
@@ -44,7 +44,7 @@ test "guide > a check of your own is like any other" {
             page.set_content("<script>seats = 3; setTimeout(() => { seats = 4 }, 30)</script>")?
             bloodwright.soft(try expect_even("the seats", 3))
             bloodwright.to_pass() { try { expect_even("the seats", page.eval<u64>("seats")?)? } }?
-            let bill = Bill { total: 3, tip: 1 }
+            let bill = Bill { total: 3, guest: "Ada" }
             // Only the fields that are named here count.
             bloodwright.expect_equal("the bill", bill, Bill { total: 3, ..bill.clone() })?
             let found: Option<Bill> = .Some(bill)
