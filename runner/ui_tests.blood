@@ -1,0 +1,298 @@
+// UI mode without a browser: a shell script stands for the runner, and plain requests for the page.
+
+namespace runner
+
+/// Does what bloodwright-test with the reporter "ui-events" does, for two tests. Its words go to
+/// the file `words`, so that a test sees what was asked of it.
+const PLAYED_RUNNER: str = r##"#!/bin/sh
+printf '%s\n' "$*" >>words
+mark=$(printf '\036')
+case "$*" in
+*--list*)
+    [ -e broken ] && { echo "Error: shop_tests.blood does not compile" >&2; exit 1; }
+    printf '%s{"event":"onBegin","tests":[{"id":"a1","name":"shop.adds","title":"adds","project":"p","file":"shop_tests.blood","line":5,"tags":["quick"]},{"id":"b2","name":"till.pays","title":"pays","project":"p","file":"till_tests.blood","line":3,"tags":[]}]}\n' "$mark"
+    ;;
+*)
+    echo "server is up"
+    printf 'half%s{"event":"onTestBegin","testId":"a1","retry":0}\n' "$mark"
+    [ -e slow ] && { trap 'echo stopped >>words; exit 143' TERM; while :; do sleep 0.05; done; }
+    printf '%s{"event":"onTestEnd","testId":"a1","retry":0,"status":"passed","attachments":[{"name":"n","contentType":"text/plain","path":"%s/note.txt"}]}\n' "$mark" "$PWD"
+    ;;
+esac
+"##
+
+fn a_shop(root: str) -> Shop {
+    Shop {
+        root: root.clone(), cwd: root.clone(), program: "$root/play.sh", words: ["--quiet"], token: "secret", folder: "$root/runs", cases: [], events: [], dropped: 0, files: Map.new(),
+        watched: Set.new(), times: Map.new(), looked: 0, changed: [], list_next: true, run_next: .None, runs: 0,
+    }
+}
+
+fn play_at(root: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/runs")?
+    std.sys.write_text("$root/play.sh", PLAYED_RUNNER)?
+    std.sys.write_text("$root/note.txt", "a note")?
+    std.sys.write_text("$root/shop_tests.blood", "")?
+    let cmd = std.sys.command("chmod")
+    cmd.args = ["+x", "$root/play.sh"]
+    let _ = std.sys.Process.run_status(cmd)?
+}
+
+/// Works until an event holds `text`, for ten seconds at most.
+fn until(mut shop: Shop, mut site: Site, mut jobs: Vec<Job>, text: str) -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net }
+{
+    let end = std.sys.Clock.now() + 10_000_000_000
+    let seen: u64 = 0
+    while std.sys.Clock.now() < end {
+        let _ = ui_turn(mut shop, mut site, mut jobs)
+        while seen < shop.events.len() { if shop.events[seen].contains(text) { return true }; seen += 1 }
+    }
+    false
+}
+
+/// Sends a request and works until it is answered.
+fn asked(mut shop: Shop, mut site: Site, mut jobs: Vec<Job>, line: str, token: str, body: str = "") -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net } fails { std.sys.IoError }
+{
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(site.port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("$line HTTP/1.1\r\nHost: 127.0.0.1:${site.port}\r\nX-Bloodwright-Token: $token\r\nContent-Length: ${body.len()}\r\n\r\n$body"))?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let got = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        let _ = ui_turn(mut shop, mut site, mut jobs)
+        match try std.sys.Net.recv_upto(fd, mut got, 65_536) { .Ok(0) => break, .Ok(_) => {}, .Err(_) => {} }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+fn status_in(answer: str) -> str { if answer.len() < 12 { answer.clone() } else { answer[9..12].clone() } }
+
+fn end_jobs(move jobs: Vec<Job>) needs { std.sys.Process } { std.Vec.drain_with(move jobs) { move job => end_job(move job) } }
+
+test "UI mode lists, runs what the page chooses, and gives it only what tests attached" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        play_at(root)?
+        let shop = a_shop(root)
+        let site = open_site("127.0.0.1", 0)?
+        defer close_site(move site)
+        let jobs: Vec<Job> = std.Vec.new_linear()
+        defer end_jobs(move jobs)
+        assert until(mut shop, mut site, mut jobs, "\"event\":\"watch\"")
+        assert [c.id.clone() for c in shop.cases] == ["a1", "b2"]
+
+        // Without the token nothing is answered, whatever it asks for.
+        for line in ["GET /", "GET /events?from=0", "POST /run", "POST /stop", "GET /file?path=/etc/hosts", "GET /nothing"] {
+            assert status_in(asked(mut shop, mut site, mut jobs, line, "wrong", "{\"ids\":[]}")?) == "403"
+        }
+        assert status_in(asked(mut shop, mut site, mut jobs, "GET /?token=secret", "")?) == "200"
+        assert status_in(asked(mut shop, mut site, mut jobs, "GET /", "secret")?) == "200"
+        assert asked(mut shop, mut site, mut jobs, "GET /events?from=0", "secret")?.contains("\"event\":\"tests\"")
+
+        // Only tests of the listing, and never words for the command line.
+        for body in ["{\"ids\":[\"a1\",\"--global-setup=x\"]}", "{\"ids\":[1]}", "{}", "rm", ""] {
+            assert status_in(asked(mut shop, mut site, mut jobs, "POST /run", "secret", body)?) == "400"
+        }
+        assert status_in(asked(mut shop, mut site, mut jobs, "GET /run", "secret")?) == "405"
+        assert status_in(asked(mut shop, mut site, mut jobs, "GET /file?path=$root/note.txt", "secret")?) == "404"
+        assert status_in(asked(mut shop, mut site, mut jobs, "POST /run", "secret", "{\"ids\":[\"a1\"]}")?) == "204"
+        assert until(mut shop, mut site, mut jobs, "\"event\":\"done\"")
+        assert std.sys.Fs.read_text("$root/words")? == "--quiet --reporter ui-events --list --pass-with-no-tests\n--quiet --reporter ui-events --output $root/runs/run-1 --test-list $root/runs/tests-1 --no-deps\n"
+        assert std.sys.Fs.read_text("$root/runs/tests-1")? == "[p] shop_tests.blood:5 shop.adds @quick\n"
+        let all = std.text.join(shop.events, "\n")
+        assert all.contains(r#"{"event":"run","run":1,"ids":["a1"]}"#) && all.contains(r#"{"event":"log","text":"server is up"}"#) && all.contains(r#"{"event":"log","text":"half"}"#)
+        assert all.contains(r#"{"event":"done","run":1,"stopped":false,"ok":true}"#)
+
+        // Now a test has attached the note, and only the note.
+        assert asked(mut shop, mut site, mut jobs, "GET /file?path=$root/note.txt", "secret")?.ends_with("a note")
+        assert status_in(asked(mut shop, mut site, mut jobs, "GET /file?path=$root/play.sh", "secret")?) == "404"
+        assert status_in(asked(mut shop, mut site, mut jobs, "GET /file?path=$root/../note.txt", "secret")?) == "404"
+        assert status_in(asked(mut shop, mut site, mut jobs, "GET /trace?path=$root/note.txt", "secret")?) == "404"
+    }
+}
+
+test "UI mode stops a run and lists again when a file changes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        play_at(root)?
+        let shop = a_shop(root)
+        let site = open_site("127.0.0.1", 0)?
+        defer close_site(move site)
+        let jobs: Vec<Job> = std.Vec.new_linear()
+        defer end_jobs(move jobs)
+        assert until(mut shop, mut site, mut jobs, "\"event\":\"watch\"")
+        std.sys.write_text("$root/slow", "")?
+        assert status_in(asked(mut shop, mut site, mut jobs, "POST /run", "secret", "{\"ids\":[]}")?) == "204"
+        assert until(mut shop, mut site, mut jobs, "onTestBegin")
+        // One run at a time.
+        assert status_in(asked(mut shop, mut site, mut jobs, "POST /run", "secret", "{\"ids\":[]}")?) == "409"
+        assert status_in(asked(mut shop, mut site, mut jobs, "POST /stop", "secret")?) == "204"
+        assert until(mut shop, mut site, mut jobs, "\"stopped\":true")
+        assert std.sys.Fs.read_text("$root/words")?.ends_with("--output $root/runs/run-1\nstopped\n")
+        std.sys.Fs.remove("$root/slow")?
+
+        // The watched test runs again after its file has changed, and the other does not.
+        assert status_in(asked(mut shop, mut site, mut jobs, "POST /watch", "secret", "{\"ids\":[\"a1\"]}")?) == "204"
+        std.sys.write_text("$root/shop_tests.blood", "// changed")?
+        assert until(mut shop, mut site, mut jobs, "\"run\":2,\"ids\":[\"a1\"]")
+        assert until(mut shop, mut site, mut jobs, "\"event\":\"done\",\"run\":2")
+
+        // What does not compile is told, and the next change mends it.
+        std.sys.write_text("$root/broken", "")?
+        std.sys.write_text("$root/more.blood", "x")?
+        assert until(mut shop, mut site, mut jobs, "\"event\":\"broken\",\"text\":\"Error: shop_tests.blood does not compile\"")
+    }
+}
+
+test "a change runs the watched tests of the file, or all of them when the file has none" {
+    let cases: Vec<Case> = [case_in("a", "x_tests.blood"), case_in("b", "y_tests.blood"), case_in("c", "y_tests.blood")]
+    let watched: Set<str> = Set.new()
+    watched.insert("a")
+    watched.insert("b")
+    assert tests_to_repeat(cases, watched, []).is_empty()
+    assert tests_to_repeat(cases, watched, ["y_tests.blood"]) == ["b"]
+    assert tests_to_repeat(cases, watched, ["pages.blood"]) == ["a", "b"]
+    assert tests_to_repeat(cases, Set.new(), ["pages.blood"]).is_empty()
+}
+
+fn case_in(id: str, file: str) -> Case { Case { id: id.clone(), project: "", name: id.clone(), title: id.clone(), file: file.clone() } }
+
+test "the child gets the words of the command line without those of UI mode" {
+    assert child_words(["--ui", "-g", "a b", "--ui-port", "0", "--ui-host=::1", "--reporter", "html", "--output=x", "--reporter=list", "--no-open", "shop"]) == ["-g", "a b", "shop"]
+    for word in ["--shard=1/2", "--list", "--last-failed", "--test-list=x", "--only-changed"] { assert (try check_ui(parse_args(["--ui", word.clone()])?)).is_err() }
+    assert (try check_ui(parse_args(["--ui", "--project", "p"])?)).is_ok()
+}
+
+test "events for a page that comes late or comes back" {
+    let shop = a_shop("/none")
+    for i in 0..UI_KEPT + 1 { publish(mut shop, "$i") }
+    assert shop.dropped == UI_KEPT / 2 && shop.events.len() == UI_KEPT / 2 + 1
+    let get = Request { method: "GET", path: "/events", query: [("from", "${UI_KEPT}")], headers: [], body: "" }
+    let .Some(one) = events_reply(shop, get, false) else { assert false; return }
+    assert std.text.from_utf8_lossy(one.body) == "{\"next\":${UI_KEPT + 1},\"events\":[$UI_KEPT]}"
+    get.query = [("from", "${UI_KEPT + 1}")]
+    assert events_reply(shop, get, false).is_none()
+    let .Some(none) = events_reply(shop, get, true) else { assert false; return }
+    assert std.text.from_utf8_lossy(none.body) == "{\"next\":${UI_KEPT + 1},\"events\":[]}"
+    get.query = [("from", "0")]
+    let .Some(first) = events_reply(shop, get, false) else { assert false; return }
+    assert std.text.from_utf8_lossy(first.body).starts_with("{\"next\":${UI_KEPT / 2 + UI_AT_ONCE},\"events\":[${UI_KEPT / 2},")
+}
+
+test "the page of UI mode runs its own script only" {
+    let reply = page_reply()
+    let policy = value_for(reply.headers, "Content-Security-Policy")
+    assert policy.contains("default-src 'none'; script-src 'sha256-") && policy.contains("frame-ancestors 'none'")
+    let page = std.text.from_utf8_lossy(reply.body)
+    assert page.contains("<script>${ui_script()}</script>")
+    for text in [UI_SCRIPT, UI_BODY, UI_STYLE] { assert !text.contains("—") && !text.contains("–") }
+}
+
+/// The server of UI mode in a task of its own, until the test cancels it. A task cannot start
+/// programs, so a run is the events of `played` and no child.
+fn play_ui(ports: std.sync.Channel<u16>, listed: str, played: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    let site = open_site("127.0.0.1", 0) ?? return
+    defer close_site(move site)
+    let _ = ports.send(site.port)
+    let shop = a_shop("/none")
+    take_listing(mut shop, json_of(listed))
+    while !std.tasks.scope_cancelled() {
+        let moved = pump(mut site)
+        for i in 0..std.Vec.len_linear(site.peers) {
+            let .Some(request) = site.peers[i].request.clone() else { continue }
+            let reply: Option<Reply> = if !may_ask(site, shop.token, request) { .Some(refusal(403, "It has a token that belongs to this run.")) } else if request.method == "GET" { answer_reader(shop, request, false) } else {
+                if chosen_ids(shop, request.body) is .Some(ids) {
+                    if request.path == "/run" { for line in played { take_result(mut shop, json_of(line)) } }
+                    if request.path == "/watch" { for id in ids { shop.watched.insert(id.clone()) }; tell_watched(mut shop) }
+                }
+                .Some(Reply { status: 204 })
+            }
+            if reply is .Some(r) { give(mut site.peers[i], r, false); moved = true }
+        }
+        if !moved { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+}
+
+@inline
+fn with_ui(listed: str, played: Vec<str>, body: |str| -> () fails E)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Net } fails { std.sync.ChannelClosed, E }
+{
+    let ports = std.sync.Channel.new<u16>(1)
+    defer std.sync.Channel.close_drain(move ports) { move _port => }
+    scope {
+        let task = fork { play_ui(ports, listed, played) }
+        defer std.tasks.Task.cancel(move task)
+        body("http://127.0.0.1:${ports.recv()?}/?token=secret")?
+    }
+}
+
+@tag("chrome")
+test "the page of UI mode runs tests and shows what they left" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$root/files")?
+        let report = write_recorded("$root/files")?
+        let good = a_case("<b>good</b>", [attempt(.Passed, 0)])
+        good.tags = ["quick"]
+        good.file = "other_tests.blood"
+        report.cases.push(good)
+        report.cases[0].attempts[0].errors = ["<i>1 != 2</i>"]
+        report.cases[0].attempts[0].stdout = "printed <u>"
+        report.cases[0].attempts[0].steps = [Step { title: "open", duration_ms: 5, steps: [Step { title: "inner <s>", error: "no" }] }]
+        let lines: Vec<str> = ["{\"event\":\"run\",\"run\":1,\"ids\":[\"${report.cases[0].id}\"]}"]
+        for c in report.cases {
+            lines.push(test_begin_event(c, 0, 0))
+            for line in move test_end_events(report, c, c.attempts[0], false) { lines.push(line) }
+        }
+        lines.push(r#"{"event":"done","run":1}"#)
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_ui(begin_event(report, std.json.Value.Null), lines) { address =>
+            page.goto(address)?
+            page.locator("#state").expect(.Text("2 tests"))?
+            page.locator(".row").expect(.Count(2))?
+            // By tag, by name and by status.
+            page.locator("#find").fill("@quick")?
+            page.locator(".row").expect(.Count(1))?
+            page.locator("#run").expect(.Text("Run shown"))?
+            page.locator("#find").fill("")?
+            page.locator("#run").click()?
+            page.locator("#state").expect(.Text("1 failed, 1 passed"))?
+            page.locator("[data-show=failed]").click()?
+            page.locator(".row").expect(.Count(1))?
+            page.locator(".row .pick").click()?
+            let detail = page.locator("#detail")
+            detail.locator("pre.error").first().expect(.Text("<i>1 != 2</i>"))?
+            detail.locator(".steps .bad").expect(.ContainsText("inner <s>"))?
+            detail.locator("pre.out").expect(.Text("printed <u>"))?
+            // The pictures are compared, and the trace shows the page as it was.
+            detail.locator(".compare [data-tab=Slider]").click()?
+            detail.locator(".stage img").first().expect(.Visible)?
+            detail.locator(".trace-steps button").filter_text("click").click()?
+            let look = page.frame_locator(".look iframe")
+            look.locator("#amount").expect(.Value("12"))?
+            look.locator("h1").expect(.Css("color", "rgb(1, 2, 3)"))?
+            // Another load of the page gets all of it again.
+            page.locator("#watch").click()?
+            page.locator("#watch").expect(.AttrIs("aria-pressed", "true"))?
+            page.reload()?
+            page.locator("#state").expect(.Text("1 failed, 1 passed"))?
+            page.locator("#watch").expect(.AttrIs("aria-pressed", "true"))?
+            assert page.eval<bool>("window.bad === undefined && !document.querySelector('#tree b, #detail i')?.closest('.row, pre')")?
+            // Without the token there is no page.
+            let bare = address[0..address.find("?") ?? 0].clone()
+            page.goto(bare)?
+            page.locator("body").expect(.ContainsText("It has a token that belongs to this run."))?
+        }?
+        context.close()?
+    }
+}

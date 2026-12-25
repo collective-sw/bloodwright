@@ -1,0 +1,266 @@
+// The page of UI mode. It shows what the events say, and asks for runs by the ids of tests.
+
+namespace runner
+
+priv fn ui_script() -> str { "$PARTS_SCRIPT$UI_SCRIPT" }
+
+priv fn ui_page() -> str {
+    "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Bloodwright tests</title>\n<style>$HTML_STYLE$PARTS_STYLE$UI_STYLE</style></head>\n$UI_BODY\n<script>${ui_script()}</script>\n</body></html>\n"
+}
+
+priv const UI_BODY: str = r##"<body class="ui">
+<header>
+<div class="bar"><h1>Tests</h1><span id="state" role="status">Reading the tests</span>
+<button type="button" id="run">Run all</button><button type="button" id="again" disabled>Run failed</button><button type="button" id="stop" disabled>Stop</button><button type="button" id="watch" aria-pressed="false">Watch all</button></div>
+<nav aria-label="Filter"><input id="find" type="search" placeholder="Name, file or @tag" aria-label="Filter by name, file or tag"><span id="statuses"></span><span id="projects"></span></nav>
+</header>
+<div class="split">
+<main id="tree" aria-label="Tests"></main>
+<section id="detail" aria-label="The chosen test"><p class="kind">Choose a test to see its steps, errors, output and files.</p></section>
+</div>
+<details id="log"><summary>Output of the runner</summary><pre></pre></details>"##
+
+priv const UI_STYLE: str = r##"
+body.ui { height: 100vh; display: flex; flex-direction: column }
+.ui header { position: static; padding: 12px 16px }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px }
+.ui h1 { font-size: 16px }
+.bar #state { flex: 1; font-size: 14px; color: var(--soft); min-width: 160px }
+nav span { display: flex; flex-wrap: wrap; gap: 4px }
+button:disabled { opacity: .45; cursor: default }
+.split { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(280px, 2fr) minmax(0, 3fr) }
+#tree { overflow: auto; max-width: none; padding: 8px 8px 24px; border-right: 1px solid var(--line) }
+#detail { overflow: auto; padding: 12px 20px 32px }
+#tree h2 { display: flex; align-items: center; gap: 6px; margin: 12px 0 2px; overflow-wrap: anywhere }
+#tree h2 span { flex: 1 }
+#tree h2.project { font: 600 14px/1.5 system-ui, sans-serif }
+.row { display: flex; align-items: center; gap: 4px; border-radius: 6px; font-size: 14px }
+.row.chosen { background: var(--shade) }
+.row .pick { flex: 1; display: flex; gap: 8px; text-align: left; border: 0; background: none; padding: 3px 6px; min-width: 0 }
+.row .pick span:nth-child(2) { flex: 1; overflow-wrap: anywhere }
+.small { font-size: 12px; padding: 1px 8px }
+.state { flex: none; width: 58px; font-size: 12px; font-weight: 600; line-height: 21px; color: var(--soft) }
+.state.passed { color: var(--good) } .state.failed { color: var(--bad) } .state.flaky, .state.skipped, .state.running { color: var(--warn) }
+#log { border-top: 1px solid var(--line); padding: 6px 16px; font-size: 14px }
+#log pre { max-height: 180px; overflow: auto; margin: 6px 0 }
+.broken { color: var(--bad) }
+@media (max-width: 760px) { body.ui { height: auto } .split { grid-template-columns: 1fr } #tree { border-right: 0; max-height: 50vh } }
+"##
+
+priv const UI_SCRIPT: str = r##"
+const { el, took, tabs, enhance, trace } = bloodwright, by = id => document.getElementById(id)
+const token = new URLSearchParams(location.search).get("token") ?? ""
+const words = { idle: "", running: "running", passed: "passed", failed: "failed", flaky: "flaky", skipped: "skipped" }
+/// By id: { test, state, tries: [] }.
+const tests = new Map(), rows = new Map(), off = new Set()
+let watched = new Set(), busy = true, chosen, state = "all", log = "", broken = "", drawing = false
+
+const post = (path, body = {}) => fetch(path, { method: "POST", headers: { "x-bloodwright-token": token }, body: JSON.stringify(body) }).then(async r => { if (!r.ok) say(await r.text()) }, () => say("The runner does not answer."))
+const say = text => { by("state").textContent = text }
+const run = ids => { if (ids.length) post("/run", { ids }) }
+const address = (path, save) => `/file?token=${token}&path=${encodeURIComponent(path)}${save ? "&save=1" : ""}`
+
+const fits = one => {
+    const text = by("find").value.trim().toLowerCase(), t = one.test
+    if (off.has(t.project) || (state !== "all" && one.state !== state)) return false
+    const all = `${t.name} ${t.file}:${t.line} ${t.tags.map(tag => "@" + tag).join(" ")}`.toLowerCase()
+    return text.split(/\s+/).every(word => all.includes(word))
+}
+const shown = () => [...tests.values()].filter(fits)
+const ids = list => list.map(one => one.test.id)
+
+const watchButton = list => {
+    const on = list.length > 0 && list.every(one => watched.has(one.test.id))
+    return el("button", { type: "button", class: "small", "aria-pressed": on, title: "Run again when a file changes", onclick: () => {
+        const next = new Set(watched)
+        for (const one of list) on ? next.delete(one.test.id) : next.add(one.test.id)
+        post("/watch", { ids: [...next] })
+    } }, "Watch")
+}
+const runButton = (list, name) => el("button", { type: "button", class: "small run", "aria-label": `Run ${name}`, disabled: busy, onclick: () => run(ids(list)) }, "Run")
+
+const tree = () => {
+    const list = shown(), many = new Set([...tests.values()].map(one => one.test.project)).size > 1, out = []
+    rows.clear()
+    for (const [project, own] of Map.groupBy(list, one => one.test.project)) {
+        if (many) out.push(el("h2", { class: "project" }, el("span", {}, project || "No project"), runButton(own, `project ${project}`), watchButton(own)))
+        for (const [file, some] of Map.groupBy(own, one => one.test.file)) {
+            out.push(el("h2", {}, el("span", {}, file || "Without a known file"), runButton(some, file), watchButton(some)))
+            for (const one of some) {
+                const mark = el("span", {}), time = el("span", { class: "time" })
+                const name = one.test.name + (one.test.repeatEachIndex ? ` (repeat ${one.test.repeatEachIndex})` : "")
+                const row = el("div", { class: "row" }, el("button", { type: "button", class: "pick", onclick: () => choose(one.test.id) }, mark, el("span", {}, name), time), runButton([one], name), watchButton([one]))
+                rows.set(one.test.id, { row, mark, time })
+                out.push(row)
+                paint(one)
+            }
+        }
+    }
+    if (broken) out.unshift(el("pre", { class: "error" }, broken))
+    else if (!list.length) out.push(el("p", { class: "kind" }, tests.size ? "No test fits." : busy ? "" : "There are no tests."))
+    by("tree").replaceChildren(...out)
+}
+const paint = one => {
+    const at = rows.get(one.test.id)
+    if (!at) return
+    at.mark.className = `state ${one.state}`
+    at.mark.textContent = words[one.state]
+    const last = one.tries.at(-1)
+    at.time.textContent = last?.status ? took(one.tries.reduce((sum, a) => sum + (a.duration ?? 0), 0)) : ""
+    at.row.classList.toggle("chosen", one.test.id === chosen)
+}
+
+const filters = () => {
+    const counts = {}
+    for (const one of tests.values()) counts[one.state] = (counts[one.state] ?? 0) + 1
+    by("statuses").replaceChildren(...[["all", "All", tests.size], ["passed", "Passed"], ["failed", "Failed"], ["flaky", "Flaky"], ["skipped", "Skipped"]].map(([key, label, count]) =>
+        el("button", { type: "button", "data-show": key, "aria-pressed": state === key, onclick: () => { state = key; draw() } }, `${label} `, el("b", {}, String(count ?? counts[key] ?? 0)))))
+    const projects = [...new Set([...tests.values()].map(one => one.test.project))]
+    by("projects").replaceChildren(...projects.length < 2 ? [] : projects.map(name =>
+        el("button", { type: "button", "data-project": name, "aria-pressed": !off.has(name), onclick: () => { off.has(name) ? off.delete(name) : off.add(name); draw() } }, name || "No project")))
+    by("run").disabled = busy || !tests.size
+    by("run").textContent = shown().length === tests.size ? "Run all" : "Run shown"
+    by("again").disabled = busy || !counts.failed
+    by("stop").disabled = !busy || !counts.running
+    by("watch").setAttribute("aria-pressed", tests.size > 0 && watched.size === tests.size)
+    if (!busy) say(broken ? "The tests cannot be listed" : [["failed", "failed"], ["flaky", "flaky"], ["passed", "passed"], ["skipped", "skipped"]].filter(([key]) => counts[key]).map(([key, word]) => `${counts[key]} ${word}`).join(", ") || `${tests.size} tests`)
+}
+/// Draws all, once for many events.
+const draw = () => {
+    if (drawing) return
+    drawing = true
+    setTimeout(() => {
+        drawing = false
+        const focus = document.activeElement?.closest?.("#tree") ? [...by("tree").querySelectorAll("button")].indexOf(document.activeElement) : -1, top = by("tree").scrollTop
+        filters()
+        tree()
+        by("tree").scrollTop = top
+        if (focus >= 0) by("tree").querySelectorAll("button")[focus]?.focus()
+        by("log").querySelector("pre").textContent = log
+    }, 30)
+}
+
+const choose = id => { chosen = id; for (const one of tests.values()) paint(one); detail() }
+
+const side = /^(.+)-(expected|actual|diff)((?:\.\w+)+)$/
+const attached = list => {
+    const out = [], groups = new Map()
+    for (const x of list) {
+        const part = side.exec(x.name)
+        if (part) groups.set(part[1], { ...groups.get(part[1]), [part[2]]: x })
+    }
+    const file = x => el("p", { class: "file" }, el("a", { href: address(x.path, true), download: true }, x.name || "attachment"), " ", el("span", { class: "kind" }, x.contentType))
+    for (const [name, group] of groups) {
+        if (!group.expected || !group.actual) { groups.delete(name); continue }
+        const panes = ["expected", "actual", "diff"].filter(key => group[key]).map(key => {
+            const x = group[key], label = { expected: "Expected", actual: "Actual", diff: "Difference" }[key]
+            const body = x.contentType.startsWith("image/") ? el("img", { alt: label, src: address(x.path) }) : el("pre", {}, "")
+            if (body.tagName === "PRE") fetch(address(x.path)).then(r => r.text()).then(text => { body.textContent = text }, () => {})
+            return el("figure", { "data-pane": key }, el("figcaption", {}, label), body)
+        })
+        out.push(el("div", { class: "compare" }, el("h4", {}, `Snapshot ${name}`), el("div", { class: "panes" }, panes)))
+    }
+    for (const x of list) {
+        if (groups.has(side.exec(x.name)?.[1])) continue
+        if (x.contentType.startsWith("image/")) out.push(el("figure", {}, el("figcaption", {}, x.name), el("img", { alt: x.name, src: address(x.path) })))
+        if (x.contentType.startsWith("video/")) out.push(el("div", { class: "video", "data-src": address(x.path), "data-type": x.contentType }))
+        if (x.contentType === "application/zip" && x.name === "trace") {
+            const box = el("div", { class: "traced" }, el("p", { class: "kind" }, "Reading the trace"))
+            fetch(`/trace?path=${encodeURIComponent(x.path)}`, { headers: { "x-bloodwright-token": token } }).then(r => r.ok ? r.json() : Promise.reject()).then(model => trace(box, model), () => box.replaceChildren(el("p", { class: "kind" }, "The trace cannot be shown.")))
+            out.push(box)
+        }
+        out.push(file(x))
+    }
+    return out
+}
+const stepList = steps => el("ol", { class: "steps" }, steps.map(s => el("li", { class: s.error && "bad" }, s.title, " ", el("span", { class: "time" }, s.duration == null ? "" : took(s.duration)), s.error && el("pre", { class: "error" }, s.error), s.kids.length > 0 && stepList(s.kids))))
+const attempt = a => [
+    ...(a.errors ?? []).map(e => el("pre", { class: "error" }, e.message ?? "")),
+    ...(a.annotations ?? []).map(n => el("p", { class: "note" }, el("b", {}, n.type ?? ""), " ", n.description ?? "")),
+    a.steps.length > 0 && el("h4", {}, "Steps"), a.steps.length > 0 && stepList(a.steps),
+    ...attached(a.attachments ?? []),
+    a.out && el("h4", {}, "Standard output"), a.out && el("pre", { class: "out" }, a.out),
+    a.err && el("h4", {}, "Standard error"), a.err && el("pre", { class: "err" }, a.err),
+].filter(Boolean)
+const detail = () => {
+    const one = tests.get(chosen)
+    if (!one) { by("detail").replaceChildren(el("p", { class: "kind" }, "Choose a test to see its steps, errors, output and files.")); return }
+    const box = el("div", {}), t = one.test
+    const list = one.tries.map((a, i) => [String(i), () => { const all = el("div", {}, attempt(a)); setTimeout(() => enhance(all)); return all }, a.retry ? `Retry ${a.retry}` : "First run"])
+    by("detail").replaceChildren(el("h3", {}, t.name), el("p", { class: "place" }, `${t.project ? `${t.project}, ` : ""}${t.file}:${t.line}${t.tags.map(tag => ` @${tag}`).join("")}`), el("p", { id: "word", class: `state ${one.state}` }, words[one.state] || "not run"))
+    if (list.length === 1) by("detail").append(list[0][1]())
+    else if (list.length) { const { row } = tabs(list, box, String(list.length - 1)); by("detail").append(row, box) }
+}
+
+const outcome = tries => {
+    const last = tries.at(-1)?.status
+    if (last === "passed") return tries.length > 1 ? "flaky" : "passed"
+    return last === "skipped" ? "skipped" : last === "interrupted" || !last ? "idle" : "failed"
+}
+const handle = e => {
+    const one = tests.get(e.testId), tryOf = () => one?.tries.find(a => a.retry === e.retry)
+    switch (e.event) {
+        case "listing": busy = true; say("Reading the tests"); break
+        case "tests": {
+            const before = new Map(tests)
+            tests.clear()
+            broken = ""
+            busy = false
+            for (const test of e.tests) tests.set(test.id, { state: "idle", tries: [], ...before.get(test.id), test })
+            break
+        }
+        case "broken": broken = e.text; busy = false; break
+        case "watch": watched = new Set(e.ids); break
+        case "run":
+            busy = true
+            log = ""
+            say(`Running ${e.ids.length} ${e.ids.length === 1 ? "test" : "tests"}`)
+            for (const id of e.ids) if (tests.has(id)) Object.assign(tests.get(id), { state: "running", tries: [] })
+            break
+        case "onTestBegin": if (one) { one.state = "running"; one.tries.push({ retry: e.retry, steps: [], out: "", err: "", all: new Map() }) } break
+        case "onStdOut": if (tryOf()) tryOf().out += e.text; break
+        case "onStdErr": if (tryOf()) tryOf().err += e.text; break
+        case "onStepBegin": {
+            const a = tryOf(), step = { title: e.title, kids: [] }
+            if (a) { a.all.set(e.stepId, step); (a.all.get(e.parentId)?.kids ?? a.steps).push(step) }
+            break
+        }
+        case "onStepEnd": Object.assign(tryOf()?.all.get(e.stepId) ?? {}, { duration: e.duration, error: e.error?.message }); break
+        case "onTestEnd":
+            if (tryOf()) Object.assign(tryOf(), { status: e.status, duration: e.duration, errors: e.errors, annotations: e.annotations, attachments: e.attachments })
+            if (one && !e.willRetry) one.state = outcome(one.tries)
+            break
+        case "onError": log += `Error: ${e.error?.message}\n`; by("log").open = true; break
+        case "log": log = (log + e.text + "\n").slice(-200000); break
+        case "done":
+            busy = false
+            for (const test of tests.values()) if (test.state === "running") test.state = outcome(test.tries)
+            break
+    }
+    return e.testId === chosen || (e.event === "run" && e.ids.includes(chosen)) || e.event === "done" || e.event === "tests"
+}
+
+const follow = async () => {
+    let from = 0
+    for (;;) {
+        try {
+            const r = await fetch(`/events?from=${from}`, { headers: { "x-bloodwright-token": token } })
+            if (!r.ok) throw new Error()
+            const { next, events } = await r.json()
+            from = next
+            // While a test runs its parts come one by one, and the view is drawn once for them all.
+            if (events.map(handle).some(Boolean)) detail()
+            if (events.length) draw()
+        } catch {
+            say("The runner does not answer. It may have been stopped.")
+            await new Promise(done => setTimeout(done, 1000))
+        }
+    }
+}
+by("run").onclick = () => { const list = shown(); list.length === tests.size ? post("/run", { ids: [] }) : run(ids(list)) }
+by("again").onclick = () => run(ids([...tests.values()].filter(one => one.state === "failed")))
+by("stop").onclick = () => { say("Stopping"); post("/stop") }
+by("watch").onclick = () => post("/watch", { ids: watched.size === tests.size ? [] : [...tests.keys()] })
+by("find").oninput = draw
+follow()
+"##

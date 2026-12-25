@@ -17,7 +17,7 @@ pub fn run(words: Vec<str>) -> u8
             .Version => { say("$VERSION\n"); 0 },
             .MergeReports => merge(args)?,
             .ShowReport => show_report(args)?,
-            .Test => run_tests(args)?,
+            .Test => if args.ui { ui_mode(args, words)? } else { run_tests(args)? },
         }
     } catch {
         Trouble { message } => { std.sys.Stdio.eprintln("Error: $message"); FAILED },
