@@ -40,6 +40,8 @@ pub enum EventKind {
     SocketClose,
     /// The page has called a function that `expose_function` gave it.
     BindingCall,
+    /// What `WebSocketRoute` reads. It is no event of its own.
+    RoutedSocket,
     /// The process of the page died.
     Crash,
     Close,
@@ -227,7 +229,7 @@ pub fn Page.forget_events(p: Page, kind: EventKind) needs { Browser } fails { Er
 }
 
 priv fn is_page_kind(kind: EventKind) -> bool {
-    !(kind is .Page | .ServiceWorker | .FrameSent | .FrameReceived | .SocketError | .SocketClose)
+    !(kind is .Page | .ServiceWorker | .FrameSent | .FrameReceived | .SocketError | .SocketClose | .RoutedSocket)
 }
 
 priv fn check_kind(call: str, kind: EventKind, fits: bool, owner: str) fails { Error } {

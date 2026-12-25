@@ -83,8 +83,8 @@ priv struct Logged {
 /// What all pages of a context get, also those that are opened later.
 pub struct ContextLife {
     priv context: Context,
-    /// The functions that `Context.expose_function` has given them.
-    priv functions: Vec<str> = [],
+    /// The scripts of `Context.expose_function` and `Context.route_websocket`.
+    priv scripts: Vec<str> = [],
 }
 
 priv struct Life {
@@ -148,7 +148,8 @@ pub enum LifeChange {
     PageOpened(str),
     /// The frames that a page had before its events came.
     FramesFound { page: str, frames: Vec<FrameState> },
-    FunctionExposed { context: str, name: str },
+    /// Every page that the context opens from now on is to have this script.
+    ScriptExposed { context: str, script: str },
     ForgetEvents { page: str, kind: EventKind },
 }
 
@@ -307,8 +308,8 @@ priv fn life_change(mut l: Life, move change: LifeChange) {
                 if !l.pages[i].frames.any({ known => known.id == frame.id }) { l.pages[i].frames.push(frame) }
             }
         },
-        .FunctionExposed { context, name } => {
-            for one in mut l.contexts { if one.context.id == context && !one.functions.contains(name) { one.functions.push(name.clone()) } }
+        .ScriptExposed { context, script } => {
+            for one in mut l.contexts { if one.context.id == context && !one.scripts.contains(script) { one.scripts.push(script.clone()) } }
         },
         .ForgetEvents { page, kind } => l.log.retain({ entry => entry.page != page || entry.kind != kind }),
     }
@@ -367,9 +368,9 @@ priv fn target_attached(mut l: Life, from: str, session: str, target: Target, wa
             let page = Page { session: session.clone(), target: target.id.clone(), ..opener.page.clone() }
             let first = opener.first_setup.clone()
             let context = opener.context.clone()
-            // The functions that the context got after the opener was open.
-            for one in l.contexts { if one.context.id == context { for name in one.functions {
-                for command in cdp_expose_commands(CALL_BINDING, expose_script(name)) { if !first.contains(command) { first.push(command.clone()) } }
+            // The scripts that the context got after the opener was open.
+            for one in l.contexts { if one.context.id == context { for script in one.scripts {
+                for command in cdp_expose_commands(CALL_BINDING, script) { if !first.contains(command) { first.push(command.clone()) } }
             } } }
             let by = opener.page.session.clone()
             // Without a loader, this is where it is going.
@@ -510,7 +511,8 @@ priv fn page_saw(mut l: Life, i: u64, from: str, worker: str, move seen: Seen) {
         .Called { payload, scope } => {
             if read_call(page, from, scope, payload) is .Some(call) {
                 let name = call.name.clone()
-                log_page(mut l, i, name, .BindingCall, .BindingCall(call))
+                let kind: EventKind = if is_route_call(name) { .RoutedSocket } else { .BindingCall }
+                log_page(mut l, i, name, kind, .BindingCall(call))
             }
         },
         .TargetMade(_) | .TargetAttached { .. } | .SessionGone { .. } | .Nothing => {},

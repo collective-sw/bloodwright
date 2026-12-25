@@ -71,15 +71,16 @@ priv fn read_call(page: Page, session: str, scope: u64, payload: str) -> Option<
 /// changes nothing.
 pub fn Page.expose_function(p: Page, name: str) needs { Browser } fails { Error } {
     check_name("expose_function", name)?
-    install_function(whole_page(p), name)?
+    install_script(whole_page(p), expose_script(name))?
 }
 
 /// Gives all pages of the context, those that are open and those to come, a function `name`, as
 /// `Page.expose_function` does.
 pub fn Context.expose_function(c: Context, name: str) needs { Browser } fails { Error } {
     check_name("expose_function", name)?
-    Browser.change_life(.FunctionExposed { context: c.id.clone(), name: name.clone() })
-    for page in c.pages()? { install_function(page, name)? }
+    let script = expose_script(name)
+    Browser.change_life(.ScriptExposed { context: c.id.clone(), script: script.clone() })
+    for page in c.pages()? { install_script(page, script)? }
 }
 
 /// Only a plain name can be called as one.
@@ -94,9 +95,9 @@ priv fn check_name(call: str, name: str) fails { Error } {
 
 priv fn expose_script(name: str) -> str { "$EXPOSE_JS(${json_string(name)})" }
 
-priv fn install_function(p: Page, name: str) needs { Browser } fails { Error } {
+/// Runs a script that uses the binding in every document of the page, now and later.
+priv fn install_script(p: Page, script: str) needs { Browser } fails { Error } {
     cdp_add_binding(p.session, CALL_BINDING)?
-    let script = expose_script(name)
     cdp_add_init_script(p.session, script)?
     // The documents that are open already.
     for state in Browser.frames(p.session) {
@@ -111,12 +112,12 @@ priv fn install_function(p: Page, name: str) needs { Browser } fails { Error } {
 
 priv fn is_detached_error(e: Error) -> bool { e is .Protocol { detail, .. } && detail == FRAME_DETACHED }
 
-/// Gives a page that is being opened the functions of its context.
-priv fn add_context_functions(p: Page, context: str) needs { Browser } fails { Error } {
+/// Gives a page that is being opened the scripts of its context.
+priv fn add_context_scripts(p: Page, context: str) needs { Browser } fails { Error } {
     if context.is_empty() { return }
     for one in Browser.contexts() {
         if one.context.id != context { continue }
-        for name in one.functions { install_function(p, name)? }
+        for script in one.scripts { install_script(p, script)? }
     }
 }
 

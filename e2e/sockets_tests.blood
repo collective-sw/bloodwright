@@ -32,7 +32,10 @@ fn echo_sockets(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sys
                     if kind == 8 { open = false }
                 }
             }
-        } catch { _ => {} }
+        } catch {
+            // That caller is gone. When this task was cancelled, nobody else comes.
+            _ => if std.tasks.scope_cancelled() { return },
+        }
     }
 }
 
@@ -86,6 +89,106 @@ test "the WebSockets of a page and what goes over them" {
             assert other.received()? == [bloodwright.SocketData.Text("hello")]
             assert [socket.url() for socket in page.websockets()?] == ["ws://127.0.0.1:$port/one", "ws://127.0.0.1:$port/two"]
             assert refusal(try other.events(.Console)) == "events(.Console) failed: a WebSocket has no events of this kind"
+        }?
+        context.close()?
+    }
+}
+
+/// Opens a WebSocket in the page and keeps what it is told in `log`.
+fn open_socket(page: bloodwright.Page, url: str) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    page.run("{ window.log = []; const s = window.s = new WebSocket('$url'); for (const k of ['open', 'message', 'error', 'close']) s['on' + k] = e => log.push(k + (typeof e.data === 'string' ? ' ' + e.data : '') + (e.code ? ' ' + e.code + e.reason : '')) }")?
+}
+
+fn socket_log(page: bloodwright.Page) -> str needs { bloodwright.Browser } fails { bloodwright.Error } { page.eval<str>("log.join('; ')")? }
+
+@tag("chrome")
+test "a mocked WebSocket: the test is the server" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?.with_timeout(5_000)
+        page.route_websocket("**/live?room=*", .Mock)?
+        open_socket(page, "ws://127.0.0.1:1/api/live?room=7")?
+        let live = page.wait_for_websocket_route()?
+        assert live.url() == "ws://127.0.0.1:1/api/live?room=7"
+        assert page.eval<bool>("s instanceof WebSocket && s.url.endsWith('=7') && WebSocket.OPEN === 1")?
+        page.wait_for_function("s.readyState === WebSocket.OPEN")?
+        page.run("s.send('one'); s.send(new Blob(['two'])); s.send(new Uint8Array([0, 255])); s.send('four')")?
+        assert live.wait_for_message()? == .Text("one")
+        assert live.wait_for_message()? == .Binary([116, 119, 111])
+        assert live.wait_for_message()? == .Binary([0, 255])
+        assert live.wait_for_message()? == .Text("four")
+        live.send(.Text("a \"b\" ü"))?
+        page.wait_for_function("log.length === 2")?
+        assert socket_log(page)? == "open; message a \"b\" ü"
+        page.run("s.binaryType = 'arraybuffer'; s.addEventListener('message', e => window.bytes = [...new Uint8Array(e.data)].join())")?
+        live.send(.Binary([9, 0, 200]))?
+        assert page.eval<str>("bytes")? == "9,0,200"
+        assert refusal(try live.send_to_server(.Text("x"))) == "send_to_server failed: a mocked WebSocket has no server"
+        live.close(3001, "over")?
+        assert socket_log(page)?.ends_with("; close 3001over")
+        assert page.eval<u64>("s.readyState")? == 3
+        assert refusal(try live.send(.Text("x"))) == "send failed: the WebSocket is not open"
+
+        // The page closes one.
+        open_socket(page, "ws://127.0.0.1:1/live?room=8")?
+        let next = page.wait_for_websocket_route()?
+        page.wait_for_function("log.length === 1")?
+        assert refusal(try page.eval<u64>("s.close(5)")).contains("The close code must be either 1000, or between 3000 and 4999. 5 is neither.")
+        page.run("s.close(1000, 'done')")?
+        assert next.wait_for_close()? == bloodwright.SocketClosed { code: 1000, reason: "done" }
+        page.wait_for_function("log.at(-1) === 'close 1000done'")?
+        assert refusal(try page.clone().with_timeout(50).wait_for_websocket_route()) == "wait_for_websocket_route: timed out after 50ms; all 2 so far were returned before"
+
+        // One that no route is for goes to the network. The script is in later documents too.
+        page.goto("about:blank")?
+        assert refusal(try next.send(.Text("x"))) == "send failed: the page that opened the WebSocket has gone to another document"
+        open_socket(page, "ws://127.0.0.1:1/other")?
+        page.wait_for_function("log.at(-1) === 'close 1006'")?
+        open_socket(page, "ws://127.0.0.1:1/live?room=9")?
+        assert page.wait_for_websocket_route()?.url().ends_with("=9")
+        // None of this is a call of a function.
+        assert page.events(.BindingCall)?.is_empty()
+        assert refusal(try page.events(.RoutedSocket)) == "events(.RoutedSocket) failed: a page has no events of this kind"
+        assert refusal(try page.route_websocket("{", .Mock)).starts_with("route_websocket(\"{\")")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a WebSocket between the page and the server, passed through or held" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        context.route_websocket("**/*", .PassThrough)?
+        let page = context.new_page()?.with_timeout(5_000)
+        with_echo() { port =>
+            open_socket(page, "ws://127.0.0.1:$port/pass")?
+            let pass = page.wait_for_websocket_route()?
+            page.wait_for_function("log.length === 2")?
+            assert socket_log(page)? == "open; message hello"
+            assert pass.wait_for_server_message()? == .Text("hello")
+            page.run("s.send('ping')")?
+            assert pass.wait_for_message()? == .Text("ping")
+            assert pass.wait_for_server_message()? == .Text("ping")
+            pass.send_to_server(.Text("extra"))?
+            page.wait_for_function("log.at(-1) === 'message extra'")?
+            pass.send_to_server(.Text("bye"))?
+            assert pass.wait_for_close()?.code == 1005
+            page.wait_for_function("log.at(-1).startsWith('close')")?
+
+            // The last route counts.
+            page.route_websocket("**/hold", .Intercept)?
+            open_socket(page, "ws://127.0.0.1:$port/hold")?
+            let hold = page.wait_for_websocket_route()?
+            assert hold.wait_for_server_message()? == .Text("hello")
+            page.run("s.send('ping')")?
+            assert hold.wait_for_message()? == .Text("ping")
+            assert socket_log(page)? == "open"
+            hold.send_to_server(.Text("changed"))?
+            assert hold.wait_for_server_message()? == .Text("changed")
+            hold.send(.Text("changed again"))?
+            assert socket_log(page)? == "open; message changed again"
+            page.run("s.close()")?
+            assert hold.wait_for_close()?.code == 1005
         }?
         context.close()?
     }
