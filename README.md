@@ -491,7 +491,7 @@ A web app with 176 Playwright tests was ported to Bloodwright test for test. Bot
 
 - Blood cannot keep a function for later, so nothing takes a callback. Events are read from a log (`page.events`, `page.wait_for_event`), and a route answers with a fixed reply, is held for the test (`route_manual`), or asks a `RouteHandler` service. A handler for an overlay does a fixed action: a click, a key or a script.
 - Chrome only. There is no Firefox and no Safari.
-- A video is Motion JPEG in a `.mov` file, not WebM. The code recorder and the inspector window have only been tested without a window so far.
+- A video is Motion JPEG in a `.mov` file, not WebM. The code recorder and the inspector window were tried in Chrome for Testing with input sent through the browser, not yet by a person's hand.
 - The runner's `list`, `line` and `dot` reports print at the end of a run. There is no UI mode, and no `beforeAll` or serial mode: each test is a process of its own.
 - A closed shadow root cannot be reached, and XPath does not enter shadow roots.
 - Locators go through frames of any site. Between two sites there is no HTML drag and drop, and a frame that is rotated or skewed is not supported.

@@ -1955,3 +1955,23 @@ priv fn cdp_read_picture(event: str) -> Option<(FilmFrame, u64)> {
 }
 
 priv fn cdp_seen_picture_command(session: str, number: u64) -> Command { Command { session: session.clone(), method: "Page.screencastFrameAck", params: "{\"sessionId\":$number}" } }
+
+// ---- The window of the inspector (0.5) ---------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct WindowBounds { left: i64 = 0, top: i64 = 0, width: i64 = 0, height: i64 = 0 }
+
+@derive(Copy, std.Json)
+priv struct WindowReply { windowId: u64, bounds: WindowBounds }
+
+/// The window that shows `target`: its number, and where it is.
+priv fn cdp_window_of(target: str) -> (u64, WindowBounds) needs { Browser } fails { Error } {
+    let found = cdp_command<WindowReply>("", "Browser.getWindowForTarget", "{\"targetId\":${json_string(target)}}", COMMAND_TIMEOUT_MS)?
+    (found.windowId, found.bounds)
+}
+
+/// Moves a window and gives it a size.
+priv fn cdp_place_window(window: u64, bounds: WindowBounds) needs { Browser } fails { Error } {
+    let params = "{\"windowId\":$window,\"bounds\":{\"left\":${bounds.left},\"top\":${bounds.top},\"width\":${bounds.width},\"height\":${bounds.height},\"windowState\":\"normal\"}}"
+    let _ = cdp_call("", "Browser.setWindowBounds", params, COMMAND_TIMEOUT_MS)?
+}

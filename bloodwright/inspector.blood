@@ -126,9 +126,33 @@ priv fn open_inspector(move r: CodeRecorder, options: CodeOptions, whole: bool) 
     let page = context.new_page()?
     page.expose_function(INSPECTOR_CALL)?
     page.set_content(INSPECTOR_HTML)?
+    // A window that cannot be placed is no reason to fail.
+    place_inspector(page) ?? {}
     let i = Inspector { recorder: move r, context, page, options: options.clone(), whole }
     show_view(mut i)?
     i
+}
+
+/// How large the window of the inspector is.
+priv const INSPECTOR_WIDTH: i64 = 640
+priv const INSPECTOR_HEIGHT: i64 = 800
+
+/// Makes the window of the inspector small and puts it beside the window that it opened over, or at the
+/// right edge of the screen when there is no room. A browser without windows has nothing to place.
+priv fn place_inspector(page: Page) needs { Browser } fails { Error } {
+    if cdp_user_agent()?.contains("Headless") { return }
+    let (window, was) = cdp_window_of(page.target)?
+    let edge = std.num.parse_i64(cdp_evaluate(split_session(page.session).0, "screen.availLeft + screen.availWidth", COMMAND_TIMEOUT_MS)? ?? "") ?? return
+    let place = inspector_place(was, edge)
+    cdp_place_window(window, place)?
+}
+
+/// Where the window goes: right of the window `was`, which lies over the one of the site, as far as the
+/// screen, whose right edge is `edge`, has room.
+priv fn inspector_place(was: WindowBounds, edge: i64) -> WindowBounds {
+    let beside = was.left + was.width
+    let left = if beside + INSPECTOR_WIDTH <= edge { beside } else if edge > INSPECTOR_WIDTH { edge - INSPECTOR_WIDTH } else { 0 }
+    WindowBounds { left, top: was.top, width: INSPECTOR_WIDTH, height: if was.height > 0 && was.height < INSPECTOR_HEIGHT { was.height } else { INSPECTOR_HEIGHT } }
 }
 
 /// The page of the inspector.

@@ -1,0 +1,11 @@
+namespace bloodwright
+
+test "the window of the inspector goes beside the site, or to the edge of a small screen" {
+    let was = WindowBounds { left: 44, top: 74, width: 1200, height: 1318 }
+    // Room at the right.
+    assert inspector_place(was, 2560) == WindowBounds { left: 1244, top: 74, width: 640, height: 800 }
+    // No room: it ends at the edge of the screen.
+    assert inspector_place(was, 1512) == WindowBounds { left: 872, top: 74, width: 640, height: 800 }
+    // A screen that is narrower than the window, and a window that is lower.
+    assert inspector_place(WindowBounds { left: 0, top: 0, width: 500, height: 600 }, 500) == WindowBounds { left: 0, top: 0, width: 640, height: 600 }
+}
