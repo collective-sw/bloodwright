@@ -1,0 +1,49 @@
+// Aria snapshots whose template is in a file.
+
+namespace e2e
+
+@tag("chrome")
+test "an aria snapshot is kept in a file, and waited for" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let options = bloodwright.SnapshotOptions { dir: folder.path() }
+        let file = "${folder.path()}/guests.aria.yml"
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<main><h1>Guests</h1><ul><li>Ada</li></ul></main>")?
+        let main = page.locator("main")
+        assert message(try main.expect_aria_snapshot("guests", options)) == "snapshot guests: there was no baseline, so this run wrote $file. Check it, keep it, and run again"
+        assert std.sys.Fs.read_text(file)? == main.aria_snapshot()?
+        main.expect_aria_snapshot("guests", options)?
+
+        // A person has made it shorter, with a pattern. It is waited for, and the file stays.
+        let short = "- list:\n  - listitem: /B.b/\n"
+        std.sys.Fs.write(file, std.bytes.of_str(short))?
+        page.run("setTimeout(() => document.querySelector('li').textContent = 'Bob', 50)")?
+        main.expect_aria_snapshot("guests.aria.yml", options)?
+        assert std.sys.Fs.read_text(file)? == short
+
+        page.run("document.querySelector('li').textContent = 'Eve'")?
+        let said = message(try main.clone().with_timeout(50).expect_aria_snapshot("guests", options))
+        assert said.starts_with("snapshot guests: the aria snapshot does not fit the baseline (- is expected, + is actual):\n") && said.contains("+") && said.contains("listitem: Eve")
+        assert said.ends_with("To accept the change, run with BLOODWRIGHT_UPDATE_SNAPSHOTS=1")
+        assert std.sys.Fs.read_text("${folder.path()}/failures/guests-actual.aria.yml")? == main.aria_snapshot()? && std.sys.Fs.read_text("${folder.path()}/failures/guests-expected.aria.yml")? == short
+        assert before_count(message(try page.locator("nav").with_timeout(50).expect_aria_snapshot("guests", options))) == "expect(AriaSnapshot(..)) locator(\"nav\"): timed out after 50ms; element was missing"
+
+        std.sys.Fs.write(file, std.bytes.of_str("- list: [\n"))?
+        assert message(try main.expect_aria_snapshot("guests", options)).starts_with("snapshot guests: the baseline $file is not an aria snapshot: ")
+        std.sys.Fs.write(file, [0xFFu8])?
+        assert message(try main.expect_aria_snapshot("guests", options)) == "snapshot guests: the baseline $file is not text"
+        // An update writes what is there now, for one that does not fit and for one that is missing.
+        std.sys.Fs.write(file, std.bytes.of_str("- list:\n  - listitem: Zoe\n"))?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("BLOODWRIGHT_UPDATE_SNAPSHOTS", "1")
+            main.clone().with_timeout(50).expect_aria_snapshot("guests", options)?
+            main.expect_aria_snapshot("second", options)?
+        }
+        assert std.sys.Fs.read_text(file)? == main.aria_snapshot()? && std.sys.Fs.read_text("${folder.path()}/second.aria.yml")? == main.aria_snapshot()?
+        assert message(try main.expect_aria_snapshot("a/b", options)).contains("not a usable name")
+        context.close()?
+    }
+}

@@ -115,6 +115,38 @@ pub fn expect_snapshot(name: str, text: str, options: SnapshotOptions = Snapshot
     reject(place, why, stored, actual, .Some(all_lines(lines)))?
 }
 
+/// Fails unless the element, as assistive technology sees it, fits the template in the baseline
+/// `<name>.aria.yml`.
+///
+/// Waits for that as `expect(.AriaSnapshot(text))` does, and a person may shorten the file by the same
+/// rules, or put patterns into it. Missing baselines, updates and mismatches go as in
+/// `Png.expect_snapshot`. An update writes the whole tree in place of a template that does not fit.
+pub fn Locator.expect_aria_snapshot(l: Locator, name: str, options: SnapshotOptions = SnapshotOptions {})
+    needs { Browser, std.sys.Fs, std.sys.Env } fails { Error }
+{
+    let place = find_place(name, ".aria.yml", options)?
+    if !(std.sys.Fs.exists(place.baseline) ?? true) {
+        let first = l.aria_snapshot()?
+        let _ = load_baseline(place, first)?
+        return
+    }
+    let .Some(stored) = load_baseline(place, "")? else { return }
+    let template = std.text.from_utf8_slice(stored) ?? fail .Snapshot { name: place.name.clone(), detail: "the baseline ${place.baseline} is not text" }
+    match try l.expect(.AriaSnapshot(template.clone())) {
+        .Ok(_) => return,
+        .Err(.Timeout { last, .. }) if last.starts_with("the aria snapshot was") => {},
+        // Then the element was never there.
+        .Err(.Timeout { action, target, waited_ms, last }) => fail .Timeout { action, target, waited_ms, last },
+        .Err(.Selector { detail, .. }) if detail.starts_with("not an aria snapshot") => {
+            fail .Snapshot { name: place.name.clone(), detail: "the baseline ${place.baseline} is ${detail}" }
+        },
+        .Err(e) => fail e,
+    }
+    let actual = l.aria_snapshot()?
+    let lines = diff_lines(template, actual)
+    reject(place, "the aria snapshot does not fit the baseline (- is expected, + is actual):\n${first_lines(lines)}", stored, actual, .Some(all_lines(lines)))?
+}
+
 /// Fails unless `bytes` equal the baseline `<name>.bin`. Missing baselines, updates and mismatches
 /// go as in `Png.expect_snapshot`, but there is no file with the difference.
 pub fn expect_bytes_snapshot(name: str, bytes: [u8], options: SnapshotOptions = SnapshotOptions {}) needs { std.sys.Fs, std.sys.Env } fails { Error } {
