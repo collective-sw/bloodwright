@@ -1,0 +1,92 @@
+namespace e2e
+
+/// Answers WebSockets, one after the other: sends "hello" and then everything back that it gets.
+/// It closes when it gets "bye", breaks the rules for "break", and goes home at the first
+/// caller who hangs up without a word.
+fn echo_sockets(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    loop {
+        let caller = std.sys.Net.accept(listener) ?? return
+        if std.tasks.scope_cancelled() { return std.sys.Net.close_quiet(move caller) }
+        try {
+            let socket = http.Socket.from_fd(move caller)?
+            defer socket.close_before(std.sys.Clock.now())
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            let key = ""
+            while socket.read_line_str(8_192, deadline)? is .Some(line) {
+                if line.is_empty() { break }
+                if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..line.len()].clone() }
+            }
+            if key.is_empty() { return }
+            socket.write_all("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n", deadline)?
+            socket.write_all(http.ws_encode_frame(true, 1, "hello", .None).view_of(), deadline)?
+            let got = std.bytes.Bytes.new()
+            let open = true
+            while open && socket.read(mut got, 4_096, deadline)? > 0 {
+                while open && http.ws_decode_frame(got.view_of(), 65_536) is .Frame { frame, consumed } {
+                    got.consume(consumed)
+                    let text = std.bytes.to_str(frame.payload.view_of()) ?? ""
+                    if text == "break" { socket.write_all(b"\xf1\x00", deadline)?; continue }
+                    let kind: u8 = if frame.opcode == 8 || text == "bye" { 8 } else { frame.opcode }
+                    let answer: Vec<u8> = if kind == 8 { [] } else { frame.payload.clone() }
+                    socket.write_all(http.ws_encode_frame(true, kind, answer.view_of(), .None).view_of(), deadline)?
+                    if kind == 8 { open = false }
+                }
+            }
+        } catch { _ => {} }
+    }
+}
+
+/// Waiting for a caller cannot be cancelled. So this is the last one.
+fn call_once(port: u16) needs { std.sys.Net } {
+    let line = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None) ?? return
+    std.sys.Net.close_quiet(move line)
+}
+
+@inline
+fn with_echo(body: |u16| -> () fails E) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, E } {
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { echo_sockets(listener) }
+        defer std.tasks.Task.cancel(move server)
+        defer call_once(port)
+        body(port)?
+    }
+}
+
+@tag("chrome")
+test "the WebSockets of a page and what goes over them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?.with_timeout(5_000)
+        with_echo() { port =>
+            assert page.websockets()?.is_empty()
+            assert refusal(try page.clone().with_timeout(50).wait_for_websocket()) == "wait_for_websocket: timed out after 50ms; there was none"
+            page.run("window.s = new WebSocket('ws://127.0.0.1:$port/one'); s.onopen = () => { s.send('first'); s.send(new Uint8Array([1, 2, 255])) }")?
+            let socket = page.wait_for_websocket()?
+            assert socket.url() == "ws://127.0.0.1:$port/one"
+            assert socket.wait_for_sent()? == .Text("first")
+            assert socket.wait_for_sent()? == .Binary([1, 2, 255])
+            assert socket.wait_for_received()? == .Text("hello")
+            assert socket.wait_for_received()? == .Text("first")
+            assert socket.wait_for_received()? == .Binary([1, 2, 255])
+            assert socket.sent()?.len() == 2 && socket.received()?.len() == 3
+            assert !socket.is_closed()?
+            page.run("s.send('bye')")?
+            socket.wait_for_close()?
+            assert socket.is_closed()?
+            socket.wait_for_close()?
+            assert socket.events(.SocketError)?.is_empty()
+
+            page.run("window.t = new WebSocket('ws://127.0.0.1:$port/two'); t.onopen = () => t.send('break')")?
+            let other = page.wait_for_websocket()?
+            let .SocketError(why) = other.wait_for_event(.SocketError)? else { fail bloodwright.Error.Closed { during: "SocketError" } }
+            assert !why.is_empty()
+            assert other.received()? == [bloodwright.SocketData.Text("hello")]
+            assert [socket.url() for socket in page.websockets()?] == ["ws://127.0.0.1:$port/one", "ws://127.0.0.1:$port/two"]
+            assert refusal(try other.events(.Console)) == "events(.Console) failed: a WebSocket has no events of this kind"
+        }?
+        context.close()?
+    }
+}

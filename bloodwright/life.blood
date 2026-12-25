@@ -32,6 +32,8 @@ pub struct FrameState {
     priv loader: str = "",
     priv ready: bool = false,
     priv loaded: bool = false,
+    /// What Chrome could not load, when it shows its own page about that.
+    priv failed: str = "",
 }
 
 /// Where the scripts of a frame run.
@@ -103,7 +105,7 @@ priv enum Seen {
     ScopeGone { id: u64 },
     ScopesGone,
     FrameAttached { id: str, parent: str },
-    FrameNavigated { id: str, parent: str, name: str, url: str, loader: str, restored: bool },
+    FrameNavigated { id: str, parent: str, name: str, url: str, loader: str, failed: str, restored: bool },
     /// To another place in the same document.
     FrameMoved { id: str, url: str },
     FrameDetached { id: str },
@@ -365,6 +367,10 @@ priv fn target_attached(mut l: Life, from: str, session: str, target: Target, wa
             let page = Page { session: session.clone(), target: target.id.clone(), ..opener.page.clone() }
             let first = opener.first_setup.clone()
             let context = opener.context.clone()
+            // The functions that the context got after the opener was open.
+            for one in l.contexts { if one.context.id == context { for name in one.functions {
+                for command in cdp_expose_commands(CALL_BINDING, expose_script(name)) { if !first.contains(command) { first.push(command.clone()) } }
+            } } }
             let by = opener.page.session.clone()
             // Without a loader, this is where it is going.
             let main = FrameState { id: target.id.clone(), url: opener.asked_for.clone() }
@@ -455,11 +461,11 @@ priv fn page_saw(mut l: Life, i: u64, from: str, worker: str, move seen: Seen) {
             l.pages[i].frames.push(state.clone())
             log_page(mut l, i, state.id, .FrameAttached, .FrameAttached(frame_value(page, state)))
         },
-        .FrameNavigated { id, parent, name, url, loader, restored } => {
+        .FrameNavigated { id, parent, name, url, loader, failed, restored } => {
             for child in frames_under(l.pages[i], id) { frame_detached(mut l, i, child) }
             let at = frame_index(l.pages[i], id) ?? l.pages[i].frames.len()
             if at == l.pages[i].frames.len() { l.pages[i].frames.push(FrameState { id: id.clone() }) }
-            let state = FrameState { id, parent, name, url, loader, ready: restored, loaded: restored }
+            let state = FrameState { id, parent, name, url, loader, failed, ready: restored, loaded: restored }
             l.pages[i].frames[at] = state.clone()
             if state.id == page.target { announce(mut l, i) }
             log_page(mut l, i, state.id, .FrameNavigated, .FrameNavigated(frame_value(page, state)))
@@ -545,6 +551,17 @@ priv fn life_workers(l: Life, source: EventSource) -> Vec<Worker> {
         if fits { found.push(Worker { session: kid.session.clone(), url: kid.url.clone(), timeout_ms: DEFAULT_TIMEOUT_MS }) }
     }
     found
+}
+
+/// The frame that `steps` steps up from `frame` lead to. Empty for the main frame.
+priv fn life_above(l: Life, session: str, frame: str, steps: u64) -> str {
+    let .Some(i) = life_page(l, session) else { return "" }
+    let found = frame.clone()
+    for _ in 0..steps {
+        let .Some(at) = frame_index(l.pages[i], found) else { return "" }
+        found = l.pages[i].frames[at].parent.clone()
+    }
+    if found == l.pages[i].page.target { "" } else { found }
 }
 
 priv fn frame_index(p: PageLife, id: str) -> Option<u64> {

@@ -46,7 +46,7 @@ priv fn handle_call(h: JsHandle, function: str, by_value: bool) -> RemoteValue n
 priv fn handle_gone(e: Error) -> Error {
     let .Protocol { detail, .. } = e else { return e.clone() }
     if detail.starts_with("Could not find object with given id") || detail.starts_with("Cannot find context with specified id") {
-        return .Protocol { method: "JsHandle", detail: "the value is gone: it was disposed, or the page has gone to another document" }
+        return .Protocol { method: "eval", detail: "the value is gone: it was disposed, or the page has gone to another document" }
     }
     e.clone()
 }

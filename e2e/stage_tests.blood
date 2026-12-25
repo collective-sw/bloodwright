@@ -1,0 +1,86 @@
+// A second small site, for the tests of pop ups, frames, workers and what pages log. As `Site`, it
+// runs inside the test. `localhost` and `127.0.0.1` are two sites for the browser and one here.
+
+namespace e2e
+
+const STAGE_TOP: str = r#"<!DOCTYPE html><title>Stage</title><body style="margin:0">
+<div style="height:900px">tall</div><script>
+    const frame = document.createElement('iframe')
+    frame.name = 'kid'
+    frame.style = 'margin-left:30px; border:5px solid; width:300px; height:200px'
+    frame.src = `http://localhost:${location.port}/kid`
+    document.body.append(frame)
+</script>"#
+
+const STAGE_KID: str = r#"<!DOCTYPE html><title>Kid</title><body style="margin:0">
+<div style="height:600px">tall</div><button id=go onclick="this.textContent = 'gone'">Go</button><input id=name><label>City <input id=city></label>
+<iframe name=leaf src="/leaf"></iframe><script>console.log('kid is here'); window.early = window.INIT ?? 'none'</script>"#
+
+const STAGE_LEAF: str = "<!DOCTYPE html><title>Leaf</title><p id=text>leaf text</p><button id=tap onclick=\"this.textContent = 'tapped'\">Tap</button>"
+
+const STAGE_POPUP: str = r#"<!DOCTYPE html><title>Pop up</title><p id=text>popped</p><script>
+    console.log('pop up at ' + location.pathname)
+    window.early = window.INIT ?? 'none'
+    window.wide = innerWidth
+    if (location.search === '?ask') window.answer = confirm('Stay?')
+    if (location.search === '?throw') null.x
+    fetch('/data')
+</script>"#
+
+const STAGE_LINKS: str = r#"<!DOCTYPE html><title>Links</title>
+<a id=blank target=_blank href="/popup">New tab</a>
+<button id=open onclick="window.other = open('/popup?ask', '', 'width=300,height=200')">Open</button>
+<form action="/popup" target="form"><button id=send>Send</button></form>"#
+
+const STAGE_WORKER: str = "console.log('worker up', { a: 1 }); let n = 1; onmessage = e => { if (e.data === 'end') close(); else if (e.data === 'throw') null.x; else postMessage(e.data * 2) }"
+
+const STAGE_SERVICE: str = "console.log('service up'); self.answer = 42; addEventListener('install', () => skipWaiting())"
+
+/// Its picture is from the port after the `?`.
+const STAGE_PICTURE: str = r#"<!DOCTYPE html><title>P</title><p>here</p><script>document.write("<img src=http://127.0.0.1:" + location.search.slice(1) + "/slow.png>")</script>"#
+
+layer Stage: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/top", 0)?
+        b.add(.Get, "/kid", 1)?
+        b.add(.Get, "/leaf", 2)?
+        b.add(.Get, "/popup", 3)?
+        b.add(.Get, "/links", 4)?
+        b.add(.Get, "/worker.js", 5)?
+        b.add(.Get, "/service.js", 6)?
+        b.add(.Get, "/data", 7)?
+        b.add(.Get, "/missing", 8)?
+        b.add(.Get, "/moved", 9)?
+        b.add(.Get, "/lib.js", 10)?
+        b.add(.Get, "/lib.css", 11)?
+        b.add(.Get, "/referer", 12)?
+        b.add(.Get, "/module.js", 13)?
+        b.add(.Get, "/picture", 14)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id() {
+            0 => html(200, STAGE_TOP),
+            1 => html(200, STAGE_KID),
+            2 => html(200, STAGE_LEAF),
+            3 => html(200, STAGE_POPUP),
+            4 => html(200, STAGE_LINKS),
+            5 => script(STAGE_WORKER),
+            6 => script(STAGE_SERVICE),
+            7 => http.Response.text(200, "data"),
+            9 => http.Response.empty(302).with_header("Location", "/leaf"),
+            10 => script("window.lib = 'loaded'"),
+            11 => http.Response.text(200, "p { color: rgb(1, 2, 3) }").with_content_type("text/css"),
+            12 => html(200, "<title>${req.header("Referer") ?? "nobody"}</title>"),
+            13 => script("window.module = import.meta.url"),
+            14 => html(200, STAGE_PICTURE),
+            _ => html(404, "<title>Not here</title>"),
+        }
+    }
+}
+
+fn script(js: str) -> http.Response { http.Response.text(200, js.clone()).with_content_type("text/javascript") }
+
+/// A browser that gives every site a process of its own, as the full Chrome does.
+fn isolated() -> bloodwright.LaunchOptions { bloodwright.LaunchOptions { args: ["--site-per-process"] } }

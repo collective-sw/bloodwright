@@ -181,7 +181,7 @@ priv fn live_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, metho
     match cdp_home(method) {
         .Page => page_call(mux, place.page, method, params, timeout_ms)?,
         .Window => {
-            let (dx, dy) = frame_corner(mux, place.page, place.frame)?
+            let (dx, dy) = frame_corner(mux, place.page, outer_frame(mux, place)?, cdp_aim(params))?
             let moved = try { cdp_shift(params, dx, dy)? } catch { bad => fail unexpected_reply(method, bad) }
             if cdp_point(moved) is .Some((x, y)) {
                 std.sync.Shared.with_mutex(mux) { mut m => mux_change_page(mut m, place.page, .MouseAt { x, y }) }
@@ -207,17 +207,33 @@ priv fn in_frame(move r: Result<str, Error>) -> str fails { Error } {
     }
 }
 
+/// The outermost frame that scripts of the frame at `place` can look at. The locators count their
+/// points from the start of that one. Empty when that is the page itself.
+priv fn outer_frame(mux: std.sync.Shared<std.sync.Mutex<Mux>>, place: Spot) -> str needs { Wire, std.sys.Clock } fails { Error } {
+    let ask = cdp_climb_command(place.session, place.scope ?? 0)
+    let reply = in_frame(try page_call(mux, ask.session, ask.method, ask.params, COMMAND_TIMEOUT_MS))?
+    let steps = try { cdp_climbed(reply)? } catch { bad => fail unexpected_reply(ask.method, bad) }
+    std.sync.Shared.with_mutex(mux) { mut m => life_above(m.life, place.page, place.frame, steps) }
+}
+
 /// Where the document of a frame starts, in the window of its page.
-priv fn frame_corner(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, frame: str) -> (f64, f64) needs { Wire, std.sys.Clock } fails { Error } {
-    let x = 0.0
-    let y = 0.0
+///
+/// The locators look only at the document of the frame. So this first scrolls every `<iframe>` on
+/// the way until the point `aim` of the frame can be seen in the window.
+priv fn frame_corner(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, frame: str, aim: (f64, f64)) -> (f64, f64) needs { Wire, std.sys.Clock } fails { Error } {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
     let inner = frame.clone()
+    if inner.is_empty() { return (x, y) }
     loop {
         let (holder, root) = std.sync.Shared.with_mutex(mux) { mut m => holder_of(m.life, page, inner) }
         let ask = cdp_frame_owner_command(holder, inner)
         let owner = page_call(mux, holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
         let (dx, dy) = try {
             let box = cdp_owner_box_command(holder, owner)?
+            let before = page_call(mux, holder, box.method, box.params, COMMAND_TIMEOUT_MS)?
+            let show = cdp_show_command(holder, owner, before, aim.0 + x, aim.1 + y)?
+            let _ = page_call(mux, holder, show.method, show.params, COMMAND_TIMEOUT_MS)?
             cdp_box_corner(page_call(mux, holder, box.method, box.params, COMMAND_TIMEOUT_MS)?)?
         } catch {
             std.json.Bad { at, field, expected, found } => fail unexpected_reply(ask.method, std.json.Bad { at, field, expected, found }),

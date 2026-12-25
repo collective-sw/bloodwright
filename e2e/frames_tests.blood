@@ -1,0 +1,144 @@
+namespace e2e
+
+fn frame_names(page: bloodwright.Page) -> Vec<str> needs { bloodwright.Browser } fails { bloodwright.Error } { [(frame.name()?) for frame in page.frames()?] }
+
+/// The frame `name`, once it is there.
+fn frame_of(page: bloodwright.Page, name: str) -> bloodwright.Frame needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let .Some(frame) = page.frame(name)? else { fail bloodwright.Error.Closed { during: "looking for the frame $name" } }
+    frame
+}
+
+/// All that a frame can do. It runs with the frames of two sites in one process, and in two.
+fn use_frames(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    let page = context.new_page()?
+    page.add_init_script("window.INIT = 'set'")?
+    page.goto("http://127.0.0.1:$port/top")?
+    assert frame_names(page)? == ["", "kid", "leaf"]
+    let top = page.main_frame()
+    let kid = frame_of(page, "kid")?
+    let leaf = frame_of(page, "leaf")?
+    assert top.url()? == "http://127.0.0.1:$port/top"
+    assert kid.url()? == "http://localhost:$port/kid"
+    assert page.frame("nobody")?.is_none()
+
+    // The tree.
+    assert top.parent()?.is_none()
+    let .Some(above) = leaf.parent()? else { fail bloodwright.Error.Closed { during: "parent" } }
+    assert above.name()? == "kid"
+    assert [(child.name()?) for child in top.children()?] == ["kid"]
+    assert [(child.name()?) for child in kid.children()?] == ["leaf"]
+    assert leaf.children()?.is_empty()
+    assert kid.page().title()? == "Stage"
+    let .Some(found) = page.frame_by_url("**/leaf")? else { fail bloodwright.Error.Closed { during: "frame_by_url" } }
+    assert found.name()? == "leaf"
+
+    // Reading, in the document of the frame.
+    assert kid.title()? == "Kid" && top.title()? == "Stage"
+    assert kid.eval<str>("document.title + location.host")? == "Kidlocalhost:$port"
+    assert kid.eval<str>("early")? == "set"
+    assert leaf.content()?.contains("<title>Leaf</title>")
+    assert leaf.locator("#text").text()? == "leaf text"
+    assert page.locator("#text").count()? == 0
+    assert leaf.by_text("leaf text").count()? == 1
+    assert kid.by_role("button").count()? == 1
+    assert refusal(try kid.eval<u64>("null.x")).contains("null")
+    assert refusal(try kid.clone().with_timeout(80).locator("#nope").text()).contains("timed out after 80ms")
+
+    // Acting: both frames have to be scrolled to first.
+    kid.locator("#go").click()?
+    assert kid.locator("#go").text()? == "gone"
+    leaf.locator("#tap").click()?
+    assert leaf.locator("#tap").text()? == "tapped"
+    kid.by_label("City").fill("Oslo")?
+    assert kid.eval<str>("city.value")? == "Oslo"
+    kid.locator("#name").press("A")?
+    assert kid.eval<str>("name.value || document.getElementById('name').value")? == "A"
+
+    // Waiting.
+    kid.run("setTimeout(() => window.ready = 1, 60)")?
+    kid.wait_for_function("window.ready === 1")?
+    assert refusal(try kid.clone().with_timeout(80).wait_for_function("window.never")).contains("timed out after 80ms")
+    kid.add_script_tag(.Url("/lib.js"))?
+    assert kid.eval<str>("lib")? == "loaded"
+    assert page.eval<bool>("window.lib === undefined")?
+    kid.add_style_tag(.Content("body { color: rgb(9, 8, 7) }"))?
+    assert kid.eval<str>("getComputedStyle(document.body).color")? == "rgb(9, 8, 7)"
+
+    // What it logs is in the log of the page, once.
+    assert [message.text.clone() for message in page.console_messages()? if message.text.contains("kid")] == ["kid is here"]
+    kid.run("setTimeout(() => { throw new Error('from the kid') }, 0)")?
+    assert page.wait_for_page_error("from the kid")?.name == "Error"
+    kid.run("setTimeout(() => window.said = confirm('Sure?'), 0)")?
+    assert page.wait_for_dialog()?.message == "Sure?"
+    kid.wait_for_function("window.said === false")?
+
+    // Going elsewhere: to another process and back, with the rest of the page left alone.
+    let .Some(answer) = kid.goto_with("http://127.0.0.1:$port/leaf", bloodwright.NavigationOptions {})? else { fail bloodwright.Error.Closed { during: "goto_with" } }
+    assert answer.status == 200
+    assert kid.url()? == "http://127.0.0.1:$port/leaf" && kid.title()? == "Leaf"
+    assert leaf.is_detached()? && !kid.is_detached()?
+    assert frame_names(page)? == ["", "kid"]
+    kid.locator("#tap").click()?
+    assert kid.locator("#tap").text()? == "tapped"
+    assert page.url()? == "http://127.0.0.1:$port/top"
+    kid.goto("http://localhost:$port/kid")?
+    kid.wait_for_url("/kid")?
+    kid.wait_for_load_state(.Load)?
+    assert kid.locator("#go").text()? == "Go"
+    let blocked = refusal(try kid.goto("http://127.0.0.1:1/"))
+    // The process that was asked can end before it says why.
+    assert blocked == "goto http://127.0.0.1:1/: net::ERR_UNSAFE_PORT" || blocked == "goto http://127.0.0.1:1/: Chrome could not load it"
+    kid.goto("http://localhost:$port/leaf")?
+    kid.set_content("<title>Own</title><p id=own>words</p>")?
+    assert kid.title()? == "Own"
+    assert kid.locator("#own").text()? == "words"
+    assert page.title()? == "Stage"
+
+    // The end of it.
+    page.run("document.querySelector('iframe').remove()")?
+    let .FrameDetached(gone) = page.wait_for_event(.FrameDetached)? else { fail bloodwright.Error.Closed { during: "FrameDetached" } }
+    assert gone.name()? == "leaf"
+    assert kid.is_detached()? && frame_names(page)? == [""]
+    assert kid.parent()?.is_none()
+    assert refusal(try kid.title()).ends_with("failed: the frame is detached")
+    assert refusal(try kid.goto("about:blank")).ends_with("failed: the frame is detached")
+    let attached = "${page.events(.FrameAttached)?.len()}"
+    assert attached == "3"
+    context.close()?
+}
+
+@tag("chrome")
+test "frames of another site, in the process of the page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port => use_frames(port)? }?
+    }
+}
+
+@tag("chrome")
+test "frames of another site, in a process of their own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => use_frames(port)? }?
+    }
+}
+
+@tag("chrome")
+test "requests of a frame in another process are seen and can be answered" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/top")?
+            let kid = frame_of(page, "kid")?
+            page.route("**/data", .Fulfill { status: 200, content_type: "text/plain", body: "mocked" })?
+            assert kid.eval<str>("fetch('/data').then(r => r.text())")? == "mocked"
+            assert page.requests("**/data")?.len() == 1
+            page.unroute("**/data")?
+            assert kid.eval<str>("fetch('/data').then(r => r.text())")? == "data"
+            // A frame that comes later is set up in the same way.
+            page.route("**/data", .Abort)?
+            page.eval<bool>("(async () => { const f = document.createElement('iframe'); f.name = 'late'; f.src = document.querySelector('iframe').src; document.body.append(f); await new Promise(done => f.onload = done); return true })()")?
+            let late = frame_of(page, "late")?
+            assert refusal(try late.eval<str>("fetch('/data').then(r => r.text())")).contains("Failed to fetch")
+        }?
+    }
+}

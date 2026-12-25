@@ -1,0 +1,174 @@
+namespace e2e
+
+fn texts(messages: Vec<bloodwright.ConsoleMessage>) -> Vec<str> { [message.text.clone() for message in messages] }
+
+@tag("chrome")
+test "the console is logged from the start, with kinds, places and arguments" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        assert page.console_messages()?.is_empty()
+        page.set_content("<script>console.log('first')\nconsole.warn('second', 2, true, null, undefined, NaN)</script>")?
+        page.run("console.error('third', { a: 1, b: 'x', c: { d: 1 } }, [1, 2, 3], new Error('no').message, 12n)")?
+        page.run("console.table([1]); console.assert(1 === 2, 'odd'); console.info(document.body); console.debug(() => 1)")?
+        let all = page.console_messages()?
+        assert [message.kind.clone() for message in all] == ["log", "warning", "error", "table", "assert", "info", "debug"]
+        assert all[0].text == "first"
+        assert all[1].text == "second 2 true null undefined NaN"
+        assert all[2].text == "third {a: 1, b: x, c: Object} [1, 2, 3] no 12n"
+        assert all[1].location.line == 1
+        assert all[1].args()? == ["\"second\"", "2", "true", "null", "null", "null"]
+        assert all[2].args()? == ["\"third\"", r#"{"a":1,"b":"x","c":{"d":1}}"#, "[1,2,3]", "\"no\"", "\"12n\""]
+        assert all[6].args()? == ["null"]
+        assert all[0].worker().is_none()
+        let .Some(owner) = all[0].page() else { fail bloodwright.Error.Closed { during: "page()" } }
+        assert owner.title()? == page.title()?
+
+        // They stay over a navigation, but the objects do not.
+        page.goto("data:text/html,<title>Next</title>")?
+        assert page.console_messages()?.len() == 7
+        assert refusal(try all[2].args()) == "args failed: the page has gone on to another document, and its objects are gone"
+        assert all[0].args()? == ["\"first\""]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "wait_for_console finds a part, gives each message once, and says what it saw instead" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.run("console.log('a 1'); console.log('b 1'); console.log('a 2'); setTimeout(() => console.log('late'), 50)")?
+        assert page.wait_for_console("a")?.text == "a 1"
+        assert page.wait_for_console("a")?.text == "a 2"
+        assert page.wait_for_console("")?.text == "b 1"
+        assert page.wait_for_console("late")?.text == "late"
+        let hasty = page.clone().with_timeout(80)
+        assert refusal(try hasty.wait_for_console("late")) == "wait_for_console \"late\": timed out after 80ms; the only one so far was returned before"
+        assert refusal(try hasty.wait_for_console("a")) == "wait_for_console \"a\": timed out after 80ms; all 3 so far were returned before"
+        assert refusal(try hasty.wait_for_console("zzz")) == "wait_for_console \"zzz\": timed out after 80ms; none fits; the last one was \"late\""
+        page.forget_events(.Console)?
+        assert page.console_messages()?.is_empty()
+        assert refusal(try hasty.wait_for_console("zzz")) == "wait_for_console \"zzz\": timed out after 80ms; there was none"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "errors that nothing catches are logged with name, message and stack" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<script>function inner() { throw new TypeError('bad: thing') }\ninner()</script>")?
+        page.run("Promise.reject(new Error('late')); setTimeout(() => { throw 'plain' }, 0); setTimeout(() => { throw new Error() }, 0); 0")?
+        let first = page.wait_for_page_error("")?
+        assert first.name == "TypeError" && first.message == "bad: thing"
+        assert first.stack.starts_with("TypeError: bad: thing\n    at inner")
+        assert page.wait_for_page_error("late")?.name == "Error"
+        let plain = page.wait_for_page_error("plain")?
+        assert plain.message == "plain" && plain.name == "" && plain.stack == ""
+        let nameless = page.wait_for_page_error("")?
+        assert nameless.name == "Error" && nameless.message == ""
+        assert page.page_errors()?.len() == 4
+        assert refusal(try page.clone().with_timeout(60).wait_for_page_error("x")).starts_with("wait_for_page_error \"x\": timed out after 60ms; none fits; the last one was ")
+        // What a script catches is not one, and neither is an error of `eval`.
+        page.forget_events(.PageError)?
+        page.run("try { null.x } catch {}")?
+        assert (try page.eval<u64>("null.x")).is_err()
+        assert page.page_errors()?.is_empty()
+        with_site() { port =>
+            // What Chrome reports by itself is a message, and no error.
+            page.goto("http://127.0.0.1:$port/leaf")?
+            page.run("fetch('/missing').then(() => 0)")?
+            let failed = page.wait_for_console("404")?
+            assert failed.kind == "error" && failed.location.url == "http://127.0.0.1:$port/missing"
+            assert failed.args()?.is_empty()
+            assert page.page_errors()?.is_empty()
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "every kind of page event comes through one call, once, in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            assert page.events(.Load)?.is_empty()
+            page.goto("http://127.0.0.1:$port/leaf")?
+            assert page.events(.Load)?.len() == 1
+            assert page.events(.DomContentLoaded)?.len() == 1
+            assert page.wait_for_event(.Load)? is .Load
+            assert page.wait_for_event(.DomContentLoaded)? is .DomContentLoaded
+            let .FrameNavigated(shown) = page.wait_for_event(.FrameNavigated)? else { fail bloodwright.Error.Closed { during: "FrameNavigated" } }
+            assert shown.url()? == "http://127.0.0.1:$port/leaf"
+
+            page.on_dialog(.Accept)?
+            page.run("prompt('Name?', 'Ada'); alert('two'); fetch('/data').then(r => r.text())")?
+            let .Dialog(asked) = page.wait_for_event(.Dialog)? else { fail bloodwright.Error.Closed { during: "Dialog" } }
+            assert asked.kind == "prompt" && asked.message == "Name?" && asked.default_value == "Ada"
+            assert asked.page().title()? == "Leaf"
+            // Both calls share their memory.
+            assert page.wait_for_dialog()?.message == "two"
+            assert refusal(try page.clone().with_timeout(50).wait_for_event(.Dialog)) == "wait_for_event(.Dialog): timed out after 50ms; all 2 so far were returned before"
+            assert page.events(.Dialog)?.len() == 2
+
+            assert page.events(.Request)?.len() == 2
+            assert page.events(.Response)?.len() == 2
+            let .Request(sent) = page.wait_for_event(.Request)? else { fail bloodwright.Error.Closed { during: "Request" } }
+            assert sent.url.ends_with("/leaf")
+            let .Response(answer) = page.wait_for_event(.Response)? else { fail bloodwright.Error.Closed { during: "Response" } }
+            assert answer.status == 200
+            page.forget_events(.Request)?
+            assert page.requests("**")?.is_empty()
+        }?
+        assert refusal(try page.events(.ServiceWorker)) == "events(.ServiceWorker) failed: a page has no events of this kind"
+        assert refusal(try page.wait_for_event(.FrameSent)) == "wait_for_event(.FrameSent) failed: a page has no events of this kind"
+        assert refusal(try page.events(.Download)) == "events(.Download) failed: downloads are not in the log; use wait_for_download"
+        assert refusal(try context.events(.Popup)) == "events(.Popup) failed: a context has no events of this kind"
+        assert refusal(try page.clone().with_timeout(50).wait_for_event(.Worker)) == "wait_for_event(.Worker): timed out after 50ms; there was none"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a context has the events of all its pages, and a memory of its own" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?.with_timeout(3_000)
+        let other = bloodwright.new_context()?
+        let one = context.new_page()?
+        let two = context.new_page()?
+        let far = other.new_page()?
+        far.run("console.log('far')")?
+        two.run("console.log('from two')")?
+        one.run("console.log('from one'); alert('hello'); setTimeout(() => { throw new Error('broken') }, 0)")?
+        assert one.wait_for_console("")?.text == "from one"
+        assert texts(context.console_messages()?) == ["from two", "from one"]
+        for want in ["from two", "from one"] {
+            let .Console(message) = context.wait_for_event(.Console)? else { fail bloodwright.Error.Closed { during: "Console" } }
+            assert message.text == want
+        }
+        let .PageError(thrown) = context.wait_for_event(.PageError)? else { fail bloodwright.Error.Closed { during: "PageError" } }
+        assert thrown.message == "broken"
+        let .Some(where_) = thrown.page() else { fail bloodwright.Error.Closed { during: "page()" } }
+        where_.run("document.title = 'it was one'")?
+        assert one.title()? == "it was one"
+        assert context.page_errors()?.len() == 1
+        let .Dialog(asked) = context.wait_for_event(.Dialog)? else { fail bloodwright.Error.Closed { during: "Dialog" } }
+        assert asked.message == "hello"
+        assert context.events(.Page)?.len() == 2
+        assert refusal(try context.clone().with_timeout(50).wait_for_event(.Console)) == "wait_for_event(.Console): timed out after 50ms; all 2 so far were returned before"
+
+        // That a page closes is not that the context does.
+        one.close()?
+        assert context.events(.Close)?.is_empty()
+        assert texts(context.console_messages()?).len() == 2
+        let kept = context.clone()
+        context.close()?
+        assert kept.wait_for_event(.Close)? is .Close
+        assert kept.events(.Console)?.is_empty()
+        assert texts(other.console_messages()?) == ["far"]
+        other.close()?
+    }
+}

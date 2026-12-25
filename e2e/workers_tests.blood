@@ -1,0 +1,81 @@
+namespace e2e
+
+@tag("chrome")
+test "the workers of a page: found, asked, heard and seen off" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?.with_timeout(5_000)
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/leaf")?
+            assert page.workers()?.is_empty()
+            assert refusal(try page.clone().with_timeout(50).wait_for_worker()) == "wait_for_worker: timed out after 50ms; there was none"
+            page.run("window.w = new Worker('/worker.js'); w.onmessage = e => window.got = e.data; 0")?
+            let worker = page.wait_for_worker()?
+            assert worker.url() == "http://127.0.0.1:$port/worker.js"
+            // Its first message came before anybody asked, and is told once. Its script has run then.
+            let said = page.wait_for_console("worker up")?
+            let args = std.text.join(said.args()?, " ")
+            assert args == r#""worker up" {"a":1}"#
+            let .Some(from) = said.worker() else { fail bloodwright.Error.Closed { during: "worker()" } }
+            assert from.url() == worker.url()
+            assert page.console_messages()?.len() == 1
+            assert worker.eval<u64>("n + 1")? == 2
+            assert worker.eval<str>("Promise.resolve(typeof document)")? == "undefined"
+            assert refusal(try worker.eval<u64>("nope")).contains("nope is not defined")
+            worker.run("n = 7")?
+            assert worker.eval<u64>("n")? == 7
+            page.run("w.postMessage(21)")?
+            page.wait_for_function("window.got === 42")?
+
+            page.run("w.postMessage('throw')")?
+            assert page.wait_for_page_error("")?.name == "TypeError"
+
+            assert worker.eval<str>("fetch('/data').then(r => r.text())")? == "data"
+
+            // The page ends one, and the other ends itself.
+            page.run("window.v = new Worker('/worker.js'); 0")?
+            let other = page.wait_for_worker()?
+            assert page.workers()?.len() == 2
+            assert !worker.is_closed()?
+            page.run("w.terminate()")?
+            worker.wait_for_close()?
+            assert worker.is_closed()?
+            assert refusal(try worker.eval<u64>("1")) == "eval failed: the worker is closed"
+            assert page.workers()?.len() == 1
+            page.run("v.postMessage('end')")?
+            other.wait_for_close()?
+            assert page.workers()?.is_empty()
+
+            // A navigation ends them too.
+            page.run("new Worker('/worker.js'); 0")?
+            let last = page.wait_for_worker()?
+            page.goto("about:blank")?
+            last.wait_for_close()?
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the service workers of a context" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?.with_timeout(5_000)
+        let other = bloodwright.new_context()?
+        let page = context.new_page()?
+        let _ = other.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/leaf")?
+            assert context.service_workers()?.is_empty()
+            page.run("navigator.serviceWorker.register('/service.js'); 0")?
+            let .ServiceWorker(worker) = context.wait_for_event(.ServiceWorker)? else { fail bloodwright.Error.Closed { during: "ServiceWorker" } }
+            assert worker.url() == "http://127.0.0.1:$port/service.js"
+            assert context.service_workers()?.len() == 1
+            assert other.service_workers()?.is_empty()
+            assert page.workers()?.is_empty()
+            let .Console(said) = context.wait_for_event(.Console)? else { fail bloodwright.Error.Closed { during: "Console" } }
+            assert said.text == "service up" && said.page().is_none()
+            assert worker.eval<u64>("self.answer ?? 42")? == 42
+        }?
+        context.close()?
+    }
+}

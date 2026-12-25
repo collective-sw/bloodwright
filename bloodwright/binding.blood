@@ -92,9 +92,11 @@ priv fn check_name(call: str, name: str) fails { Error } {
     if !plain { fail .Protocol { method: call.clone(), detail: "${json_string(name)} is not a name that JavaScript can call" } }
 }
 
+priv fn expose_script(name: str) -> str { "$EXPOSE_JS(${json_string(name)})" }
+
 priv fn install_function(p: Page, name: str) needs { Browser } fails { Error } {
     cdp_add_binding(p.session, CALL_BINDING)?
-    let script = "$EXPOSE_JS(${json_string(name)})"
+    let script = expose_script(name)
     cdp_add_init_script(p.session, script)?
     // The documents that are open already.
     for state in Browser.frames(p.session) {

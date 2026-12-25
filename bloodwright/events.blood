@@ -159,7 +159,8 @@ pub fn PageError.page(e: PageError) -> Option<Page> { e.page.clone() }
 // ---- The log of a page ---------------------------------------------------------------------------
 
 /// How the call of a kind of event reads, for messages.
-priv fn kind_name(kind: EventKind) -> str { ".$kind" }
+/// As it is written in a call: `.Console`.
+priv fn kind_name(kind: EventKind) -> str { "$kind".replace("EventKind", "") }
 
 priv fn query_page(p: Page, kind: EventKind) -> EventQuery { EventQuery { source: .Page(p.session.clone()), kind } }
 

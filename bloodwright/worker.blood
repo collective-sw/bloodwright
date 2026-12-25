@@ -16,6 +16,9 @@ pub fn Page.workers(p: Page) -> Vec<Worker> needs { Browser } fails { Error } {
 }
 
 /// The next worker that the page has started. Waits for it if it is not there yet.
+///
+/// Its script can still be on its way. Wait for something that it says or does before you ask for
+/// what it makes.
 pub fn Page.wait_for_worker(p: Page) -> Worker needs { Browser } fails { Error } {
     let .Worker(worker) = next_logged(p, "wait_for_worker", query_page(p, .Worker))? else { fail wrong_event("wait_for_worker") }
     Worker { timeout_ms: p.timeout_ms, ..worker.clone() }

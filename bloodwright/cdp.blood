@@ -784,6 +784,33 @@ priv fn cdp_point(params: str) -> Option<(f64, f64)> {
     } catch { std.json.Bad { .. } => .None }
 }
 
+/// Asks how many frames up the scripts of a frame can look.
+priv fn cdp_climb_command(session: str, scope: u64) -> Command {
+    let script = json_string("(() => { let steps = 0, view = window; for (; view.frameElement; steps++) view = view.parent; return steps })()")
+    Command { session: session.clone(), method: "Runtime.evaluate", params: "{\"contextId\":$scope,\"expression\":$script,\"returnByValue\":true}" }
+}
+
+priv fn cdp_climbed(reply: str) -> u64 fails { std.json.Bad } { std.json.Cursor.new(reply).field("result")?.u64_or("value", 0)? }
+
+/// The place that a mouse or touch event is for. The end of a touch has none.
+priv fn cdp_aim(params: str) -> (f64, f64) {
+    if cdp_point(params) is .Some(point) { return point }
+    try {
+        let .Some(points) = std.json.Cursor.new(params).opt_field("touchPoints")? else { return (0.0, 0.0) }
+        cdp_point(raw_json(points.index(0)?)?) ?? (0.0, 0.0)
+    } catch { std.json.Bad { .. } => (0.0, 0.0) }
+}
+
+/// Asks to scroll until a point of the document in an `<iframe>` can be seen.
+priv fn cdp_show_command(session: str, owner: str, box: str, x: f64, y: f64) -> Command fails { std.json.Bad } {
+    let node = std.json.Cursor.new(owner).field("backendNodeId")?.as_u64()?
+    // The point is counted from the outside of the border.
+    let edge = std.json.Cursor.new(box).field("model")?.field("border")?
+    let (left, top) = cdp_box_corner(box)?
+    let (right, down) = (left - edge.index(0)?.as_f64()? + x, top - edge.index(1)?.as_f64()? + y)
+    Command { session: session.clone(), method: "DOM.scrollIntoViewIfNeeded", params: "{\"backendNodeId\":$node,\"rect\":{\"x\":$right,\"y\":$down,\"width\":1,\"height\":1}}" }
+}
+
 /// Asks for the `<iframe>` of a frame.
 priv fn cdp_frame_owner_command(session: str, frame: str) -> Command {
     Command { session: session.clone(), method: "DOM.getFrameOwner", params: "{\"frameId\":${json_string(frame)}}" }
@@ -839,6 +866,15 @@ priv fn cdp_collect_garbage(session: str) needs { Browser } fails { Error } { le
 /// Gives the documents of a page, now and later, a function `name` whose calls are events.
 priv fn cdp_add_binding(session: str, name: str) needs { Browser } fails { Error } {
     let _ = cdp_call(session, "Runtime.addBinding", "{\"name\":${json_string(name)}}", COMMAND_TIMEOUT_MS)?
+}
+
+/// What gives a page that is being opened a function: the way to call the test, and the script that
+/// uses it, for the documents to come.
+priv fn cdp_expose_commands(name: str, script: str) -> Vec<Command> {
+    [
+        Command { session: "", method: "Runtime.addBinding", params: "{\"name\":${json_string(name)}}" },
+        Command { session: "", method: "Page.addScriptToEvaluateOnNewDocument", params: "{\"source\":${json_string(script)}}" },
+    ]
 }
 
 /// Runs JavaScript in the document `scope` of a session and ignores its value.
@@ -961,7 +997,7 @@ priv fn read_seen(method: str, event: std.json.Cursor) -> Seen fails { std.json.
         "Page.frameNavigated" => {
             let frame = params.field("frame")?
             let url = "${frame.str_or("url", "")?}${frame.str_or("urlFragment", "")?}"
-            .FrameNavigated { id: frame.field("id")?.as_str()?, parent: frame.str_or("parentId", "")?, name: frame.str_or("name", "")?, url, loader: frame.str_or("loaderId", "")?, restored: params.str_or("type", "")? == "BackForwardCacheRestore" }
+            .FrameNavigated { id: frame.field("id")?.as_str()?, parent: frame.str_or("parentId", "")?, name: frame.str_or("name", "")?, url, loader: frame.str_or("loaderId", "")?, failed: frame.str_or("unreachableUrl", "")?, restored: params.str_or("type", "")? == "BackForwardCacheRestore" }
         },
         "Page.navigatedWithinDocument" => .FrameMoved { id: params.field("frameId")?.as_str()?, url: params.str_or("url", "")? },
         // With "swap" the frame goes on in another process.
