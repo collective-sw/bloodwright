@@ -88,8 +88,10 @@ test "force acts at once on what is not ready, and trial does not act at all" {
         quick.locator("#pad").hover(bloodwright.HoverOptions { trial: true })?
         assert quick.eval<u64>("log.length + moves.length")? == 0
         // Nor does it keep the next click from the page, wherever that goes.
+        quick.run("window.through = 0; over.onclick = () => { through++ }")?
         quick.locator("#pad").click(trial)?
         quick.mouse_click(130.0, 280.0)?
+        assert quick.eval<u64>("through")? == 1
         assert quick.eval<str>("said(0, 1)")? == "mousedown over, mouseup over, click over"
         assert before_count(message(try quick.locator("#under").click(trial))) == "click locator(\"#under\"): timed out after 60ms; element was covered by <div#over>"
         context.close()?
