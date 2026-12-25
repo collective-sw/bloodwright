@@ -6,7 +6,7 @@ Releases are Git tags, listed with their notes on the [releases page](https://gi
 
 ## How much of Playwright it covers
 
-Counted against Playwright for Chrome. Firefox and WebKit are out of scope.
+Counted against Playwright for Chrome. Firefox and WebKit are out of scope. [COVERAGE.md](COVERAGE.md) lists every feature of Playwright Test and every member of the library, with the Bloodwright call for each and what is missing.
 
 | Part of Playwright | Total | Done | In part | Not built |
 |---|---|---|---|---|
