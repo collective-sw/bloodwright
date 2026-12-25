@@ -42,8 +42,7 @@ pub fn Locator.drag_to(l: Locator, target: Locator, options: DragOptions = DragO
     // Chrome looks for what is dragged where the button went down. Once the page has scrolled, that is
     // something else, so the drag must begin before.
     let near = try wait_answer(mut to_wait, l.session, chain_js(target, .Every, LOOK_NEAR, ""))
-    // A frame of another site would take the first move, and the page around it could begin nothing.
-    let far = near is .Ok(answer) && (answer.state == "far" || answer.session != from.session)
+    let far = near is .Ok(answer) && answer.state == "far"
     let dragged = try drag_from(l, wait, mut to_wait, from, to_js, options.steps, far)
     // After a failure too, so that the page can go on with drags of its own.
     let r = try cdp_intercept_drags(l.session, false, answer_time(wait))
