@@ -1,0 +1,101 @@
+namespace e2e
+
+// Where a ported suite showed that Bloodwright did something else than Playwright.
+
+const PARITY_PAGE: str = r#"<!DOCTYPE html><body style="margin:0">
+    <style>button, .cover { position: fixed; width: 100px; height: 50px; margin: 0 }</style>
+    <button id="a" style="left:0;top:0">A</button><button id="b" style="left:200px;top:200px">B</button>
+    <button id="under" style="left:400px;top:0">Under</button><div class="cover" style="left:420px;top:10px;width:60px;height:30px;background:red"></div>
+    <div id="card" draggable="true" style="position:fixed;left:0;top:400px;width:50px;height:50px">card</div>
+    <div id="box" style="position:fixed;left:200px;top:400px;width:50px;height:50px">box</div>
+    <h3 style="position:fixed;left:0;top:300px;text-transform:uppercase">Unassigned</h3>
+    <script>
+      window.log = []; window.moves = [];
+      for (const kind of ["mousedown", "mouseup"]) addEventListener(kind, e => log.push(kind + " " + (e.target.id || e.target.localName) + "@" + e.clientX + "," + e.clientY));
+      addEventListener("mousemove", e => moves.push(e.clientX + "," + e.clientY + "," + e.buttons));
+      under.onkeydown = e => log.push("key " + e.key);
+      box.ondragover = e => e.preventDefault();
+      window.told = list => { const text = list.join(" "); list.length = 0; return text; };
+    </script>"#
+
+@tag("chrome")
+test "the mouse is where the last action left it, for raw presses" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content(PARITY_PAGE)?
+        let a = page.locator("#a")
+        let b = page.locator("#b")
+        let shift = bloodwright.HoverOptions { modifiers: [.Shift] }
+        a.click()?
+        b.hover()?
+        page.mouse_down()?
+        page.mouse_up()?
+        assert page.eval<str>("told(log)")? == "mousedown a@50,25 mouseup a@50,25 mousedown b@250,225 mouseup b@250,225"
+        // Each action in turn, with the other button as the place before.
+        a.hover(shift)?
+        page.mouse_down()?
+        page.mouse_up()?
+        assert page.eval<str>("told(log)")? == "mousedown a@50,25 mouseup a@50,25"
+        b.click(bloodwright.ClickOptions { position: .Some(bloodwright.Point { x: 3.0, y: 4.0 }), modifiers: [.Shift], steps: 3 })?
+        page.run("log.length = 0")?
+        page.mouse_down()?
+        page.mouse_up()?
+        assert page.eval<str>("told(log)")? == "mousedown b@205,206 mouseup b@205,206"
+        a.dblclick()?
+        page.run("log.length = 0")?
+        page.mouse_down()?
+        page.mouse_up()?
+        assert page.eval<str>("told(log)")? == "mousedown a@50,25 mouseup a@50,25"
+        // Scrolling and a finger do not move the mouse, and neither does a trial.
+        b.scroll_into_view()?
+        b.hover(bloodwright.HoverOptions { trial: true })?
+        b.click(bloodwright.ClickOptions { trial: true })?
+        page.mouse_down()?
+        page.mouse_up()?
+        assert page.eval<str>("told(log)")? == "mousedown a@50,25 mouseup a@50,25"
+    }
+}
+
+@tag("chrome")
+test "a drag leaves the mouse on its target, and lets go of the button" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content(PARITY_PAGE)?
+        // An HTML drag, and then one that only the mouse makes.
+        page.locator("#card").drag_to(page.locator("#box"))?
+        page.run("log.length = 0")?
+        page.mouse_down()?
+        page.mouse_up()?
+        assert page.eval<str>("told(log)")? == "mousedown box@225,425 mouseup box@225,425"
+        page.locator("#a").drag_to(page.locator("#b"))?
+        page.run("log.length = moves.length = 0")?
+        page.mouse_move(260.0, 230.0)?
+        assert page.eval<str>("told(moves)")? == "260,230,0"
+        page.mouse_down()?
+        page.mouse_up()?
+        assert page.eval<str>("told(log)")? == "mousedown b@260,230 mouseup b@260,230"
+    }
+}
+
+@tag("chrome")
+test "an action goes on from where raw moves left the mouse, with the button that is held" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content(PARITY_PAGE)?
+        page.mouse_move(150.0, 125.0)?
+        page.run("moves.length = 0")?
+        page.locator("#b").hover(bloodwright.HoverOptions { steps: 2 })?
+        assert page.eval<str>("told(moves)")? == "200,175,0 250,225,0"
+        page.mouse_move(150.0, 125.0)?
+        page.run("moves.length = 0")?
+        page.locator("#b").click(bloodwright.ClickOptions { steps: 2 })?
+        assert page.eval<str>("moves.slice(0, 2).join(' ')")? == "200,175,0 250,225,0"
+        // Dragging by hand, as the guide of Playwright shows it.
+        page.locator("#a").hover()?
+        page.mouse_down()?
+        page.run("moves.length = log.length = 0")?
+        page.locator("#b").hover()?
+        page.mouse_up()?
+        assert page.eval<str>("told(moves) + ' ' + told(log)")? == "250,225,1 mouseup b@250,225"
+    }
+}

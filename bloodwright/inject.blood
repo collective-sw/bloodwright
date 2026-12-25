@@ -461,9 +461,8 @@ priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisa
     el.focus();
     return within(el, focusedIn(el)) ? {} : { state: "unusable", detail: "cannot take the focus" };
   }
-  const [x, y] = middle(), mouse = Symbol.for("bloodwright.mouse"), from = window[mouse] ?? [0, 0];
-  const answer = { x, y, rect: { x: from[0], y: from[1], width: 0, height: 0 }, what: /Mac/.test(navigator.platform) ? "mac" : "" };
-  if (plan.act !== "look") window[mouse] = [x, y];
+  const [x, y] = middle();
+  const answer = { x, y, what: /Mac/.test(navigator.platform) ? "mac" : "" };
   if (plan.act !== "click" || plan.force) return answer;
   const steps = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "contextmenu"];
   // Every window that could get the click has its guard: the one of the element, and those around it.

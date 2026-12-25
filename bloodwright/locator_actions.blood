@@ -299,9 +299,7 @@ pub fn Locator.hover(l: Locator, options: HoverOptions = HoverOptions {}) needs 
     try {
         hold_modifiers(wait, l.session, own)?
         let moved = try {
-            if options.steps > 1 { move_mouse(wait, l.session, found, options.steps, held)? }
-            if held == 0 { cdp_mouse_hover(l.session, found.x ?? 0.0, found.y ?? 0.0, answer_time(wait))? }
-            else { cdp_mouse_glide(l.session, found.x ?? 0.0, found.y ?? 0.0, false, held, answer_time(wait))? }
+            move_mouse(wait, l.session, found, options.steps, held, true)?
         }
         let freed = try free_modifiers(wait, l.session, own)
         moved?
