@@ -156,7 +156,7 @@ priv fn keep_page(plan: TestPlan, page: Page, number: u64, failed: bool, retry: 
     }
     let missing: Vec<str> = []
     if picture && answers {
-        match try cdp_screenshot(page.session) {
+        match try kept_picture(page, plan.picture) {
             .Ok(bytes) => keep_file("page-$number.png", "page $number", bytes, "image/png", mut missing),
             .Err(e) => missing.push("no picture: ${e.message()}"),
         }
@@ -176,6 +176,14 @@ priv fn keep_page(plan: TestPlan, page: Page, number: u64, failed: bool, retry: 
         keep_file("page-$number.txt", "console of page $number", std.bytes.of_str("${std.text.join(log, "\n")}\n"), "text/plain", mut missing)
     }
     for why in missing { notes.push("page $number: $why") }
+}
+
+/// The usual picture asks Chrome for one thing only, so a page in trouble can still give it.
+priv fn kept_picture(page: Page, options: ShotOptions) -> Vec<u8> needs { Browser } fails { Error } {
+    let usual = options.mask.is_empty() && options.style.is_empty() && options.clip.is_none() && options.scale == .Device
+        && !(options.full_page || options.omit_background || options.hold_still || options.stop_motion || options.hide_caret)
+    if usual { return cdp_screenshot(page.session)? }
+    page.clone().with_timeout(LAST_LOOK_MS).screenshot(options)?.bytes
 }
 
 /// A text from the page, if it answers.
@@ -200,7 +208,7 @@ priv fn write_result(state: TestState, result: TestResult) needs { std.sys.Fs } 
 
 priv fn result_json(state: TestState, result: TestResult) -> str {
     let status = match result.status { .Passed => "passed", .Failed => "failed", .Skipped => "skipped" }
-    let attachments = ["{\"name\":${json_string(one.name)},\"path\":${json_string(one.path)},\"content_type\":${json_string(one.content_type)}}" for one in result.attachments]
+    let attachments = ["{\"name\":${json_string(one.name)},\"path\":${json_string(one.path)},\"content_type\":${json_string(one.content_type)}${attached_in(one)}}" for one in result.attachments]
     let annotations = ["{\"type\":${json_string(one.kind)},\"description\":${json_string(one.description)}}" for one in result.annotations]
     let soft = [json_string(why) for why in result.soft_failures]
     let error = if result.error.is_empty() { "null" } else { json_string(result.error) }
@@ -212,6 +220,9 @@ priv fn result_json(state: TestState, result: TestResult) -> str {
     "{${std.text.join(members, ",")}}\n"
 }
 
+/// The steps of an attachment, in their order. Only one that was attached in a step has them.
+priv fn attached_in(one: Attachment) -> str { if one.steps.is_empty() { "" } else { ",\"steps\":[${std.text.join([json_string(name) for name in one.steps], ",")}]" } }
+
 /// The steps inside `parent`, with those inside of them.
 priv fn steps_json(steps: Vec<TestStep>, parent: Option<u64>) -> str {
     let rows: Vec<str> = []
@@ -219,7 +230,7 @@ priv fn steps_json(steps: Vec<TestStep>, parent: Option<u64>) -> str {
         if steps[i].parent != parent { continue }
         let error = if steps[i].error.is_empty() { "null" } else { json_string(steps[i].error) }
         let inside = if steps[i].boxed { "[]" } else { steps_json(steps, .Some(i)) }
-        let skipped = if steps[i].end == .Skipped { ",\"skipped\":true" } else { "" }
+        let skipped = if steps[i].end == .Skipped { ",\"skipped\":true${if steps[i].reason.is_empty() { "" } else { ",\"reason\":${json_string(steps[i].reason)}" }}" } else { "" }
         rows.push("{\"name\":${json_string(steps[i].name)},\"duration_ms\":${steps[i].duration_ms},\"error\":$error,\"steps\":$inside$skipped}")
     }
     "[${std.text.join(rows, ",")}]"

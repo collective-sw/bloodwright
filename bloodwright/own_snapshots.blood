@@ -11,44 +11,65 @@ pub fn test_snapshots() -> SnapshotOptions needs { Test } { in_test(Test.state()
 priv fn in_test(state: TestState, options: SnapshotOptions) -> SnapshotOptions {
     let dir = if options.dir.is_empty() { state.snapshot_dir.clone() } else { options.dir.clone() }
     let results_dir = if options.results_dir.is_empty() && state.writes { state.folder.clone() } else { options.results_dir.clone() }
-    SnapshotOptions { dir, results_dir, ..options.clone() }
+    let owner = SnapshotOwner { lends_dir: options.dir.is_empty(), ..owner_in(state) }
+    SnapshotOptions { dir, results_dir, owner, ..options.clone() }
 }
 
-/// The path of the baseline `name`, which needs its ending: `snapshot_path("menu.png")`.
+/// The path of the baseline `name`, which needs its ending: `snapshot_path("menu.png")`. This is where it is
+/// without a `snapshotPathTemplate` in the project. `snapshot_path_of` follows that.
 pub fn snapshot_path(name: str) -> str needs { Test } { std.path.join(Test.state().snapshot_dir, name) }
 
-/// The next name: "the-menu-opens-1", and with a project "the-menu-opens-1-phone".
-priv fn next_snapshot() -> str needs { Test } {
+/// The path of the baseline `name` of this kind, as the calls that compare find it with `test_snapshots()`.
+/// `name` can leave out the ending when the kind has only one: ".png" for `.Screenshot`, ".aria.yml" for
+/// `.Aria`.
+pub fn snapshot_path_of(kind: SnapshotKind, name: str) -> str needs { Test } fails { Error } {
+    let state = Test.state()
+    let known = match kind { .Screenshot => ".png", .Aria => ".aria.yml", .Snapshot => "" }
+    let ending = if !known.is_empty() { known } else {
+        let at = name.rfind(".") ?? fail .Snapshot { name: name.clone(), detail: "write its ending too, such as .txt, .png or .bin" }
+        name[at..name.len()].clone()
+    }
+    let stem = if name.ends_with(ending) { name[0..name.len() - ending.len()].clone() } else { name.clone() }
+    let template = template_for(state.rules, kind)
+    if template.is_empty() { return std.path.join(state.snapshot_dir, "$stem$ending") }
+    let values = TemplateValues { owner: owner_in(state), test_dir: state.rules.test_dir.clone(), dir: state.snapshot_dir.clone(), project: state.setup.project.clone(), arg: stem, ext: ending }
+    match fill_template(template, values) { .Ok(path) => path.clone(), .Err(why) => fail .Snapshot { name: name.clone(), detail: "$template: $why" } }
+}
+
+/// The next name: "the-menu-opens-1", and with a project "the-menu-opens-1-phone". A template of the
+/// project says itself where the name of the project goes.
+priv fn next_snapshot(kind: SnapshotKind) -> str needs { Test } {
     Test.change(.SnapshotNamed)
     let state = Test.state()
-    "${slug(state.name)}-${state.unnamed}${if state.setup.project.is_empty() { "" } else { "-${slug(state.setup.project)}" }}"
+    let project = if state.setup.project.is_empty() || !template_for(state.rules, kind).is_empty() { "" } else { "-${slug(state.setup.project)}" }
+    "${slug(state.name)}-${state.unnamed}$project"
 }
 
 /// As `Page.expect_screenshot`, with a name from the test. The first one in a test is always the same
 /// one, so the order of these calls must not change.
 pub fn Page.expect_own_screenshot(p: Page, options: SnapshotOptions = SnapshotOptions {}) needs { Browser, Test, std.sys.Fs, std.sys.Env } fails { Error } {
-    let name = next_snapshot()
+    let name = next_snapshot(.Screenshot)
     let own = in_test(Test.state(), options)
     with_evidence(own, name, ".png", "image/png", try p.expect_screenshot(name, own))?
 }
 
 /// As `Locator.expect_screenshot`, with a name from the test.
 pub fn Locator.expect_own_screenshot(l: Locator, options: SnapshotOptions = SnapshotOptions {}) needs { Browser, Test, std.sys.Fs, std.sys.Env } fails { Error } {
-    let name = next_snapshot()
+    let name = next_snapshot(.Screenshot)
     let own = in_test(Test.state(), options)
     with_evidence(own, name, ".png", "image/png", try l.expect_screenshot(name, own))?
 }
 
 /// As `Locator.expect_aria_snapshot`, with a name from the test.
 pub fn Locator.expect_own_aria_snapshot(l: Locator, options: SnapshotOptions = SnapshotOptions {}) needs { Browser, Test, std.sys.Fs, std.sys.Env } fails { Error } {
-    let name = next_snapshot()
+    let name = next_snapshot(.Aria)
     let own = in_test(Test.state(), options)
     with_evidence(own, name, ".aria.yml", "text/plain", try l.expect_aria_snapshot(name, own))?
 }
 
 /// As `expect_snapshot`, with a name from the test.
 pub fn expect_own_snapshot(text: str, options: SnapshotOptions = SnapshotOptions {}) needs { Test, std.sys.Fs, std.sys.Env } fails { Error } {
-    let name = next_snapshot()
+    let name = next_snapshot(.Snapshot)
     let own = in_test(Test.state(), options)
     with_evidence(own, name, ".txt", "text/plain", try expect_snapshot(name, text, own))?
 }

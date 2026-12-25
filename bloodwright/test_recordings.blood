@@ -1,0 +1,211 @@
+// The traces and videos of a test. Every context that a test opens is recorded as `TestOptions.trace` and
+// `TestOptions.video` say, and the steps of the test are groups in its traces.
+//
+// `Browser.InTest` is told when a context opens and when it is about to close. A context can close in the
+// middle of a test, when nobody knows yet how the test will go. So its files wait in a folder of their own
+// until the end, which moves them to their names or deletes them.
+//
+// `step` has no browser. What it does is news for the recordings, and `Browser.InTest` passes the news on
+// before the next thing that a recording notes.
+
+namespace bloodwright
+
+/// The recordings of one context of the test.
+priv struct TestRecord {
+    context: Context,
+    trace: RecordingMode,
+    video: RecordingMode,
+    /// Whether they are over, because the context is closed.
+    over: bool = false,
+    /// What was written then.
+    files: Vec<RecordedFile> = [],
+}
+
+/// Something that a step did.
+pub enum StepNews {
+    Began { id: u64, name: str, place: Option<SourcePlace>, at: u64 },
+    Ended { id: u64, at: u64 },
+    /// Why it has failed, which is known only later.
+    Failed { id: u64, why: str },
+}
+
+// ---- Steps ------------------------------------------------------------------------------------------
+
+priv fn step_note(news: StepNews, context: str) -> TapeNote {
+    match news {
+        .Began { id, name, place, at } => .TestStep { context: context.clone(), id, step: TapeStep { call: viewer_call("group", .Context), title: name.clone(), params: [("name", json_string(name))], place: place.clone(), start: at.to_f64() } },
+        .Ended { id, at } => .TestStepEnd { id, at: at.to_f64() },
+        .Failed { id, why } => .TestStepFailed { id, why: why.clone() },
+    }
+}
+
+/// Tells the recordings what the steps did since the last time. `Browser` is the one below `Browser.InTest`.
+priv fn tell_steps() needs { Test, Browser } { for one in Test.step_news() { Browser.tape(step_note(one, "")) } }
+
+/// Tells a recording that has just begun which steps are under way.
+priv fn tell_open_steps(context: str) needs { Test, Browser } {
+    Test.change(.Taped)
+    let t = Test.state()
+    for id in t.open { Browser.tape(step_note(.Began { id, name: t.steps[id].name.clone(), place: t.steps[id].place.clone(), at: t.steps[id].began }, context)) }
+}
+
+/// A step of the test begins, in the tape of `context`, or in all of them when that is empty.
+priv fn tape_test_step(mut m: Mux, context: str, id: u64, step: TapeStep) {
+    cut_step(mut m)
+    for i in 0..m.studio.tapes.len() {
+        if !context.is_empty() && m.studio.tapes[i].context != context { continue }
+        m.studio.count += 1
+        let number = m.studio.count
+        // One that was under way before the recording begins with it.
+        let start = if step.start < m.studio.tapes[i].clock { m.studio.tapes[i].clock } else { step.start }
+        let group = innermost(m.studio.tapes[i])
+        m.studio.tapes[i].steps.push(TapeStep { number, start, end: start, group, context: m.studio.tapes[i].context.clone(), ..step.clone() })
+        m.studio.tapes[i].groups.push(number)
+        m.studio.tapes[i].test_steps.push((id, number))
+    }
+}
+
+/// It ends, and with it the groups that the test has opened in it and not ended.
+priv fn tape_test_step_end(mut m: Mux, id: u64, at: f64) {
+    cut_step(mut m)
+    for tape in mut m.studio.tapes {
+        let number = test_step_number(tape, id) ?? continue
+        while !tape.groups.is_empty() {
+            let inside = tape.groups.pop() ?? break
+            for step in mut tape.steps { if step.number == inside { step.end = if at < step.start { step.start } else { at } } }
+            if inside == number { break }
+        }
+    }
+}
+
+priv fn tape_test_step_failed(mut m: Mux, id: u64, why: str) {
+    for tape in mut m.studio.tapes {
+        let number = test_step_number(tape, id) ?? continue
+        for step in mut tape.steps { if step.number == number { step.error = why.clone() } }
+    }
+}
+
+priv fn test_step_number(t: Tape, id: u64) -> Option<u64> {
+    for (known, number) in t.test_steps { if known == id { return .Some(number) } }
+    .None
+}
+
+/// Notes the end of a step. One that was skipped at its beginning has done nothing and is not told at all.
+priv fn news_of_end(mut news: Vec<StepNews>, id: u64, now: u64, skipped: bool) {
+    if skipped && !news.is_empty() && news[news.len() - 1] is .Began { id: last, .. } && last == id { news.truncate(news.len() - 1); return }
+    news.push(.Ended { id, at: now })
+}
+
+/// Whether the innermost group is a step of the test, which only that ends.
+priv fn is_in_test_step(t: Tape) -> bool {
+    let inside = innermost(t)
+    t.test_steps.any({ one => one.1 == inside })
+}
+
+// ---- Recordings ------------------------------------------------------------------------------------
+
+/// Records a context of the test from now on, as the test wants it. What the test records of it itself is
+/// left to it.
+priv fn record_opened(c: Context) needs { Test, Browser } fails { Error } {
+    let t = Test.state()
+    if !t.running || (t.trace == .Off && t.video == .Off) { return }
+    let own = Browser.page_state(settings_key(c))
+    let video = if own.filmed.is_some() { RecordingMode.Off } else { t.video }
+    begin_record(c, t.trace, video, t)?
+    if t.trace != .Off { tell_open_steps(c.id) }
+}
+
+priv fn begin_record(c: Context, trace: RecordingMode, video: RecordingMode, t: TestState) needs { Test, Browser } fails { Error } {
+    if trace == .Off && video == .Off { return }
+    let _ = c.start_recordings(RecordingPlan { trace, video, retry: t.retry, title: t.name.clone(), video_size: t.video_size })?
+    Test.change(.Recorded(TestRecord { context: c.clone(), trace, video }))
+}
+
+/// Records this context of a test, whatever `TestOptions.trace` and `TestOptions.video` say:
+///
+///     context.keep_recordings(.On)?
+///
+/// The files are kept or dropped at the end of the test, as those modes would have it. If the test keeps no
+/// files otherwise, it does from now on. A context that is recorded already is an error.
+pub fn Context.keep_recordings(c: Context, trace: RecordingMode = .On, video: RecordingMode = .Off) needs { Test, Browser, std.sys.Fs } fails { Error } {
+    let t = Test.state()
+    if !t.running { fail .Check { detail: "keep_recordings is for the body of page_test or run_test; anywhere else, use start_recordings" } }
+    let (traced, filmed) = (started_mode(trace, t.retry), started_mode(video, t.retry))
+    if traced == .Off && filmed == .Off { return }
+    begin_record(c, traced, filmed, t)?
+    if !t.writes {
+        Test.change(.Writes)
+        prepare_folder()?
+    }
+}
+
+/// Ends the recordings of a context that is about to close. Whether they are kept shows at the end.
+priv fn end_closing(c: Context) needs { Test, Browser, std.sys.Fs } {
+    let t = Test.state()
+    if t.records.is_empty() { return }
+    tell_steps()
+    for i in 0..t.records.len() {
+        let one = t.records[i]
+        if one.over || one.context.id != c.id { continue }
+        let folder = waiting_folder(t, i)
+        match try running_record(one).finish(.Failed { folder }) {
+            .Ok(files) => Test.change(.RecordOver { at: i, files }),
+            .Err(e) => {
+                Test.change(.RecordOver { at: i, files: [] })
+                Test.change(.RecordFault(e.message()))
+            },
+        }
+    }
+}
+
+priv fn running_record(one: TestRecord) -> TestRecordings { TestRecordings { context: one.context.clone(), trace: one.trace, video: one.video } }
+
+priv const WAITING_RECORDS: str = "recordings"
+
+priv fn waiting_folder(t: TestState, at: u64) -> str { "${t.folder}/$WAITING_RECORDS/${at + 1}" }
+
+/// Ends all recordings of the test and attaches the files that are kept, in the order in which the contexts
+/// were opened: "trace.zip", "trace-2.zip", "video.mov", "video-2.mov". Those of a test that was skipped are
+/// dropped. Gives what went wrong.
+priv fn end_records(status: TestStatus, after_ms: u64) -> Vec<str> needs { Test, Browser, std.sys.Fs } {
+    let t = Test.state()
+    let faults = t.record_faults.clone()
+    if t.records.is_empty() { return faults }
+    let failed = status == .Failed
+    let (traces, videos): (u64, u64) = (0, 0)
+    for i in 0..t.records.len() {
+        let one = t.records[i]
+        let files = one.files.clone()
+        if !one.over {
+            // A page that hangs must not take the time of the others.
+            Test.change(.WrapUp(after_ms))
+            let folder = waiting_folder(t, i)
+            let end = if status == .Skipped { RecordingEnd.Drop } else if failed { RecordingEnd.Failed { folder } } else { RecordingEnd.Passed { folder } }
+            match try running_record(one).finish(end) { .Ok(some) => { files = some.clone() }, .Err(e) => faults.push(e.message()) }
+        }
+        for file in files {
+            let is_trace = file.name == "trace"
+            if status == .Skipped || !is_kept(if is_trace { one.trace } else { one.video }, failed) { continue }
+            let number: u64 = if is_trace { traces += 1; traces } else { videos += 1; videos }
+            match try settle_record(t.folder, file, if is_trace { "trace" } else { "video" }, number) { .Ok(kept) => Test.change(.Attach(kept)), .Err(e) => faults.push(e.message()) }
+        }
+    }
+    let waiting = "${t.folder}/$WAITING_RECORDS"
+    if std.sys.Fs.exists(waiting) ?? false { try { std.sys.Fs.remove_tree(waiting)? } catch { e => faults.push(output_fault(waiting, e).message()) } }
+    faults
+}
+
+/// Moves a file to the folder of the test, under a name that nothing there has.
+priv fn settle_record(folder: str, file: RecordedFile, stem: str, first: u64) -> Attachment needs { std.sys.Fs } fails { Error } {
+    let parts = std.path.file_name(file.path) ?? file.path.clone()
+    let ending = parts[(parts.rfind(".") ?? parts.len())..parts.len()].clone()
+    let number = first
+    let name = if number == 1 { stem.clone() } else { "$stem-$number" }
+    while std.sys.Fs.exists("$folder/$name$ending") ?? false {
+        number += 1
+        name = "$stem-$number"
+    }
+    let path = "$folder/$name$ending"
+    try { std.sys.Fs.rename(file.path, path)? } catch { e => fail output_fault(path, e) }
+    Attachment { name: name.clone(), path: "$name$ending", content_type: file.content_type.clone() }
+}

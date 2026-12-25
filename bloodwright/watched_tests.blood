@@ -1,0 +1,69 @@
+// How a project, the environment and a test ask for a window and for a pause. No browser runs here.
+
+namespace bloodwright
+
+@tag("unit")
+test "a project and PWDEBUG say how the browser of ChromeTest starts" {
+    // The settings, `PWDEBUG`, whether there is a window, and the channel.
+    let rows: Vec<(str, str, bool, str)> = [
+        ("", "", false, ""), (r#"{"headless":false}"#, "", true, ""), (r#"{"headless":true,"channel":"chrome-beta"}"#, "", false, "chrome-beta"),
+        (r#"{"debug":true}"#, "", true, ""), (r#"{"debug":true,"headless":true}"#, "", true, ""), ("", "1", true, ""), ("", "console", true, ""),
+        (r#"{"debug":false}"#, "1", true, ""), ("", "0", false, ""), ("", "false", false, ""),
+        // What cannot be read is told by the test. Until then nothing opens.
+        (r#"{"headless":"no"}"#, "", false, ""),
+    ]
+    for (settings, pwdebug, window, channel) in rows {
+        let env = std.sys.EnvMap.from([("BLOODWRIGHT_PROJECT_OPTIONS", settings.clone()), ("PWDEBUG", pwdebug.clone())])?
+        provide { std.sys.Env.Fixed(move env), Installed("") } {
+            let options = usual_launch()?
+            assert options.headless == !window && options.channel == channel && options.executable.is_empty()
+            assert chrome_flags(options, "/p").any({ flag => flag.starts_with("--headless") }) == !window
+        }
+    }
+}
+
+@tag("unit")
+test "wrong values of these settings are told with their names" {
+    assert message(try read_project(r#"{"channel":"opera"}"#)) == "BLOODWRIGHT_PROJECT_OPTIONS: the channel \"opera\" is not known; use \"chrome\", \"chrome-beta\", \"chrome-dev\", \"chrome-canary\", \"chromium\" or \"chromium-headless-shell\""
+    for json in [r#"{"headless":"no"}"#, r#"{"debug":1}"#, r#"{"channel":true}"#] {
+        assert message(try read_project(json)).starts_with("BLOODWRIGHT_PROJECT_OPTIONS: not JSON with the settings of a project: ")
+    }
+}
+
+@tag("unit")
+test "a test that is to have a window does not get the headless shell" {
+    let shell = std.sys.EnvMap.from([("BLOODWRIGHT_CHROME", "/tools/chrome-headless-shell"), ("BLOODWRIGHT_PROJECT_OPTIONS", r#"{"headless":false}"#)])?
+    provide { std.sys.Env.Fixed(shell.clone()), Installed("/usr/bin/google-chrome") } { assert usual_launch()?.executable == "/usr/bin/google-chrome" }
+    provide { std.sys.Env.Fixed(move shell), Installed("") } {
+        assert message(try usual_launch()) == "could not start Chrome: BLOODWRIGHT_CHROME is a headless shell, which has no window, and no other Chrome was found; install Chrome, or set channel"
+        // A browser that runs already is as it is.
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODWRIGHT_ENDPOINT", "ws://127.0.0.1:1/x")?) } { assert usual_launch()?.executable.is_empty() }
+        // One without a window can have the shell, and a full Chrome can have a window.
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODWRIGHT_PROJECT_OPTIONS", "")?) } { assert usual_launch()?.executable.is_empty() }
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODWRIGHT_CHROME", "/opt/chrome")?) } { assert usual_launch()?.executable.is_empty() }
+        assert message(try with_a_window(LaunchOptions { headless: false, channel: "chromium-headless-shell" })) == "could not start Chrome: the channel \"chromium-headless-shell\" has no window; name another, such as \"chrome\""
+        assert with_a_window(LaunchOptions { headless: false, channel: "chrome" })?.executable.is_empty()
+    }
+}
+
+@tag("unit")
+test "a watched test has no limits but those of its checks" {
+    let settings = read_project(r#"{"timeout":10,"actionTimeout":20,"navigationTimeout":30}"#)?
+    let s = without_hurry(settings)
+    assert s.timeout_ms == .Some(0) && s.action_timeout_ms == .Some(0) && s.context.navigation_timeout_ms == 0 && s.checks.timeout_ms == .Some(5_000)
+    assert without_hurry(read_project(r#"{"expect":{"timeout":40}}"#)?).checks.timeout_ms == .Some(40)
+    // Whoever says it, the test is watched, and what the test says goes first.
+    let rows: Vec<(str, str, Option<bool>, bool)> = [("", "1", .None, true), (r#"{"debug":true}"#, "", .None, true), ("", "", .Some(true), true), (r#"{"debug":true}"#, "1", .Some(false), false), ("", "", .None, false)]
+    for (json, pwdebug, own, watched) in rows {
+        let env = run_env([("BLOODWRIGHT_PROJECT_OPTIONS", json.clone()), ("PWDEBUG", pwdebug.clone())])?
+        provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+            let result = attempt_test("slow", TestOptions { timeout_ms: .Some(10), debug: own }) { => try {
+                slow()
+                set_test_timeout(20)
+                step("long", StepOptions { timeout_ms: 5 }) { Browser.pause(1_000)?; Browser.pause(0)? }?
+            } }
+            assert (result.status == .Passed) == watched
+            assert (result.duration_ms == 1_000) == watched
+        }
+    }
+}

@@ -1,0 +1,63 @@
+// A test with a window, and a test that pauses. `bloodwright-test --headed` and `--debug` ask for them in
+// the settings of the project, and `PWDEBUG` in the environment does too, as for Playwright.
+
+namespace bloodwright
+
+/// Whether `PWDEBUG` asks for a pause: any value but "0" and "false" does.
+priv fn asks_for_debug(said: str) -> bool { !said.is_empty() && said != "0" && said != "false" }
+
+/// How the browser of `ChromeTest` starts.
+priv fn launch_of(s: ProjectSettings, pwdebug: str) -> LaunchOptions {
+    // Nobody can press a button without a window.
+    let debug = s.debug || asks_for_debug(pwdebug)
+    LaunchOptions { headless: !debug && s.headless, channel: s.channel.clone() }
+}
+
+priv fn usual_launch() -> LaunchOptions needs { std.sys.Process, std.sys.Env } fails { Error } {
+    // Settings that cannot be read are told by the test, which has a name and a report.
+    let settings = read_project(std.sys.Env.var_non_empty("BLOODWRIGHT_PROJECT_OPTIONS") ?? "") ?? ProjectSettings {}
+    let options = launch_of(settings, std.sys.Env.var_non_empty("PWDEBUG") ?? "")
+    if std.sys.Env.var_non_empty("BLOODWRIGHT_ENDPOINT").is_some() { return options }
+    with_a_window(options)?
+}
+
+priv fn is_headless_shell(path: str) -> bool { path.contains("headless-shell") || path.contains("headless_shell") }
+
+/// The headless shell starts and shows nothing, so a test that is to have a window gets another Chrome.
+/// `BLOODWRIGHT_CHROME` names a shell where the tests usually run without one.
+priv fn with_a_window(options: LaunchOptions) -> LaunchOptions needs { std.sys.Process, std.sys.Env } fails { Error } {
+    if options.headless { return options.clone() }
+    if options.channel == "chromium-headless-shell" { fail .Launch { detail: "the channel \"chromium-headless-shell\" has no window; name another, such as \"chrome\"" } }
+    if !options.channel.is_empty() || !is_headless_shell(std.sys.Env.var_non_empty("BLOODWRIGHT_CHROME") ?? "") { return options.clone() }
+    let without = std.sys.EnvPatch.new().set("BLOODWRIGHT_CHROME", "") ?? return options.clone()
+    provide { std.sys.Env.Overlay(without) } {
+        let executable = find_chrome(options) ?? fail .Launch { detail: "BLOODWRIGHT_CHROME is a headless shell, which has no window, and no other Chrome was found; install Chrome, or set channel" }
+        LaunchOptions { executable, ..options.clone() }
+    }
+}
+
+/// The settings of a test that somebody watches: nothing has a limit but the checks, as in Playwright.
+priv fn without_hurry(s: ProjectSettings) -> ProjectSettings {
+    let t = s.clone()
+    t.timeout_ms = .Some(0)
+    t.action_timeout_ms = .Some(0)
+    t.context.navigation_timeout_ms = 0
+    t.checks.timeout_ms = .Some(s.checks.timeout_ms ?? DEFAULT_TIMEOUT_MS)
+    t
+}
+
+/// Holds a failed test until somebody presses Resume, with what it was doing on the screen.
+priv fn hold_failure(page: Page, options: PauseOptions, error: str) needs { Browser } fails { Error } {
+    // As in `pause_at`, which would return at once, again and again.
+    if !options.headless && cdp_user_agent()?.contains("Headless") { return }
+    pause_at(page, options, "the test failed: $error")?
+    // There is no next step to go to.
+    while Browser.is_stepping() { pause_at(page, options, "the test failed: $error")? }
+}
+
+/// Closes the inspector that a test has left open.
+priv fn end_stepping() needs { Browser } fails { Error } {
+    let .Some(open) = Browser.stepping() else { return }
+    Browser.change_life(.Stepping(.None))
+    open.close()?
+}

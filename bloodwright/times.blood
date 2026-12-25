@@ -49,3 +49,12 @@ priv fn locator_time(l: Locator) -> u64 needs { Browser } { if l.chosen { l.time
 priv fn with_times_of(p: Page, other: Page) -> Page {
     Page { timeout_ms: p.timeout_ms, navigation_ms: p.navigation_ms, chosen: p.chosen, chosen_load: p.chosen_load, ..other.clone() }
 }
+
+/// The time of a check of the page: `expect.timeout` of the project, unless the test has said something else.
+priv fn page_check_time(p: Page) -> u64 needs { Browser } { if p.chosen { p.timeout_ms } else { time_or(Browser.times(p.session).check_ms, p.timeout_ms) } }
+
+/// The wait of a check, as `locator_wait` with the time of checks.
+priv fn check_wait(l: Locator, action: str) -> Wait needs { Browser } {
+    let ms = if l.chosen { l.timeout_ms } else { time_or(Browser.times(l.session).check_ms, l.timeout_ms) }
+    Wait { heeds: heeds_overlays(l.session, action), ..wait_start(action, locator_target(l), ms) }
+}

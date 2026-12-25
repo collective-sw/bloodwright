@@ -13,6 +13,10 @@ pub enum RecordingMode {
     RetainOnFailure,
     /// Only when a test is tried for the second time, and kept however that goes.
     OnFirstRetry,
+    /// Whenever a test is tried again, and kept however that goes.
+    OnAllRetries,
+    /// Only for the first try of a test, and kept when that fails.
+    RetainOnFirstFailure,
 }
 
 /// What to record around a test.
@@ -81,9 +85,14 @@ pub fn TestRecordings.finish(move r: TestRecordings, end: RecordingEnd) -> Vec<R
 }
 
 /// `.Off` for a recording that this try does not want.
-priv fn started_mode(mode: RecordingMode, retry: u64) -> RecordingMode { if mode == .OnFirstRetry && retry != 1 { .Off } else { mode } }
+priv fn started_mode(mode: RecordingMode, retry: u64) -> RecordingMode {
+    let wanted = match mode { .OnFirstRetry => retry == 1, .OnAllRetries => retry > 0, .RetainOnFirstFailure => retry == 0, _ => true }
+    if wanted { mode } else { .Off }
+}
 
-priv fn is_kept(mode: RecordingMode, failed: bool) -> bool { mode == .On || mode == .OnFirstRetry || (mode == .RetainOnFailure && failed) }
+priv fn is_kept(mode: RecordingMode, failed: bool) -> bool {
+    match mode { .Off => false, .On | .OnFirstRetry | .OnAllRetries => true, .RetainOnFailure | .RetainOnFirstFailure => failed }
+}
 
 priv fn end_both(r: TestRecordings, folder: str, trace: bool, video: bool) -> Vec<RecordedFile> needs { Browser, std.sys.Fs } fails { Error } {
     let files: Vec<RecordedFile> = []

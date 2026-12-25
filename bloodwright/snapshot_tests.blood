@@ -60,7 +60,7 @@ test "update mode writes what is missing or different, and never fails" {
         assert (try expect_snapshot("menu", "three", in_shots())).is_err()
         assert text_of("/shots/menu.txt") == "two"
         std.sys.Env.TestControl.set("BLOODWRIGHT_UPDATE_SNAPSHOTS", "yes")
-        assert message(try expect_snapshot("menu", "two", in_shots())) == "snapshot menu: BLOODWRIGHT_UPDATE_SNAPSHOTS must be 1 or 0, not \"yes\""
+        assert message(try expect_snapshot("menu", "two", in_shots())) == "snapshot menu: BLOODWRIGHT_UPDATE_SNAPSHOTS must be 1, 0, all, changed, missing or none, not \"yes\""
     }
 }
 

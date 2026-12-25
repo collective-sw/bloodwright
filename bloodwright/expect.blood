@@ -180,8 +180,15 @@ pub fn Locator.expect_not(l: Locator, check: Check, options: ExpectOptions = Exp
 
 /// The one way of all checks. `action` is how messages call it.
 priv fn expect_as(l: Locator, action: str, check: Check, options: ExpectOptions, holds: bool) needs { Browser } fails { Error } {
+    // The project has a say about snapshots, and nothing else is asked about it.
+    if check is .AriaSnapshot(tree) {
+        let rules = Browser.test_rules().snapshots
+        if rules.ignored { return }
+        let whole = with_children(tree, rules.children)
+        if whole != tree { return expect_as(l, action, .AriaSnapshot(whole), options, holds)? }
+    }
     let look = if holds { check_look(check, options) } else { opposite_look(check, options) }
-    let wait = locator_wait(l, action)
+    let wait = check_wait(l, action)
     let _ = wait_ready(mut wait, l.session, chain_with_roles_js(l, look.reach, look.js, look.arg, look.roles))?
 }
 
@@ -454,7 +461,7 @@ priv fn expect_page(p: Page, action: str, check: PageCheck, options: ExpectOptio
         .UrlMatching(pattern) => ("URL", "pattern", pattern.clone()),
         .UrlGlob(glob) => ("URL", "glob", glob.clone()),
     }
-    let wait = Wait { heeds: heeds_overlays(p.session, action), ..wait_start(action, "", page_time(p)) }
+    let wait = Wait { heeds: heeds_overlays(p.session, action), ..wait_start(action, "", page_check_time(p)) }
     let _ = wait_ready(mut wait, p.session, "$PAGE_CHECK_JS(\"$what\", ${check_words_js(how, text, options)}, $holds)")?
 }
 

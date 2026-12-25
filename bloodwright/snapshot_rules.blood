@@ -1,0 +1,348 @@
+// What a project says about snapshots and checks: `snapshotPathTemplate`, `ignoreSnapshots`,
+// `updateSnapshots` and `expect`. `project.blood` reads them, and `snapshot.blood` follows them.
+//
+// A call that has files and the environment at hand reads the project there. One that only has a browser
+// asks it: `Browser.InTest` knows the test, and any other `Browser` knows nothing.
+
+namespace bloodwright
+
+/// What kind of snapshot a file is. Each can have a template of its own in the project.
+@derive(Copy, Eq, Show)
+pub enum SnapshotKind {
+    /// Of a text, bytes or a `Png`.
+    Snapshot,
+    /// Of `expect_screenshot`.
+    Screenshot,
+    /// Of `expect_aria_snapshot`.
+    Aria,
+}
+
+/// Which baselines a run writes, as `updateSnapshots` in a Playwright config.
+@derive(Copy, Eq, Show)
+priv enum UpdateMode {
+    /// Every one that is not the same to the last byte.
+    All,
+    /// Those that do not fit, and those that are missing.
+    Changed,
+    /// Those that are missing. The test fails all the same, so that somebody looks at them.
+    Missing,
+    Nothing,
+}
+
+/// What a project says about snapshots.
+@derive(Eq, Show)
+priv struct SnapshotRules {
+    /// `snapshotPathTemplate`, and those of `toHaveScreenshot` and `toMatchAriaSnapshot`.
+    template: str = "",
+    screenshot_template: str = "",
+    aria_template: str = "",
+    /// What `{testDir}` stands for.
+    test_dir: str = "",
+    ignored: bool = false,
+    update: Option<UpdateMode> = .None,
+    /// How much pictures may differ, for `Png.expect_snapshot` and for `expect_screenshot`.
+    images: PictureRules = PictureRules {},
+    screenshots: PictureRules = PictureRules {},
+    allow_motion: bool = false,
+    show_caret: bool = false,
+    scale: Option<ShotScale> = .None,
+    style_path: Vec<str> = [],
+    /// `children` of `toMatchAriaSnapshot`. Empty: what a template does not list does not matter.
+    children: str = "",
+}
+
+@derive(Copy, Eq, Show)
+priv struct PictureRules { threshold: Option<f64> = .None, max_diff_pixels: Option<u64> = .None, max_diff_pixel_ratio: Option<f64> = .None }
+
+/// The times of the checks.
+@derive(Eq, Show)
+priv struct CheckTimes {
+    timeout_ms: Option<u64> = .None,
+    /// Of `to_pass`.
+    pass_ms: Option<u64> = .None,
+    pass_intervals: Vec<u64> = [],
+}
+
+/// The test that a snapshot belongs to, as far as the call knows it. `test_snapshots()` fills it in.
+@derive(Eq, Show)
+pub struct SnapshotOwner {
+    priv name: str = "",
+    /// Its source, such as "e2e/shop_tests.blood".
+    priv file: str = "",
+    /// Whether `SnapshotOptions.dir` is the folder of the test, and not what the call said.
+    priv lends_dir: bool = false,
+}
+
+/// What a check that has only a browser asks about its test.
+pub struct TestRules {
+    priv snapshots: SnapshotRules = SnapshotRules {},
+    priv times: CheckTimes = CheckTimes {},
+    priv owner: SnapshotOwner = SnapshotOwner {},
+}
+
+// ---- Reading them ----------------------------------------------------------------------------------
+
+priv fn unknown_setting(name: str) -> Error { bad_project("there is no setting ${json_string(quoted(name))}") }
+
+/// One of a few words, or an error that lists them.
+priv fn not_a_word(name: str, said: str, words: str) -> Error { bad_project("$name is ${json_string(quoted(said))}, and not $words") }
+
+priv fn read_share(name: str, v: std.json.Cursor) -> f64 fails { Error, std.json.Bad } {
+    let n = v.as_f64()?
+    if !(n >= 0.0 && n <= 1.0) { fail bad_project("$name is $n, and not from 0 to 1") }
+    n
+}
+
+priv fn update_named(said: str) -> UpdateMode fails { Error } {
+    match said { "all" => .All, "changed" => .Changed, "missing" => .Missing, "none" => .Nothing, _ => fail not_a_word("updateSnapshots", said, "all, changed, missing or none") }
+}
+
+/// The section `expect` of a project.
+priv fn read_expect(v: std.json.Cursor, mut rules: SnapshotRules, mut times: CheckTimes) fails { Error, std.json.Bad } {
+    let all = v
+    while all.next_field()? is .Some(member) {
+        let key = std.text.from_utf8_lossy(member.key_raw)
+        let one = member.value
+        if one.kind()? == .Null { continue }
+        match plain_name(key) {
+            "timeout" | "timeoutms" => { times.timeout_ms = .Some(one.as_u64()?) },
+            "tohavescreenshot" => read_screenshot_rules(one, mut rules)?,
+            "tomatchsnapshot" => {
+                let inner = one
+                while inner.next_field()? is .Some(field) {
+                    let name = std.text.from_utf8_lossy(field.key_raw)
+                    if !read_picture_rule("expect.toMatchSnapshot", name, field.value, mut rules.images)? { fail unknown_setting("expect.toMatchSnapshot.$name") }
+                }
+            },
+            "tomatchariasnapshot" => {
+                let inner = one
+                while inner.next_field()? is .Some(field) {
+                    let name = std.text.from_utf8_lossy(field.key_raw)
+                    match plain_name(name) {
+                        "pathtemplate" => { rules.aria_template = read_template("expect.toMatchAriaSnapshot.pathTemplate", field.value)? },
+                        "children" => {
+                            let said = field.value.as_str()?
+                            if said != "contain" && said != "equal" && said != "deep-equal" { fail not_a_word("expect.toMatchAriaSnapshot.children", said, "contain, equal or deep-equal") }
+                            rules.children = said
+                        },
+                        _ => fail unknown_setting("expect.toMatchAriaSnapshot.$name"),
+                    }
+                }
+            },
+            "topass" => {
+                let inner = one
+                while inner.next_field()? is .Some(field) {
+                    let name = std.text.from_utf8_lossy(field.key_raw)
+                    let value = field.value
+                    match plain_name(name) {
+                        "timeout" | "timeoutms" => { times.pass_ms = .Some(value.as_u64()?) },
+                        "intervals" | "intervalsms" => {
+                            times.pass_intervals = []
+                            while value.next_elem()? is .Some(ms) { times.pass_intervals.push(ms.as_u64()?) }
+                        },
+                        _ => fail unknown_setting("expect.toPass.$name"),
+                    }
+                }
+            },
+            _ => fail unknown_setting("expect.$key"),
+        }
+    }
+}
+
+priv fn read_screenshot_rules(v: std.json.Cursor, mut rules: SnapshotRules) fails { Error, std.json.Bad } {
+    let section = "expect.toHaveScreenshot"
+    let all = v
+    while all.next_field()? is .Some(member) {
+        let name = std.text.from_utf8_lossy(member.key_raw)
+        let one = member.value
+        if read_picture_rule(section, name, one, mut rules.screenshots)? { continue }
+        match plain_name(name) {
+            "animations" => {
+                rules.allow_motion = match one.as_str()? { "allow" => true, "disabled" => false, other => fail not_a_word("$section.animations", other, "disabled or allow") }
+            },
+            "caret" => {
+                rules.show_caret = match one.as_str()? { "initial" => true, "hide" => false, other => fail not_a_word("$section.caret", other, "hide or initial") }
+            },
+            "scale" => {
+                rules.scale = match one.as_str()? { "css" => .Some(.Css), "device" => .Some(.Device), other => fail not_a_word("$section.scale", other, "css or device") }
+            },
+            "stylepath" => {
+                rules.style_path = []
+                if one.kind()? == .Str { rules.style_path.push(one.as_str()?) } else { while one.next_elem()? is .Some(path) { rules.style_path.push(path.as_str()?) } }
+            },
+            "pathtemplate" => { rules.screenshot_template = read_template("$section.pathTemplate", one)? },
+            _ => fail unknown_setting("$section.$name"),
+        }
+    }
+}
+
+/// How much a picture may differ. `false`: this setting is another one.
+priv fn read_picture_rule(section: str, name: str, v: std.json.Cursor, mut rules: PictureRules) -> bool fails { Error, std.json.Bad } {
+    match plain_name(name) {
+        "threshold" => { rules.threshold = .Some(read_share("$section.threshold", v)?) },
+        "maxdiffpixels" => { rules.max_diff_pixels = .Some(v.as_u64()?) },
+        "maxdiffpixelratio" => { rules.max_diff_pixel_ratio = .Some(read_share("$section.maxDiffPixelRatio", v)?) },
+        _ => return false,
+    }
+    true
+}
+
+// ---- Where a baseline is ---------------------------------------------------------------------------
+
+/// What a template can have in braces.
+priv const TEMPLATE_WORDS: Vec<str> = ["testDir", "snapshotDir", "testFilePath", "testFileDir", "testFileName", "testName", "arg", "ext", "projectName", "platform", "snapshotSuffix"]
+
+/// The word in the braces, and the one character that may stand before it: `{-projectName}`.
+priv fn template_word(inside: str) -> Option<(str, str)> {
+    if TEMPLATE_WORDS.contains(inside) { return .Some(("", inside.clone())) }
+    let start: u64 = 1
+    while start < inside.len() && !inside.is_char_boundary(start) { start += 1 }
+    if start >= inside.len() { return .None }
+    let word = inside[start..inside.len()].clone()
+    if TEMPLATE_WORDS.contains(word) { .Some((inside[0..start].clone(), word)) } else { .None }
+}
+
+/// Reads a template and refuses one with a word that nobody knows, before any test follows it.
+priv fn read_template(name: str, v: std.json.Cursor) -> str fails { Error, std.json.Bad } {
+    let template = v.as_str()?
+    if template.is_empty() { fail bad_project("$name is empty") }
+    for piece in template_pieces(template) {
+        if piece.0 && template_word(piece.1).is_none() { fail bad_project("$name: there is no {${quoted(piece.1)}}; there are ${std.text.join(["{$word}" for word in TEMPLATE_WORDS], ", ")}") }
+    }
+    template
+}
+
+/// The parts of a template, in order. `true` for what was in braces.
+priv fn template_pieces(template: str) -> Vec<(bool, str)> {
+    let pieces: Vec<(bool, str)> = []
+    let at: u64 = 0
+    while at < template.len() {
+        let open = template.find_from("{", at) ?? template.len()
+        let close = if open < template.len() { template.find_from("}", open) ?? template.len() } else { template.len() }
+        if close == template.len() { open = close }
+        if open > at { pieces.push((false, template[at..open].clone())) }
+        if open == template.len() { break }
+        pieces.push((true, template[open + 1..close].clone()))
+        at = close + 1
+    }
+    pieces
+}
+
+/// What the words of a template stand for.
+priv struct TemplateValues { owner: SnapshotOwner, test_dir: str, dir: str, project: str, arg: str, ext: str }
+
+/// The path that a template makes, or what is missing for it.
+priv fn fill_template(template: str, values: TemplateValues) -> Result<str, str> {
+    let out = ""
+    for (braces, text) in template_pieces(template) {
+        if !braces { out.push(text); continue }
+        let .Some((before, word)) = template_word(text) else { out.push("{$text}"); continue }
+        match template_value(word, values) {
+            .Ok(value) => if !value.is_empty() { out.push("$before$value") },
+            .Err(why) => return .Err(why.clone()),
+        }
+    }
+    .Ok(std.path.normalize(out))
+}
+
+priv fn template_value(word: str, values: TemplateValues) -> Result<str, str> {
+    let test_dir = if values.test_dir.is_empty() { "." } else { values.test_dir.clone() }
+    match word {
+        "testDir" => .Ok(test_dir),
+        "snapshotDir" => if values.dir.is_empty() { .Err("{snapshotDir} is not known; set SnapshotOptions.dir or BLOODWRIGHT_SNAPSHOT_DIR") } else { .Ok(values.dir.clone()) },
+        "arg" => .Ok(values.arg.clone()),
+        "ext" => .Ok(values.ext.clone()),
+        "projectName" => .Ok(if values.project.is_empty() { "" } else { slug(values.project) }),
+        "platform" | "snapshotSuffix" => .Ok(platform_name()),
+        "testName" => if values.owner.name.is_empty() { .Err("{testName} is not known here; give the call the options of test_snapshots()") } else { .Ok(slug(values.owner.name)) },
+        _ => {
+            if values.owner.file.is_empty() { return .Err("{$word} is not known; set TestOptions.file, and give a call without a page the options of test_snapshots()") }
+            let path = std.path.normalize(values.owner.file)
+            let root = "${std.path.normalize(test_dir)}/"
+            if path.starts_with(root) { path = path[root.len()..path.len()].clone() }
+            .Ok(match word {
+                "testFilePath" => path,
+                "testFileName" => std.path.file_name(path) ?? "",
+                _ => if path.contains("/") { std.path.parent(path) ?? "" } else { "" },
+            })
+        },
+    }
+}
+
+/// As Node.js calls it, because Playwright does so.
+priv fn platform_name() -> str { match std.os.target() { .MacOs => "darwin", .Windows => "win32", _ => "linux" } }
+
+priv fn template_for(rules: SnapshotRules, kind: SnapshotKind) -> str {
+    match kind {
+        .Screenshot if !rules.screenshot_template.is_empty() => rules.screenshot_template.clone(),
+        .Aria if !rules.aria_template.is_empty() => rules.aria_template.clone(),
+        _ => rules.template.clone(),
+    }
+}
+
+// ---- What a call says goes first -------------------------------------------------------------------
+
+/// `options` with what the project says where they say nothing. What is as in `SnapshotOptions {}` says
+/// nothing.
+priv fn ruled(options: SnapshotOptions, rules: SnapshotRules, kind: SnapshotKind) -> SnapshotOptions {
+    let o = options.clone()
+    if !o.project_rules || kind == .Aria { return o }
+    let pictures = if kind == .Screenshot { rules.screenshots } else { rules.images }
+    if o.compare.max_diff_pixels.is_none() { o.compare.max_diff_pixels = pictures.max_diff_pixels }
+    if o.compare.max_diff_pixel_ratio.is_none() { o.compare.max_diff_pixel_ratio = pictures.max_diff_pixel_ratio }
+    let usual = CompareOptions {}
+    if o.compare.threshold == usual.threshold && pictures.threshold is .Some(threshold) { o.compare.threshold = threshold }
+    if kind != .Screenshot { return o }
+    o.allow_motion = o.allow_motion || rules.allow_motion
+    o.show_caret = o.show_caret || rules.show_caret
+    if o.scale == .Device { o.scale = rules.scale ?? ShotScale.Device }
+    if o.style_path.is_empty() { o.style_path = rules.style_path.clone() }
+    o
+}
+
+/// How this run treats baselines. `1` is as `changed`, and `0` is without any update. The variable is what somebody has typed for this run, and the project is
+/// what is always so.
+priv fn update_mode(name: str, project: Option<UpdateMode>) -> UpdateMode needs { std.sys.Env } fails { Error } {
+    match std.sys.Env.var_non_empty("BLOODWRIGHT_UPDATE_SNAPSHOTS") {
+        .None => project ?? UpdateMode.Missing,
+        .Some(value) if value == "0" => if project == .Some(.Nothing) { .Nothing } else { .Missing },
+        .Some(value) if value == "1" => if project == .Some(.All) { .All } else { .Changed },
+        .Some(value) if value == "all" || value == "changed" || value == "missing" || value == "none" => update_named(value)?,
+        .Some(value) => fail .Snapshot { name: name.clone(), detail: "BLOODWRIGHT_UPDATE_SNAPSHOTS must be 1, 0, all, changed, missing or none, not \"${quoted(value)}\"" },
+    }
+}
+
+/// The options with the CSS of the files that `style_path` names.
+priv fn with_style_files(name: str, options: SnapshotOptions) -> SnapshotOptions needs { std.sys.Fs } fails { Error } {
+    if options.style_path.is_empty() { return options.clone() }
+    let sheets: Vec<str> = []
+    for path in options.style_path {
+        sheets.push(try { std.sys.Fs.read_text(path)? } catch { _ => fail .Snapshot { name: name.clone(), detail: "could not read the style sheet $path of style_path" } })
+    }
+    // Last, so that the style of the call wins.
+    if !options.style.is_empty() { sheets.push(options.style.clone()) }
+    SnapshotOptions { style: std.text.join(sheets, "\n"), ..options.clone() }
+}
+
+/// The options of a call on a page or an element, which can ask who the test is.
+priv fn owned(options: SnapshotOptions) -> SnapshotOptions needs { Browser } {
+    if !options.owner.name.is_empty() { return options.clone() }
+    SnapshotOptions { owner: Browser.test_rules().owner.clone(), ..options.clone() }
+}
+
+/// An aria template with the rule of the project about what it does not list, unless it has one itself.
+priv fn with_children(tree: str, children: str) -> str {
+    if children.is_empty() { return tree.clone() }
+    let pad = ""
+    let first = true
+    for line in tree.split("\n") {
+        let text = line.trim()
+        if text.is_empty() || text.starts_with("#") { continue }
+        let own = line[0..line.len() - line.trim_start().len()].clone()
+        if first { pad = own.clone() }
+        first = false
+        if own == pad && text.starts_with("- /children:") { return tree.clone() }
+    }
+    // At the end, so that the lines keep their numbers in messages.
+    "$tree\n$pad- /children: $children"
+}

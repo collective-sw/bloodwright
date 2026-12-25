@@ -1,0 +1,249 @@
+// What a project says about snapshots and checks, without a browser: files in memory and an environment
+// of our own.
+
+namespace bloodwright
+
+priv fn rules_env(settings: str, more: Vec<(str, str)> = []) -> std.sys.EnvMap fails { std.Malformed } {
+    let pairs: Vec<(str, str)> = [("BLOODWRIGHT_PROJECT_OPTIONS", settings.clone())]
+    for pair in more { pairs.push(pair.clone()) }
+    std.sys.EnvMap.from(pairs)?
+}
+
+priv fn rule_file(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "(none)" }
+
+@tag("unit")
+test "a project says where snapshots are, which are written and how they are compared" {
+    let s = read_project(r#"{"snapshotPathTemplate":"{testDir}/{arg}{ext}","ignoreSnapshots":true,"updateSnapshots":"changed","testDir":"e2e","expect":{"timeout":7,
+        "toHaveScreenshot":{"maxDiffPixels":3,"maxDiffPixelRatio":0.5,"threshold":0.1,"animations":"allow","caret":"initial","scale":"css","stylePath":["a.css","b.css"],"pathTemplate":"s/{arg}{ext}"},
+        "toMatchSnapshot":{"max_diff_pixels":4},"toMatchAriaSnapshot":{"pathTemplate":"a/{arg}{ext}","children":"equal"},"toPass":{"timeout":8,"intervals":[1,2]}}}"#)?
+    assert s.checks == CheckTimes { timeout_ms: .Some(7), pass_ms: .Some(8), pass_intervals: [1, 2] }
+    assert s.snapshots == SnapshotRules {
+        template: "{testDir}/{arg}{ext}", screenshot_template: "s/{arg}{ext}", aria_template: "a/{arg}{ext}", test_dir: "e2e", ignored: true, update: .Some(.Changed),
+        images: PictureRules { max_diff_pixels: .Some(4) }, screenshots: PictureRules { threshold: .Some(0.1), max_diff_pixels: .Some(3), max_diff_pixel_ratio: .Some(0.5) },
+        allow_motion: true, show_caret: true, scale: .Some(.Css), style_path: ["a.css", "b.css"], children: "equal",
+    }
+    assert template_for(s.snapshots, .Screenshot) == "s/{arg}{ext}" && template_for(s.snapshots, .Aria) == "a/{arg}{ext}" && template_for(s.snapshots, .Snapshot) == "{testDir}/{arg}{ext}"
+    let one = read_project(r#"{"expect":{"toHaveScreenshot":{"stylePath":"a.css","scale":"device","caret":"hide","animations":"disabled"},"toPass":null}}"#)?.snapshots
+    assert one == SnapshotRules { style_path: ["a.css"], scale: .Some(.Device) }
+}
+
+@tag("unit")
+test "a wrong value of these settings is told with its name" {
+    let rows: Vec<(str, str)> = [
+        (r#"{"updateSnapshots":"yes"}"#, "updateSnapshots is \"yes\", and not all, changed, missing or none"),
+        (r#"{"snapshotPathTemplate":"{testDir}/{name}"}"#, "snapshotPathTemplate: there is no {name}; there are {testDir}, {snapshotDir}, {testFilePath}, {testFileDir}, {testFileName}, {testName}, {arg}, {ext}, {projectName}, {platform}, {snapshotSuffix}"),
+        (r#"{"snapshotPathTemplate":""}"#, "snapshotPathTemplate is empty"),
+        (r#"{"expect":{"toBe":{}}}"#, "there is no setting \"expect.toBe\""),
+        (r#"{"expect":{"toHaveScreenshot":{"mask":1}}}"#, "there is no setting \"expect.toHaveScreenshot.mask\""),
+        (r#"{"expect":{"toHaveScreenshot":{"threshold":1.5}}}"#, "expect.toHaveScreenshot.threshold is 1.5, and not from 0 to 1"),
+        (r#"{"expect":{"toHaveScreenshot":{"maxDiffPixelRatio":-0.5}}}"#, "expect.toHaveScreenshot.maxDiffPixelRatio is -0.5, and not from 0 to 1"),
+        (r#"{"expect":{"toHaveScreenshot":{"animations":"off"}}}"#, "expect.toHaveScreenshot.animations is \"off\", and not disabled or allow"),
+        (r#"{"expect":{"toHaveScreenshot":{"caret":"show"}}}"#, "expect.toHaveScreenshot.caret is \"show\", and not hide or initial"),
+        (r#"{"expect":{"toHaveScreenshot":{"scale":"2"}}}"#, "expect.toHaveScreenshot.scale is \"2\", and not css or device"),
+        (r#"{"expect":{"toHaveScreenshot":{"pathTemplate":"{x}"}}}"#, "expect.toHaveScreenshot.pathTemplate: there is no {x}; there are {testDir}, {snapshotDir}, {testFilePath}, {testFileDir}, {testFileName}, {testName}, {arg}, {ext}, {projectName}, {platform}, {snapshotSuffix}"),
+        (r#"{"expect":{"toMatchSnapshot":{"scale":"css"}}}"#, "there is no setting \"expect.toMatchSnapshot.scale\""),
+        (r#"{"expect":{"toMatchAriaSnapshot":{"children":"some"}}}"#, "expect.toMatchAriaSnapshot.children is \"some\", and not contain, equal or deep-equal"),
+        (r#"{"expect":{"toMatchAriaSnapshot":{"kids":1}}}"#, "there is no setting \"expect.toMatchAriaSnapshot.kids\""),
+        (r#"{"expect":{"toPass":{"tries":1}}}"#, "there is no setting \"expect.toPass.tries\""),
+    ]
+    for (json, why) in rows { std.r#test.assert_eq_str(json, message(try read_project(json)), "BLOODWRIGHT_PROJECT_OPTIONS: $why") }
+    for json in [r#"{"ignoreSnapshots":"yes"}"#, r#"{"testDir":1}"#, r#"{"expect":{"timeout":"5s"}}"#, r#"{"expect":{"toHaveScreenshot":{"maxDiffPixels":-1}}}"#, r#"{"expect":{"toHaveScreenshot":{"stylePath":1}}}"#, r#"{"expect":{"toPass":{"timeout":"1"}}}"#, r#"{"expect":{"toPass":{"intervals":5}}}"#] {
+        assert message(try read_project(json)).starts_with("BLOODWRIGHT_PROJECT_OPTIONS: not JSON with the settings of a project: ")
+    }
+}
+
+@tag("unit")
+test "a template makes the path of a baseline" {
+    let owner = SnapshotOwner { name: "shop > the menu: opens", file: "e2e/menu/open_tests.blood" }
+    let values = TemplateValues { owner, test_dir: "e2e", dir: "shots", project: "Big Phone", arg: "menu", ext: ".png" }
+    let system = platform_name()
+    let rows: Vec<(str, str)> = [
+        ("{testDir}/__screenshots__/{testFilePath}/{arg}{ext}", "e2e/__screenshots__/menu/open_tests.blood/menu.png"),
+        ("{snapshotDir}/{testFileDir}/{testFileName}-snapshots/{arg}{-projectName}{-platform}{ext}", "shots/menu/open_tests.blood-snapshots/menu-Big-Phone-$system.png"),
+        ("/abs/{testName}/{projectName}/../{arg}{-snapshotSuffix}{ext}", "/abs/shop-the-menu-opens/menu-$system.png"),
+        ("a/{arg", "a/{arg"),
+    ]
+    for (template, want) in rows { assert fill_template(template, values) == .Ok(want.clone()) }
+    // Without a project its dash goes too, and a file next to the folder of the tests keeps its path.
+    let bare = TemplateValues { owner: SnapshotOwner { file: "./other_tests.blood" }, test_dir: "", dir: "", project: "", arg: "a", ext: ".txt" }
+    assert fill_template("{testDir}/{testFileDir}/{testFileName}/{arg}{-projectName}{ext}", bare) == .Ok("other_tests.blood/a.txt")
+    assert fill_template("{snapshotDir}/{arg}", bare) == .Err("{snapshotDir} is not known; set SnapshotOptions.dir or BLOODWRIGHT_SNAPSHOT_DIR")
+    assert fill_template("{testName}/{arg}", bare) == .Err("{testName} is not known here; give the call the options of test_snapshots()")
+    assert fill_template("{testFilePath}/{arg}", TemplateValues { owner: SnapshotOwner {}, test_dir: "", dir: "", project: "", arg: "a", ext: "" }) == .Err("{testFilePath} is not known; set TestOptions.file, and give a call without a page the options of test_snapshots()")
+}
+
+@tag("unit")
+test "baselines are where the template of the project says, unless the call names a folder" {
+    let env = rules_env(r#"{"snapshotPathTemplate":"/base/{projectName}/{testName}/{arg}{ext}","updateSnapshots":"changed"}"#, [("BLOODWRIGHT_PROJECT", "phone"), ("BLOODWRIGHT_OUTPUT", "/out")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        assert message(try expect_snapshot("menu", "one")) == "snapshot menu: /base/{projectName}/{testName}/{arg}{ext}: {testName} is not known here; give the call the options of test_snapshots()"
+        let result = attempt_test("the menu") { => try {
+            expect_snapshot("menu", "one", test_snapshots())?
+            expect_own_snapshot("two")?
+            expect_snapshot("menu", "three", SnapshotOptions { dir: "/mine" })?
+            expect_equal("path", snapshot_path_of(.Snapshot, "menu.txt")?, "/base/phone/the-menu/menu.txt")?
+            expect_equal("path of a picture", snapshot_path_of(.Screenshot, "menu")?, "/base/phone/the-menu/menu.png")?
+            expect_equal("path of a tree", snapshot_path_of(.Aria, "menu")?, "/base/phone/the-menu/menu.aria.yml")?
+            let _ = snapshot_path_of(.Snapshot, "menu")?
+        } }
+        assert result.error == "snapshot menu: write its ending too, such as .txt, .png or .bin"
+        assert rule_file("/base/phone/the-menu/menu.txt") == "one" && rule_file("/base/phone/the-menu/the-menu-1.txt") == "two" && rule_file("/mine/menu.txt") == "three"
+    }
+    // A template that has the folder in it follows the call too, and what a mismatch leaves is next to it.
+    let named = rules_env(r#"{"snapshotPathTemplate":"{snapshotDir}/x/{arg}{ext}"}"#, [("BLOODWRIGHT_SNAPSHOT_DIR", "/env")])?
+    provide { std.sys.Env.Fixed(move named), std.sys.MemFs } {
+        assert (try expect_snapshot("a", "1", SnapshotOptions { dir: "/mine" })).is_err() && (try expect_snapshot("a", "2")).is_err()
+        assert rule_file("/mine/x/a.txt") == "1" && rule_file("/env/x/a.txt") == "2"
+        assert message(try expect_snapshot("a", "3")).contains("  actual: /env/x/failures/a-actual.txt\n")
+    }
+    // Without a template all is as before.
+    provide { std.sys.Clock.Test, std.sys.Env.Empty, std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        assert attempt_test("t", TestOptions { snapshot_dir: "/s" }) { => try { expect_equal("path", snapshot_path_of(.Screenshot, "a.png")?, "/s/a.png")? } }.status == .Passed
+    }
+}
+
+@tag("unit")
+test "a template finds the file that the test says" {
+    let env = rules_env(r#"{"testDir":"e2e","snapshotPathTemplate":"{testDir}/shots/{testFilePath}/{arg}{ext}"}"#)?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        let result = attempt_test("t", TestOptions { file: "e2e/a_tests.blood" }) { => try { soft(try expect_snapshot("x", "1", test_snapshots())); expect_equal("path", snapshot_path_of(.Aria, "x")?, "e2e/shots/a_tests.blood/x.aria.yml")? } }
+        assert result.error == "" && result.soft_failures == ["snapshot x: there was no baseline, so this run wrote e2e/shots/a_tests.blood/x.txt. Check it, keep it, and run again"]
+        assert attempt_test("t") { => try { expect_snapshot("x", "1", test_snapshots())? } }.error.ends_with(": {testFilePath} is not known; set TestOptions.file, and give a call without a page the options of test_snapshots()")
+    }
+}
+
+@tag("unit")
+test "updateSnapshots says which baselines are written, and the variable of this run goes first" {
+    // The mode, the variable, what comes of a missing baseline, of another text, and what the files are then.
+    let rows: Vec<(str, str, bool, bool, str)> = [
+        ("missing", "", false, false, "new old"), ("none", "", false, false, "(none) old"), ("changed", "", true, true, "new new"), ("all", "", true, true, "new new"),
+        ("all", "0", false, false, "new old"), ("none", "0", false, false, "(none) old"), ("none", "1", true, true, "new new"), ("missing", "1", true, true, "new new"),
+        ("all", "missing", false, false, "new old"), ("changed", "none", false, false, "(none) old"), ("none", "changed", true, true, "new new"), ("missing", "all", true, true, "new new"),
+    ]
+    for (mode, variable, missing_passes, other_passes, files) in rows {
+        let env = rules_env("{\"updateSnapshots\":\"$mode\"}", [("BLOODWRIGHT_UPDATE_SNAPSHOTS", variable.clone())])?
+        provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/s")?
+            std.sys.write_text("/s/b.txt", "old")?
+            let options = SnapshotOptions { dir: "/s" }
+            let missing = try expect_snapshot("a", "new", options)
+            assert missing.is_ok() == missing_passes
+            if files.starts_with("(none)") { assert message(missing) == "snapshot a: there is no baseline /s/a.txt, and this run writes none, because updateSnapshots is \"none\"" }
+            assert (try expect_snapshot("b", "new", options)).is_ok() == other_passes
+            std.r#test.assert_eq_str("$mode $variable", "${rule_file("/s/a.txt")} ${rule_file("/s/b.txt")}", files)
+        }
+    }
+}
+
+/// A picture of 10 by 10 pixels, and `red` of them are red.
+priv fn dotted(red: u64) -> Png fails { Error } {
+    let bytes: Vec<u8> = []
+    for i in 0u64..100 { for part in if i < red { [255u8, 0, 0, 255] } else { [255u8, 255, 255, 255] } { bytes.push(part) } }
+    Image.from_rgba(10, 10, bytes)?.encode()?
+}
+
+@tag("unit")
+test "the limits of the project hold for pictures, and those of the call go first" {
+    let env = rules_env(r#"{"expect":{"toMatchSnapshot":{"maxDiffPixels":5}}}"#)?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let options = SnapshotOptions { dir: "/s" }
+        assert (try dotted(0)?.expect_snapshot("a", options)).is_err()
+        dotted(5)?.expect_snapshot("a", options)?
+        assert message(try dotted(6)?.expect_snapshot("a", options)).contains("6 of 100 pixels")
+        assert (try dotted(5)?.expect_snapshot("a", SnapshotOptions { dir: "/s", compare: CompareOptions { max_diff_pixels: .Some(4) } })).is_err()
+        assert (try dotted(5)?.expect_snapshot("a", SnapshotOptions { dir: "/s", project_rules: false })).is_err()
+    }
+    // "all" also writes a picture that is near enough, and "changed" does not.
+    for (mode, kept) in [("all", false), ("changed", true)] {
+        let all = rules_env("{\"updateSnapshots\":\"$mode\",\"expect\":{\"toMatchSnapshot\":{\"maxDiffPixels\":5}}}")?
+        provide { std.sys.Env.Fixed(move all), std.sys.MemFs } {
+            let options = SnapshotOptions { dir: "/s" }
+            dotted(0)?.expect_snapshot("a", options)?
+            dotted(3)?.expect_snapshot("a", options)?
+            assert (std.sys.Fs.read("/s/a.png")? == dotted(0)?.bytes) == kept
+        }
+    }
+    let rules = SnapshotRules { screenshots: PictureRules { threshold: .Some(0.5), max_diff_pixels: .Some(1), max_diff_pixel_ratio: .Some(0.25) }, allow_motion: true, show_caret: true, scale: .Some(.Css), style_path: ["p.css"] }
+    let from_project = ruled(SnapshotOptions {}, rules, .Screenshot)
+    assert from_project.compare == CompareOptions { threshold: 0.5, max_diff_pixels: .Some(1), max_diff_pixel_ratio: .Some(0.25) }
+    assert from_project.allow_motion && from_project.show_caret && from_project.scale == .Css && from_project.style_path == ["p.css"]
+    let own = ruled(SnapshotOptions { compare: CompareOptions { threshold: 0.3, max_diff_pixels: .Some(2), max_diff_pixel_ratio: .Some(0.75) }, style_path: ["own.css"] }, rules, .Screenshot)
+    assert own.compare == CompareOptions { threshold: 0.3, max_diff_pixels: .Some(2), max_diff_pixel_ratio: .Some(0.75) } && own.style_path == ["own.css"]
+    let apart = ruled(SnapshotOptions { project_rules: false }, rules, .Screenshot)
+    assert !apart.allow_motion && !apart.show_caret && apart.scale == .Device && apart.style_path.is_empty() && apart.compare == CompareOptions {}
+    // Those of `expect_screenshot` are not for other pictures.
+    assert ruled(SnapshotOptions {}, rules, .Snapshot).compare == CompareOptions {}
+}
+
+@tag("unit")
+test "ignoreSnapshots lets every snapshot pass, and writes none" {
+    let env = rules_env(r#"{"ignoreSnapshots":true}"#)?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        let result = attempt_test("t") { => try {
+            // There is no browser, so none is asked.
+            let context = Context { id: "c", timeout_ms: 1 }
+            let page = Page { session: "s", target: "t", timeout_ms: 1, context: context.id }
+            expect_snapshot("a", "1")?
+            expect_bytes_snapshot("a", [1])?
+            dotted(0)?.expect_snapshot("a")?
+            expect_own_snapshot("1")?
+            page.expect_screenshot("a")?
+            page.expect_not_screenshot("a")?
+            page.expect_own_screenshot()?
+            let body = page.locator("body")
+            body.expect_screenshot("a")?
+            body.expect_not_screenshot("a")?
+            body.expect_aria_snapshot("a")?
+            body.expect_not_aria_snapshot("a")?
+            body.expect_own_aria_snapshot()?
+            body.expect(.AriaSnapshot("- list"))?
+            body.expect_not(.AriaSnapshot("- list"))?
+        } }
+        assert result.error == "" && !std.sys.Fs.exists("snapshots")?
+        // A name that cannot be is still told.
+        assert attempt_test("t") { => try { expect_snapshot("a/b", "1")? } }.status == .Failed
+    }
+}
+
+@tag("unit")
+test "the times of the project are those of poll and to_pass, and those of the call go first" {
+    let env = rules_env(r#"{"expect":{"timeout":300,"toPass":{"timeout":40,"intervals":[15]}}}"#)?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        let result = attempt_test("t") { => try {
+            soft(try poll_equal(2u64) { 1 })
+            soft(try poll_equal(2u64, PollOptions { timeout_ms: .Some(90) }) { 1 })
+            soft(try to_pass() { try { fail_check("no")? } })
+            soft(try to_pass(PollOptions { timeout_ms: .Some(20), intervals_ms: [4] }) { try { fail_check("no")? } })
+            let _ = poll<u64>({ n => n > 1 }) { 1 }?
+        } }
+        assert result.soft_failures == [
+            "poll_equal: timed out after 300ms; the value was 1, not 2 (tried 3 times)", "poll_equal: timed out after 90ms; the value was 1, not 2 (tried 2 times)",
+            "to_pass: timed out after 40ms; no (tried 4 times)", "to_pass: timed out after 20ms; no (tried 6 times)",
+        ]
+        assert result.error.starts_with("poll: timed out after 300ms;")
+        assert attempt_test("t", TestOptions { expect_timeout_ms: .Some(70) }) { => try { poll_equal(2u64) { 1 }? } }.error.starts_with("poll_equal: timed out after 70ms;")
+    }
+}
+
+@tag("unit")
+test "a time for checks counts until the test sets another, for the page or its context" {
+    let life = Life {}
+    let c = "c"
+    life_change(mut life, .TimesSet { key: c.clone(), times: Times { timeout_ms: .Some(10), load_ms: .Some(20), check_ms: .Some(30) } })
+    assert life_times(life, c) == Times { timeout_ms: .Some(10), load_ms: .Some(20), check_ms: .Some(30) }
+    life_change(mut life, .TimesSet { key: c.clone(), times: Times { load_ms: .Some(21) } })
+    assert life_times(life, c) == Times { timeout_ms: .Some(10), load_ms: .Some(21), check_ms: .Some(30) }
+    life_change(mut life, .TimesSet { key: c.clone(), times: Times { timeout_ms: .Some(11) } })
+    assert life_times(life, c) == Times { timeout_ms: .Some(11), load_ms: .Some(21), check_ms: .Some(11) }
+    life_change(mut life, .TimesSet { key: c.clone(), times: Times { check_ms: .Some(31) } })
+    assert life_times(life, c).check_ms == .Some(31)
+}
+
+@tag("unit")
+test "a tree without a rule about what it does not list gets that of the project" {
+    let rows: Vec<(str, str, str)> = [
+        ("- list", "", "- list"), ("- list", "equal", "- list\n- /children: equal"), ("  - list:\n    - listitem", "deep-equal", "  - list:\n    - listitem\n  - /children: deep-equal"),
+        ("- /children: contain\n- list", "equal", "- /children: contain\n- list"), ("# a list\n\n- list:\n  - /children: equal", "contain", "# a list\n\n- list:\n  - /children: equal\n- /children: contain"),
+    ]
+    for (tree, children, want) in rows { std.r#test.assert_eq_str(tree, with_children(tree, children), want) }
+}
