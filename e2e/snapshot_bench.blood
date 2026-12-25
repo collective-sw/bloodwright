@@ -1,0 +1,57 @@
+// Measures snapshot comparison on a real screenshot of 800 by 600 pixels. Prints the average of
+// each step. The browser is only needed for the picture.
+//
+//   blood build e2e.snapshot_bench.main --release -o /path/to/snapshot-bench
+
+namespace e2e.snapshot_bench
+
+const RUNS: u64 = 100
+
+fn row(name: str, start_ns: u64) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let us = (std.sys.Clock.now() - start_ns) / RUNS / 1000
+    std.sys.Stdio.write_out("$name: $us us\n")?
+}
+
+fn measure() needs { bloodwright.Browser, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { bloodwright.Error, std.sys.IoError } {
+    let page = bloodwright.new_page()?
+    page.goto(e2e.page_file("news.html")?)?
+    let png = page.screenshot()?
+    let image = png.decode()?
+    page.run("document.body.style.transform = 'translate(3px, 3px)'")?
+    let moved = page.screenshot()?.decode()?
+    page.run("document.body.style.transform = ''; document.documentElement.style.filter = 'invert(1)'")?
+    let inverted = page.screenshot()?.decode()?
+    std.sys.Stdio.write_out("image: ${image.width()}x${image.height()}, PNG of ${png.bytes.len()} bytes\n")?
+
+    // The sums keep the work from being optimized away.
+    let sum: u64 = 0
+    let start = std.sys.Clock.now()
+    for _ in 0..RUNS { sum += png.decode()?.height() }
+    row("decode", start)?
+
+    start = std.sys.Clock.now()
+    for _ in 0..RUNS { sum += image.encode()?.bytes.len() }
+    row("encode", start)?
+
+    for (name, other) in [("the same image", image.clone()), ("text moved by 3 pixels", moved), ("all colors inverted", inverted)] {
+        start = std.sys.Clock.now()
+        let count: u64 = 0
+        for _ in 0..RUNS { count += bloodwright.compare(image, other).different_pixels }
+        row("compare, $name (${count / RUNS} pixels differ)", start)?
+        sum += count
+    }
+    let _ = sum.black_box()
+    page.close()?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            provide { bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } { measure()? }
+            0
+        } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("snapshot bench: $path: ${kind.message()}"); 1 },
+            e => { std.sys.Stdio.eprintln(e2e.failure_line("snapshot bench", e)); 1 },
+        }
+    }
+}

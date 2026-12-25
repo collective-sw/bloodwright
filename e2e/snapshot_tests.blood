@@ -1,0 +1,218 @@
+namespace e2e
+
+// Only the first test reads the baselines in `e2e/snapshots/`. All others write to a folder of
+// their own and delete it. To accept a new look of the first page, run that one test with
+// BLOODWRIGHT_UPDATE_SNAPSHOTS=1. The baseline is for the headless shell and its window of 800 by
+// 600 pixels.
+
+fn image_pixel(image: bloodwright.Image, x: u64, y: u64) -> Vec<u8> {
+    let at = (y * image.width() + x) * 4
+    image.rgba()[at..at + 4].to_vec()
+}
+
+fn stored_image(path: str) -> bloodwright.Image needs { std.sys.Fs } fails { std.sys.IoError, bloodwright.Error } {
+    bloodwright.Png { bytes: std.sys.Fs.read(path)? }.decode()?
+}
+
+const RED_PIXEL: [u8; 4] = [255, 0, 0, 255]
+const WHITE_PIXEL: [u8; 4] = [255, 255, 255, 255]
+
+/// Changes the page on each of the next `$times` looks that `expect_screenshot` takes at it, by
+/// hooking into the first thing it asks. So the tests do not depend on time.
+fn change_on_looks(times: u64) -> str {
+    "{
+        const real = document.getAnimations.bind(document);
+        let left = $times;
+        document.getAnimations = () => {
+            if (left-- > 0) red.style.width = 20 + left % 7 * 10 + 'px';
+            return real();
+        };
+    }"
+}
+
+@tag("chrome")
+test "the shapes page looks like its checked in baseline" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.goto(page_file("shapes.html")?)?
+        page.expect_screenshot("shapes", bloodwright.SnapshotOptions { dir: "e2e/snapshots" })?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a screenshot decodes to the colors of the page" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<body style='margin: 0; background: #102030'><div style='width: 7px; height: 5px; background: #ff8001'></div>")?
+        let image = page.screenshot()?.decode()?
+        assert image.width() == page.eval<u64>("innerWidth * devicePixelRatio")?
+        assert image.height() == page.eval<u64>("innerHeight * devicePixelRatio")?
+        assert image_pixel(image, 0, 0) == [255, 128, 1, 255] && image_pixel(image, 6, 4) == [255, 128, 1, 255]
+        assert image_pixel(image, 7, 4) == [16, 32, 48, 255] && image_pixel(image, 6, 5) == [16, 32, 48, 255]
+        assert image_pixel(image, image.width() - 1, image.height() - 1) == [16, 32, 48, 255]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the first run writes the baseline, the next passes, and a change leaves three images" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.path()
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let options = bloodwright.SnapshotOptions { dir: dir.clone() }
+        page.goto(page_file("shapes.html")?)?
+        assert message(try page.expect_screenshot("shapes", options)) == "snapshot shapes: there was no baseline, so this run wrote $dir/shapes.png. Check it, keep it, and run again"
+        page.expect_screenshot("shapes", options)?
+        assert !std.sys.Fs.exists("$dir/failures")?
+
+        page.run("red.style.height = '110px'")?
+        let said = message(try page.expect_screenshot("shapes", options))
+        assert said.starts_with("snapshot shapes: 2000 of 480000 pixels (0.41%) differ from the baseline\n  expected: $dir/failures/shapes-expected.png\n  actual: ")
+        let diff = stored_image("$dir/failures/shapes-diff.png")?
+        assert image_pixel(diff, 100, 150) == RED_PIXEL && image_pixel(diff, 299, 159) == RED_PIXEL
+        assert image_pixel(diff, 100, 149) != RED_PIXEL && image_pixel(diff, 100, 160) == WHITE_PIXEL
+        assert image_pixel(stored_image("$dir/failures/shapes-expected.png")?, 100, 150) == WHITE_PIXEL
+        assert image_pixel(stored_image("$dir/failures/shapes-actual.png")?, 100, 150) == RED_PIXEL
+
+        let lenient = bloodwright.SnapshotOptions { dir: dir.clone(), compare: bloodwright.CompareOptions { max_diff_pixels: .Some(2000) } }
+        page.expect_screenshot("shapes", lenient)?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "update mode replaces the baseline" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let options = bloodwright.SnapshotOptions { dir: folder.path() }
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODWRIGHT_UPDATE_SNAPSHOTS", "1")?) } {
+            page.expect_screenshot("page", options)?
+            page.set_content("<body style='background: red'>")?
+            page.expect_screenshot("page", options)?
+        }
+        page.expect_screenshot("page", options)?
+        assert image_pixel(stored_image("${folder.path()}/page.png")?, 400, 300) == RED_PIXEL
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a page that is still painting is only shot when it is done" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let options = bloodwright.SnapshotOptions { dir: folder.path() }
+        page.goto(page_file("shapes.html")?)?
+        page.run(change_on_looks(4))?
+        assert message(try page.expect_screenshot("shapes", options)).contains("there was no baseline")
+        // The last change made the box 20 pixels wide.
+        let image = stored_image("${folder.path()}/shapes.png")?
+        assert image_pixel(image, 119, 60) == RED_PIXEL && image_pixel(image, 120, 60) == WHITE_PIXEL
+
+        page.run(change_on_looks(1_000_000))?
+        let r = try page.with_timeout(300).expect_screenshot("shapes", options)
+        assert message(move r).starts_with("expect_screenshot \"shapes\": timed out after 300ms; the page was still changing (checked ")
+        assert !std.sys.Fs.exists("${folder.path()}/failures")?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "animations stand still for the screenshots and then go on" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.goto(page_file("shapes.html")?)?
+        page.run("window.events = []; addEventListener('transitionend', e => events.push(e.propertyName)); green.offsetWidth; green.classList.add('wide')")?
+        page.run("window.paused = red.animate({ left: ['0px', '50px'] }, 1000); paused.pause(); paused.currentTime = 500")?
+        page.run("window.endless = blue.getAnimations()[0]; endless.currentTime = 250_500; window.sheets = document.adoptedStyleSheets.length")?
+        assert message(try page.expect_screenshot("shapes", bloodwright.SnapshotOptions { dir: folder.path() })).contains("there was no baseline")
+        let image = stored_image("${folder.path()}/shapes.png")?
+        // The transition is at its end, and so is the animation that has one.
+        assert image_pixel(image, 599, 60) == [0, 255, 0, 255] && image_pixel(image, 199, 360) == [0, 0, 0, 255] && image_pixel(image, 200, 360) == WHITE_PIXEL
+        // The endless one is where the page would be without it, and the paused one has not moved.
+        assert image_pixel(image, 0, 210) == [0, 0, 255, 255] && image_pixel(image, 100, 210) == WHITE_PIXEL
+        assert image_pixel(image, 25, 60) == RED_PIXEL && image_pixel(image, 24, 60) == WHITE_PIXEL
+
+        assert page.eval<str>("endless.playState")? == "running"
+        // It went on from where it was, not from its start.
+        assert page.eval<bool>("endless.currentTime >= 250_500")?
+        assert page.eval<str>("paused.playState")? == "paused"
+        assert page.eval<Vec<str>>("events")? == ["width"]
+        assert page.eval<bool>("document.adoptedStyleSheets.length === sheets && Object.getOwnPropertySymbols(document).length === 0")?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "animations in frames and shadow trees stand still too" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(r#"<body style="margin: 0"><div id="host"></div><iframe style="border: 0" srcdoc="
+            <style>@keyframes hue { to { background: blue } } body { background: red; animation: hue 1s linear infinite }</style>"></iframe>
+            <script>host.attachShadow({ mode: "open" }).innerHTML = `<style>@keyframes hue { to { background: blue } }
+            p { margin: 0; height: 100px; background: red; animation: hue 1s linear infinite }</style><p></p>`</script>"#)?
+        assert message(try page.expect_screenshot("deep", bloodwright.SnapshotOptions { dir: folder.path() })).contains("there was no baseline")
+        let image = stored_image("${folder.path()}/deep.png")?
+        assert image_pixel(image, 10, 10) == RED_PIXEL && image_pixel(image, 10, 150) == RED_PIXEL
+        assert page.eval<str>("host.shadowRoot.querySelector('p').getAnimations()[0].playState")? == "running"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the caret is hidden only while shooting, even when the page allows no styles" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let options = bloodwright.SnapshotOptions { dir: folder.path() }
+        page.set_content(r#"<meta http-equiv="Content-Security-Policy" content="style-src 'none'"><style>body { background: red }</style><input id="field" autofocus>"#)?
+        assert page.eval<str>("getComputedStyle(document.body).backgroundColor")? == "rgba(0, 0, 0, 0)"
+        let caret = page.eval<str>("getComputedStyle(field).caretColor")?
+        // The fonts are the last thing it asks for before the screenshot.
+        page.run("{ window.carets = []; Object.defineProperty(document, 'fonts', { get() { carets.push(getComputedStyle(field).caretColor); return { ready: Promise.resolve() } } }) }")?
+        assert message(try page.expect_screenshot("caret", options)).contains("there was no baseline")
+        assert page.eval<Vec<str>>("carets")? == ["rgba(0, 0, 0, 0)", "rgba(0, 0, 0, 0)"]
+        assert page.eval<str>("getComputedStyle(field).caretColor")? == caret
+        page.run("carets.length = 0")?
+        page.expect_screenshot("caret", bloodwright.SnapshotOptions { show_caret: true, compare: bloodwright.CompareOptions { max_diff_pixels: .Some(100) }, ..options })?
+        assert page.eval<Vec<str>>("carets")? == [caret.clone(), caret]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "text from a page against a stored text" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let options = bloodwright.SnapshotOptions { dir: folder.path() }
+        page.set_content("<ul><li>Home<li>About<li>Help</ul>")?
+        let menu = page.locator("ul")
+        assert message(try bloodwright.expect_snapshot("menu", menu.text()?, options)).contains("there was no baseline")
+        bloodwright.expect_snapshot("menu", menu.text()?, options)?
+        page.run("document.querySelectorAll('li')[1].textContent = 'About us'")?
+        assert message(try bloodwright.expect_snapshot("menu", menu.text()?, options)).contains("line 2:\n- About\n+ About us\n")
+        context.close()?
+    }
+}

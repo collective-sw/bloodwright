@@ -72,3 +72,9 @@ test "a message quotes at most 200 characters of page text, and never splits one
     assert Error.Script { detail: "${exact}é" }.message() == "JavaScript threw: $exact..."
     assert Error.Decode { detail: "${exact}é" }.message() == "JavaScript result has the wrong shape: $exact..."
 }
+
+@tag("unit")
+test "Snapshot names the snapshot" {
+    let e = Error.Snapshot { name: "home", detail: "3 of 100 pixels (3.00%) differ from the baseline" }
+    assert e.message() == "snapshot home: 3 of 100 pixels (3.00%) differ from the baseline"
+}
