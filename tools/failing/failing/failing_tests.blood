@@ -74,3 +74,26 @@ test "hangs" {
         } }?
     }
 }
+
+test "two contexts" {
+    provide { bloodwright.ChromeTest } {
+        bloodwright.run_test("two contexts") { => try {
+            let first = bloodwright.new_context()?
+            first.new_page()?.goto(PAGE)?
+            let second = bloodwright.new_context()?
+            second.new_page()?.goto(PAGE)?
+            second.close()?
+            bloodwright.skippable_step("pays") { => try { bloodwright.skip_step("no cards here")? } }?
+            bloodwright.step("looks") { bloodwright.expect_above("the seats", 2u64, 3)? }?
+        } }?
+    }
+}
+
+test "records itself" {
+    provide { bloodwright.ChromeTest } {
+        bloodwright.page_test("records itself") { page => try {
+            page.context().keep_recordings()?
+            page.goto(PAGE)?
+        } }?
+    }
+}

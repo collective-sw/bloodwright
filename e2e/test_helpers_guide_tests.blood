@@ -1,0 +1,55 @@
+// The example of docs/0.6-testing.md.
+
+namespace e2e
+
+const COUNTER: str = r#"<!DOCTYPE html><title>Counter</title><style>#clock { color: gray }</style>
+<h1>Soup</h1><p id="clock">12:00</p><ul><li>Tomato<li>Leek</ul>
+<button onclick="this.after(' Ordered')">Order</button>"#
+
+@tag("chrome")
+test "guide > a soup is ordered" {
+    provide { bloodwright.ChromeTest } {
+        bloodwright.page_test("guide > a soup is ordered", bloodwright.TestOptions { file: "e2e/test_helpers_guide_tests.blood" }) { page => try {
+            page.set_content(COUNTER)?
+            bloodwright.step("look at the menu") {
+                let soups = page.locator("li").all_texts()?
+                bloodwright.expect_item("the soups", soups, "Leek")?
+                bloodwright.expect_length("the soups", soups, 2)?
+                page.locator("ul").expect(.AriaSnapshot("- list:\n  - listitem: Tomato"))?
+            }?
+            bloodwright.skippable_step("pay by card") { => try {
+                if page.by_label("Card").count()? == 0 { bloodwright.skip_step("no cards at this counter")? }
+                page.by_label("Card").check()?
+            } }?
+            bloodwright.step("order") {
+                page.by_role("button").named("Order").click()?
+                page.locator("body").expect(.ContainsText("Ordered"))?
+            }?
+            bloodwright.expect_below("the time of the test in ms", bloodwright.test_duration_ms(), 20_000u64)?
+        } }?
+    }
+}
+
+fn expect_even(what: str, n: u64) fails { bloodwright.Error } {
+    if n % 2 != 0 { bloodwright.fail_check("$what: $n is odd")? }
+}
+
+@derive(std.Eq, std.Show)
+struct Bill { total: u64, tip: u64 }
+
+@tag("chrome")
+test "guide > a check of your own is like any other" {
+    provide { bloodwright.ChromeTest } {
+        let result = bloodwright.attempt_page_test("guide > own checks") { page => try {
+            page.set_content("<script>seats = 3; setTimeout(() => { seats = 4 }, 30)</script>")?
+            bloodwright.soft(try expect_even("the seats", 3))
+            bloodwright.to_pass() { try { expect_even("the seats", page.eval<u64>("seats")?)? } }?
+            let bill = Bill { total: 3, tip: 1 }
+            // Only the fields that are named here count.
+            bloodwright.expect_equal("the bill", bill, Bill { total: 3, ..bill.clone() })?
+            let found: Option<Bill> = .Some(bill)
+            bloodwright.expect_true(found is .Some(Bill { total: 3, .. }), "there is a bill of 3")?
+        } }
+        assert result.error == "" && result.soft_failures == ["the seats: 3 is odd"]
+    }
+}

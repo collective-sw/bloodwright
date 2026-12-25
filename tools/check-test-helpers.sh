@@ -37,7 +37,7 @@ check() {
 keeps() {
     folder="$BLOODWRIGHT_OUTPUT/$1"
     shift
-    [ "$(ls "$folder")" = "$(printf '%s\n' "$@" result.json)" ] || say "$folder" "has $(ls "$folder" | tr '\n' ' ')"
+    [ "$(ls "$folder")" = "$(printf '%s\n' "$@" result.json | sort)" ] || say "$folder" "has $(ls "$folder" | tr '\n' ' ')"
 }
 # reports NAME TEXT: the report says so.
 reports() { grep -qF -- "$2" "$BLOODWRIGHT_OUTPUT/$1/result.json" || say "$1" "the report does not say: $2"; }
@@ -53,6 +53,15 @@ reports asserts 'the process ended before the test was over'
 check "should fail" fail failed 'should fail: it was expected to fail, but passed'
 check "skips" pass skipped
 reports skips '{"type":"skip","description":"not on a phone"}'
+export BLOODWRIGHT_PROJECT_OPTIONS='{"trace":"retain-on-failure","pageFiles":"off","screenshot":"off"}'
+check "two contexts" fail failed 'two contexts: in step "looks": the seats: got 2, which is not above 3'
+keeps two-contexts trace-2.zip trace.zip
+reports two-contexts '"skipped":true,"reason":"no cards here"'
+check "passes" pass passed
+keeps passes
+export BLOODWRIGHT_PROJECT_OPTIONS='{"expect":{"toHaveScreenshot":{"scale":"2"}}}'
+check "passes" fail failed 'passes: BLOODWRIGHT_PROJECT_OPTIONS: expect.toHaveScreenshot.scale is "2", and not css or device'
+unset BLOODWRIGHT_PROJECT_OPTIONS
 limit=6000
 check "waits too long" fail failed 'waits too long: the test: timed out after 5000ms; click locator("#soup") went on: element was missing' '"Shop"'
 limit=3000
@@ -65,6 +74,9 @@ run "checks" && say "checks" "passes without an output folder"
 grep -qF '  page 1: data:text/html' "$work/out" || say "checks" "does not say what the page showed"
 grep -qF '  files: ' "$work/out" && say "checks" "names files that nobody asked for"
 [ -z "$(find . -name test-results -o -name result.json)" ] || say "checks" "writes files that nobody asked for"
+# A test that records a context by itself asks for files.
+run "records itself" || say "records itself" "does not pass"
+[ -s test-results/records-itself/trace.zip ] || say "records itself" "keeps no trace"
 
 # The watchdog of a test that was cut off needs a moment.
 processes() { pgrep -f "user-data-dir=$work/tmp/" | wc -l | tr -d ' '; }
