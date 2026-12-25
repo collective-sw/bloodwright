@@ -707,7 +707,9 @@ priv const FILM_PACE: f64 = 0.04
 priv fn keep_picture(mut film: Vec<FilmFrame>, move picture: FilmFrame) {
     let mine = [i for i in 0..film.len() if film[i].target == picture.target]
     let n = mine.len()
-    if n >= 2 && film[mine[n - 1]].at - film[mine[n - 2]].at < FILM_PACE { let _ = film.remove(mine[n - 1]) ?? return }
+    // One that stood still for longer was to be seen, however soon it came after the one before.
+    let brief = n >= 2 && film[mine[n - 1]].at - film[mine[n - 2]].at < FILM_PACE && picture.at - film[mine[n - 1]].at < FILM_PACE
+    if brief { let _ = film.remove(mine[n - 1]) ?? return }
     film.push(picture)
 }
 

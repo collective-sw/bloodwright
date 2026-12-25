@@ -63,6 +63,10 @@ test "pictures that come too fast take the place of the last one, page by page" 
     let all: Vec<(str, f64)> = [("A", 1.0), ("A", 1.01), ("B", 1.011), ("A", 1.02), ("A", 1.03), ("A", 1.05), ("B", 1.06), ("A", 2.0)]
     for (target, at) in all { keep_picture(mut film, a_picture(target, at)) }
     assert ["${one.target} ${one.at}" for one in film] == ["A 1.0", "B 1.011", "A 1.05", "B 1.06", "A 2.0"]
+    // One that came at once and then stood still for long is not lost to the next.
+    let still: Vec<FilmFrame> = []
+    for at in [1.0f64, 1.01, 3.0] { keep_picture(mut still, a_picture("A", at)) }
+    assert [one.at for one in still] == [1.0, 1.01, 3.0]
 }
 
 @tag("unit")

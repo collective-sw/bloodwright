@@ -16,9 +16,15 @@ const PLAYER: str = r#"async data => {
     window.film = film
     window.color = async (seconds, x, y) => {
         await until('seeked', () => { film.currentTime = seconds })
-        pen.drawImage(film, 0, 0)
         const near = value => Math.round(value / 51) * 51
-        return [...pen.getImageData(x, y, 1, 1).data].slice(0, 3).map(near).join()
+        for (let tries = 0; ; tries++) {
+            pen.clearRect(0, 0, film.videoWidth, film.videoHeight)
+            pen.drawImage(film, 0, 0)
+            const [red, green, blue, solid] = pen.getImageData(x, y, 1, 1).data
+            // The picture can come a moment after the event, and until then nothing is drawn.
+            if (solid || tries === 100) return [red, green, blue].map(near).join()
+            await new Promise(done => setTimeout(done, 10))
+        }
     }
     return [film.duration * 1000, film.videoWidth, film.videoHeight]
 }"#
@@ -92,6 +98,8 @@ test "a WebM video has room for every size of its page, and each page has its ow
         kid.set_content("<style>html { background: #00f }</style>")?
         let .Some(of_kid) = kid.video() else { assert "a video of the pop up" == ""; return }
         of_kid.save_as("${folder.path()}/kid.webm")?
+        // While a pop up is being set up, Chrome darkens the page that opens it. That is in the video too.
+        page.wait_ms(200)?
         context.close_and_save()?
 
         let player = bloodwright.new_context()?.new_page()?
