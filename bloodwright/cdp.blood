@@ -526,41 +526,60 @@ priv fn auto_reply(answer: Answer) -> AutoReply {
             AutoReply { method: "Page.handleJavaScriptDialog", params: "{\"accept\":$accept$typed}" }
         },
         .Request { id, verdict } => answer_request(id, verdict),
+        .Ask { case, .. } => answer_request(case.paused.id, .Ask),
+        .Login { id, login } => answer_login(id, login),
     }
 }
 
 priv fn answer_request(id: str, verdict: Verdict) -> AutoReply {
     let request = "\"requestId\":${json_string(id)}"
     match verdict {
-        .Pass => AutoReply { method: "Fetch.continueRequest", params: "{$request}" },
-        .Refuse => AutoReply { method: "Fetch.failRequest", params: "{$request,\"errorReason\":\"Failed\"}" },
-        .Give { status, headers, body } => {
-            let all = std.text.join(["{\"name\":${json_string(name)},\"value\":${json_string(value)}}" for (name, value) in headers], ",")
-            let coded = std.enc.base64_str(std.bytes.of_str(body), .Standard)
-            AutoReply { method: "Fetch.fulfillRequest", params: "{$request,\"responseCode\":$status,\"responseHeaders\":[$all],\"body\":\"$coded\"}" }
+        .Pass { url, method, headers, body, stop_again } => {
+            let params = "{$request${changed_members(url, method, headers, body)}${if stop_again { ",\"interceptResponse\":true" } else { "" }}}"
+            AutoReply { method: "Fetch.continueRequest", params }
         },
+        .Refuse(reason) => AutoReply { method: "Fetch.failRequest", params: "{$request,\"errorReason\":\"${reason_word(reason)}\"}" },
+        .Give { status, headers, body } => {
+            let coded = std.enc.base64_str(body, .Standard)
+            AutoReply { method: "Fetch.fulfillRequest", params: "{$request,\"responseCode\":$status,\"responseHeaders\":${header_list(headers)},\"body\":\"$coded\"}" }
+        },
+        // These two never get here: the first is no answer, and `give_answer` replaces the second.
+        .Hold | .Ask => AutoReply { method: "Fetch.continueRequest", params: "{$request}" },
     }
 }
 
 /// What `event`, of type `method`, says that `Browser.Live` must remember or answer. This is the one
 /// place that decides which events those are. An event that cannot be read says nothing.
 priv fn cdp_news(method: str, event: str) -> News {
-    try { read_news(method, std.json.Cursor.new(event))? } catch { std.json.Bad { .. } => .Nothing }
+    try { read_news(method, std.json.Cursor.new(event), event)? } catch { std.json.Bad { .. } => .Nothing }
 }
 
-priv fn read_news(method: str, event: std.json.Cursor) -> News fails { std.json.Bad } {
+priv fn read_news(method: str, event: std.json.Cursor, raw: str) -> News fails { std.json.Bad } {
     match method {
         "Page.javascriptDialogOpening" => {
             let dialog = event.field("params")?
             .DialogOpened { kind: dialog.str_or("type", "")?, message: dialog.str_or("message", "")? }
         },
-        "Network.requestWillBeSent" => read_sent(event.field("params")?)?,
+        "Network.requestWillBeSent" => read_sent(event.field("params")?, raw)?,
         "Network.responseReceived" => {
             let params = event.field("params")?
-            .RequestAnswered { id: params.field("requestId")?.as_str()?, status: params.field("response")?.field("status")?.as_u64()? }
+            .RequestAnswered(Answered {
+                id: params.field("requestId")?.as_str()?,
+                status: params.field("response")?.field("status")?.as_u64()?,
+                raw: raw.clone(),
+                headers_told: params.bool_or("hasExtraInfo", false)?,
+            })
         },
-        "Network.loadingFinished" | "Network.loadingFailed" => .RequestEnded { id: event.field("params")?.field("requestId")?.as_str()? },
-        "Fetch.requestPaused" => .RequestPaused(read_paused(event.field("params")?)?),
+        "Network.loadingFinished" => .RequestEnded { id: event.field("params")?.field("requestId")?.as_str()?, failure: .None, raw: raw.clone() },
+        "Network.loadingFailed" => {
+            let params = event.field("params")?
+            .RequestEnded { id: params.field("requestId")?.as_str()?, failure: .Some(params.str_or("errorText", "net::ERR_FAILED")?), raw: raw.clone() }
+        },
+        "Network.requestWillBeSentExtraInfo" | "Network.responseReceivedExtraInfo" => {
+            .HeadersTold { id: event.field("params")?.field("requestId")?.as_str()?, sent: method == "Network.requestWillBeSentExtraInfo", raw: raw.clone() }
+        },
+        "Fetch.requestPaused" => read_pause(event.field("params")?, raw)?,
+        "Fetch.authRequired" => read_auth(event.field("params")?)?,
         "Page.frameNavigated" => {
             let frame = event.field("params")?.field("frame")?
             .DocumentShown { frame: frame.field("id")?.as_str()?, loader: frame.str_or("loaderId", "")?, top: frame.str_or("parentId", "")?.is_empty() }
@@ -581,7 +600,7 @@ priv fn read_news(method: str, event: std.json.Cursor) -> News fails { std.json.
 }
 
 /// `Network.requestWillBeSent`, for the requests that a page would say it has sent.
-priv fn read_sent(params: std.json.Cursor) -> News fails { std.json.Bad } {
+priv fn read_sent(params: std.json.Cursor, raw: str) -> News fails { std.json.Bad } {
     let request = params.field("request")?
     let url = request.field("url")?.as_str()?
     let kind = params.str_or("type", "")?
@@ -589,26 +608,18 @@ priv fn read_sent(params: std.json.Cursor) -> News fails { std.json.Bad } {
     // The question whether another site may be asked is the browser's own. The other two never
     // leave the page.
     if cause == "preflight" || url.starts_with("data:") || url.starts_with("blob:") { return .Nothing }
-    let details = std.json.decode<SentDetails>(raw_json(params)?)?
+    let redirect = params.opt_field("redirectResponse")?
     .RequestSent(Sent {
         id: params.field("requestId")?.as_str()?,
-        request: Request { url, method: request.field("method")?.as_str()?, post_data: details.request.postData },
+        request: Request { url, method: request.field("method")?.as_str()?, post_data: request.opt_str("postData")? },
         frame: params.str_or("frameId", "")?,
         loader: params.str_or("loaderId", "")?,
-        redirect_status: if details.redirectResponse is .Some(answer) { .Some(answer.status) } else { .None },
+        redirect_status: if redirect is .Some(answer) { .Some(answer.field("status")?.as_u64()?) } else { .None },
         counts: kind != "Ping" && kind != "EventSource" && kind != "CSPViolationReport",
+        raw: raw.clone(),
+        redirect_told: params.bool_or("redirectHasExtraInfo", false)?,
     })
 }
-
-@derive(std.Json)
-priv struct SentBody { postData: Option<str> }
-
-@derive(Copy, std.Json)
-priv struct SentRedirect { status: u64 }
-
-/// The members of `Network.requestWillBeSent` that are not always there.
-@derive(std.Json)
-priv struct SentDetails { request: SentBody, redirectResponse: Option<SentRedirect> }
 
 /// `Fetch.requestPaused`.
 priv fn read_paused(params: std.json.Cursor) -> Paused fails { std.json.Bad } {
@@ -623,6 +634,7 @@ priv fn read_paused(params: std.json.Cursor) -> Paused fails { std.json.Bad } {
         asks_for: if method == "OPTIONS" && wanted is .Some(asked) { .Some((asked.clone(), header_of(headers, "Access-Control-Request-Headers")? ?? "")) } else { .None },
         method,
         redirected: !params.str_or("redirectedRequestId", "")?.is_empty(),
+        network: params.str_or("networkId", "")?,
     }
 }
 
@@ -1135,6 +1147,10 @@ priv fn cdp_is_setup(method: str) -> bool {
     method == "Page.setLifecycleEventsEnabled" || method == "Page.setBypassCSP" || method == "Page.setInterceptFileChooserDialog" || method == "Target.setAutoAttach"
 }
 
+/// Whether a set up command of this kind is about the requests of a page. A context makes these for
+/// all of its pages, at any time, so a pop up takes them from its opener as they are now.
+priv fn cdp_is_of_requests(method: str) -> bool { method.starts_with("Fetch.") || method.starts_with("Network.") || method == "Page.setBypassCSP" }
+
 /// Whether each command of this kind counts, and not only the last.
 priv fn cdp_adds_up(method: str) -> bool { method == "Page.addScriptToEvaluateOnNewDocument" || method == "Runtime.addBinding" }
 
@@ -1527,4 +1543,153 @@ priv fn read_thrown(details: std.json.Cursor) -> Seen fails { std.json.Bad } {
     let stack = exception.str_or("description", "")?
     let .Some(end) = index_of(plain, ": ") else { return .Threw { message: "", name: plain, stack } }
     .Threw { name: plain[0..end].clone(), message: plain[end + 2..plain.len()].clone(), stack }
+}
+
+// ---- Bodies of requests and responses (0.3) --------------------------------------------------
+
+/// Text that Chrome sends as base64. `call` is the function that needs it, for the error.
+priv fn decode_base64(call: str, coded: str) -> Vec<u8> fails { Error } {
+    try { std.enc.base64_decode_vec(coded, .Standard)? } catch {
+        std.Malformed { .. } => fail .Protocol { method: call.clone(), detail: "Chrome sent something that is not base64" },
+    }
+}
+
+@derive(std.Json)
+priv struct BodyReply { body: str, base64Encoded: bool }
+
+/// The body of an answer that is all there.
+priv fn cdp_response_body(session: str, request: str, url: str) -> Vec<u8> needs { Browser } fails { Error } {
+    let reply = try { cdp_command<BodyReply>(session, "Network.getResponseBody", "{\"requestId\":${json_string(request)}}", COMMAND_TIMEOUT_MS)? } catch {
+        Error.Protocol { method, detail } => fail .Protocol {
+            method: if detail.starts_with("No resource with") || detail.starts_with("No data found") { "response.body" } else { method },
+            detail: if detail.starts_with("No resource with") || detail.starts_with("No data found") { "Chrome no longer has the body of $url; ask for it before the page goes elsewhere" } else { detail },
+        },
+        e => fail e,
+    }
+    if reply.base64Encoded { decode_base64("response.body", reply.body)? } else { std.bytes.of_str(reply.body) }
+}
+
+@derive(std.Json)
+priv struct PostDataReply { postData: str, base64Encoded: bool = false }
+
+/// The body of a request. `None` when Chrome does not have it.
+priv fn cdp_request_body(session: str, request: str) -> Option<Vec<u8>> needs { Browser } fails { Error } {
+    let reply = try { cdp_command<PostDataReply>(session, "Network.getRequestPostData", "{\"requestId\":${json_string(request)}}", COMMAND_TIMEOUT_MS)? } catch {
+        Error.Protocol { detail, .. } if detail.starts_with("No post data") || detail.starts_with("No resource with") => return .None,
+        e => fail e,
+    }
+    .Some(if reply.base64Encoded { decode_base64("request.post_data_bytes", reply.postData)? } else { std.bytes.of_str(reply.postData) })
+}
+
+// ---- Requests that a route changes or holds (0.3) --------------------------------------------
+
+/// Chrome has the same words for the reasons as `AbortReason`.
+priv fn reason_word(reason: AbortReason) -> str { "$reason".replace("AbortReason.", "") }
+
+/// Headers as the `Fetch` commands want them.
+priv fn header_list(headers: Vec<(str, str)>) -> str {
+    let all = std.text.join(["{\"name\":${json_string(name)},\"value\":${json_string(value)}}" for (name, value) in headers], ",")
+    "[$all]"
+}
+
+/// The members of `Fetch.continueRequest` that change the request, each with a comma before it.
+priv fn changed_members(url: Option<str>, method: Option<str>, headers: Option<Vec<(str, str)>>, body: Option<Vec<u8>>) -> str {
+    let all = ""
+    if url is .Some(new_url) { all.push(",\"url\":${json_string(new_url)}") }
+    if method is .Some(name) { all.push(",\"method\":${json_string(name)}") }
+    if body is .Some(bytes) { all.push(",\"postData\":\"${std.enc.base64_str(bytes, .Standard)}\"") }
+    if headers is .Some(rows) { all.push(",\"headers\":${header_list(rows)}") }
+    all
+}
+
+/// `Fetch.requestPaused`: before the request goes out, or when its answer is there.
+priv fn read_pause(params: std.json.Cursor, raw: str) -> News fails { std.json.Bad } {
+    if params.opt_field("responseStatusCode")?.is_some() || params.opt_field("responseErrorReason")?.is_some() {
+        return .AnswerPaused { id: params.field("requestId")?.as_str()?, raw: raw.clone() }
+    }
+    let request = read_paused(params)?
+    request.raw = raw.clone()
+    request.redirected_from = params.str_or("redirectedRequestId", "")?
+    .RequestPaused(request)
+}
+
+/// Tells Chrome what becomes of a paused request.
+priv fn cdp_answer_request(session: str, id: str, verdict: Verdict) needs { Browser } fails { Error } {
+    let command = answer_request(id, verdict)
+    let _ = cdp_call(session, command.method, command.params, COMMAND_TIMEOUT_MS)?
+}
+
+/// The body of the answer that a paused request has.
+priv fn cdp_paused_body(session: str, id: str) -> Vec<u8> needs { Browser } fails { Error } {
+    let reply = cdp_command<BodyReply>(session, "Fetch.getResponseBody", "{\"requestId\":${json_string(id)}}", COMMAND_TIMEOUT_MS)?
+    if reply.base64Encoded { decode_base64("route.fetch", reply.body)? } else { std.bytes.of_str(reply.body) }
+}
+
+// ---- Settings of the network (0.3) -----------------------------------------------------------
+
+/// Stops every request, and also when a server asks for a password.
+priv fn cdp_intercept_with_passwords(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Fetch.enable", r#"{"patterns":[{"urlPattern":"*"}],"handleAuthRequests":true}"#, COMMAND_TIMEOUT_MS)?
+}
+
+/// `Fetch.authRequired`.
+priv fn read_auth(params: std.json.Cursor) -> News fails { std.json.Bad } {
+    let challenge = params.field("authChallenge")?
+    .PasswordAsked(AuthAsked { id: params.field("requestId")?.as_str()?, origin: challenge.str_or("origin", "")?, proxy: challenge.str_or("source", "")? == "Proxy" })
+}
+
+priv fn answer_login(id: str, login: Login) -> AutoReply {
+    let response = match login {
+        .Give { username, password } => "{\"response\":\"ProvideCredentials\",\"username\":${json_string(username)},\"password\":${json_string(password)}}",
+        .Refuse => r#"{"response":"CancelAuth"}"#,
+        .Default => r#"{"response":"Default"}"#,
+    }
+    AutoReply { method: "Fetch.continueWithAuth", params: "{\"requestId\":${json_string(id)},\"authChallengeResponse\":$response}" }
+}
+
+/// Headers for every request of the page, in place of those before.
+priv fn cdp_set_extra_headers(session: str, headers: Vec<(str, str)>) needs { Browser } fails { Error } {
+    let all = std.text.join(["${json_string(name)}:${json_string(value)}" for (name, value) in headers], ",")
+    let _ = cdp_call(session, "Network.setExtraHTTPHeaders", "{\"headers\":{$all}}", COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_set_offline(session: str, offline: bool) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Network.emulateNetworkConditions", "{\"offline\":$offline,\"latency\":0,\"downloadThroughput\":-1,\"uploadThroughput\":-1}", COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_ignore_certificates(session: str, ignore: bool) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Security.setIgnoreCertificateErrors", "{\"ignore\":$ignore}", COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_bypass_csp(session: str, bypass: bool) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.setBypassCSP", "{\"enabled\":$bypass}", COMMAND_TIMEOUT_MS)?
+}
+
+// ---- Cookies for requests of the test's own (0.3) --------------------------------------------
+
+/// The member that names a context. The default one has none.
+priv fn in_context(context: str) -> str { if context.is_empty() { "" } else { "\"browserContextId\":${json_string(context)}" } }
+
+/// All cookies of `context`, which can be the default one.
+priv fn cdp_context_cookies(context: str) -> Vec<Cookie> needs { Browser } fails { Error } {
+    let reply = cdp_command<CookiesReply>("", "Storage.getCookies", "{${in_context(context)}}", COMMAND_TIMEOUT_MS)?
+    [read_cookie(row) for row in reply.cookies]
+}
+
+/// Sets one cookie as a server would, or deletes it when its life is over.
+priv fn cdp_keep_cookie(context: str, cookie: Cookie) needs { Browser } fails { Error } {
+    let site = if cookie.same_site is .Some(chosen) { ",\"sameSite\":\"${same_site_name(chosen)}\"" } else { "" }
+    // Chrome takes 0 for a cookie that lasts as long as the context.
+    let expires = if cookie.expires is .Some(seconds) { ",\"expires\":${std.num.max(seconds, 1)}" } else { "" }
+    let fields = "\"name\":${json_string(cookie.name)},\"value\":${json_string(cookie.value)},\"domain\":${json_string(cookie.domain)},\"path\":${json_string(cookie.path)},\"httpOnly\":${cookie.http_only},\"secure\":${cookie.secure}$site$expires"
+    let owner = if context.is_empty() { "" } else { "${in_context(context)}," }
+    let _ = cdp_call("", "Storage.setCookies", "{$owner\"cookies\":[{$fields}]}", COMMAND_TIMEOUT_MS)?
+}
+
+@derive(std.Json)
+priv struct AgentReply { userAgent: str }
+
+/// What the browser calls itself.
+priv fn cdp_user_agent() -> str needs { Browser } fails { Error } {
+    cdp_command<AgentReply>("", "Browser.getVersion", "{}", COMMAND_TIMEOUT_MS)?.userAgent
 }

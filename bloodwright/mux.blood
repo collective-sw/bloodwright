@@ -11,8 +11,9 @@ priv struct BufferedEvent { session: str, frame: str }
 
 /// The changing state of one connection: the last command id, the events nobody has read yet, the
 /// sessions of open pages that have crashed, what is remembered of each page, the life around the
-/// pages, which is the matter of `life.blood`, and the events of the user's own sessions.
-priv struct Mux { last_id: u64, last_told_id: u64 = 1_000_000_000, events: Vec<BufferedEvent>, crashed: Vec<str>, pages: Vec<PageState>, raw: Vec<RawEvents> = [], life: Life = Life {} }
+/// pages, which is the matter of `life.blood`, the events of the user's own sessions, and what must
+/// be answered.
+priv struct Mux { last_id: u64, last_told_id: u64 = 1_000_000_000, events: Vec<BufferedEvent>, crashed: Vec<str>, pages: Vec<PageState>, raw: Vec<RawEvents> = [], life: Life = Life {}, answers: Vec<(str, Answer)> = [] }
 
 /// The unread events of a session that belongs to the user, as in `CdpSession`.
 priv struct RawEvents { session: str, frames: Vec<str> }
@@ -111,12 +112,16 @@ priv fn page_index(mut m: Mux, session: str) -> u64 {
     m.pages.len() - 1
 }
 
-/// A copy of what is remembered of `session`, but for its exchanges: waits ask for this every
+/// A copy of what is remembered of `session`, but for its exchanges and HAR files: waits ask for this every
 /// millisecond, and there can be a thousand of them.
 priv fn mux_page_state(mut m: Mux, session: str) -> PageState {
     let i = page_index(mut m, session)
     let exchanges = std.mem.take(mut m.pages[i].traffic.exchanges)
+    let archives: Vec<Option<Archive>> = []
+    for route in mut m.pages[i].routes { archives.push(std.mem.replace(mut route.archive, .None)) }
     let copy = m.pages[i].clone()
+    for n in 0..archives.len() { m.pages[i].routes[n].archive = std.mem.replace(mut archives[n], .None) }
+    if session.starts_with(CONTEXT_KEY) { copy.members = [page.session.clone() for page in m.pages if page.joined == session] }
     m.pages[i].traffic.exchanges = exchanges
     copy
 }
@@ -136,6 +141,10 @@ priv fn mux_change_page(mut m: Mux, session: str, move change: PageChange) {
     if change is .RawSession(open) { return mux_change_raw(mut m, session, open) }
     if change is .RawBack(frames) { return mux_give_back(mut m, session, frames.clone()) }
     if change is .ContextClosed { return m.pages.retain({ page => page.session != session }) }
+    if change is .Gone {
+        m.pages.retain({ page => page.session != session })
+        return
+    }
     let i = page_index(mut m, session)
     change_state(mut m.pages[i], move change)
 }
@@ -149,7 +158,13 @@ priv fn mux_hear(mut m: Mux, session: str, move news: News, now_ms: u64) -> Opti
         return .None
     }
     if news is .RequestSent(sent) && sent.id == sent.loader { note_visit(mut m.pages, session, sent.request.url) }
+    if news is .RequestPaused(request) { return mux_rule(mut m, session, Case { paused: request.clone() }, now_ms) }
+    if news is .PasswordAsked(asked) { return .Some(mux_login(mut m, session, asked)) }
     let i = page_index(mut m, session)
+    if news is .AnswerPaused { id, raw } {
+        if answer_noted(mut m.pages[i], id, raw, now_ms) { return .None }
+        return .Some(.Request { id: id.clone(), verdict: .Pass { url: .None, method: .None, headers: .None, body: .None, stop_again: false } })
+    }
     hear(mut m.pages[i], move news, now_ms)
 }
 
@@ -163,8 +178,11 @@ priv fn mux_see(mut m: Mux, session: str, move seen: Seen) -> Vec<Command> {
         // A pop up can ask before anybody could say how to answer it.
         let by = page_index(mut m, opener)
         let answer = m.pages[by].answer.clone()
+        // It is a page of the same context, with its routes and settings.
+        let joined = m.pages[by].joined.clone()
         let i = page_index(mut m, m.life.pages[before].page.session.clone())
         m.pages[i].answer = answer
+        m.pages[i].joined = joined
     }
     commands
 }

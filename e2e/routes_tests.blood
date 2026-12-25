@@ -1,0 +1,222 @@
+namespace e2e
+
+/// Stands in for the documents of a site that does not exist.
+layer Town: bloodwright.RouteHandler {
+    fn answer(request: bloodwright.Request) -> bloodwright.Reply {
+        if request.resource_type() == "document" { .Respond(bloodwright.Fulfillment.html("<title>${request.url}</title>")) }
+        else if request.method == "POST" { .Json(request.post_data.clone() ?? "null") }
+        else { .AbortWith(.ConnectionRefused) }
+    }
+}
+
+@tag("chrome")
+test "answers with headers and bytes, from a file and with a reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/")?
+            page.route("**/teapot", .Respond(bloodwright.Fulfillment { status: 418, headers: [("X-Pot", "tea"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")], content_type: "text/plain", body: [0, 200] }))?
+            assert page.eval<str>("fetch('/teapot').then(async r => r.status + r.headers.get('x-pot') + new Uint8Array(await r.arrayBuffer()) + document.cookie)")? == "418tea0,200a=1; b=2"
+            page.route("**/page", .Respond(bloodwright.Fulfillment.file("e2e/pages/plain.html")?))?
+            page.route("**/down", .AbortWith(.InternetDisconnected))?
+            assert page.eval<str>("ask('/down')")? == "failed"
+            assert page.wait_for_request_failed("**/down")?.failure()? == .Some("net::ERR_INTERNET_DISCONNECTED")
+            page.goto("http://127.0.0.1:$port/page")?
+            assert page.eval<str>("document.contentType")? == "text/html"
+            assert refusal(try page.route("**", .Respond(bloodwright.Fulfillment { headers: [("a b", "")] }))) == "route(\"**\"): \"a b\" is not the name of a header"
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "every reason to abort is one that Chrome knows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/")?
+            let cases: Vec<(bloodwright.AbortReason, str)> = [
+                (.Failed, "FAILED"), (.Aborted, "ABORTED"), (.TimedOut, "TIMED_OUT"), (.AccessDenied, "ACCESS_DENIED"), (.ConnectionClosed, "CONNECTION_CLOSED"),
+                (.ConnectionReset, "CONNECTION_RESET"), (.ConnectionRefused, "CONNECTION_REFUSED"), (.ConnectionAborted, "CONNECTION_ABORTED"),
+                (.ConnectionFailed, "CONNECTION_FAILED"), (.NameNotResolved, "NAME_NOT_RESOLVED"), (.InternetDisconnected, "INTERNET_DISCONNECTED"),
+                (.AddressUnreachable, "ADDRESS_UNREACHABLE"), (.BlockedByClient, "BLOCKED_BY_CLIENT.Inspector"), (.BlockedByResponse, "BLOCKED_BY_RESPONSE"),
+            ]
+            for (reason, word) in cases {
+                page.route("**/x", .AbortWith(reason))?
+                assert page.eval<str>("ask('/x')")? == "failed"
+                assert page.wait_for_request_failed("**/x")?.failure()? == .Some("net::ERR_$word")
+            }
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "requests are changed on their way to the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            page.goto("$base/")?
+            page.route("**/old", .ContinueWith(bloodwright.Overrides { url: .Some("$base/echo?new"), method: .Some("PUT"), set_headers: [("X-Mine", "route"), ("Content-Type", "a/b")], post_data: .Some([104, 105]) }))?
+            let seen = page.eval<Seen>("fetch('/old', { headers: { 'X-Mine': 'page' } }).then(r => r.json())")?
+            assert seen.method == "PUT" && seen.query == "new" && seen.mine == "route" && seen.content_type == "a/b" && seen.body == "hi"
+            // Only what is given is changed, and `Host` of all things would make Chrome refuse all of it.
+            page.route("**/echo?*", .ContinueWith(bloodwright.Overrides { headers: .Some([("Host", "x"), ("X-Mine", "only")]) }))?
+            let kept = page.eval<Seen>("fetch('/echo?q', { method: 'POST', body: 'b', headers: { Authorization: 'secret' } }).then(r => r.json())")?
+            assert kept.method == "POST" && kept.query == "q" && kept.body == "b" && kept.mine == "only" && kept.authorization.is_empty()
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a route for some times, on top of others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/")?
+            page.route("**/data", .Fulfill { status: 503, content_type: "text/plain", body: "later" }, bloodwright.RouteOptions { times: .Some(2) })?
+            page.route("**/echo", .FallbackWith(bloodwright.Overrides { set_headers: [("X-Mine", "1")] }))?
+            page.route("**", .Fallback)?
+            assert page.eval<Vec<str>>("(async () => [await ask('/data'), await ask('/data'), await ask('/data')])()")? == ["503 later", "503 later", "200 {\"n\":7}"]
+            assert page.eval<str>("fetch('/echo').then(r => r.json()).then(r => r.mine)")? == "1"
+            page.unroute_all()?
+            assert page.eval<str>("fetch('/echo').then(r => r.json()).then(r => r.mine)")? == ""
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the test answers held requests itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            page.goto("$base/")?
+            page.route("**/save", .Json("\"before\""))?
+            page.route_manual("**/{save,echo,data,nowhere,hop}")?
+            let ask_again = "ask('/save', { method: 'POST', body: 'zoë', headers: { 'X-Mine': '1' } }); undefined"
+            page.run(ask_again)?
+            let route = page.next_route()?
+            // The page still waits.
+            assert page.eval<str>("out.textContent")? == ""
+            assert route.request.method == "POST" && route.request.post_data == .Some("zoë") && route.request.header_value("x-mine")? == .Some("1") && route.request.resource_type() == "fetch"
+            route.fulfill(bloodwright.Fulfillment.json(Count { n: 1 }))?
+            page.locator("#out").wait_for_text("200 {\"n\":1}")?
+            page.run(ask_again)?
+            page.next_route()?.fallback()?
+            page.locator("#out").wait_for_text("200 \"before\"")?
+            page.run("ask('/data'); undefined")?
+            page.next_route()?.abort()?
+            page.locator("#out").wait_for_text("failed")?
+            page.run("ask('/echo'); undefined")?
+            page.next_route()?.continue_with(bloodwright.Overrides { set_headers: [("X-Mine", "changed")] })?
+            page.wait_for_function("out.textContent.includes('changed')")?
+
+            // The server answers, and the test changes that.
+            page.run("ask('/data'); undefined")?
+            let data = page.next_route()?
+            let answer = data.fetch()?
+            assert answer.status == 200 && answer.content_type == "application/json" && answer.body_json<Count>()? == Count { n: 7 }
+            answer.body = std.bytes.of_str("{\"n\":8}")
+            answer.status = 202
+            data.fulfill(answer)?
+            page.locator("#out").wait_for_text("202 {\"n\":8}")?
+            // Or lets it through as it is.
+            page.run("ask('/data'); undefined")?
+            let again = page.next_route()?
+            assert again.fetch()?.body == again.fetch()?.body
+            again.continue_with()?
+            page.locator("#out").wait_for_text("200 {\"n\":7}")?
+            // A redirect is an answer, and the browser follows it.
+            page.run("ask('/hop'); undefined")?
+            let hop = page.next_route()?
+            let moved = hop.fetch()?
+            assert moved.status == 302 && has_header(moved.headers, "Location", "/hop2") && moved.body.is_empty()
+            page.run("out.textContent = ''")?
+            hop.continue_with()?
+            page.locator("#out").wait_for_text("200 {\"n\":7}")?
+            assert refusal(try hop.abort()) == "route.abort failed: GET $base/hop was answered before, or let go with its route"
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "what goes wrong with a held request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            page.goto("$base/")?
+            assert refusal(try page.clone().with_timeout(50).next_route()) == "next_route: timed out after 50ms; no route of the page holds requests; set one with route_manual"
+            let hasty = page.clone().with_timeout(150)
+            hasty.route_manual("**/{data,page}")?
+            // Nobody answers, and the page goes on without it.
+            assert page.eval<str>("ask('/data')")? == "failed"
+            assert page.wait_for_request_failed("**/data")?.failure()? == .Some("net::ERR_TIMED_OUT")
+            assert refusal(try hasty.goto("$base/page")) == "goto $base/page: net::ERR_TIMED_OUT; a route has held this request, and nobody has answered it. goto waits for the answer, so use a reply or a RouteHandler here"
+
+            page.goto("$base/")?
+            page.unroute_all()?
+            page.route_manual("**/data")?
+            page.run("ask('/data'); undefined")?
+            let route = page.next_route()?
+            assert refusal(try route.continue_with(bloodwright.Overrides { url: .Some("https://127.0.0.1/") })) == "route.continue_with failed: the new URL https://127.0.0.1/ must keep the scheme of $base/data"
+            assert refusal(try route.fulfill(bloodwright.Fulfillment { status: 99 })) == "route.fulfill failed: the status 99 is not between 200 and 599"
+            page.unroute("**/data")?
+            page.locator("#out").wait_for_text("200 {\"n\":7}")?
+            assert refusal(try route.abort()) == "route.abort failed: GET $base/data was answered before, or let go with its route"
+        }?
+        // Nothing listens on port 1.
+        page.route_manual("**/none")?
+        page.run("window.r = fetch('http://127.0.0.1:1/none', { mode: 'no-cors' }).catch(() => 'failed'); undefined")?
+        let route = page.next_route()?
+        assert refusal(try route.fetch()).starts_with("route.fetch failed: GET http://127.0.0.1:1/none got no answer: ")
+        route.fulfill(bloodwright.Fulfillment.text("made up"))?
+        assert page.eval<str>("r.then(r => r.type)")? == "opaque"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "another site is asked, and its answers come from a route" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/")?
+            page.route_manual("http://api.test/**")?
+            page.run("ask('http://api.test/x', { method: 'DELETE', headers: { 'X-Mine': '1' } }); undefined")?
+            let route = page.next_route()?
+            // The browser's own question was answered before.
+            assert route.request.method == "DELETE"
+            route.fulfill(bloodwright.Fulfillment.text("gone"))?
+            page.locator("#out").wait_for_text("200 gone")?
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a RouteHandler stands in for a site, documents too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Town, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Answering } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.route("http://town.test/**", .Ask)?
+        page.goto("http://town.test/hall")?
+        assert page.title()? == "http://town.test/hall"
+        assert page.eval<str>("fetch('/x', { method: 'POST', body: '[1]' }).then(r => r.text())")? == "[1]"
+        assert page.eval<str>("fetch('/x').catch(() => 'failed')")? == "failed"
+        assert page.wait_for_request_failed("**/x")?.failure()? == .Some("net::ERR_CONNECTION_REFUSED")
+        context.close()?
+    }
+}

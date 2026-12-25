@@ -1,0 +1,96 @@
+// A second web site on this machine, for the tests of requests, routes and API calls. It says what
+// it was asked, sends cookies and redirects, and wants a password in one place. `with_site` runs it.
+
+namespace e2e
+
+/// What the site saw of a request to `/echo`. A header that was not there is empty.
+@derive(std.Json, std.Eq, std.Show)
+struct Seen {
+    method: str,
+    query: str = "",
+    cookie: str = "",
+    content_type: str = "",
+    authorization: str = "",
+    mine: str = "",
+    agent: str = "",
+    body: str = "",
+    size: u64 = 0,
+}
+
+const DEPOT_HOME: str = r#"<!DOCTYPE html><title>Depot</title><p id=text>depot</p><p id=out></p>
+<script src="/lib.js"></script>
+<script>
+    const ask = async (url, options) => {
+        const answer = await fetch(url, options).catch(e => null)
+        out.textContent = answer ? answer.status + ' ' + await answer.text() : 'failed'
+        return out.textContent
+    }
+</script>"#
+
+layer Depot: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/lib.js", 1)?
+        b.add(.Get, "/cookies", 2)?
+        b.add(.Get, "/hop", 3)?
+        b.add(.Get, "/hop2", 4)?
+        b.add(.Get, "/data", 5)?
+        b.add(.Get, "/bytes", 6)?
+        b.add(.Get, "/private", 7)?
+        b.add(.Get, "/strict", 8)?
+        b.add(.Get, "/sw.js", 9)?
+        b.add(.Get, "/loop", 10)?
+        b.add(.Get, "/gone", 11)?
+        b.add(.Post, "/see-other", 12)?
+        b.add(.Post, "/same-again", 13)?
+        b.add(.Get, "/forget", 14)?
+        b.add(.Get, "/echo", 20)?
+        b.add(.Post, "/echo", 21)?
+        b.add(.Put, "/echo", 22)?
+        b.add(.Patch, "/echo", 23)?
+        b.add(.Delete, "/echo", 24)?
+        b.add(.Head, "/data", 25)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id() {
+            0 => html(200, DEPOT_HOME),
+            1 => http.Response.text(200, "window.lib = 'network'").with_content_type("text/javascript"),
+            2 => http.Response.text(200, "{\"ok\":true}").with_content_type("application/json")
+                .with_added_header("Set-Cookie", "first=1; Path=/").with_added_header("Set-Cookie", "second=2; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600")
+                .with_added_header("X-Many", "a").with_added_header("X-Many", "b"),
+            3 => http.Response.empty(302).with_header("Location", "/hop2").with_added_header("Set-Cookie", "hop=1; Path=/"),
+            4 => http.Response.empty(302).with_header("Location", "/data"),
+            5 | 25 => http.Response.text(200, "{\"n\":7}").with_content_type("application/json"),
+            6 => http.Response.bytes(200, [0, 255, 1]),
+            7 => if req.header("Authorization") == .Some("Basic YWRhOnB3") { http.Response.text(200, "welcome") } else { http.Response.text(401, "who are you").with_header("WWW-Authenticate", "Basic realm=\"depot\"") },
+            8 => html(200, "<title>Strict</title><script>window.ran = 1</script>").with_header("Content-Security-Policy", "script-src 'none'"),
+            9 => http.Response.text(200, "addEventListener('install', () => skipWaiting())").with_content_type("text/javascript"),
+            10 => http.Response.empty(302).with_header("Location", "/loop"),
+            11 => http.Response.text(410, "it is gone"),
+            12 => http.Response.empty(303).with_header("Location", "/echo"),
+            13 => http.Response.empty(307).with_header("Location", "/echo"),
+            14 => http.Response.text(200, "bye").with_added_header("Set-Cookie", "first=; Path=/; Max-Age=0"),
+            _ => http.Response.json(200, Seen {
+                method: http.Method.name(req.method()),
+                query: std.text.from_utf8_slice(req.query()) ?? "not UTF-8",
+                cookie: req.header("Cookie") ?? "",
+                content_type: req.header("Content-Type") ?? "",
+                authorization: req.header("Authorization") ?? "",
+                mine: req.header("X-Mine") ?? "",
+                agent: req.header("User-Agent") ?? "",
+                body: std.text.from_utf8_slice(req.body_bytes()) ?? "not UTF-8",
+                size: req.body_bytes().len(),
+            }),
+        }
+    }
+}
+
+/// Whether `rows` has this header with this value.
+fn has_header(rows: Vec<(str, str)>, name: str, value: str) -> bool {
+    for (key, text) in rows { if key == name && text == value { return true } }
+    false
+}
+
+fn header_names(rows: Vec<(str, str)>) -> Vec<str> { [name.clone() for (name, _) in rows] }

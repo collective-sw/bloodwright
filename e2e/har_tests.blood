@@ -1,0 +1,35 @@
+namespace e2e
+
+@tag("chrome")
+test "a HAR file stands in for a site: redirect, page, script and API" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.route_from_har("e2e/pages/town.har")?
+        page.goto("http://town.test/")?
+        assert page.url()? == "http://town.test/hall" && page.title()? == "Town hall"
+        page.locator("#out").wait_for_text("open")?
+        assert page.eval<u64>("fetch('/vote', { method: 'POST', body: 'yes' }).then(r => r.json()).then(r => r.n)")? == 1
+        assert page.eval<str>("fetch('/vote', { method: 'POST', body: 'no' }).then(r => r.text(), () => 'failed')")? == "failed"
+        assert refusal(try page.goto("http://town.test/nowhere")) == "goto http://town.test/nowhere: net::ERR_FAILED"
+        page.unroute("**")?
+        assert refusal(try page.route_from_har("e2e/pages/none.har")).starts_with("route_from_har failed: \"e2e/pages/none.har\": cannot read it: ")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a HAR file for a whole context, with the server for the rest" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        context.route_from_har("e2e/pages/town.har", bloodwright.HarOptions { not_found: .Fallback })?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/")?
+            assert page.eval<str>("ask('/data')")? == "200 {\"n\":7}"
+            page.goto("http://town.test/hall")?
+            assert page.title()? == "Town hall"
+        }?
+        context.close()?
+    }
+}

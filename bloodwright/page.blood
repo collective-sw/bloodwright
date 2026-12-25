@@ -34,6 +34,7 @@ priv fn open_page(context: str, timeout_ms: u64, options: ContextOptions) -> Pag
     cdp_enable_page_events(session)?
     cdp_enable_network(session)?
     cdp_enable_life(session)?
+    join_context(session, context)?
     set_up_page(session, context, options)?
     add_context_scripts(page, context)?
     Browser.change_life(.PageOpened(session))
@@ -79,7 +80,7 @@ priv fn navigate(p: Page, address: str) -> Option<str> needs { Browser } fails {
     let started = try { cdp_navigate(p.session, url, p.navigation_ms)? } catch {
         e => fail timed_out(e, "goto", url, p.navigation_ms, "the server did not answer"),
     }
-    if started.errorText is .Some(why) { fail .Navigation { url: url.clone(), detail: why.clone() } }
+    if started.errorText is .Some(why) { fail .Navigation { url: url.clone(), detail: "$why${if why.ends_with("TIMED_OUT") { held_too_long(p.session, url) } else { "" }}" } }
     let wait = LoadWait { frame: started.frameId.clone(), loader: started.loaderId.clone(), arrived: false }
     if !wait_for_load(p.session, mut wait, Browser.take_events(p.session), deadline)? {
         fail .Timeout { action: "goto", target: url.clone(), waited_ms: p.navigation_ms, last: STILL_LOADING }

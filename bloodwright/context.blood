@@ -129,4 +129,5 @@ pub fn Context.close(move c: Context) needs { Browser } fails { Error } {
     } else { cdp_dispose_context(c.id)? }
     Browser.change_page(c.id, .ContextClosed)
     Browser.change_life(.ContextClosed(c.id.clone()))
+    Browser.change_page(settings_key(c), .Gone)
 }

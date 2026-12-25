@@ -1,0 +1,155 @@
+namespace bloodwright
+
+/// `Network.requestWillBeSent` with headers and times, for the step of a redirect too.
+fn told_sent(id: str, url: str, more: str) -> str {
+    event("Network.requestWillBeSent", "\"requestId\":\"$id\",\"loaderId\":\"L1\",\"frameId\":\"T1\",\"type\":\"Fetch\",\"wallTime\":1000,\"timestamp\":50,\"request\":{\"url\":\"$url\",\"method\":\"GET\",\"headers\":{\"X-Said\":\"$url\"}}$more")
+}
+
+fn told_headers(id: str, sent: bool, value: str) -> str {
+    event(if sent { "Network.requestWillBeSentExtraInfo" } else { "Network.responseReceivedExtraInfo" }, "\"requestId\":\"$id\",\"headers\":{\"X-Net\":\"$value\"}")
+}
+
+fn told_answer(id: str, extra: bool) -> str {
+    event("Network.responseReceived", "\"requestId\":\"$id\",\"hasExtraInfo\":$extra,\"response\":{\"url\":\"\",\"status\":200,\"statusText\":\"Fine\",\"headers\":{\"X-Said\":\"answer\"}}")
+}
+
+/// `n` answers to the question with which the library reads all events that have come.
+fn settled(n: u64) -> Vec<Canned> { [evaluated() for _ in 0..n] }
+
+fn after_events(events: Vec<str>, answers: Vec<Canned>) -> Vec<Canned> {
+    let script: Vec<Canned> = [deliver(events.clone())]
+    for one in answers { script.push(Canned { method: one.method.clone(), events: one.events.clone(), result: one.result.clone() }) }
+    script
+}
+
+@tag("unit")
+test "network headers find their step of a redirect, early or late" {
+    let hop = r#","redirectResponse":{"status":302,"headers":{"Location":"/b"}}"#
+    let cases: Vec<Vec<str>> = [
+        // As Chrome mostly sends them.
+        [told_sent("1", "http://h/a", ""), told_headers("1", true, "q1"), told_headers("1", false, "a1"), told_sent("1", "http://h/b", "$hop,\"redirectHasExtraInfo\":true"), told_headers("1", true, "q2"), told_headers("1", false, "a2"), told_answer("1", true)],
+        // Those of the first step are before the request, and those of the last after the answer.
+        [told_headers("1", true, "q1"), told_sent("1", "http://h/a", ""), told_sent("1", "http://h/b", "$hop,\"redirectHasExtraInfo\":true"), told_headers("1", false, "a1"), told_headers("1", true, "q2"), told_answer("1", true), told_headers("1", false, "a2")],
+    ]
+    for events in cases {
+        provide { std.sys.Clock.Test, Wire.Fake(after_events(events, settled(4))), Browser.Live } {
+            let page = test_page().with_timeout(100)
+            let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+            let all = page.requests("**")?
+            assert [r.header_value("x-net")? ?? "none" for r in all] == ["q1", "q2"]
+            assert (page.wait_for_response("**/a")?.header_value("x-net")? ?? "none") == "a1"
+            assert (page.wait_for_response("**/b")?.header_value("x-net")? ?? "none") == "a2"
+        }
+    }
+}
+
+@tag("unit")
+test "a step without network headers does not take those of the next, and gives what was said at first" {
+    let events: Vec<str> = [
+        told_sent("1", "http://h/a", ""),
+        told_sent("1", "http://h/b", r#","redirectHasExtraInfo":false,"redirectResponse":{"status":307,"headers":{"X-Said":"moved"}}"#),
+        told_headers("1", true, "q2"), told_headers("1", false, "a2"), told_answer("1", true),
+        told_sent("2", "http://h/cached", ""), told_answer("2", false),
+    ]
+    provide { std.sys.Clock.Test, Wire.Fake(after_events(events, settled(5))), Browser.Live } {
+        let page = test_page().with_timeout(100)
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        let all = page.requests("**")?
+        assert all[0].headers_array()? == [("X-Said", "http://h/a")] && all[0].all_headers()? == [("x-said", "http://h/a")]
+        assert all[1].headers_array()? == [("X-Net", "q2")]
+        assert all[2].headers_array()? == [("X-Said", "http://h/cached")]
+        assert page.wait_for_response("**/a")?.headers_array()? == [("X-Said", "moved")]
+        assert page.wait_for_response("**/b")?.headers_array()? == [("X-Net", "a2")]
+        let cached = page.wait_for_response("**/cached")?
+        assert cached.headers_array()? == [("X-Said", "answer")] && cached.status_text() == "Fine"
+        assert Browser.now_ms() == 0
+    }
+}
+
+@tag("unit")
+test "network headers that never come are a timeout, unless the request is over" {
+    let events: Vec<str> = [told_sent("1", "http://h/a", ""), told_sent("2", "http://h/b", ""), event("Network.loadingFailed", r#""requestId":"2","errorText":"net::ERR_X""#), told_sent("3", "http://h/c", ""), told_answer("3", true)]
+    provide { std.sys.Clock.Test, Wire.Fake(after_events(events, settled(3))), Browser.Live } {
+        let page = test_page().with_timeout(100)
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        let all = page.requests("**")?
+        assert message(try all[0].all_headers()) == "request.all_headers GET http://h/a: timed out after 100ms; the network headers were not told"
+        assert all[1].all_headers()? == [("x-said", "http://h/b")]
+        assert message(try page.wait_for_response("**/c")?.all_headers()) == "response.all_headers GET http://h/c: timed out after 100ms; the network headers were not told"
+    }
+}
+
+@tag("unit")
+test "each good and each bad end is returned once" {
+    let events: Vec<str> = [told_sent("1", "http://h/a", ""), told_sent("2", "http://h/b", ""), told_sent("3", "http://h/c", ""), ended("3"), event("Network.loadingFailed", r#""requestId":"1","errorText":"net::ERR_X""#), ended("2")]
+    provide { std.sys.Clock.Test, Wire.Fake(after_events(events, settled(3))), Browser.Live } {
+        let page = test_page().with_timeout(50)
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert page.wait_for_request_finished("**")?.url == "http://h/b" && page.wait_for_request_finished("**")?.url == "http://h/c"
+        let failed = page.wait_for_request_failed("**")?
+        assert failed.url == "http://h/a" && failed.failure()? == .Some("net::ERR_X")
+        assert message(try page.wait_for_request_finished("**")) == "wait_for_request_finished \"**\": timed out after 50ms; of 3 fitting requests, 0 were still running, 1 had failed and 2 had finished"
+        assert message(try page.wait_for_request_failed("**")) == "wait_for_request_failed \"**\": timed out after 50ms; of 3 fitting requests, 0 were still running, 1 had failed and 2 had finished"
+        assert message(try page.wait_for_request_failed("**/none")) == "wait_for_request_failed \"**/none\": timed out after 50ms; no request fits; the last one was GET http://h/c"
+    }
+}
+
+@tag("unit")
+test "times count from when Chrome began, and sizes from what went over the network" {
+    let answer = event("Network.responseReceived", r#""requestId":"1","hasExtraInfo":true,"response":{"status":200,"headers":{},"timing":{"requestTime":50.5,"dnsStart":1,"dnsEnd":2,"connectStart":3,"connectEnd":5,"sslStart":4,"sendStart":6,"sendEnd":7,"receiveHeadersStart":9.5,"receiveHeadersEnd":10}}"#)
+    let events: Vec<str> = [
+        told_sent("1", "http://h/a?b", ""), told_headers("1", true, "12"),
+        event("Network.responseReceivedExtraInfo", r#""requestId":"1","headers":{"A":"b"},"headersText":"HTTP/1.1 200 OK\r\nA: b\r\n\r\n""#),
+        answer, event("Network.loadingFinished", r#""requestId":"1","timestamp":50.75,"encodedDataLength":125"#),
+    ]
+    provide { std.sys.Clock.Test, Wire.Fake(after_events(events, settled(4))), Browser.Live } {
+        let page = test_page().with_timeout(50)
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        let sent = page.wait_for_request("**")?
+        assert sent.timing()? == Timing {
+            start_ms: 1_000_500.0, domain_lookup_start: 1.0, domain_lookup_end: 2.0, connect_start: 3.0, secure_connection_start: 4.0,
+            connect_end: 5.0, request_start: 6.0, response_start: 9.5, response_end: 250.0,
+        }
+        // "GET /a?b HTTP/1.1" and "X-Net: 12", each with its line end, and an empty line.
+        assert sent.sizes()? == Sizes { request_body: 0, request_headers: 19 + 11 + 2, response_body: 100, response_headers: 25 }
+    }
+    assert path_of("http://h") == "/" && path_of("http://h/a?b=/c") == "/a?b=/c"
+}
+
+@tag("unit")
+test "bodies: the exact commands, and base64" {
+    let posted = event("Network.requestWillBeSent", r#""requestId":"1","loaderId":"L1","request":{"url":"http://h/a","method":"POST","headers":{},"hasPostData":true}"#)
+    let answers: Vec<Canned> = [Canned { method: "Network.getRequestPostData", events: [], result: r#"{"postData":"AP8=","base64Encoded":true}"# }, Canned { method: "Network.getResponseBody", events: [], result: r#"{"body":"AP8B","base64Encoded":true}"# }, Canned { method: "Network.getResponseBody", events: [], result: r#"{"body":"zoë","base64Encoded":false}"# }]
+    provide { std.sys.Clock.Test, Wire.Fake(after_events([posted, told_answer("1", false), ended("1")], answers)), Browser.Live } {
+        let page = test_page().with_timeout(50)
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert page.wait_for_request("**")?.post_data_bytes()? == .Some([0, 255])
+        let answer = page.wait_for_response("**")?
+        assert answer.body()? == [0, 255, 1] && answer.text()? == "zoë"
+        assert params_of("Network.getRequestPostData")? == [r#"{"requestId":"1"}"#]
+        assert params_of("Network.getResponseBody")? == [r#"{"requestId":"1"}"#, r#"{"requestId":"1"}"#]
+    }
+}
+
+@tag("unit")
+test "the certificate of an answer, and where it came from" {
+    let raw = event("Network.responseReceived", r#""requestId":"1","response":{"status":200,"headers":{},"remoteIPAddress":"10.0.0.1","remotePort":443,"fromServiceWorker":true,"securityDetails":{"protocol":"TLS 1.3","subjectName":"h.test","issuer":"Test CA","validFrom":1700000000,"validTo":1800000000}}"#)
+    let answer = Response { url: "https://h.test/", status: 200, record: Record { answer: raw } }
+    assert answer.security_details() == .Some(SecurityDetails { protocol: "TLS 1.3", subject_name: "h.test", issuer: "Test CA", valid_from: 1_700_000_000, valid_to: 1_800_000_000 })
+    assert answer.server_addr() == .Some(ServerAddr { ip: "10.0.0.1", port: 443 }) && answer.from_service_worker()
+}
+
+@tag("unit")
+test "a request made by hand is equal to the one that was read, and knows nothing more" {
+    let made = Request { url: "http://h/a", method: "GET", post_data: .Some("x") }
+    let read = Request { url: "http://h/a", method: "GET", post_data: .Some("x"), record: Record { id: "1", number: 3, sent: told_sent("1", "http://h/a", "") } }
+    assert made == read && "$made" == "$read" && !"$read".contains("Network")
+    assert made != Request { url: "http://h/a", method: "PUT", post_data: .Some("x") } && made != Request { url: "http://h/a", method: "GET", post_data: .None }
+    assert made.headers().is_empty() && made.resource_type() == "other" && !made.is_navigation() && made.frame_id().is_empty()
+    assert Response { url: "a", status: 200 } == Response { url: "a", status: 200, record: Record { number: 1 } }
+    assert Response { url: "a", status: 200 } != Response { url: "a", status: 201 }
+    provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        assert made.all_headers()?.is_empty() && made.post_data_bytes()? == .Some([120]) && made.failure()?.is_none() && made.redirected_to()?.is_none()
+        assert Wire.FakeControl.sent().is_empty()
+    }
+}

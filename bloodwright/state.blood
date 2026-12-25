@@ -51,6 +51,31 @@ pub struct PageState {
     priv coverage: Vec<CoverageRun> = [],
     /// When this is the state of a context and not of a page.
     priv context: ContextState = ContextState {},
+    /// Where the settings of its context are, if any were made: another `PageState`.
+    priv joined: str = "",
+    /// The serial of the last route.
+    priv last_serial: u64 = 0,
+    /// The requests that a route holds.
+    priv paused: Vec<Held> = [],
+    /// Those that the test has sent on to the routes before.
+    priv again: Vec<Case> = [],
+    /// The ids and URLs of those that were held for too long.
+    priv expired: Vec<str> = [],
+    /// What `HeldTold` has found.
+    priv next_held: Option<Request> = .None,
+    priv next_held_id: str = "",
+    /// Whether there is a `RouteHandler`. The layer says so in its copies.
+    priv asks: bool = false,
+    priv settings: Settings = Settings {},
+    /// The URL patterns at which Chrome stops the requests of the page.
+    priv stops: Vec<str> = [],
+    /// The ids of the requests for which a server was given a password.
+    priv logins: Vec<str> = [],
+    /// The ids of the requests that a HAR file has answered with a redirect.
+    priv archived: Vec<str> = [],
+    /// The sessions of the pages of a context, in the copy that `Browser.page_state` gives of its
+    /// state.
+    priv members: Vec<str> = [],
 }
 
 /// One change of a `PageState`, made by a call of the library.
@@ -83,6 +108,22 @@ pub enum PageChange {
     RawSession(bool),
     /// Puts events back that were taken from such a session, before those that came since.
     RawBack(Vec<str>),
+    UnrouteAll,
+    /// Lets go of every held request, because Chrome does.
+    HoldNone,
+    /// `next_route` takes the oldest held request that it has not returned.
+    HeldTold,
+    /// The held request with this id has its answer.
+    LetGo(str),
+    /// The held request with this id goes on to the routes before.
+    Again { id: str, changes: Overrides },
+    /// The page belongs to the context whose state is under this name.
+    Joined(str),
+    Settings(Settings),
+    /// Chrome stops the requests that fit these.
+    Stops(Vec<str>),
+    /// The context whose state this is was closed.
+    Gone,
 }
 
 /// What an event says that changes the state of its page.
@@ -90,9 +131,9 @@ pub enum PageChange {
 priv enum News {
     DialogOpened { kind: str, message: str },
     RequestSent(Sent),
-    RequestAnswered { id: str, status: u64 },
-    /// It is over, whether it came to a good end or not.
-    RequestEnded { id: str },
+    RequestAnswered(Answered),
+    /// It is over. `failure` says why, when it came to a bad end.
+    RequestEnded { id: str, failure: Option<str>, raw: str },
     RequestPaused(Paused),
     /// `frame` shows a new document. `top`: it is the page itself.
     DocumentShown { frame: str, loader: str, top: bool },
@@ -100,6 +141,11 @@ priv enum News {
     /// `path` is `None` when it failed. The browser says this, not the page.
     DownloadEnded { id: str, path: Option<str> },
     Nothing,
+    /// The headers of a request (`sent`) or of its answer, as they went over the network.
+    HeadersTold { id: str, sent: bool, raw: str },
+    /// The answer to a request that `PausedRoute.fetch` let go. The request stands still again.
+    AnswerPaused { id: str, raw: str },
+    PasswordAsked(AuthAsked),
 }
 
 /// A request that goes out, as its event tells it.
@@ -113,13 +159,24 @@ priv struct Sent {
     redirect_status: Option<u64>,
     /// Whether the network is busy while it runs.
     counts: bool,
+    /// The whole event, for what is asked about the request later.
+    raw: str = "",
+    /// Whether Chrome tells the network headers of the redirect that led to it.
+    redirect_told: bool = true,
 }
+
+/// The answer to a request, as its event tells it.
+@derive(Eq, Show)
+priv struct Answered { id: str, status: u64, raw: str = "", headers_told: bool = true }
 
 /// What must be answered at once, because the page stands still until then.
 @derive(Eq, Show)
 priv enum Answer {
     Dialog { accept: bool, text: Option<str> },
     Request { id: str, verdict: Verdict },
+    /// The `RouteHandler` decides.
+    Ask { request: Request, case: Case },
+    Login { id: str, login: Login },
 }
 
 priv fn change_state(mut s: PageState, move change: PageChange) {
@@ -131,7 +188,9 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .KeyHeld(name) => if !s.held.contains(name) { s.held.push(name) },
         .KeyFree(name) => { s.held = [key.clone() for key in s.held if key != name] },
         .Route(route) => {
-            s.routes.retain({ known => known.pattern.text != route.pattern.text })
+            if !route_stacks(route) { s.routes.retain({ known => known.pattern.text != route.pattern.text }) }
+            s.last_serial += 1
+            route.serial = s.last_serial
             s.routes.push(route)
         },
         .Unroute(text) => s.routes.retain({ known => known.pattern.text != text }),
@@ -149,6 +208,24 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .CoverageOver { css } => s.coverage.retain({ run => run.css != css }),
         // `mux_change_page` takes care of these.
         .ContextClosed | .RawSession(_) | .RawBack(_) => {},
+        .UnrouteAll => { s.routes = [] },
+        .HoldNone => { for held in s.paused.clone() { let_go(mut s, held.case.paused.id) } },
+        .HeldTold => tell_held(mut s),
+        .LetGo(id) => let_go(mut s, id),
+        .Joined(key) => { s.joined = key },
+        .Settings(settings) => { s.settings = settings },
+        .Stops(stops) => { s.stops = stops },
+        // `mux_change_page` sees to this one.
+        .Gone => {},
+        .Again { id, changes } => {
+            for held in s.paused {
+                if held.case.paused.id != id { continue }
+                let case = held.case.clone()
+                case.changes = merged(case.changes, changes)
+                s.again.push(case)
+            }
+            let_go(mut s, id)
+        },
     }
 }
 
@@ -157,15 +234,17 @@ priv fn hear(mut s: PageState, move news: News, now_ms: u64) -> Option<Answer> {
     match move news {
         .Nothing => {},
         .RequestSent(sent) => request_sent(mut s.traffic, move sent, now_ms),
-        .RequestAnswered { id, status } => request_answered(mut s.traffic, id, status),
-        .RequestEnded { id } => request_ended(mut s.traffic, id, now_ms),
+        .RequestAnswered(answer) => request_answered(mut s.traffic, move answer),
+        .RequestEnded { id, failure, raw } => request_over(mut s.traffic, id, move failure, move raw, now_ms),
+        .HeadersTold { id, sent, raw } => headers_told(mut s.traffic, id, sent, move raw),
         .DocumentShown { frame, loader, top } => document_shown(mut s.traffic, frame, loader, top, now_ms),
         .DownloadBegun { id, name, url } => s.downloads.push(Loading { id, name, url }),
         .DownloadEnded { id, path } => {
             for i in 0..s.downloads.len() { if s.downloads[i].id == id { s.downloads[i].end = .Some(path.clone()) } }
             for i in 0..s.taken_downloads.len() { if s.taken_downloads[i].id == id { s.taken_downloads[i].end = .Some(path.clone()) } }
         },
-        .RequestPaused(request) => return .Some(.Request { id: request.id.clone(), verdict: judge(s.routes, request) }),
+        // The routes of its context count too, so `mux_hear` sees to these.
+        .RequestPaused(_) | .AnswerPaused { .. } | .PasswordAsked(_) => {},
         .DialogOpened { kind, message } => {
             let answer = answer_dialog(s.answer, kind)
             if s.dialogs.len() >= MAX_DIALOGS {

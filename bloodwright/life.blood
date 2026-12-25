@@ -372,6 +372,13 @@ priv fn target_attached(mut l: Life, from: str, session: str, target: Target, wa
             for one in l.contexts { if one.context.id == context { for script in one.scripts {
                 for command in cdp_expose_commands(CALL_BINDING, script) { if !first.contains(command) { first.push(command.clone()) } }
             } } }
+            // What the context has said about requests since the opener was opened: routes, headers,
+            // offline.
+            for one in opener.setup {
+                if !cdp_is_of_requests(one.method) || first.contains(one) { continue }
+                if !cdp_adds_up(one.method) { first.retain({ old => old.method != one.method }) }
+                first.push(one.clone())
+            }
             let by = opener.page.session.clone()
             // Without a loader, this is where it is going.
             let main = FrameState { id: target.id.clone(), url: opener.asked_for.clone() }

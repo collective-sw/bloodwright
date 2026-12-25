@@ -1,0 +1,208 @@
+namespace e2e
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+struct Count { n: u64 }
+
+@tag("chrome")
+test "a request and its answer tell their headers, also those that the network adds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            page.goto("$base/")?
+            assert page.eval<str>("ask('/cookies', { headers: { 'X-Mine': 'yes' } })")? == "200 {\"ok\":true}"
+            let first = page.wait_for_request("**/cookies")?
+            assert has_header(first.headers(), "x-mine", "yes") && !header_names(first.headers()).contains("host")
+            assert first.header_value("HOST")? == .Some("127.0.0.1:$port")
+            assert has_header(first.all_headers()?, "x-mine", "yes")
+            assert has_header(first.headers_array()?, "X-Mine", "yes")
+            assert first.header_value("cookie")?.is_none()
+
+            let .Some(answer) = first.response()? else { assert "an answer" == ""; return }
+            assert answer == page.wait_for_response("**/cookies")?
+            assert answer.ok() && answer.status_text() == "OK"
+            assert has_header(answer.headers(), "content-type", "application/json") && has_header(answer.headers(), "x-many", "a, b")
+            assert !header_names(answer.headers()).contains("set-cookie")
+            assert answer.header_values("Set-Cookie")? == ["first=1; Path=/", "second=2; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600"]
+            assert answer.header_value("set-cookie")? == .Some("first=1; Path=/\nsecond=2; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600")
+            assert answer.header_value("x-many")? == .Some("a, b") && answer.header_value("x-none")?.is_none()
+            assert has_header(answer.headers_array()?, "X-Many", "b")
+            assert answer.request() == first && answer.request().headers() == first.headers()
+
+            // The cookies go along with the next one.
+            assert page.eval<str>("ask('/data')")? == "200 {\"n\":7}"
+            let next = page.wait_for_request("**/data")?
+            assert next.header_value("Cookie")? == .Some("first=1; second=2")
+            assert !header_names(next.headers()).contains("cookie") && header_names(next.all_headers()?).contains("cookie")
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "what a request is for, and who sent it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/")?
+            let _ = page.eval<str>("ask('/data')")?
+            page.run("new Promise(done => { const x = new XMLHttpRequest(); x.onload = done; x.open('GET', '/data?xhr'); x.send() })")?
+            page.run("new Promise(done => { const f = document.createElement('iframe'); f.onload = done; f.src = '/data?frame'; document.body.append(f) })")?
+            let all = page.requests("**")?
+            assert [r.resource_type() for r in all] == ["document", "script", "fetch", "xhr", "document"]
+            assert [r.is_navigation() for r in all] == [true, false, false, false, true]
+            assert !all[0].frame_id().is_empty() && all[1].frame_id() == all[0].frame_id() && all[4].frame_id() != all[0].frame_id()
+            let .Some(answer) = all[4].response()? else { assert "an answer" == ""; return }
+            assert answer.frame_id() == all[4].frame_id()
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "bodies of requests: text, bytes, forms and those over 1 MiB" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/")?
+            page.route("**/big", .Json("{}"))?
+            page.run("ask('/echo?bytes', { method: 'POST', body: new Uint8Array([0, 255, 1]) })")?
+            page.run("ask('/echo?form', { method: 'POST', body: new URLSearchParams([['name', 'Zoë & Bob'], ['seats', '2']]) })")?
+            page.run("ask('/big', { method: 'POST', body: 'é'.repeat(600000) })")?
+            page.run("ask('/echo?text', { method: 'POST', body: 'a=1&b=2' })")?
+            page.run("ask('/data')")?
+            assert page.wait_for_request("**/echo?bytes")?.post_data_bytes()? == .Some([0, 255, 1])
+            let form = page.wait_for_request("**/echo?form")?
+            assert form.form() == [("name", "Zoë & Bob"), ("seats", "2")]
+            assert form.post_data_bytes()? == .Some(std.bytes.of_str("name=Zo%C3%AB+%26+Bob&seats=2"))
+            let text = page.wait_for_request("**/echo?text")?
+            assert text.post_data == .Some("a=1&b=2") && text.form().is_empty()
+            let big = page.wait_for_request("**/big")?
+            assert big.post_data.is_none()
+            assert (big.post_data_bytes()? ?? []).len() == 1_200_000
+            let none = page.wait_for_request("**/data")?
+            assert none.post_data_bytes()?.is_none() && none.form().is_empty()
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "every step of a redirect is a request of its own, tied to the ones beside it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            let .Some(answer) = page.goto_response("$base/hop")? else { assert "an answer" == ""; return }
+            assert answer.url == "$base/data" && answer.status == 200 && answer.json<Count>()? == Count { n: 7 }
+            let last = answer.request()
+            let .Some(middle) = last.redirected_from()? else { assert "a step before" == ""; return }
+            let .Some(first) = middle.redirected_from()? else { assert "a first step" == ""; return }
+            assert middle.url == "$base/hop2" && first.url == "$base/hop" && first.redirected_from()?.is_none()
+            assert first.redirected_to()? == .Some(middle.clone()) && last.redirected_to()?.is_none()
+            // Each has its own answer and headers.
+            let .Some(moved) = first.response()? else { assert "an answer" == ""; return }
+            assert moved.status == 302 && !moved.ok() && moved.status_text() == "Found"
+            assert moved.header_value("location")? == .Some("/hop2") && moved.header_value("set-cookie")? == .Some("hop=1; Path=/")
+            assert first.header_value("cookie")?.is_none() && middle.header_value("cookie")? == .Some("hop=1")
+            assert refusal(try moved.body()) == "response.body failed: $base/hop answered 302, a redirect, and Chrome keeps no body of those"
+            assert [r.url.clone() for r in page.responses("**")?] == ["$base/hop", "$base/hop2", "$base/data"]
+            assert page.goto_response("about:blank")?.is_none()
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "bodies of answers are fetched when they are asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            page.goto("$base/")?
+            page.route("**/mocked", .Fulfill { status: 201, content_type: "text/plain; charset=utf-8", body: "Zoë" })?
+            page.run("ask('/bytes').then(() => ask('/data')).then(() => ask('/mocked'))")?
+            let bytes = page.wait_for_response("**/bytes")?
+            assert bytes.finished()?.is_none() && bytes.body()? == [0, 255, 1]
+            assert refusal(try bytes.text()) == "JavaScript result has the wrong shape: the body of $base/bytes is not UTF-8 text"
+            let data = page.wait_for_response("**/data")?
+            assert data.text()? == "{\"n\":7}" && data.json<Count>()? == Count { n: 7 }
+            assert refusal(try data.json<Seen>()).starts_with("JavaScript result has the wrong shape: the body of $base/data: ")
+            assert data.server_addr() == .Some(bloodwright.ServerAddr { ip: "127.0.0.1", port: port.to_u64() })
+            assert data.security_details().is_none() && !data.from_service_worker()
+            let mocked = page.wait_for_response("**/mocked")?
+            assert mocked.status == 201 && mocked.text()? == "Zoë" && mocked.server_addr().is_none()
+            page.goto("$base/data")?
+            assert refusal(try data.body()) == "response.body failed: Chrome no longer has the body of $base/data; ask for it before the page goes elsewhere"
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "requests that finish and requests that fail can be waited for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        // This server takes the connection and never answers.
+        let silent = http.listen(0)?
+        defer std.sys.Net.close_quiet(move silent)
+        let nobody = std.sys.Net.local_port(silent)?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            page.goto("$base/")?
+            page.route("**/broken", .Abort)?
+            page.run("ask('/broken').then(() => ask('/gone')); undefined")?
+            let broken = page.wait_for_request_failed("**")?
+            assert broken.url == "$base/broken" && broken.failure()? == .Some("net::ERR_FAILED")
+            assert broken.response()?.is_none()
+            let gone = page.wait_for_request_finished("**/gone")?
+            assert gone.failure()?.is_none()
+            assert [r.url.clone() for r in page.failed_requests("**")?] == ["$base/broken"]
+            assert refusal(try gone.sizes()) == "no error"
+            assert refusal(try broken.sizes()) == "request.sizes failed: GET $base/broken has failed: net::ERR_FAILED"
+            let impatient = page.clone().with_timeout(60)
+            assert refusal(try impatient.wait_for_request_failed("**/{broken,gone}")) == "wait_for_request_failed \"**/{broken,gone}\": timed out after 60ms; of 2 fitting requests, 0 were still running, 1 had failed and 1 had finished"
+            assert refusal(try impatient.wait_for_request_finished("**/never")).starts_with("wait_for_request_finished \"**/never\": timed out after 60ms; no request fits; the last one was GET $base/gone")
+
+            page.run("fetch('http://127.0.0.1:$nobody/never').catch(() => {}); undefined")?
+            let waiting = impatient.wait_for_request("**/never")?
+            assert refusal(try waiting.response()) == "request.response GET http://127.0.0.1:$nobody/never: timed out after 60ms; there was no answer yet"
+            assert refusal(try waiting.sizes()) == "request.sizes GET http://127.0.0.1:$nobody/never: timed out after 60ms; the request was still running"
+            page.forget_requests()?
+            assert refusal(try gone.response()).starts_with("request.response failed: GET $base/gone is no longer in the log of the page; ask before forget_requests")
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "timing and sizes of a request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/")?
+            page.run("ask('/echo', { method: 'POST', body: 'zoë' })")?
+            let sent = page.wait_for_request_finished("**/echo")?
+            let sizes = sent.sizes()?
+            let .Some(answer) = sent.response()? else { assert "an answer" == ""; return }
+            assert sizes.request_body == 4 && sizes.response_body == answer.body()?.len()
+            assert sizes.request_headers > 100 && sizes.response_headers > 40 && sizes.response_headers < 400
+            let t = sent.timing()?
+            // Later than the summer of 2025, and in milliseconds.
+            assert t.start_ms > 1_750_000_000_000.0 && t.start_ms < 10_000_000_000_000.0
+            assert t.request_start >= 0.0 && t.response_start >= t.request_start && t.response_end >= t.response_start
+            assert t.secure_connection_start == -1.0
+            // The first one had to connect.
+            let first = page.requests("**")?[0].timing()?
+            assert first.connect_start >= 0.0 && first.connect_end >= first.connect_start && first.request_start >= first.connect_end
+        }?
+        context.close()?
+    }
+}

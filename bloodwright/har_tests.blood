@@ -1,0 +1,113 @@
+namespace bloodwright
+
+/// One entry of a HAR file. `request` and `response` are further members, with a comma before.
+fn har_entry(method: str, url: str, status: i64, request: str, response: str) -> str {
+    "{\"request\":{\"method\":\"$method\",\"url\":\"$url\"$request},\"response\":{\"status\":$status$response}}"
+}
+
+fn har_of(entries: Vec<str>) -> Vec<u8> { std.bytes.of_str("{\"log\":{\"version\":\"1.2\",\"entries\":[${std.text.join(entries, ",")}]}}") }
+
+fn har_text(text: str) -> str { ",\"content\":{\"mimeType\":\"text/plain\",\"text\":\"$text\"}" }
+
+/// What was said about each paused request, by the bodies and reasons.
+fn told_about() -> Vec<str> needs { Wire.FakeControl } fails { std.json.Bad } {
+    let all: Vec<str> = []
+    for frame in Wire.FakeControl.sent() {
+        let command = std.json.Cursor.new(frame)
+        let params = command.field("params")?
+        match command.field("method")?.as_str()? {
+            "Fetch.fulfillRequest" => all.push(std.text.from_utf8_slice(std.enc.base64_decode_vec(params.field("body")?.as_str()?, .Standard) ?? []) ?? "?"),
+            "Fetch.failRequest" => all.push("failed"),
+            "Fetch.continueRequest" => all.push("server"),
+            _ => {},
+        }
+    }
+    all
+}
+
+/// Sets a HAR file with `entries` for the page S1, and lets the paused requests come that the script has.
+fn replay(options: HarOptions, entries: Vec<str>) -> Vec<str> needs { std.sys.Fs, Browser, Wire.FakeControl } fails { Error, std.json.Bad } {
+    std.sys.Fs.write("/a.har", har_of(entries)) ?? return ["not written"]
+    test_page().route_from_har("/a.har", options)?
+    let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+    told_about()?
+}
+
+@tag("unit")
+test "an entry is for one method and one whole URL" {
+    let entries: Vec<str> = [har_entry("GET", "http://h/a", 200, "", har_text("get")), har_entry("PUT", "http://h/a", 200, "", har_text("put")), har_entry("GET", "http://h/failed", -1, "", "")]
+    let events: Vec<str> = [paused("1", "GET", "http://h/a", "", ""), paused("2", "PUT", "http://h/a", "", ""), paused("3", "GET", "http://h/a?b", "", ""), paused("4", "GET", "http://h/failed", "", "")]
+    provide { std.sys.MemFs, std.sys.Clock.Test, Wire.Fake(after_routes(1, [deliver(events.clone())])), Browser.Live } {
+        assert replay(HarOptions {}, entries)? == ["get", "put", "failed", "failed"]
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Wire.Fake(after_routes(1, [deliver(events.clone())])), Browser.Live } {
+        assert replay(HarOptions { not_found: .Fallback }, entries)? == ["get", "put", "server", "server"]
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Wire.Fake(after_routes(1, [deliver(events.clone())])), Browser.Live } {
+        assert replay(HarOptions { url: "**/*b" }, entries)? == ["server", "server", "failed", "server"]
+    }
+}
+
+@tag("unit")
+test "of several entries the body of a POST decides, and then the headers" {
+    let entries: Vec<str> = [
+        har_entry("POST", "http://h/a", 200, r#","postData":{"text":"one"}"#, har_text("first")),
+        har_entry("POST", "http://h/a", 200, r#","postData":{"text":"two"}"#, har_text("second")),
+        har_entry("GET", "http://h/b", 200, r#","headers":[{"name":"Accept","value":"a"}]"#, har_text("a")),
+        har_entry("GET", "http://h/b", 200, r#","headers":[{"name":"accept","value":"b"},{"name":":path","value":"/"}]"#, har_text("b")),
+    ]
+    let posted = event("Fetch.requestPaused", r#""requestId":"1","request":{"url":"http://h/a","method":"POST","headers":{},"postData":"two"}"#)
+    let other = event("Fetch.requestPaused", r#""requestId":"2","request":{"url":"http://h/a","method":"POST","headers":{},"postData":"three"}"#)
+    let events: Vec<str> = [posted, other, paused("3", "GET", "http://h/b", r#""Accept":"b""#, ""), paused("4", "GET", "http://h/b", "", "")]
+    provide { std.sys.MemFs, std.sys.Clock.Test, Wire.Fake(after_routes(1, [deliver(events.clone())])), Browser.Live } {
+        assert replay(HarOptions {}, entries)? == ["second", "failed", "b", "a"]
+    }
+}
+
+@tag("unit")
+test "a redirect of the file leads on in the file, and any other to the server" {
+    let entries: Vec<str> = [har_entry("GET", "http://h/a", 302, "", r#","headers":[{"name":"Location","value":"/b"}]"#), har_entry("GET", "http://h/b", 200, "", har_text("there"))]
+    let events: Vec<str> = [paused("1", "GET", "http://h/a", "", ""), paused("1.1", "GET", "http://h/b", "", r#","redirectedRequestId":"1""#), paused("2.1", "GET", "http://h/b", "", r#","redirectedRequestId":"2""#)]
+    provide { std.sys.MemFs, std.sys.Clock.Test, Wire.Fake(after_routes(1, [deliver(events.clone())])), Browser.Live } {
+        assert replay(HarOptions {}, entries)? == ["", "there", "server"]
+    }
+}
+
+@tag("unit")
+test "bodies come in base64 or from files beside, and lose what said how they were packed" {
+    let headers = r#","headers":[{"name":"Content-Encoding","value":"br"},{"name":"content-length","value":"9"},{"name":":status","value":"200"},{"name":"Set-Cookie","value":"a=1\nb=2"}]"#
+    let entries: Vec<str> = [har_entry("GET", "http://h/a", 200, "", "$headers,\"content\":{\"mimeType\":\"a/b\",\"text\":\"AP8=\",\"encoding\":\"base64\"}"), har_entry("GET", "http://h/b", 200, "", r#","content":{"_file":"body.bin"}"#)]
+    provide { std.sys.MemFs, std.sys.Clock.Test, Wire.Fake(after_routes(1, [deliver([paused("1", "GET", "http://h/a", "", ""), paused("2", "GET", "http://h/b", "", "")])])), Browser.Live } {
+        std.sys.Fs.make_dir_all("/har")?
+        std.sys.Fs.write("/har/a.har", har_of(entries))?
+        std.sys.Fs.write("/har/body.bin", [1, 2])?
+        test_page().route_from_har("/har/a.har")?
+        // The waits do not carry the file around.
+        assert Browser.page_state("S1").routes[0].archive.is_none()
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert params_of("Fetch.fulfillRequest")? == [
+            r#"{"requestId":"1","responseCode":200,"responseHeaders":[{"name":"Set-Cookie","value":"a=1"},{"name":"Set-Cookie","value":"b=2"},{"name":"Content-Type","value":"a/b"}],"body":"AP8="}"#,
+            r#"{"requestId":"2","responseCode":200,"responseHeaders":[],"body":"AQI="}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "a file that is no HAR file is refused" {
+    let cases: Vec<(Vec<u8>, str)> = [
+        (std.bytes.of_str("{}"), "it is not a HAR file, with a log and its entries"),
+        ([255], "it is not UTF-8 text"),
+        (har_of([har_entry("GET", "http://h/a", 200, "", r#","content":{"text":"?","encoding":"base64"}"#)]), "a body in it is not base64"),
+        (har_of([har_entry("GET", "http://h/a", 200, "", r#","content":{"_file":"../b"}"#)]), "the body \"../b\" is not in the folder of the file"),
+        (har_of([har_entry("GET", "http://h/a", 200, "", r#","content":{"_file":"/etc/hosts"}"#)]), "the body \"/etc/hosts\" is not in the folder of the file"),
+    ]
+    for (bytes, why) in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+            std.sys.Fs.write("/a.har", bytes)?
+            assert message(try test_page().route_from_har("/a.har")) == "route_from_har failed: \"/a.har\": $why"
+            assert message(try test_page().route_from_har("/b.har")).starts_with("route_from_har failed: \"/b.har\": cannot read it: ")
+            assert message(try test_page().route_from_har("/a.zip")) == "route_from_har failed: \"/a.zip\": a packed file cannot be read; unpack it and name the .har file in it"
+            assert Browser.page_state("S1").routes.is_empty()
+        }
+    }
+}

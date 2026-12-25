@@ -1,0 +1,42 @@
+namespace e2e
+
+// What only works when the parts of 0.3 work together.
+
+@tag("chrome")
+test "a pop up has the device, the routes and the headers of its context" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { viewport: .Some(bloodwright.Viewport { width: 400, height: 300 }), user_agent: "Bloodwright Test" })?
+        context.route("**/early", .Json("{\"from\":\"early\"}"))?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/links")?
+            // Said after the opener was opened.
+            context.route("**/late", .Json("{\"from\":\"late\"}"))?
+            page.locator("#blank").click()?
+            let tab = page.wait_for_popup()?
+            tab.wait_for_load_state(.Load)?
+            assert tab.eval<u64>("innerWidth")? == 400
+            assert tab.eval<str>("navigator.userAgent")? == "Bloodwright Test"
+            assert tab.eval<str>("fetch('/early').then(r => r.text())")? == "{\"from\":\"early\"}"
+            assert tab.eval<str>("fetch('/late').then(r => r.text())")? == "{\"from\":\"late\"}"
+            assert tab.requests("**/late")?.len() == 1
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the media of a context outlive a navigation to another site" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        // Chrome drops them when a second session is attached to the page, so there must be none.
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { media: bloodwright.Media { media_type: .Some(.Print), color_scheme: .Some(.Dark) } })?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/links")?
+            assert page.eval<bool>("matchMedia('print').matches && matchMedia('(prefers-color-scheme: dark)').matches")?
+            page.goto("http://localhost:$port/links")?
+            assert page.eval<bool>("matchMedia('print').matches && matchMedia('(prefers-color-scheme: dark)').matches")?
+        }?
+        context.close()?
+    }
+}

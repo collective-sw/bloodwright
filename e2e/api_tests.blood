@@ -1,0 +1,98 @@
+namespace e2e
+
+@tag("unit")
+test "an API client: methods, bodies, cookies, redirects and passwords" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Http.Live } {
+        with_site() { port =>
+            let ada = bloodwright.HttpCredentials { username: "ada", password: "pw" }
+            let api = bloodwright.new_api_context(bloodwright.ApiOptions { base_url: "http://localhost:$port", headers: [("X-Mine", "all")], credentials: .Some(ada) })?
+            let asked = api.get("/echo", bloodwright.ApiCall { params: [("q", "a b")] })?.json<Seen>()?
+            assert asked == Seen { method: "GET", query: "q=a+b", mine: "all", agent: "Bloodwright" }
+            for method in ["POST", "PUT", "PATCH", "DELETE"] {
+                let seen = api.fetch(method, "/echo", bloodwright.ApiCall { body: bloodwright.ApiBody.json(Count { n: 3 }), headers: [("x-mine", "one")] })?.json<Seen>()?
+                assert seen.method == method && seen.body == "{\"n\":3}" && seen.content_type == "application/json" && seen.mine == "one"
+            }
+            let parts: Vec<bloodwright.ApiPart> = [bloodwright.ApiPart.text("title", "Dinner"), bloodwright.ApiPart.file("script", "e2e/pages/town.js")?]
+            let form = api.post("/echo", bloodwright.ApiCall { body: .Multipart(parts) })?.json<Seen>()?
+            assert form.content_type.starts_with("multipart/form-data; boundary=")
+            assert form.body.contains("name=\"title\"\r\n\r\nDinner\r\n") && form.body.contains("filename=\"town.js\"\r\nContent-Type: text/javascript")
+
+            let head = api.head("/data")?
+            assert head.status == 200 && head.body().is_empty() && head.header_value("Content-Type") == .Some("application/json")
+            assert api.get("/bytes")?.body() == [0, 255, 1]
+
+            let landed = api.get("/hop")?
+            assert landed.url == "http://localhost:$port/data" && landed.json<Count>()?.n == 7
+            assert api.get("/cookies")?.header_values("set-cookie").len() == 2
+            assert api.get("/echo")?.json<Seen>()?.cookie == "hop=1; first=1; second=2"
+            let _ = api.get("/forget")?
+            assert [cookie.name.clone() for cookie in api.cookies()] == ["hop", "second"]
+            let again = bloodwright.new_api_context(bloodwright.ApiOptions { storage_state: api.storage_state() })?
+            assert again.get("http://localhost:$port/echo")?.json<Seen>()?.cookie == "hop=1; second=2"
+            again.dispose()
+
+            let other = api.post("/see-other", bloodwright.ApiCall { body: .Text("x") })?.json<Seen>()?
+            assert other.method == "GET" && other.body == "" && other.content_type == ""
+            let same = api.post("/same-again", bloodwright.ApiCall { body: .Text("x") })?.json<Seen>()?
+            assert same.method == "POST" && same.body == "x"
+            assert api.get("/private")?.text()? == "welcome"
+        }?
+    }
+}
+
+@tag("unit")
+test "an API client: what goes wrong" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Http.Live } {
+        let closed: u64 = 0
+        with_site() { port =>
+            closed = port.to_u64()
+            let base = "http://127.0.0.1:$port"
+            let api = bloodwright.new_api_context(bloodwright.ApiOptions { base_url: base.clone() })?
+            let gone = api.get("/gone")?
+            assert gone.status == 410 && !gone.ok() && gone.status_text() == "Gone"
+            assert refusal(try gone.expect_ok()) == "expect_ok failed: GET $base/gone answered 410 Gone: it is gone"
+            assert refusal(try api.get("/gone", bloodwright.ApiCall { fail_on_status: .Some(true) })) == "api.get failed: GET $base/gone answered 410 Gone: it is gone"
+            assert refusal(try api.get("/loop")) == "api.get failed: $base/loop: more than 20 redirects"
+            assert api.get("/private")?.status == 401
+            assert api.get("/hop", bloodwright.ApiCall { max_redirects: .Some(0) })?.header_value("location") == .Some("/hop2")
+            assert refusal(try api.get("/data")?.json<Seen>()).contains("the body of $base/data")
+        }?
+        let api = bloodwright.new_api_context()?
+        assert refusal(try api.get("http://127.0.0.1:$closed/")).starts_with("api.get failed: http://127.0.0.1:$closed/: ")
+    }
+}
+
+@tag("chrome")
+test "API requests and pages share the cookies of their context" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live, bloodwright.Http.Live } {
+        let context = bloodwright.new_context()?
+        let stranger = bloodwright.new_context()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            let page = context.new_page()?
+            page.goto("$base/")?
+            // From the server to the page.
+            context.request().get("$base/cookies")?.expect_ok()?
+            assert page.eval<str>("document.cookie")? == "first=1"
+            assert page.eval<Seen>("fetch('/echo').then(r => r.json())")?.cookie == "first=1; second=2"
+            // From the page to the server.
+            let _ = page.eval<str>("document.cookie = 'mine=3; path=/'")?
+            let seen = page.request().get("$base/echo")?.json<Seen>()?
+            assert seen.cookie == "first=1; second=2; mine=3" && seen.agent == page.eval<str>("navigator.userAgent")?
+            // A cookie that the server deletes is gone in the page as well.
+            let _ = page.request(bloodwright.ApiOptions { base_url: base.clone() }).get("/forget")?
+            assert page.eval<str>("document.cookie")? == "mine=3"
+            assert stranger.request().get("$base/echo")?.json<Seen>()?.cookie == ""
+            // The settings of the context count.
+            context.set_extra_http_headers([("X-Mine", "context")])?
+            context.set_http_credentials(.Some(bloodwright.HttpCredentials { username: "ada", password: "pw" }))?
+            assert context.request().post("$base/echo")?.json<Seen>()?.mine == "context"
+            assert page.request().get("$base/private")?.text()? == "welcome"
+            // Also a call that fails keeps what came on its way.
+            assert refusal(try context.request().get("$base/hop", bloodwright.ApiCall { max_redirects: .Some(1) })) == "request.get failed: $base/hop: more than 1 redirects"
+            assert page.eval<str>("document.cookie")? == "mine=3; hop=1"
+        }?
+        stranger.close()?
+        context.close()?
+    }
+}
