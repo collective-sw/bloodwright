@@ -120,6 +120,8 @@ test "an element handle acts as a locator does" {
         assert page.eval<f64>("scrollY")? > 500.0
         page.eval<bool>("(scrollTo(0, 0), true)")?
         let picture = sure(page.query("#box")?)?.screenshot()?
+        let jpeg = sure(page.query("#box")?)?.screenshot_jpeg(50)?
+        assert jpeg.bytes[0] == 255 && jpeg.bytes[1] == 216
         assert (picture.bytes[19], picture.bytes[23]) == (50, 20)
 
         // It waits as a locator does, and says the same.

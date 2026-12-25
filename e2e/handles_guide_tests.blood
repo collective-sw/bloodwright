@@ -1,0 +1,44 @@
+// The worked example of docs/0.5-handles.md.
+
+namespace e2e
+
+const ORDERS: str = r#"<!DOCTYPE html><title>Orders</title>
+<ul id="orders"><li data-id="1">Tea <button>Pay</button></li><li data-id="2">Bread <button>Pay</button></li></ul>
+<script>
+    orders.onclick = async event => {
+        const row = event.target.closest("li")
+        // The list is sorted anew, so the place of a row says nothing about it.
+        orders.append(row)
+        const answer = await fetch("/pay/" + row.dataset.id, { method: "POST" })
+        row.className = answer.ok ? "paid" : "failed"
+        console.log("paid", row)
+    }
+</script>"#
+
+@tag("chrome")
+test "an order is paid, and stays the same order when the list moves" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        bloodwright.register_selector("order", "({ queryAll: (root, id) => root.querySelectorAll('li[data-id=\"' + id + '\"]') })")?
+        let context = bloodwright.new_context()?
+        context.set_default_timeout(5_000)
+        let page = context.new_page()?
+        page.route("https://shop.test/**", .Fulfill { status: 200, content_type: "text/html", body: ORDERS })?
+        page.goto("https://shop.test/orders")?
+
+        // The first row now. A locator for `li:first-child` would be the other one after the click.
+        let tea = page.wait_for_selector("li")? ?? fail bloodwright.Error.Closed { during: "the look for a row" }
+        let pay = tea.query("button")? ?? fail bloodwright.Error.Closed { during: "the look for a button" }
+        pay.click()?
+        let sent = page.wait_for_request_where() { r => r.method == "POST" && r.url.contains("/pay/") }?
+        assert sent.url == "https://shop.test/pay/1"
+
+        // The page tells of the row, and that is the one we hold.
+        let said = page.wait_for_console("paid")?.arg_handles()
+        let row = said[1].as_element()? ?? fail bloodwright.Error.Closed { during: "the look at the message" }
+        assert row.attr("data-id")? == tea.attr("data-id")?
+        assert tea.attr("class")? == .Some("paid")
+        assert page.locator("order=1").text()? == "Tea Pay"
+        assert page.eval_on_all<Vec<str>>("li", "els.map(el => el.dataset.id)")? == ["2", "1"]
+        context.close()?
+    }
+}
