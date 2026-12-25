@@ -1,0 +1,17 @@
+namespace bloodwright
+
+@tag("unit")
+test "default times send nothing, and the nearest one counts" {
+    provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        let page = test_page()
+        assert page_time(page) == 5000
+        page.set_default_timeout(70)
+        assert page_time(page) == 70 && load_time(page) == 70
+        page.set_default_navigation_timeout(90)
+        assert page_time(page) == 70 && load_time(page) == 90
+        page.set_default_timeout(0)
+        assert page_time(page) == NO_LIMIT_MS && load_time(page) == 90
+        assert page_time(page.clone().with_timeout(8)) == 8
+        assert Wire.FakeControl.sent().is_empty()
+    }
+}
