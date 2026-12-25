@@ -85,7 +85,7 @@ priv fn shot_of_snapshot(o: SnapshotOptions) -> Shot {
     }
 }
 
-priv fn page_of(s: Subject) -> Page { match s { .Page(p) => p.clone(), .Element(l) => whole_page(l.owner) } }
+priv fn page_of(s: Subject) -> Page { whole_page(match s { .Page(p) => p, .Element(l) => l.owner }) }
 
 /// The one picture of `screenshot`.
 priv fn picture(s: Subject, shot: Shot) -> Vec<u8> needs { Browser } fails { Error } {
@@ -160,7 +160,10 @@ priv fn uncover(p: Page, shot: Shot) needs { Browser } {
 priv fn shoot(s: Subject, mut wait: Wait, shot: Shot) -> Vec<u8> needs { Browser } fails { Error } {
     let session = page_of(s).session
     let area: Option<Probe> = match s {
-        .Element(l) => .Some(wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_SHOT, ""))?),
+        .Element(l) => {
+            let seen = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_SHOT, ""))?
+            .Some(if split_session(l.session).1.is_empty() { seen } else { in_window(l, seen, answer_time(wait))? })
+        },
         // The usual picture of a page needs no measures.
         .Page(_) => if shot.clip.is_none() && !shot.full_page && shot.scale == .Device { .None } else { .Some(wait_ready(mut wait, session, area_js(shot))?) },
     }
@@ -171,6 +174,59 @@ priv fn shoot(s: Subject, mut wait: Wait, shot: Shot) -> Vec<u8> needs { Browser
     let part = found.rect ?? fail .Decode { detail: "the element has no box" }
     let zoom = (found.x ?? 1.0) / if shot.scale == .Css { found.y ?? 1.0 } else { 1.0 }
     try { cdp_picture(session, .Some((part, zoom)), found.what == "beyond", shot.quality, answer_time(wait))? } catch { e => fail during(wait, e, "the browser had not drawn the page") }
+}
+
+/// What `LOOK_SHOT` said in a frame, as it is on the page. A look counts from the outermost document that
+/// its scripts can reach, and the picture from the top of the page.
+priv fn in_window(l: Locator, seen: Probe, timeout_ms: u64) -> Probe needs { Browser } fails { Error } {
+    let page = split_session(l.session).0
+    let main = l.owner.target.clone()
+    let frames = Browser.frames(page)
+    let own = read_numbers(l.session, "(() => { let up = 0, view = window; for (; view.frameElement; up++) view = view.parent; return [scrollX, scrollY, up, 0] })()", timeout_ms)?
+    let inner = split_session(l.session).1
+    for _ in 0..own[2].to_u64() { inner = frame_above(frames, inner) }
+    let (x, y) = (0.0 - own[0], 0.0 - own[1])
+    while !inner.is_empty() && inner != main {
+        // The process that has the `<iframe>` counts from the outermost frame that is its own.
+        let holder = frame_above(frames, inner)
+        let ask = cdp_frame_owner_command(frame_name(page, holder, main), inner)
+        let owner = cdp_call(ask.session, ask.method, ask.params, timeout_ms)?
+        let (dx, dy) = try {
+            let box = cdp_owner_box_command(ask.session, owner)?
+            cdp_box_corner(cdp_call(box.session, box.method, box.params, timeout_ms)?)?
+        } catch {
+            std.json.Bad { at, field, expected, found } => fail unexpected_reply("DOM.getBoxModel", std.json.Bad { at, field, expected, found }),
+            other => fail other,
+        }
+        x += dx
+        y += dy
+        let process = home_of(page, holder, main)
+        while holder != main && home_of(page, frame_above(frames, holder), main) == process { holder = frame_above(frames, holder) }
+        inner = holder
+    }
+    let top = read_numbers(page, "[scrollX, scrollY, innerWidth, innerHeight]", timeout_ms)?
+    let part = seen.rect ?? return seen.clone()
+    let (left, up) = (part.x + x, part.y + y)
+    let fits = left >= 0.0 && up >= 0.0 && left + part.width <= top[2] && up + part.height <= top[3]
+    Probe { rect: .Some(Rect { x: left + top[0], y: up + top[1], ..part }), what: if fits { "" } else { "beyond" }, ..seen.clone() }
+}
+
+priv fn frame_name(page: str, frame: str, main: str) -> str { if frame == main { page.clone() } else { frame_session(page, frame) } }
+
+priv fn frame_above(frames: Vec<FrameState>, id: str) -> str {
+    for frame in frames { if frame.id == id { return frame.parent.clone() } }
+    ""
+}
+
+/// The session of the process that a frame is in.
+priv fn home_of(page: str, frame: str, main: str) -> str needs { Browser } {
+    if Browser.scope(frame_name(page, frame, main)) is .Some((session, _)) { session } else { "" }
+}
+
+/// Four numbers from a script.
+priv fn read_numbers(session: str, js: str, timeout_ms: u64) -> Vec<f64> needs { Browser } fails { Error } {
+    let json = cdp_evaluate(session, js, timeout_ms)? ?? "null"
+    try { std.json.decode<Vec<f64>>(json)? } catch { bad => fail .Decode { detail: bad.format() } }
 }
 
 priv fn area_js(shot: Shot) -> str {

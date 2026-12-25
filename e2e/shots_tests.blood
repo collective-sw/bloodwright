@@ -245,3 +245,37 @@ test "style and masks reach a frame of another site, whatever process it is in" 
         with_site() { port => dress_frame(port)? }?
     }
 }
+
+/// A picture of an element in a frame of another site, which is scrolled, in a page that is scrolled.
+fn picture_in_frame(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    let page = context.new_page()?
+    page.goto("http://127.0.0.1:$port/top")?
+    let kid = frame_of(page, "kid")?
+    let leaf = frame_of(page, "leaf")?
+    // The red one has a green edge, so that a place that is one pixel off is seen.
+    let square = "document.body.innerHTML = '<div style=\"height:300px\"></div><div id=x style=\"box-sizing:border-box; width:50px; height:40px; border:1px solid rgb(0,255,0); background:red\"></div><div style=\"height:900px\">'"
+    leaf.run(square)?
+    let deep = leaf.locator("#x").screenshot()?.decode()?
+    kid.run(square)?
+    let near = kid.locator("#x").screenshot(bloodwright.ShotOptions { mask: [kid.locator("body > div:first-child")] })?.decode()?
+    for image in [deep, near] {
+        assert (image.width(), image.height()) == (50, 40)
+        for (x, y) in [(0u64, 0u64), (49, 39)] { assert image_pixel(image, x, y) == [0, 255, 0, 255] }
+        for (x, y) in [(1u64, 1u64), (48, 38)] { assert image_pixel(image, x, y) == RED_PIXEL }
+    }
+    assert page.eval<f64>("scrollY")? > 0.0 && kid.eval<f64>("scrollY")? > 0.0
+    // A picture of the document of a frame is one of the page.
+    assert kid.document().screenshot(bloodwright.ShotOptions { scale: .Css })?.decode()?.width() == page.screenshot()?.decode()?.width()
+    context.close()?
+}
+
+@tag("chrome")
+test "an element in a frame of another site is found on the page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port => picture_in_frame(port)? }?
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => picture_in_frame(port)? }?
+    }
+}
