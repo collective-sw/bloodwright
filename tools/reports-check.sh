@@ -45,6 +45,12 @@ part() {
     case "$1" in *"$only"*) echo "== $1"; return 0 ;; esac
     return 1
 }
+alive() { kill -0 "$1" 2>/dev/null; }
+gone() {
+    if [ -z "$1" ]; then wrong "$2 (it never ran)"; return; fi
+    for _ in $(seq 100); do alive "$1" || break; sleep 0.1; done
+    if alive "$1"; then wrong "$2 (process $1 is still there)"; else ok "$2"; fi
+}
 # serve ARGS...: starts the program in the background and waits for the address that it prints.
 serve() {
     "$work/bloodwright-test" "$@" >"$work/out" 2>"$work/err" &
@@ -110,6 +116,43 @@ if part "show"; then
     run show-report none
     exits 1 "a folder without a report"
     has "there is no report in" "is named"
+fi
+
+if part "ui"; then
+    cp shop_tests.blood "$work/shop_tests.blood"
+    serve --ui
+    ask ui "$address" >"$work/seen"
+    while IFS= read -r line; do
+        if grep -qxF -- "$line" "$work/seen"; then ok "UI mode: $line"; else tail -4 "$work/seen" >"$work/out"; wrong "UI mode: $line"; fi
+    done <<'EOF'
+listed True
+wrong token 403 403
+other site 403
+unknown test 400
+run 204
+results failed passed False
+long 204
+second run 409
+stop 204 True
+watch 204
+ran again True True
+broken True
+EOF
+    cp "$work/shop_tests.blood" shop_tests.blood
+    gone "$(cat "$work/state/long.pid")" "the stopped test is gone"
+    stop INT "Ctrl+C ends UI mode"
+    serve --ui
+    ask start "$address"
+    kill -9 "$server"
+    wait "$server" 2>/dev/null
+    server=
+    gone "$(cat "$work/state/long.pid")" "a test is gone when UI mode is killed"
+    find "$work/tmp" -mindepth 1 -maxdepth 1 -name 'bloodwright-ui-*' -exec rm -rf {} +
+    run --ui --ui-host 192.168.0.1
+    exits 1 "UI mode for other machines is refused"
+    run --ui --shard 1/2
+    exits 1 "UI mode with a shard"
+    has "does not go together with --ui" "says why not"
 fi
 
 echo "== the end"
