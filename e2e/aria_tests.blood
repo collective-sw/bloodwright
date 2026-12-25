@@ -1,0 +1,124 @@
+namespace e2e
+
+const PARTY: str = r##"<header><h1>Party <em>now</em></h1></header>
+    <nav aria-label=Main><a href="/home">Home</a> <a href="/a?b">About: us</a></nav>
+    <main><p>Come at 8.</p>loose <strong>text</strong>
+      <ul><li>Ada</li><li><input type=checkbox checked aria-label=Coming> Bob</li></ul>
+      <label>Name <input value=Eve placeholder="Your name"></label>
+      <button aria-pressed=true disabled>Go</button><button aria-expanded=false>More</button>
+      <select aria-label=Food><option>Cake<option selected>Pie</select>
+      <div aria-hidden=true>secret</div><div hidden>gone</div><p>12</p>
+    </main>"##
+
+@tag("chrome")
+test "an aria snapshot is the tree of roles, names, states and texts" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(PARTY)?
+        let want = r##"- banner:
+  - heading "Party now" [level=1]:
+    - text: Party
+    - emphasis: now
+- navigation "Main":
+  - link "Home":
+    - /url: /home
+  - 'link "About: us"':
+    - /url: /a?b
+- main:
+  - paragraph: Come at 8.
+  - text: loose
+  - strong: text
+  - list:
+    - listitem: Ada
+    - listitem:
+      - checkbox "Coming" [checked]
+      - text: Bob
+  - text: Name
+  - textbox "Name":
+    - /placeholder: Your name
+    - text: Eve
+  - button "Go" [disabled] [pressed]
+  - button "More"
+  - combobox "Food":
+    - option "Cake"
+    - option "Pie" [selected]
+  - paragraph: "12""##
+        assert page.aria_snapshot()? == want
+        // What it writes, it reads.
+        page.locator("body").expect(.AriaSnapshot(want))?
+        assert page.locator("ul").aria_snapshot()? == "- list:\n  - listitem: Ada\n  - listitem:\n    - checkbox \"Coming\" [checked]\n    - text: Bob"
+        assert before_count(message(try page.locator("#none").with_timeout(60).aria_snapshot())) == "aria_snapshot locator(\"#none\"): timed out after 60ms; element was missing"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a template leaves out what does not matter, and the rest must fit" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(PARTY)?
+        let body = page.locator("body")
+        for fits in [
+            "- heading",
+            "\n    - banner:\n      - heading \"Party now\"\n    - navigation\n    ",
+            "- heading /^Party/ [level=1]",
+            "- list:\n  - listitem: /A.a/",
+            "- main:\n  - paragraph\n  - button \"More\" [expanded=false]",
+            "- link:\n  - /url: /^.home$$/",
+            "- 'link \"About: us\"'",
+            "# a remark\n- text: loose",
+            "- list:\n  - /children: equal\n  - listitem\n  - listitem",
+            "- option \"Cake\" [selected=false]",
+            "- textbox:\n  - /placeholder: Your name",
+        ] {
+            body.expect(.AriaSnapshot(fits.clone()))?
+        }
+        let quick = body.clone().with_timeout(0)
+        for differs in [
+            "- heading \"Party\"",
+            "- heading [level=2]",
+            "- list:\n  - listitem: Eve",
+            "- main:\n  - button \"More\"\n  - paragraph: Come at 8.",
+            "- list:\n  - /children: equal\n  - listitem",
+            "- link:\n  - /url: /nowhere",
+            "- checkbox [checked=false]",
+            "- text: secret",
+            "- button \"Go\" [pressed=mixed]",
+            "- list:\n  - /children: deep-equal\n  - listitem: Ada\n  - listitem:\n    - checkbox",
+        ] {
+            assert (try quick.expect(.AriaSnapshot(differs.clone()))).is_err()
+            body.expect_not(.AriaSnapshot(differs.clone()))?
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a tree that does not fit is shown, and a template that is wrong names its line" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<ul><li>Ada</li></ul>")?
+        let list = page.locator("ul").with_timeout(0)
+        assert before_count(message(try list.expect(.AriaSnapshot("- list:\n  - listitem: Bob")))) == "expect(AriaSnapshot(..)) locator(\"ul\"): timed out after 0ms; the aria snapshot was\n- list:\n  - listitem: Ada\n"
+        assert before_count(message(try list.expect_not(.AriaSnapshot("- listitem")))) == "expect_not(AriaSnapshot(..)) locator(\"ul\"): timed out after 0ms; the aria snapshot was\n- list:\n  - listitem: Ada\n"
+        for (template, why) in [
+            ("- lst", "line 1: there is no role lst"),
+            ("- list:\n  listitem", "line 2: it does not begin with a dash after its spaces"),
+            ("- list:\n  - listitem\n    - text: x\n   - listitem", "line 4: it is not in line with the one before"),
+            ("- listitem [chekced]", "line 1: there is no state [chekced]"),
+            ("- listitem \"Ada", "line 1: listitem \"Ada is not a role, a name in quotes and states in brackets"),
+            ("- list:\n  - /href: x", "line 2: there is no property /href"),
+            ("- list:\n  - /children: all", "line 2: /children is contain, equal or deep-equal, not all"),
+            ("  ", "it is empty"),
+        ] {
+            assert message(try list.expect(.AriaSnapshot(template.clone()))) == "locator(\"ul\"): not an aria snapshot: $why"
+        }
+        // It waits.
+        page.run("setTimeout(() => { document.querySelector('li').textContent = 'Bob' }, 30)")?
+        page.locator("ul").expect(.AriaSnapshot("- listitem: Bob"))?
+        context.close()?
+    }
+}

@@ -1,0 +1,191 @@
+// Dragging with the mouse, and tapping with a finger.
+
+namespace bloodwright
+
+/// How `drag_to` goes about it. Each place is as in `ClickOptions.position`.
+@derive(Copy)
+pub struct DragOptions {
+    /// Where to take hold of the element. Without it, its middle.
+    pub source_position: Option<Point> = .None,
+    /// Where to let go of it on the other one. Without it, the middle of that.
+    pub target_position: Option<Point> = .None,
+    /// Do not wait for the elements to be enabled, at rest and not covered.
+    pub force: bool = false,
+    /// Wait until both are ready, and do not drag.
+    pub trial: bool = false,
+    /// In how many moves the mouse goes from one to the other.
+    pub steps: u64 = 5,
+}
+
+/// Drags this element with the mouse and drops it on `target`.
+///
+/// Waits as `click` does for this element, takes hold of it, waits in the same way for `target`, and
+/// goes there. Works with pages that follow the mouse or the pointer, and with HTML drag and drop
+/// (`draggable`, `dragstart`, `drop`). When `target` is outside the window, the drag begins with a move of
+/// a few pixels, and then the page scrolls to it. All of it shares the timeout of this locator.
+pub fn Locator.drag_to(l: Locator, target: Locator, options: DragOptions = DragOptions {}) needs { Browser } fails { Error } {
+    if l.session != target.session { fail .Selector { target: locator_target(l), detail: "the locator given to drag_to() belongs to another page" } }
+    let wait = watching_wait(l, "drag_to")
+    let act = if options.trial { "look" } else { "point" }
+    let look = if options.trial { LOOK_ACTIONABLE } else { "$ARM_DRAG_JS($LOOK_ACTIONABLE)" }
+    let from = wait_ready(mut wait, l.session, chain_js(l, .One, look, plan_js(act, options.source_position, options.force)))?
+    // From here on, messages are about the other element.
+    let to_wait = Wait { target: locator_target(target), action: "drag_to, dropping on", ..wait.clone() }
+    let to_js = chain_js(target, .One, LOOK_ACTIONABLE, plan_js("look", options.target_position, options.force))
+    if options.trial {
+        let _ = wait_ready(mut to_wait, l.session, to_js)?
+        return
+    }
+    try { cdp_intercept_drags(l.session, true, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
+    // Chrome looks for what is dragged where the button went down. Once the page has scrolled, that is
+    // something else, so the drag must begin before.
+    let near = try wait_answer(mut to_wait, l.session, chain_js(target, .Every, LOOK_NEAR, ""))
+    let far = near is .Ok(answer) && answer.state == "far"
+    let dragged = try drag_from(l, wait, mut to_wait, from, to_js, options.steps, far)
+    // After a failure too, so that the page can go on with drags of its own.
+    let r = try cdp_intercept_drags(l.session, false, answer_time(wait))
+    dragged?
+    last_event(move r)?
+}
+
+/// Takes hold at `from` and lets go where the probe `to_js` says.
+priv fn drag_from(l: Locator, wait: Wait, mut to_wait: Wait, from: Probe, to_js: str, steps: u64, far: bool) needs { Browser } fails { Error } {
+    let held = MouseAt { x: from.x ?? 0.0, y: from.y ?? 0.0, button: .Left, held: 0 }
+    let data: Option<str> = .None
+    try {
+        let _ = Browser.take_events(l.session)
+        cdp_mouse_move(l.session, held.x, held.y)?
+        cdp_mouse_button(l.session, held, true, 1, answer_time(wait))?
+        if far { carry(l.session, wait, mut data, held.x + 6.0, held.y + 6.0)? }
+    } catch { e => fail during(wait, e, NO_REPLY) }
+    // A failure must not leave the button down.
+    let r = try wait_ready(mut to_wait, l.session, to_js)
+    let to = match move r {
+        .Ok(probe) => probe,
+        .Err(e) => { release_quietly(wait, l.session, held); fail e },
+    }
+    let over = MouseAt { x: to.x ?? 0.0, y: to.y ?? 0.0, ..held }
+    let moved = try carry_and_drop(l.session, wait, move data, held, over, std.num.max(steps, 1))
+    match move moved {
+        .Ok(_) => {},
+        .Err(e) => { release_quietly(wait, l.session, over); fail during(wait, e, NO_REPLY) },
+    }
+}
+
+priv fn release_quietly(w: Wait, session: str, mouse: MouseAt) needs { Browser } { cdp_mouse_button(session, mouse, false, 1, answer_time(w)) ?? return }
+
+/// Moves what is held from one point to the other and lets go.
+priv fn carry_and_drop(session: str, w: Wait, move data: Option<str>, from: MouseAt, to: MouseAt, steps: u64) needs { Browser } fails { Error } {
+    for i in 1..=steps {
+        let part = i.to_f64() / steps.to_f64()
+        carry(session, w, mut data, from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part)?
+    }
+    let .Some(dragged) = data else { return last_event(try cdp_mouse_button(session, to, false, 1, answer_time(w)))? }
+    // A page allows a drop when it hears that the mouse is over the place.
+    cdp_drag_event(session, "dragOver", to.x, to.y, dragged, answer_time(w))?
+    last_event(try cdp_drag_event(session, "drop", to.x, to.y, dragged, answer_time(w)))?
+    last_event(try cdp_mouse_button(session, to, false, 1, answer_time(w)))?
+}
+
+/// One move with the button down.
+///
+/// When the page makes an HTML drag of it, Chrome hands that to us instead of the system, and it
+/// becomes `data`. From then on we send drag events, because mouse events would not arrive.
+priv fn carry(session: str, w: Wait, mut data: Option<str>, x: f64, y: f64) needs { Browser } fails { Error } {
+    if data is .Some(dragged) { return cdp_drag_event(session, "dragOver", x, y, dragged, answer_time(w))? }
+    cdp_mouse_glide(session, x, y, true, 0, answer_time(w))?
+    if cdp_evaluate(session, DRAG_STARTED_JS, answer_time(w))? != .Some("true") { return }
+    let dragged = drag_data(session, w)?
+    cdp_drag_event(session, "dragEnter", x, y, dragged, answer_time(w))?
+    data = .Some(dragged)
+}
+
+/// For all matches: `far` when the only one is not in the window as a whole.
+priv const LOOK_NEAR: str = r#"(found, _, { boxOf }) => {
+  if (found.length !== 1) return {};
+  const { x, y, width, height } = boxOf(found[0]);
+  return x >= 0 && y >= 0 && x + width <= innerWidth && y + height <= innerHeight ? {} : { state: "far" };
+}"#
+
+/// What is dragged, which Chrome tells soon after the page has begun it.
+priv fn drag_data(session: str, w: Wait) -> str needs { Browser } fails { Error } {
+    let deadline = Browser.now_ms() + answer_time(w)
+    loop {
+        for event in Browser.take_events(session) {
+            if cdp_drag_data(event) is .Some(data) { return data }
+        }
+        if Browser.now_ms() >= deadline { fail .Timeout { action: "drag", target: "", waited_ms: 0, last: "" } }
+        Browser.pause(EVENT_WAIT_MS)?
+    }
+}
+
+/// Notes whether the page begins a drag of its own with the element.
+priv const ARM_DRAG_JS: str = r#"(ready => async (el, act, tools) => {
+  const answer = await ready(el, act, tools);
+  if (answer.state) return answer;
+  const key = Symbol.for("bloodwright.drag"), view = el.ownerDocument.defaultView;
+  const note = event => { window[key].event = event; };
+  window[key]?.end();
+  window[key] = { event: null, end: () => { view.removeEventListener("dragstart", note, true); delete window[key]; } };
+  view.addEventListener("dragstart", note, true);
+  return answer;
+})"#
+
+/// Whether the page has begun a drag, and has not refused it.
+priv const DRAG_STARTED_JS: str = r#"(() => {
+  const drag = window[Symbol.for("bloodwright.drag")];
+  if (!drag?.event) return false;
+  drag.end();
+  return !drag.event.defaultPrevented;
+})()"#
+
+// ---- Touch -----------------------------------------------------------------------------------
+
+/// How `tap` goes about it. The fields are those of `ClickOptions`.
+pub struct TapOptions {
+    pub modifiers: Vec<Modifier> = [],
+    pub position: Option<Point> = .None,
+    pub force: bool = false,
+    pub trial: bool = false,
+}
+
+/// Gives the page a touch screen, or takes it away. `tap` and `touch_tap` need one.
+///
+/// Call it before `goto`, because pages often look for a touch screen only once, while they load.
+pub fn Page.set_touch(p: Page, on: bool) needs { Browser } fails { Error } { cdp_set_touch(p.session, on)? }
+
+/// Taps the element with a finger. The page gets touch events, and then the click that comes of them.
+///
+/// Waits and aims as `click` does. The page must have a touch screen, from `Page.set_touch`. Otherwise
+/// it is `Error.Selector` at once.
+pub fn Locator.tap(l: Locator, options: TapOptions = TapOptions {}) needs { Browser } fails { Error } {
+    let wait = watching_wait(l, "tap")
+    let look = "$NEEDS_TOUCH_JS($LOOK_ACTIONABLE)"
+    let found = wait_ready(mut wait, l.session, chain_js(l, .One, look, plan_js("look", options.position, options.force)))?
+    if options.trial { return }
+    let own = held_bits(options.modifiers, found)
+    try {
+        hold_modifiers(wait, l.session, own)?
+        let tapped = try tap_at(l.session, wait, found.x ?? 0.0, found.y ?? 0.0, if own > 0 { own } else { keys_down(l.session) })
+        let freed = try free_modifiers(wait, l.session, own)
+        tapped?
+        freed?
+    } catch { e => fail during(wait, e, NO_REPLY) }
+}
+
+/// Taps at a point of the window, whatever is there. The page must have a touch screen, from
+/// `set_touch`.
+pub fn Page.touch_tap(p: Page, x: f64, y: f64) needs { Browser } fails { Error } {
+    let wait = wait_start("touch_tap", "", p.timeout_ms)
+    let _ = wait_ready(mut wait, p.session, "navigator.maxTouchPoints > 0 ? { state: 'ready' } : { state: 'invalid', detail: '$NO_TOUCH' }")?
+    try { tap_at(p.session, wait, x, y, keys_down(p.session))? } catch { e => fail during(wait, e, NO_REPLY) }
+}
+
+priv fn tap_at(session: str, w: Wait, x: f64, y: f64, held: u64) needs { Browser } fails { Error } {
+    cdp_touch_start(session, x, y, held, answer_time(w))?
+    last_event(try cdp_touch_end(session, held, answer_time(w)))?
+}
+
+priv const NO_TOUCH: str = "the page has no touch screen; call set_touch(true) on it first"
+
+priv const NEEDS_TOUCH_JS: str = "(ready => (el, act, tools) => navigator.maxTouchPoints > 0 ? ready(el, act, tools) : { state: \"invalid\", detail: \"$NO_TOUCH\" })"

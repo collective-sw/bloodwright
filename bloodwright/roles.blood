@@ -7,8 +7,8 @@
 
 namespace bloodwright
 
-/// Gives `roleOf(el)`, `nameOf(el)`, `levelOf(el)`, `labelsOf(el)` and `inTree(el)`, and
-/// `known(role)`: the role itself, or an empty text when there is no such role.
+/// Gives `roleOf(el)`, `nameOf(el)`, `levelOf(el)`, `labelsOf(el)`, `inTree(el)`, `descriptionOf(el)`,
+/// `errorOf(el)` and `stateOf(el, state)`, and `known(role)`: the role itself, or an empty text when there is no such role.
 priv const ROLES_JS: str = r#"(() => {
   const KNOWN = new Set(("alert alertdialog application article banner blockquote button caption cell checkbox code columnheader combobox " +
     "complementary contentinfo definition deletion dialog directory document emphasis feed figure form generic grid gridcell group heading " +
@@ -89,12 +89,12 @@ priv const ROLES_JS: str = r#"(() => {
 
   // An option of a closed list has no box of its own.
   const inTree = el => {
-    if (el.closest("[aria-hidden=true], [inert]")) return false;
+    for (let at = el; at; at = at.getRootNode().host) if (at.closest("[aria-hidden=true], [inert]")) return false;
     const list = el.closest("option, optgroup") && el.closest("select");
     if (list) return inTree(list);
     if (getComputedStyle(el).visibility !== "visible") return false;
     let shown = el;
-    while (shown && getComputedStyle(shown).display === "contents") shown = shown.parentElement;
+    while (shown && getComputedStyle(shown).display === "contents") shown = shown.parentElement ?? shown.getRootNode().host;
     return !!shown && shown.checkVisibility();
   };
 
@@ -191,5 +191,39 @@ priv const ROLES_JS: str = r#"(() => {
     const label = attr(el, "aria-label");
     return label ? [label] : [...el.labels ?? []].map(label => labelText(label, el, []));
   };
-  return { known, LABELABLE, roleOf, nameOf, levelOf, labelsOf, inTree };
+
+  const told = refs => tidy(refs.map(ref => textFor(ref, { seen: new Set(), named: true, unseen: !inTree(ref) })).join(" "));
+  // What is said about an element after its name.
+  const descriptionOf = el => {
+    const text = told(refsOf(el, "aria-describedby")) || tidy(attr(el, "aria-description")), title = tidy(attr(el, "title"));
+    return text || (title === nameOf(el) ? "" : title);
+  };
+  // Only what is wrong has an error message.
+  const errorOf = el => {
+    const invalid = attr(el, "aria-invalid").toLowerCase();
+    return (invalid ? invalid !== "false" : el.validity?.valid === false) ? told(refsOf(el, "aria-errormessage")) : "";
+  };
+  const CHECKABLE = ["checkbox", "menuitemcheckbox", "menuitemradio", "option", "radio", "switch", "treeitem"];
+  const SELECTABLE = ["columnheader", "gridcell", "option", "row", "rowheader", "tab", "treeitem"];
+  const EXPANDABLE = ["application", "button", "checkbox", "columnheader", "combobox", "gridcell", "link", "listbox", "menuitem", "menuitemcheckbox",
+    "menuitemradio", "row", "rowheader", "switch", "tab", "treeitem"];
+  const threeWay = value => value === "mixed" ? "mixed" : value === "true";
+  // `true`, `false`, `"mixed"`, or `undefined` for an element that says nothing about it.
+  const stateOf = (el, name) => {
+    const role = roleOf(el);
+    if (name === "checked") {
+      if (el.localName === "input" && ["checkbox", "radio"].includes(el.type)) return el.indeterminate ? "mixed" : el.checked;
+      return CHECKABLE.includes(role) && threeWay(el.getAttribute("aria-checked"));
+    }
+    if (name === "disabled") {
+      for (let at = el; at; at = at.getRootNode().host) if (at.closest(":disabled:not(fieldset), [aria-disabled=true]")) return true;
+      return false;
+    }
+    if (name === "pressed") return role === "button" && threeWay(el.getAttribute("aria-pressed"));
+    if (name === "selected") return el.localName === "option" ? el.selected : SELECTABLE.includes(role) && el.getAttribute("aria-selected") === "true";
+    if (el.localName === "details") return el.open;
+    const expanded = EXPANDABLE.includes(role) ? el.getAttribute("aria-expanded") : null;
+    return expanded === null ? undefined : expanded === "true";
+  };
+  return { known, LABELABLE, roleOf, nameOf, levelOf, labelsOf, inTree, descriptionOf, errorOf, stateOf, tidy };
 })"#

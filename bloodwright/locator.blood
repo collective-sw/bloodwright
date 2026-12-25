@@ -12,8 +12,27 @@ pub enum By {
     Role(str),
     /// Goes on in the document of a frame.
     Frame(str),
-    // The others choose among what the step before found.
+    Alt(Words),
+    Placeholder(Words),
+    Title(Words),
+    /// By role, hidden or not.
+    AnyRole(str),
+    // The others choose among what the step before found, or go on from it.
     HasText(Words),
+    HasNoText(Words),
+    Has(Vec<Step>),
+    HasNot(Vec<Step>),
+    And(Vec<Step>),
+    Or(Vec<Step>),
+    /// A locator of another page was given to this call. Using it fails.
+    Foreign(str),
+    /// Visible, or not.
+    Shown(bool),
+    State(RoleState, bool),
+    /// Goes on in the documents of the frames that were found.
+    Enter,
+    /// The frame that each element is in.
+    Owner,
     Name(Words),
     Level(u64),
     Parent,
@@ -30,20 +49,26 @@ pub enum Words {
     Pattern(str),
 }
 
-/// A step that another one follows.
-priv struct Step { by: By, index: Option<u64> }
+/// What assistive technology says about an element besides its name.
+@derive(Copy, std.Eq, std.Show)
+pub enum RoleState { Checked, Disabled, Expanded, Pressed, Selected }
+
+/// One step of a locator, for the locators inside others.
+pub struct Step { priv by: By, priv index: Option<u64> }
 
 /// A way to find one element, resolved again on every use.
 ///
 /// A plain value that makes no call to the browser until it is used. Unless `nth` picks a match,
 /// every use that needs one element fails with `Error.Selector` when several match.
-pub struct Locator { priv session: str, priv by: By, priv index: Option<u64>, priv timeout_ms: u64, priv before: Vec<Step> = [] }
+pub struct Locator { priv session: str, priv by: By, priv index: Option<u64>, priv timeout_ms: u64, priv before: Vec<Step> = [], priv owner: Page, priv about: str = "" }
 
 priv fn locate(p: Page, move by: By) -> Locator {
-    Locator { session: p.session.clone(), by: move by, index: .None, timeout_ms: p.timeout_ms }
+    Locator { session: p.session.clone(), by: move by, index: .None, timeout_ms: p.timeout_ms, owner: p.clone() }
 }
 
 /// By CSS selector.
+///
+/// Also takes XPath, which starts with `//`, `..` or `xpath=`, and the prefixes `css=` and `text=`.
 pub fn Page.locator(p: Page, css: str) -> Locator { locate(p, .Css(css.clone())) }
 
 /// By visible text, ignoring case and surrounding space; the smallest element that contains it.
@@ -62,13 +87,13 @@ pub fn Locator.nth(move l: Locator, i: u64) -> Locator { Locator { index: .Some(
 pub fn Locator.first(l: Locator) -> Locator { l.clone().nth(0) }
 
 /// The last match instead of requiring exactly one.
-pub fn Locator.last(l: Locator) -> Locator { extend(l, .Last) }
+pub fn Locator.last(l: Locator) -> Locator { then_by(l, .Last) }
 
 /// The locator that goes on from `l` with one more step. All of them are taken in one look.
-priv fn extend(l: Locator, move by: By) -> Locator {
+priv fn then_by(l: Locator, move by: By) -> Locator {
     let before = l.before.clone()
     before.push(Step { by: l.by.clone(), index: l.index })
-    Locator { session: l.session.clone(), by: move by, index: .None, timeout_ms: l.timeout_ms, before }
+    Locator { session: l.session.clone(), by: move by, index: .None, timeout_ms: l.timeout_ms, before, owner: l.owner.clone() }
 }
 
 /// The same locator with another timeout. A new locator has the timeout of its page.
@@ -78,19 +103,19 @@ pub fn Locator.with_timeout(move l: Locator, ms: u64) -> Locator { Locator { tim
 // matches itself, all of them, and only what is meant in the end must be one element.
 
 /// By CSS selector, inside this one.
-pub fn Locator.locator(l: Locator, css: str) -> Locator { extend(l, .Css(css.clone())) }
+pub fn Locator.locator(l: Locator, css: str) -> Locator { then_by(l, .Css(css.clone())) }
 
 /// By visible text, as `Page.by_text`, inside this one.
-pub fn Locator.by_text(l: Locator, text: str) -> Locator { extend(l, .Text(text.clone())) }
+pub fn Locator.by_text(l: Locator, text: str) -> Locator { then_by(l, .Text(text.clone())) }
 
 /// By `data-testid` attribute, inside this one.
-pub fn Locator.by_test_id(l: Locator, id: str) -> Locator { extend(l, .TestId(id.clone())) }
+pub fn Locator.by_test_id(l: Locator, id: str) -> Locator { then_by(l, .TestId(id.clone())) }
 
 /// By visible text that is `text` and nothing more, in the same case; the smallest such element.
 pub fn Page.by_text_exact(p: Page, text: str) -> Locator { locate(p, .Words(.Exact(text.clone()))) }
 
 /// By visible text that is `text` and nothing more, inside this one.
-pub fn Locator.by_text_exact(l: Locator, text: str) -> Locator { extend(l, .Words(.Exact(text.clone()))) }
+pub fn Locator.by_text_exact(l: Locator, text: str) -> Locator { then_by(l, .Words(.Exact(text.clone()))) }
 
 /// By visible text that matches a JavaScript regular expression; the smallest such element.
 ///
@@ -98,7 +123,7 @@ pub fn Locator.by_text_exact(l: Locator, text: str) -> Locator { extend(l, .Word
 pub fn Page.by_text_matching(p: Page, pattern: str) -> Locator { locate(p, .Words(.Pattern(pattern.clone()))) }
 
 /// By visible text that matches a pattern, inside this one.
-pub fn Locator.by_text_matching(l: Locator, pattern: str) -> Locator { extend(l, .Words(.Pattern(pattern.clone()))) }
+pub fn Locator.by_text_matching(l: Locator, pattern: str) -> Locator { then_by(l, .Words(.Pattern(pattern.clone()))) }
 
 /// By ARIA role, such as "button", "link" or "heading". Most HTML elements have one by themselves.
 ///
@@ -107,25 +132,25 @@ pub fn Locator.by_text_matching(l: Locator, pattern: str) -> Locator { extend(l,
 pub fn Page.by_role(p: Page, role: str) -> Locator { locate(p, .Role(role.clone())) }
 
 /// By ARIA role, inside this one.
-pub fn Locator.by_role(l: Locator, role: str) -> Locator { extend(l, .Role(role.clone())) }
+pub fn Locator.by_role(l: Locator, role: str) -> Locator { then_by(l, .Role(role.clone())) }
 
 /// By label: a `<label>`, `aria-label` or `aria-labelledby` that contains `text`, in any case.
 pub fn Page.by_label(p: Page, text: str) -> Locator { locate(p, .Label(.Part(text.clone()))) }
 
 /// By label, inside this one.
-pub fn Locator.by_label(l: Locator, text: str) -> Locator { extend(l, .Label(.Part(text.clone()))) }
+pub fn Locator.by_label(l: Locator, text: str) -> Locator { then_by(l, .Label(.Part(text.clone()))) }
 
 /// By label that is `text` and nothing more, in the same case.
 pub fn Page.by_label_exact(p: Page, text: str) -> Locator { locate(p, .Label(.Exact(text.clone()))) }
 
 /// By label that is `text` and nothing more, inside this one.
-pub fn Locator.by_label_exact(l: Locator, text: str) -> Locator { extend(l, .Label(.Exact(text.clone()))) }
+pub fn Locator.by_label_exact(l: Locator, text: str) -> Locator { then_by(l, .Label(.Exact(text.clone()))) }
 
 /// By label that matches a pattern, as in `by_text_matching`.
 pub fn Page.by_label_matching(p: Page, pattern: str) -> Locator { locate(p, .Label(.Pattern(pattern.clone()))) }
 
 /// By label that matches a pattern, inside this one.
-pub fn Locator.by_label_matching(l: Locator, pattern: str) -> Locator { extend(l, .Label(.Pattern(pattern.clone()))) }
+pub fn Locator.by_label_matching(l: Locator, pattern: str) -> Locator { then_by(l, .Label(.Pattern(pattern.clone()))) }
 
 /// The document in the one `<iframe>` that `css` matches, to find elements in.
 ///
@@ -134,38 +159,40 @@ pub fn Locator.by_label_matching(l: Locator, pattern: str) -> Locator { extend(l
 pub fn Page.frame_locator(p: Page, css: str) -> Locator { locate(p, .Frame(css.clone())) }
 
 /// The document in the one `<iframe>` that `css` matches inside this one.
-pub fn Locator.frame_locator(l: Locator, css: str) -> Locator { extend(l, .Frame(css.clone())) }
+pub fn Locator.frame_locator(l: Locator, css: str) -> Locator { then_by(l, .Frame(css.clone())) }
 
 /// Only the matches whose text contains `text`, in any case.
-pub fn Locator.filter_text(l: Locator, text: str) -> Locator { extend(l, .HasText(.Part(text.clone()))) }
+pub fn Locator.filter_text(l: Locator, text: str) -> Locator { then_by(l, .HasText(.Part(text.clone()))) }
 
 /// Only the matches whose text is `text` and nothing more, in the same case.
-pub fn Locator.filter_text_exact(l: Locator, text: str) -> Locator { extend(l, .HasText(.Exact(text.clone()))) }
+pub fn Locator.filter_text_exact(l: Locator, text: str) -> Locator { then_by(l, .HasText(.Exact(text.clone()))) }
 
 /// Only the matches whose text matches a pattern, as in `by_text_matching`.
-pub fn Locator.filter_text_matching(l: Locator, pattern: str) -> Locator { extend(l, .HasText(.Pattern(pattern.clone()))) }
+pub fn Locator.filter_text_matching(l: Locator, pattern: str) -> Locator { then_by(l, .HasText(.Pattern(pattern.clone()))) }
 
 /// Only the matches whose accessible name contains `name`, in any case.
-pub fn Locator.named(l: Locator, name: str) -> Locator { extend(l, .Name(.Part(name.clone()))) }
+pub fn Locator.named(l: Locator, name: str) -> Locator { then_by(l, .Name(.Part(name.clone()))) }
 
 /// Only the matches whose accessible name is `name` and nothing more, in the same case.
-pub fn Locator.named_exact(l: Locator, name: str) -> Locator { extend(l, .Name(.Exact(name.clone()))) }
+pub fn Locator.named_exact(l: Locator, name: str) -> Locator { then_by(l, .Name(.Exact(name.clone()))) }
 
 /// Only the matches whose accessible name matches a pattern, as in `by_text_matching`.
-pub fn Locator.named_matching(l: Locator, pattern: str) -> Locator { extend(l, .Name(.Pattern(pattern.clone()))) }
+pub fn Locator.named_matching(l: Locator, pattern: str) -> Locator { then_by(l, .Name(.Pattern(pattern.clone()))) }
 
 /// Only the headings of this level: 1 for `<h1>`.
-pub fn Locator.level(l: Locator, level: u64) -> Locator { extend(l, .Level(level)) }
+pub fn Locator.level(l: Locator, level: u64) -> Locator { then_by(l, .Level(level)) }
 
 /// The element that each match is directly in.
-pub fn Locator.parent(l: Locator) -> Locator { extend(l, .Parent) }
+pub fn Locator.parent(l: Locator) -> Locator { then_by(l, .Parent) }
 
-/// The calls that made the locator, for messages: `locator(".row").nth(2).by_text("Save")`.
+/// The calls that made the locator, for messages: `locator(".row").nth(2).by_text("Save")`. What
+/// `describe` said follows in brackets.
 priv fn locator_target(l: Locator) -> str {
-    let calls: Vec<str> = [step_call(step.by, step.index) for step in l.before]
-    calls.push(step_call(l.by, l.index))
-    std.text.join(calls, ".")
+    let calls = steps_call(all_steps(l))
+    if l.about.is_empty() { calls } else { "$calls (${l.about})" }
 }
+
+priv fn steps_call(steps: Vec<Step>) -> str { std.text.join([step_call(step.by, step.index) for step in steps], ".") }
 
 priv fn step_call(by: By, index: Option<u64>) -> str {
     let call = match by {
@@ -174,13 +201,27 @@ priv fn step_call(by: By, index: Option<u64>) -> str {
         .TestId(id) => "by_test_id(${json_string(id)})",
         .Words(words) => words_call("by_text", words),
         .Label(words) => words_call("by_label", words),
+        .Alt(words) => words_call("by_alt_text", words),
+        .Placeholder(words) => words_call("by_placeholder", words),
+        .Title(words) => words_call("by_title", words),
         .Role(role) => "by_role(${json_string(role)})",
+        .AnyRole(role) => "by_role_or_hidden(${json_string(role)})",
         .Frame(css) => "frame_locator(${json_string(css)})",
         .HasText(words) => words_call("filter_text", words),
+        .HasNoText(words) => words_call("filter_not_text", words),
+        .Has(steps) => "filter_has(${steps_call(steps)})",
+        .HasNot(steps) => "filter_has_not(${steps_call(steps)})",
+        .And(steps) => "and(${steps_call(steps)})",
+        .Or(steps) => "or(${steps_call(steps)})",
+        .Foreign(call) => call.clone(),
+        .Shown(want) => if want { "filter_visible()" } else { "filter_hidden()" },
+        .State(state, want) => "${state_name(state)}($want)",
         .Name(words) => words_call("named", words),
         .Level(level) => "level($level)",
         .Parent => "parent()",
         .Last => "last()",
+        .Enter => "content_frame()",
+        .Owner => "owner()",
     }
     if index is .Some(i) { "$call.nth($i)" } else { call }
 }
@@ -247,58 +288,14 @@ pub fn Locator.is_visible(l: Locator) -> bool needs { Browser } fails { Error } 
 ///
 /// That is, until it has a box that is not empty and its computed `visibility` is `visible`. It
 /// can still be transparent, covered by another element or outside the window.
-pub fn Locator.wait_for(l: Locator) needs { Browser } fails { Error } { let _ = await_element(l, "wait_for", LOOK_VISIBLE, "")? }
+pub fn Locator.wait_for(l: Locator) needs { Browser } fails { Error } { expect_as(l, "wait_for", .Visible, ExpectOptions {}, true)? }
 
 /// Waits until the element's text contains `want`.
 ///
 /// The text is what `text` returns. Upper and lower case are different here.
 pub fn Locator.wait_for_text(l: Locator, want: str) needs { Browser } fails { Error } { let _ = await_element(l, "wait_for_text", LOOK_FOR_TEXT, want)? }
 
-/// Clicks the middle of the element with the left mouse button.
-///
-/// Waits until the element is visible, enabled, at rest and not covered, and scrolls to it when it
-/// has to. If something else gets in the way at the last moment, that does not get the click, and
-/// the wait goes on. Returns when the page has handled the click. A navigation that it starts goes
-/// on: the next call waits by itself, or use `wait_for_url`.
-pub fn Locator.click(l: Locator) needs { Browser } fails { Error } {
-    let wait = watching_wait(l, "click")
-    let _ = click_until_landed(l, mut wait, chain_js(l, .One, LOOK_ACTIONABLE, "click"))?
-}
-
-/// Clicks when the probe `js` is ready, until the click lands on the element. Returns the probe of
-/// that click. A probe with a `value` says that no click is needed.
-priv fn click_until_landed(l: Locator, mut wait: Wait, js: str) -> Probe needs { Browser } fails { Error } {
-    loop {
-        let found = wait_ready(mut wait, l.session, js)?
-        if found.value.is_some() { return found }
-        let landed = click_at(wait, l.session, found.x ?? 0.0, found.y ?? 0.0)?
-        if landed.is_empty() { return found }
-        wait_retry(mut wait, "the click landed on $landed")?
-    }
-}
-
 priv const NO_REPLY: str = "the page was still handling the last event"
-
-/// One click. Returns what was there instead of the element that the guard is for, if anything.
-///
-/// The guard is also asked while the button is down, because a page that has replaced the one that
-/// was looked at must not get the rest of the click.
-priv fn click_at(w: Wait, session: str, x: f64, y: f64) -> str needs { Browser } fails { Error } {
-    let pressed_on = try {
-        cdp_mouse_move(session, x, y)?
-        cdp_mouse_press(session, x, y, answer_time(w))?
-        let asked = try ask_guard(session, PRESSED_JS, answer_time(w))
-        let landed = match move asked {
-            .Ok(name) => name,
-            .Err(e) => if is_context_lost(e) { "another page" } else { fail e },
-        }
-        last_event(try cdp_mouse_release(session, x, y, answer_time(w)))?
-        landed
-    } catch { e => fail during(w, e, NO_REPLY) }
-    if !pressed_on.is_empty() { return pressed_on }
-    // The page has the click now. If it cannot answer any more, that is what the click did.
-    ask_guard(session, RELEASED_JS, answer_time(w)) ?? ""
-}
 
 /// What the guard says: empty, or the name of the wrong element.
 priv fn ask_guard(session: str, js: str, timeout_ms: u64) -> str needs { Browser } fails { Error } {
@@ -314,29 +311,6 @@ priv fn last_event(move r: Result<(), Error>) fails { Error } {
         .Err(.Protocol { detail, .. }) if detail == PAGE_CLOSED => {},
         .Err(e) => fail e,
     }
-}
-
-/// Replaces the value of an input, textarea or contenteditable.
-///
-/// Waits until the element is visible, enabled and not `readonly`. The page sees one edit by a
-/// person, with `beforeinput` and `input` events, and `change` when the element loses the focus or
-/// Enter is pressed in it. An empty `text` clears the element. An element that is not made for
-/// text, such as a checkbox or a date, is `Error.Selector` at once.
-pub fn Locator.fill(l: Locator, text: str) needs { Browser } fails { Error } {
-    let wait = locator_wait(l, "fill")
-    let _ = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_EDITABLE, text))?
-    try { cdp_insert_text(l.session, text, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
-}
-
-/// Focuses the element, then presses one key.
-///
-/// Waits as `click` does. The names of the keys are those of `Page.press`. An element that cannot
-/// have the focus is `Error.Selector`.
-pub fn Locator.press(l: Locator, key: str) needs { Browser } fails { Error } {
-    let known = find_key(key)?
-    let wait = watching_wait(l, "press")
-    let _ = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_ACTIONABLE, "press"))?
-    press_key(wait, l.session, known)?
 }
 
 /// Presses `key` and lets it go.

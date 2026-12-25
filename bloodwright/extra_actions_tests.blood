@@ -1,0 +1,103 @@
+namespace bloodwright
+
+/// The params of the commands sent so far, without those that run JavaScript.
+fn input_params() -> Vec<str> needs { Wire.FakeControl } fails { std.json.Bad } {
+    let all: Vec<str> = []
+    for frame in input_sent() { all.push(raw_json(std.json.Cursor.new(frame).field("params")?)?) }
+    all
+}
+
+/// Answers for `n` commands of each of these methods.
+fn plain_answers(methods: Vec<str>) -> Vec<Canned> { [Canned { method: method.clone(), events: [], result: "{}" } for method in methods] }
+
+@tag("unit")
+test "a click with options sends the button, the count and the modifiers" {
+    let script = values([CLICKABLE, HIT, HIT])
+    for answer in move events_done("Key", 2) { script.push(answer) }
+    for answer in move events_done("Mouse", 3) { script.push(answer) }
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        test_page().locator("#go").click(ClickOptions { button: .Right, modifiers: [.Shift] })?
+        assert input_params()? == [
+            r#"{"type":"rawKeyDown","key":"Shift","code":"ShiftLeft","windowsVirtualKeyCode":16,"modifiers":8}"#,
+            r#"{"type":"mouseMoved","x":10.5,"y":20.25,"modifiers":8}"#,
+            r#"{"type":"mousePressed","x":10.5,"y":20.25,"button":"right","buttons":2,"clickCount":1,"modifiers":8}"#,
+            r#"{"type":"mouseReleased","x":10.5,"y":20.25,"button":"right","buttons":0,"clickCount":1,"modifiers":8}"#,
+            r#"{"type":"keyUp","key":"Shift","code":"ShiftLeft","windowsVirtualKeyCode":16,"modifiers":0}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "a trial sends nothing but its look" {
+    provide { std.sys.Clock.Test, Wire.Fake(values([CLICKABLE, CLICKABLE])), Browser.Live } {
+        test_page().locator("#go").click(ClickOptions { trial: true })?
+        test_page().locator("#go").tap(TapOptions { trial: true })?
+        assert input_sent().is_empty()
+        assert Browser.now_ms() == 0
+    }
+}
+
+@tag("unit")
+test "a tap sends one finger down and up" {
+    let script = values([CLICKABLE])
+    for answer in move events_done("Touch", 2) { script.push(answer) }
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        test_page().locator("#go").tap()?
+        assert input_params()? == [
+            r#"{"type":"touchStart","touchPoints":[{"x":10.5,"y":20.25}],"modifiers":0}"#,
+            r#"{"type":"touchEnd","touchPoints":[],"modifiers":0}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "set_touch is one switch" {
+    provide { std.sys.Clock.Test, Wire.Fake(plain_answers(["Emulation.setTouchEmulationEnabled"])), Browser.Live } {
+        test_page().set_touch(true)?
+        assert Wire.FakeControl.sent() == [r#"{"id":1,"method":"Emulation.setTouchEmulationEnabled","sessionId":"S1","params":{"enabled":true}}"#]
+    }
+}
+
+@tag("unit")
+test "files go to the input by its object, which is let go after a failure too" {
+    let object = Canned { method: "Runtime.evaluate", events: [], result: r#"{"result":{"objectId":"o1"}}"# }
+    for refusal in ["", r#"{"id":3,"error":{"code":-32000,"message":"No"}}"#] {
+        let script = values([r#"{"count":1,"state":"ready"}"#])
+        script.push(object.clone())
+        script.push(if refusal.is_empty() { Canned { method: "DOM.setFileInputFiles", events: [], result: "{}" } } else {
+            Canned { method: "DOM.setFileInputFiles", events: [refusal.clone()], result: "" }
+        })
+        script.push(Canned { method: "Runtime.releaseObject", events: [], result: "{}" })
+        provide { std.sys.Clock.Test, std.sys.MemFs, Wire.Fake(move script), Browser.Live } {
+            std.sys.Fs.write("/a b.txt", [120])?
+            let r = try test_page().locator("#f").set_input_files(["/a b.txt"])
+            assert r.is_err() != refusal.is_empty()
+            assert input_params()? == [r#"{"files":["/a b.txt"],"objectId":"o1"}"#, r#"{"objectId":"o1"}"#]
+        }
+    }
+}
+
+@tag("unit")
+test "a drag that Chrome hands over is read from its event" {
+    let event = r#"{"method":"Input.dragIntercepted","sessionId":"S1","params":{"data":{"items":[{"mimeType":"text/plain","data":"x"}],"dragOperationsMask":1}}}"#
+    assert cdp_drag_data(event) == .Some(r#"{"items":[{"mimeType":"text/plain","data":"x"}],"dragOperationsMask":1}"#)
+    assert cdp_drag_data(r#"{"method":"Input.other","params":{"data":{}}}"#) == .None
+    assert cdp_drag_data("nonsense") == .None
+}
+
+@tag("unit")
+test "a drag catches HTML drags only while it lasts" {
+    let probes = values([CLICKABLE, r#"{"count":1,"state":"ready"}"#])
+    for answer in move plain_answers(["Input.setInterceptDrags", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent"]) { probes.push(answer) }
+    for answer in move values([r#"{"count":1,"state":"ready","x":50,"y":60}"#]) { probes.push(answer) }
+    for answer in move plain_answers(["Input.dispatchMouseEvent"]) { probes.push(answer) }
+    for answer in move values(["false"]) { probes.push(answer) }
+    for answer in move plain_answers(["Input.dispatchMouseEvent", "Input.setInterceptDrags"]) { probes.push(answer) }
+    provide { std.sys.Clock.Test, Wire.Fake(move probes), Browser.Live } {
+        test_page().locator("#a").drag_to(test_page().locator("#b"), DragOptions { steps: 1 })?
+        let sent = input_params()?
+        assert sent.len() == 6
+        assert sent[0] == r#"{"enabled":true}"# && sent[5] == r#"{"enabled":false}"#
+        assert sent[4] == r#"{"type":"mouseReleased","x":50.0,"y":60.0,"button":"left","buttons":0,"clickCount":1}"#
+    }
+}

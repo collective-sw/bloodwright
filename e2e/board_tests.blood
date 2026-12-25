@@ -1,0 +1,51 @@
+namespace e2e
+
+// The worked example of docs/0.3-locators.md.
+
+const BOARD_PAGE: str = r##"<h1>Seating</h1>
+<ul aria-label="Guests"><li draggable=true>Ada</li><li draggable=true>Bob</li></ul>
+<ul aria-label="Table 1" style="min-height: 40px"></ul>
+<label>Plan <input type=file></label> <output></output>
+<button aria-expanded=false>More</button>
+<script>
+  const [guests, table] = document.querySelectorAll("ul");
+  for (const guest of guests.children) guest.ondragstart = e => e.dataTransfer.setData("text/plain", guest.textContent);
+  table.ondragover = e => e.preventDefault();
+  table.ondrop = e => {
+    const name = e.dataTransfer.getData("text/plain");
+    table.append([...guests.children].find(guest => guest.textContent === name));
+  };
+  document.querySelector("input").onchange = e => { document.querySelector("output").textContent = `Loaded ${e.target.files[0].name}`; };
+  document.querySelector("button").onclick = e => e.target.setAttribute("aria-expanded", e.shiftKey);
+</script>"##
+
+@tag("chrome")
+test "a guest is dragged to a table and a plan is loaded" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(BOARD_PAGE)?
+        let guests = page.by_role("list").named("Guests")
+        let table = page.by_role("list").named("Table 1")
+
+        guests.by_text("Bob").drag_to(table)?
+        table.expect(.Text("Bob"))?
+        guests.by_role("listitem").expect(.Texts(["Ada"]))?
+        guests.expect_not(.ContainsText("Bob"))?
+
+        page.by_label("Plan").set_input_files(["e2e/pages/plain.html"])?
+        page.locator("output").expect(.TextMatching("^Loaded .*[.]html"))?
+
+        page.by_role("button").expanded(false).click(bloodwright.ClickOptions { modifiers: [.Shift] })?
+        page.by_role("button").expanded(true).expect(.Visible)?
+
+        page.locator("body").expect(.AriaSnapshot(r#"
+            - heading "Seating" [level=1]
+            - list "Guests":
+              - listitem: Ada
+            - list "Table 1":
+              - listitem: Bob
+        "#))?
+        context.close()?
+    }
+}

@@ -1,0 +1,53 @@
+namespace e2e
+
+@tag("chrome")
+test "the calls of a locator are there on the page, with a selector" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("$LOG<button id=b title=T>Go <i hidden>x</i></button><input id=t><input id=c type=checkbox><select id=s multiple><option>one<option>two</select><input id=f type=file><p id=p hidden>no</p><input id=off disabled>
+            <div id=from style='width: 20px; height: 20px'>f</div><div id=to style='width: 20px; height: 20px'>t</div>
+            <script>window.got = []; for (const kind of ['click', 'dblclick', 'mouseover', 'touchstart', 'party', 'mouseup']) addEventListener(kind, e => got.push(kind + ' ' + e.target.id), true); window.had = what => { const yes = got.includes(what); got.length = 0; return yes; }</script>")?
+        page.click("#b")?
+        assert page.eval<bool>("had('click b')")?
+        page.dblclick("text=Go")?
+        assert page.eval<bool>("had('dblclick b')")?
+        page.hover("#t")?
+        assert page.eval<bool>("had('mouseover t')")?
+        page.set_touch(true)?
+        page.tap("//button")?
+        assert page.eval<bool>("had('touchstart b')")?
+        page.dispatch_event("#b", "party")?
+        assert page.eval<bool>("had('party b')")?
+        page.drag_and_drop("#from", "#to")?
+        assert page.eval<bool>("had('mouseup to')")?
+        page.fill("#t", "abc")?
+        assert page.value("#t")? == "abc"
+        page.press_on("#t", "Backspace")?
+        assert page.value("#t")? == "ab"
+        page.clear("#t")?
+        assert page.value("#t")?.is_empty()
+        page.locator("#b").focus()?
+        page.focus("#t")?
+        page.locator("#t").expect(.Focused)?
+        page.check("#c")?
+        assert page.is_checked("#c")?
+        page.uncheck("#c")?
+        assert !page.is_checked("#c")?
+        page.set_checked("#c", true)?
+        assert page.is_checked("#c")?
+        page.select_option("#s", "two")?
+        assert page.value("#s")? == "two"
+        assert page.select_options("#s", [.Index(0), .Label("two")])? == ["one", "two"]
+        page.set_input_files("#f", ["e2e/pages/plain.html"])?
+        assert page.eval<u64>("f.files.length")? == 1
+        assert page.text("#b")? == "Go" && page.text_content("#b")? == "Go x" && page.inner_html("#b")? == "Go <i hidden=\"\">x</i>"
+        assert page.attr("#b", "title")? == .Some("T") && page.attr("#b", "nope")? == .None
+        assert page.count("input")? == 4
+        assert page.is_visible("#b")? && !page.is_visible("#p")? && page.is_hidden("#p")? && !page.is_hidden("#b")?
+        assert page.is_enabled("#t")? && !page.is_enabled("#off")? && page.is_disabled("#off")? && !page.is_disabled("#t")?
+        assert page.is_editable("#t")? && !page.is_editable("#off")?
+        assert before_count(message(try page.with_timeout(0).click("#none"))) == "click locator(\"#none\"): timed out after 0ms; element was missing"
+        context.close()?
+    }
+}

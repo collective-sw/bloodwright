@@ -1,0 +1,208 @@
+// Aria snapshots: the page as assistive technology sees it, written as a list in the YAML of
+// Playwright. `ARIA_JS` builds the tree, writes it, reads a template and compares the two.
+
+namespace bloodwright
+
+/// The element and what is in it as a tree of roles and names.
+///
+///     - heading "Guests" [level=1]
+///     - list:
+///       - listitem: Ada
+///
+/// Waits only until the element exists. `expect(.AriaSnapshot(text))` compares with such a tree.
+pub fn Locator.aria_snapshot(l: Locator) -> str needs { Browser } fails { Error } {
+    let wait = locator_wait(l, "aria_snapshot")
+    wait_ready(mut wait, l.session, chain_with_roles_js(l, .One, "$ARIA_JS.look", "", true))?.value ?? ""
+}
+
+/// The whole page as `Locator.aria_snapshot` writes it.
+pub fn Page.aria_snapshot(p: Page) -> str needs { Browser } fails { Error } { p.locator("body").aria_snapshot()? }
+
+/// `look` gives the tree as text. `check` compares it with the template in the argument.
+priv const ARIA_JS: str = r##"(() => {
+  const tidy = text => text.replace(/[\u200b\u00ad]/g, "").replace(/\s+/g, " ").trim();
+  const VALUED = ["checkbox", "radio", "file"];
+  const treeOf = (root, about) => {
+    const seen = new Set();
+    const stateful = (node, el) => {
+      const { role } = node, checked = about.stateOf(el, "checked"), pressed = about.stateOf(el, "pressed"), selected = about.stateOf(el, "selected");
+      if (["checkbox", "menuitemcheckbox", "menuitemradio", "option", "radio", "switch", "treeitem"].includes(role)) node.checked = checked;
+      if (["button", "checkbox", "combobox", "gridcell", "group", "link", "listbox", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "radio", "radiogroup", "row",
+        "searchbox", "slider", "spinbutton", "switch", "tab", "textbox", "toolbar", "treeitem"].includes(role)) node.disabled = about.stateOf(el, "disabled");
+      node.expanded = about.stateOf(el, "expanded");
+      if (role === "heading" || el.hasAttribute("aria-level")) node.level = about.levelOf(el);
+      if (role === "button") node.pressed = pressed;
+      if (["columnheader", "gridcell", "option", "row", "rowheader", "tab", "treeitem"].includes(role)) node.selected = selected;
+    };
+    const cssText = (el, part) => {
+      const { content, display } = getComputedStyle(el, part);
+      if (display === "none" || content === "none" || content === "normal") return "";
+      return [...content.replace(/ \/ .*$/, "").matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(found => found[1]).join("");
+    };
+    const visit = (parent, it) => {
+      if (it.nodeType === Node.TEXT_NODE) { if (parent.role !== "textbox") parent.children.push(it.data); return; }
+      if (it.nodeType !== Node.ELEMENT_NODE || seen.has(it) || ["script", "style", "template", "noscript"].includes(it.localName)) return;
+      seen.add(it);
+      const style = getComputedStyle(it);
+      if (!about.inTree(it)) {
+        // What is in an element that is only invisible can be visible again.
+        if (style.visibility !== "visible" && it.checkVisibility()) for (const kid of it.children) visit(parent, kid);
+        return;
+      }
+      let role = it.localName === "iframe" ? "iframe" : about.roleOf(it);
+      if (["generic", "sectionfooter", "sectionheader"].includes(role)) role = "";
+      const node = role ? { role, name: tidy(about.nameOf(it)), children: [], props: {} } : parent;
+      const apart = style.display !== "inline" || it.localName === "br" ? " " : "";
+      if (node !== parent) { stateful(node, it); parent.children.push(node); }
+      if (apart) node.children.push(apart);
+      node.children.push(cssText(it, "::before"));
+      if (it.localName === "input" || it.localName === "textarea") {
+        if (!VALUED.includes(it.type)) node.children.push(it.value);
+      } else {
+        const given = it.localName === "slot" ? it.assignedNodes() : [];
+        for (const kid of given.length ? given : it.shadowRoot ? it.shadowRoot.childNodes : it.childNodes) visit(node, kid);
+        for (const id of (it.getAttribute("aria-owns") ?? "").split(/\s+/)) { const owned = id && it.getRootNode().getElementById?.(id); if (owned) visit(node, owned); }
+      }
+      node.children.push(cssText(it, "::after"));
+      if (apart) node.children.push(apart);
+      if (role === "link" && it.hasAttribute("href")) node.props.url = it.getAttribute("href");
+      if (role === "textbox" && it.getAttribute("placeholder") && it.getAttribute("placeholder") !== node.name) node.props.placeholder = it.getAttribute("placeholder");
+    };
+    // Texts next to each other are one text.
+    const join = node => {
+      const kids = [];
+      for (const kid of node.children) {
+        if (typeof kid === "string" && typeof kids.at(-1) === "string") kids[kids.length - 1] += kid; else kids.push(kid);
+      }
+      node.children = kids.map(kid => typeof kid === "string" ? tidy(kid) : (join(kid), kid)).filter(Boolean);
+      if (node.children.length === 1 && node.children[0] === node.name) node.children = [];
+    };
+    const tree = { role: "fragment", name: "", children: [], props: {} };
+    visit(tree, root);
+    join(tree);
+    return tree;
+  };
+
+  const risky = text => /^$|^\s|\s$|^[-&*\],?!>|@"'#%]|^\/.+\/$|[\n\r{}`]|:(\s|$)|\s#|^\[|^(true|false|null|yes|no|on|off|y|n|~)$/i.test(text) || !isNaN(text);
+  const yaml = text => risky(text) ? JSON.stringify(text) : text;
+  const write = tree => {
+    const lines = [];
+    const put = (node, pad) => {
+      if (typeof node === "string") { lines.push(`${pad}- text: ${yaml(node)}`); return; }
+      let key = node.role + (node.name ? ` ${JSON.stringify(node.name)}` : "");
+      for (const state of ["checked", "disabled", "expanded"]) if (node[state]) key += node[state] === "mixed" ? ` [${state}=mixed]` : ` [${state}]`;
+      if (node.level) key += ` [level=${node.level}]`;
+      for (const state of ["pressed", "selected"]) if (node[state]) key += node[state] === "mixed" ? ` [${state}=mixed]` : ` [${state}]`;
+      // A name with a colon or a hash would end the key.
+      if (/:(\s|$)|\s#/.test(key)) key = `'${key.replaceAll("'", "''")}'`;
+      const props = Object.entries(node.props), only = node.children.length === 1 && typeof node.children[0] === "string" && !props.length;
+      if (only) { lines.push(`${pad}- ${key}: ${yaml(node.children[0])}`); return; }
+      lines.push(`${pad}- ${key}${node.children.length || props.length ? ":" : ""}`);
+      for (const [name, value] of props) lines.push(`${pad}  - /${name}: ${yaml(value)}`);
+      for (const kid of node.children) put(kid, `${pad}  `);
+    };
+    for (const kid of tree.children) put(kid, "");
+    return lines.join("\n");
+  };
+
+  class Bad extends Error {}
+  const wanted = text => {
+    if (text[0] === '"') { try { return tidy(JSON.parse(text)); } catch { throw new Bad(`${text} is not a whole string`); } }
+    if (text[0] === "'") { if (!/^'(?:[^']|'')*'$/.test(text)) throw new Bad(`${text} is not a whole string`); return tidy(text.slice(1, -1).replaceAll("''", "'")); }
+    if (/^\/.+\/$/.test(text)) { try { return new RegExp(text.slice(1, -1)); } catch (e) { throw new Bad(e.message); } }
+    return tidy(text);
+  };
+  // One line without its dash: the key, and what is after the colon.
+  const splitLine = text => {
+    if (text[0] === "'") {
+      const [whole, key] = /^'((?:[^']|'')*)'/.exec(text) ?? [];
+      if (whole === undefined) throw new Bad("the quote is not closed");
+      const rest = text.slice(whole.length).trim();
+      if (rest && rest[0] !== ":") throw new Bad(`${rest} after the quote`);
+      return [key.replaceAll("''", "'"), rest ? rest.slice(1).trim() : null];
+    }
+    // The first colon that is not in the name.
+    const found = /^((?:"(?:[^"\\]|\\.)*"|\/(?:[^\/\\]|\\.)+\/(?=\s|:|$)|[^":])*?):(?:\s+(.*))?$/.exec(text);
+    return found ? [found[1].trim(), found[2]?.trim() || ""] : [text, null];
+  };
+  const readKey = (key, about) => {
+    const found = /^([a-z]+)(?:\s+("(?:[^"\\]|\\.)*"|\/(?:[^\/\\]|\\.)+\/))?((?:\s*\[[^\]]*\])*)$/.exec(key);
+    if (!found) throw new Bad(`${key} is not a role, a name in quotes and states in brackets`);
+    const [, role, name, states] = found;
+    if (role !== "fragment" && role !== "iframe" && !about.known(role)) throw new Bad(`there is no role ${role}`);
+    const node = { role: about.known(role) || role, children: [], props: {} };
+    if (name) node.name = wanted(name);
+    for (const [, state, , value = "true"] of states.matchAll(/\[\s*([a-z]+)\s*(=\s*([a-z0-9]+))?\s*\]/g)) {
+      if (state === "level" && Number(value)) node.level = Number(value);
+      else if (["checked", "disabled", "expanded", "pressed", "selected"].includes(state) && ["true", "false", "mixed"].includes(value)) node[state] = value === "mixed" ? value : value === "true";
+      else throw new Bad(`there is no state [${state}${value === "true" ? "" : `=${value}`}]`);
+    }
+    if (states.replace(/\[\s*[a-z]+\s*(=\s*[a-z0-9]+)?\s*\]/g, "").trim()) throw new Bad(`${states.trim()} is not a list of states`);
+    return node;
+  };
+  const read = (text, about) => {
+    const root = { role: "fragment", children: [], props: {} }, open = [{ indent: -1, node: root }];
+    text.split("\n").forEach((line, i) => {
+      if (!line.trim() || line.trim()[0] === "#") return;
+      try {
+        const [, pad, rest] = /^( *)- *(.*)$/.exec(line) ?? [];
+        if (rest === undefined) throw new Bad("it does not begin with a dash after its spaces");
+        while (open.at(-1).indent >= pad.length) open.pop();
+        const parent = open.at(-1);
+        if (parent.node === null) throw new Bad("nothing can be inside a text");
+        if (parent.inside === undefined) parent.inside = pad.length;
+        if (parent.inside !== pad.length) throw new Bad("it is not in line with the one before");
+        const [key, value] = splitLine(rest.trim());
+        if (key[0] === "/" && value !== null) {
+          const name = key.slice(1);
+          if (name === "children") {
+            if (!["contain", "equal", "deep-equal"].includes(value)) throw new Bad(`/children is contain, equal or deep-equal, not ${value}`);
+            parent.node.mode = value;
+          } else if (["url", "placeholder"].includes(name)) parent.node.props[name] = wanted(value);
+          else throw new Bad(`there is no property /${name}`);
+          return;
+        }
+        if (key === "text") { if (!value) throw new Bad("the text is missing"); parent.node.children.push(wanted(value)); open.push({ indent: pad.length, node: null }); return; }
+        const node = readKey(key, about);
+        if (value) node.children.push(wanted(value));
+        parent.node.children.push(node);
+        open.push({ indent: pad.length, node: value ? null : node });
+      } catch (e) {
+        if (e instanceof Bad) e.message = `line ${i + 1}: ${e.message}`;
+        throw e;
+      }
+    });
+    if (!root.children.length) throw new Bad("it is empty");
+    return root;
+  };
+
+  const isText = it => typeof it === "string" || it instanceof RegExp;
+  const fitsText = (now, want) => want === undefined || (want instanceof RegExp ? want.test(now) : now === want);
+  const fits = (node, want, deep) => {
+    if (isText(want)) return typeof node === "string" && fitsText(node, want);
+    if (typeof node === "string") return false;
+    if (want.role !== "fragment" && want.role !== node.role || !fitsText(node.name, want.name)) return false;
+    for (const state of ["checked", "disabled", "expanded", "level", "pressed", "selected"]) if (want[state] !== undefined && want[state] !== node[state]) return false;
+    for (const [name, value] of Object.entries(want.props)) if (!fitsText(node.props[name] ?? "", value)) return false;
+    const all = want.mode === "deep-equal" || deep && !want.mode;
+    if (all || want.mode === "equal") return node.children.length === want.children.length && want.children.every((kid, i) => fits(node.children[i], kid, all));
+    let next = 0;
+    for (const kid of node.children) if (next < want.children.length && fits(kid, want.children[next], false)) next++;
+    return next === want.children.length;
+  };
+  const fitsSomewhere = (node, want) => fits(node, want, false) || typeof node !== "string" && node.children.some(kid => fitsSomewhere(kid, want));
+
+  return {
+    look: (el, _, { about }) => ({ value: write(treeOf(el, about)) }),
+    check: (el, template, { about, cut }) => {
+      let want;
+      try { want = read(template, about); } catch (e) {
+        if (e instanceof Bad) return { state: "invalid", detail: `not an aria snapshot: ${e.message}` };
+        throw e;
+      }
+      if (want.children.length === 1 && (want.mode ?? "contain") === "contain") want = want.children[0];
+      const tree = treeOf(el, about), what = "aria snapshot", detail = cut(write(tree), 2001);
+      return fitsSomewhere(tree, want) ? { what, detail } : { state: "other tree", what, detail };
+    },
+  };
+})()"##

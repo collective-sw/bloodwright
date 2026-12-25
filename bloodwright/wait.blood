@@ -80,7 +80,7 @@ priv fn read_probe(w: Wait, json: str) -> Probe fails { Error } {
         _ => return probe,
     }
     // A wait of the page has only its argument as target.
-    let target = if w.target.starts_with("\"") { "${w.action}(${w.target})" } else { w.target.clone() }
+    let target = if w.target.is_empty() { w.action.clone() } else if w.target.starts_with("\"") { "${w.action}(${w.target})" } else { w.target.clone() }
     fail .Selector { target, detail: why }
 }
 
@@ -96,6 +96,18 @@ priv fn not_yet(p: Probe) -> str {
         "no match" => "element text was \"${quoted(p.detail)}\" and did not match ${quoted(p.value ?? "")}",
         "other value" => "${p.what} was \"${quoted(p.detail)}\", not \"${quoted(p.value ?? "")}\"",
         "other json" => "${p.what} was ${quoted(p.detail)}, not ${quoted(p.value ?? "")}",
+        "no match of" => "${p.what} was \"${quoted(p.detail)}\" and did not match ${quoted(p.value ?? "")}",
+        "no part of" => "${p.what} was \"${quoted(p.detail)}\" and did not contain \"${quoted(p.value ?? "")}\"",
+        "other list" => "the ${p.what} were ${quoted(p.detail)}, not ${quoted(p.value ?? "")}",
+        "no part of list" => "the ${p.what} were ${quoted(p.detail)} and did not contain ${quoted(p.value ?? "")} in this order",
+        // A tree has lines, so it is not cut to one.
+        "other tree" => "the ${p.what} was\n${p.detail}\n",
+        "still" if p.what == "aria snapshot" => "the ${p.what} was\n${p.detail}\n",
+        "still" => "${p.what} was \"${quoted(p.detail)}\"",
+        "still plain" => "${p.what} was ${quoted(p.detail)}",
+        "still list" => "the ${p.what} were ${quoted(p.detail)}",
+        "not focused" => if p.detail.is_empty() { "element was not focused" } else { "element was not focused, but ${p.detail} was" },
+        "not empty" => "element was not empty: \"${quoted(p.detail)}\"",
         "without it" => "element had no ${p.what}",
         "other count" => "${p.detail} ${if p.detail == "1" { "element" } else { "elements" }} matched, not ${p.value ?? ""}",
         "other result" => "the JavaScript gave ${p.detail}",

@@ -1,0 +1,475 @@
+// Assertions that wait. `Locator.expect` looks until a check holds, and `Locator.expect_not` until it
+// does not. `check_look` says for each check how to look, and it is the only place that knows: the
+// `wait_for_*` calls ask it too.
+
+namespace bloodwright
+
+/// What `Locator.expect` can wait for.
+///
+/// A text is compared without regard to how it is spaced, and in the same case unless
+/// `ExpectOptions.ignore_case` says otherwise. The checks named `...Matching` take a pattern, as in
+/// `Page.by_text_matching`. Only the checks of several elements work on more than one match.
+@derive(std.Eq, std.Show)
+pub enum Check {
+    /// It exists, visible or not.
+    Attached,
+    /// In the sense of `Locator.wait_for`.
+    Visible,
+    /// Not visible, or not there at all.
+    Hidden,
+    Enabled,
+    Disabled,
+    /// Enabled and not `readonly`.
+    Editable,
+    /// For a checkbox, a radio button or a switch.
+    Checked,
+    Unchecked,
+    /// Neither checked nor unchecked.
+    Indeterminate,
+    /// It has the focus itself.
+    Focused,
+    /// A field without a value, or an element without text.
+    Empty,
+    /// Any part of it is in the visible part of the page.
+    InViewport,
+    /// At least this part of its area is there, from 0 to 1.
+    InViewportRatio(f64),
+    /// The text is this and nothing more.
+    Text(str),
+    ContainsText(str),
+    TextMatching(str),
+    /// The value of a form control is exactly this.
+    Value(str),
+    ValueMatching(str),
+    /// The picked options of a `<select multiple>` have these values, in this order.
+    Values(Vec<str>),
+    ValuesMatching(Vec<str>),
+    /// It has this attribute, whatever the value.
+    Attr(str),
+    /// The attribute has exactly this value: `.AttrIs("href", "/")`.
+    AttrIs(str, str),
+    AttrMatching(str, str),
+    /// The whole `class` attribute is this: `.Class("row selected")`.
+    Class(str),
+    ClassMatching(str),
+    /// It has each of these classes, and maybe more: `.ContainsClass("row selected")`.
+    ContainsClass(str),
+    /// The computed style has this value: `.Css("display", "flex")`.
+    Css(str, str),
+    CssMatching(str, str),
+    Id(str),
+    IdMatching(str),
+    /// The JavaScript property is this JSON value. `property_is` writes the JSON for you.
+    PropertyJson(str, str),
+    /// The ARIA role, its own or that of the HTML element.
+    Role(str),
+    /// The accessible name.
+    Name(str),
+    NameMatching(str),
+    /// The accessible description, from `aria-describedby`, `aria-description` or `title`.
+    Description(str),
+    DescriptionMatching(str),
+    /// The text of `aria-errormessage`. Only an element that is invalid has one.
+    ErrorMessage(str),
+    ErrorMessageMatching(str),
+    /// The tree of roles and names in it fits this one, which is written as `Locator.aria_snapshot`
+    /// writes it. What the template leaves out does not matter: a name, a state, or an element among
+    /// others. `/pattern/` can stand for a name or a text.
+    AriaSnapshot(str),
+    // ---- Checks of several elements ----
+    /// Exactly this many elements match.
+    Count(u64),
+    /// There are as many matches as texts, and each has its text, in order.
+    Texts(Vec<str>),
+    TextsMatching(Vec<str>),
+    /// Among the matches are some that contain these texts, in this order.
+    ContainsTexts(Vec<str>),
+    /// The same for texts that match these patterns.
+    ContainsTextsMatching(Vec<str>),
+    /// As `Class` for each match.
+    Classes(Vec<str>),
+    ClassesMatching(Vec<str>),
+    /// As `ContainsClass` for each match.
+    ContainsClasses(Vec<str>),
+}
+
+/// The check as messages show it, which is how it is written: `Text("Sent")`.
+pub fn Check.to_string(c: Check) -> str {
+    match c {
+        .Attached => "Attached",
+        .Visible => "Visible",
+        .Hidden => "Hidden",
+        .Enabled => "Enabled",
+        .Disabled => "Disabled",
+        .Editable => "Editable",
+        .Checked => "Checked",
+        .Unchecked => "Unchecked",
+        .Indeterminate => "Indeterminate",
+        .Focused => "Focused",
+        .Empty => "Empty",
+        .InViewport => "InViewport",
+        .InViewportRatio(n) => "InViewportRatio($n)",
+        .Text(text) => "Text(${json_string(text)})",
+        .ContainsText(text) => "ContainsText(${json_string(text)})",
+        .TextMatching(text) => "TextMatching(${json_string(text)})",
+        .Value(text) => "Value(${json_string(text)})",
+        .ValueMatching(text) => "ValueMatching(${json_string(text)})",
+        .Values(texts) => "Values(${strings_js(texts)})",
+        .ValuesMatching(texts) => "ValuesMatching(${strings_js(texts)})",
+        .Attr(text) => "Attr(${json_string(text)})",
+        .AttrIs(name, text) => "AttrIs(${json_string(name)}, ${json_string(text)})",
+        .AttrMatching(name, text) => "AttrMatching(${json_string(name)}, ${json_string(text)})",
+        .Class(text) => "Class(${json_string(text)})",
+        .ClassMatching(text) => "ClassMatching(${json_string(text)})",
+        .ContainsClass(text) => "ContainsClass(${json_string(text)})",
+        .Css(name, text) => "Css(${json_string(name)}, ${json_string(text)})",
+        .CssMatching(name, text) => "CssMatching(${json_string(name)}, ${json_string(text)})",
+        .Id(text) => "Id(${json_string(text)})",
+        .IdMatching(text) => "IdMatching(${json_string(text)})",
+        .PropertyJson(name, json) => "property_is(${json_string(name)}, $json)",
+        .Role(text) => "Role(${json_string(text)})",
+        .Name(text) => "Name(${json_string(text)})",
+        .NameMatching(text) => "NameMatching(${json_string(text)})",
+        .Description(text) => "Description(${json_string(text)})",
+        .DescriptionMatching(text) => "DescriptionMatching(${json_string(text)})",
+        .ErrorMessage(text) => "ErrorMessage(${json_string(text)})",
+        .ErrorMessageMatching(text) => "ErrorMessageMatching(${json_string(text)})",
+        .AriaSnapshot(_) => "AriaSnapshot(..)",
+        .Count(n) => "Count($n)",
+        .Texts(texts) => "Texts(${strings_js(texts)})",
+        .TextsMatching(texts) => "TextsMatching(${strings_js(texts)})",
+        .ContainsTexts(texts) => "ContainsTexts(${strings_js(texts)})",
+        .ContainsTextsMatching(texts) => "ContainsTextsMatching(${strings_js(texts)})",
+        .Classes(texts) => "Classes(${strings_js(texts)})",
+        .ClassesMatching(texts) => "ClassesMatching(${strings_js(texts)})",
+        .ContainsClasses(texts) => "ContainsClasses(${strings_js(texts)})",
+    }
+}
+
+priv fn strings_js(texts: Vec<str>) -> str { "[${std.text.join([json_string(text) for text in texts], ", ")}]" }
+
+/// How `expect` compares texts.
+@derive(Copy)
+pub struct ExpectOptions {
+    pub ignore_case: bool = false,
+    /// For the checks of text: compare all the text in the element (`textContent`), and not only what
+    /// is displayed (`innerText`).
+    pub text_content: bool = false,
+}
+
+/// The check that the JavaScript property `name` is `want`: `expect(property_is("paused", true))`.
+pub fn property_is<T: std.Json>(name: str, want: T) -> Check { .PropertyJson(name.clone(), std.json.encode(want)) }
+
+/// Waits until `check` holds.
+///
+/// Looks at once and then again until the time of the locator is up. Then it fails with
+/// `Error.Timeout`, which names the check, the locator and what was there last. What no waiting can
+/// mend, such as several matches for a check of one element, is `Error.Selector` at once.
+pub fn Locator.expect(l: Locator, check: Check, options: ExpectOptions = ExpectOptions {}) needs { Browser } fails { Error } {
+    expect_as(l, "expect(${quoted(check.to_string())})", check, options, true)?
+}
+
+/// Waits until `check` does not hold.
+///
+/// The element must exist, so that a wrong selector does not pass, except for `Attached`, `Visible`,
+/// `InViewport` and `InViewportRatio`. A missing element is none of those.
+pub fn Locator.expect_not(l: Locator, check: Check, options: ExpectOptions = ExpectOptions {}) needs { Browser } fails { Error } {
+    expect_as(l, "expect_not(${quoted(check.to_string())})", check, options, false)?
+}
+
+/// The one way of all checks. `action` is how messages call it.
+priv fn expect_as(l: Locator, action: str, check: Check, options: ExpectOptions, holds: bool) needs { Browser } fails { Error } {
+    let look = if holds { check_look(check, options) } else { opposite_look(check, options) }
+    let wait = locator_wait(l, action)
+    let _ = wait_ready(mut wait, l.session, chain_with_roles_js(l, look.reach, look.js, look.arg, look.roles))?
+}
+
+/// How to look for something: at one match or at all, with which function, and what it needs.
+priv struct Look { reach: Reach, js: str, arg: str = "", roles: bool = false }
+
+/// The look that is ready when `check` holds.
+priv fn check_look(check: Check, options: ExpectOptions) -> Look {
+    match check {
+        .Attached => state_look("attached"),
+        .Visible => Look { reach: .One, js: LOOK_VISIBLE },
+        .Hidden => Look { reach: .Every, js: LOOK_HIDDEN },
+        .Enabled => state_look("enabled"),
+        .Disabled => state_look("disabled"),
+        .Editable => state_look("editable"),
+        .Checked => state_look("checked"),
+        .Unchecked => state_look("unchecked"),
+        .Indeterminate => state_look("indeterminate"),
+        .Focused => state_look("focused"),
+        .Empty => state_look("empty"),
+        .InViewport => Look { reach: .One, js: LOOK_IN_VIEWPORT, arg: "0" },
+        .InViewportRatio(least) => Look { reach: .One, js: LOOK_IN_VIEWPORT, arg: "$least" },
+        .Text(text) => text_look("exact", text, options),
+        .ContainsText(text) => text_look("has", text, options),
+        .TextMatching(pattern) => text_look("pattern", pattern, options),
+        .Value(value) => if options.ignore_case { string_look(Source { kind: "value" }, "same", value, options) } else { Look { reach: .One, js: LOOK_FOR_VALUE, arg: value.clone() } },
+        .ValueMatching(pattern) => string_look(Source { kind: "value" }, "pattern", pattern, options),
+        .Values(values) => Look { reach: .One, js: LOOK_FOR_VALUES, arg: list_js("same", values, options) },
+        .ValuesMatching(patterns) => Look { reach: .One, js: LOOK_FOR_VALUES, arg: list_js("pattern", patterns, options) },
+        .Attr(name) => string_look(Source { kind: "attribute", name: name.clone() }, "has", "", options),
+        .AttrIs(name, value) => if options.ignore_case { string_look(Source { kind: "attribute", name: name.clone() }, "same", value, options) } else {
+            Look { reach: .One, js: LOOK_FOR_ATTR, arg: pair_js(name, json_string(value)) }
+        },
+        .AttrMatching(name, pattern) => string_look(Source { kind: "attribute", name: name.clone() }, "pattern", pattern, options),
+        .Class(class) => string_look(Source { kind: "class" }, "exact", class, options),
+        .ClassMatching(pattern) => string_look(Source { kind: "class" }, "pattern", pattern, options),
+        .ContainsClass(classes) => string_look(Source { kind: "class" }, "classes", classes, options),
+        .Css(name, value) => string_look(Source { kind: "CSS property", name: name.clone() }, "exact", value, options),
+        .CssMatching(name, pattern) => string_look(Source { kind: "CSS property", name: name.clone() }, "pattern", pattern, options),
+        .Id(id) => string_look(Source { kind: "id" }, "same", id, options),
+        .IdMatching(pattern) => string_look(Source { kind: "id" }, "pattern", pattern, options),
+        .PropertyJson(name, json) => Look { reach: .One, js: LOOK_FOR_PROPERTY, arg: pair_js(name, json) },
+        .Role(role) => string_look(Source { kind: "role" }, "same", role, options),
+        .Name(name) => string_look(Source { kind: "accessible name" }, "exact", name, options),
+        .NameMatching(pattern) => string_look(Source { kind: "accessible name" }, "pattern", pattern, options),
+        .Description(text) => string_look(Source { kind: "accessible description" }, "exact", text, options),
+        .DescriptionMatching(pattern) => string_look(Source { kind: "accessible description" }, "pattern", pattern, options),
+        .ErrorMessage(text) => string_look(Source { kind: "accessible error message" }, "exact", text, options),
+        .ErrorMessageMatching(pattern) => string_look(Source { kind: "accessible error message" }, "pattern", pattern, options),
+        .AriaSnapshot(tree) => Look { reach: .One, js: "$ARIA_JS.check", arg: tree.clone(), roles: true },
+        .Count(n) => Look { reach: .Every, js: LOOK_COUNT, arg: "$n" },
+        .Texts(texts) => every_look(text_source(options), "all", list_js("exact", texts, options)),
+        .TextsMatching(patterns) => every_look(text_source(options), "all", list_js("pattern", patterns, options)),
+        .ContainsTexts(texts) => every_look(text_source(options), "some", list_js("has", texts, options)),
+        .ContainsTextsMatching(patterns) => every_look(text_source(options), "some", list_js("pattern", patterns, options)),
+        .Classes(classes) => every_look("classes", "all", list_js("exact", classes, options)),
+        .ClassesMatching(patterns) => every_look("classes", "all", list_js("pattern", patterns, options)),
+        .ContainsClasses(classes) => every_look("classes", "all", list_js("classes", classes, options)),
+    }
+}
+
+/// The look that is ready when `check` does not hold.
+priv fn opposite_look(check: Check, options: ExpectOptions) -> Look {
+    match check {
+        // Without an element, these do not hold.
+        .Attached => Look { reach: .Every, js: LOOK_DETACHED },
+        .Visible => check_look(.Hidden, options),
+        .Hidden => check_look(.Visible, options),
+        .InViewport | .InViewportRatio(_) => {
+            let look = check_look(check, options)
+            Look { reach: .Every, js: "$ONE_OR_NONE_JS($OPPOSITE_JS(${look.js}))", arg: look.arg }
+        },
+        _ => {
+            let look = check_look(check, options)
+            Look { reach: look.reach, js: "$OPPOSITE_JS(${look.js})", arg: look.arg, roles: look.roles }
+        },
+    }
+}
+
+priv fn state_look(state: str) -> Look { Look { reach: .One, js: "$LOOK_STATE_JS($CHECKED_JS)", arg: state.clone() } }
+
+priv fn text_look(how: str, text: str, options: ExpectOptions) -> Look {
+    let words = check_words_js(how, text, options)
+    let source = if options.text_content { ",\"content\"]" } else { "]" }
+    // `content` is the fourth member, so the third must be there.
+    let flags = if options.text_content && !options.ignore_case && how != "pattern" { ",\"\"" } else { "" }
+    Look { reach: .One, js: LOOK_FOR_WORDS, arg: "${words[0..words.len() - 1]}$flags$source" }
+}
+
+/// The string that a check compares. `name` is that of the attribute or the CSS property.
+priv struct Source { kind: str, name: str = "" }
+
+priv fn string_look(source: Source, how: str, text: str, options: ExpectOptions) -> Look {
+    let roles = source.kind == "role" || source.kind.starts_with("accessible")
+    Look { reach: .One, js: LOOK_FOR_STRING, arg: "[\"${source.kind}\",${json_string(source.name)},${check_words_js(how, text, options)}]", roles }
+}
+
+priv fn every_look(source: str, mode: str, list: str) -> Look { Look { reach: .Every, js: LOOK_FOR_LIST, arg: "[\"$source\",\"$mode\",$list]" } }
+
+priv fn text_source(options: ExpectOptions) -> str { if options.text_content { "content" } else { "texts" } }
+
+/// What `matcher` in `PROBE_JS` takes.
+priv fn check_words_js(how: str, text: str, options: ExpectOptions) -> str {
+    let (want, flags) = if how == "pattern" { split_pattern(text) } else { (text.clone(), "") }
+    let all = if options.ignore_case && !flags.contains("i") { "${flags}i" } else { flags }
+    if all.is_empty() && how != "pattern" { "[\"$how\",${json_string(want)}]" } else { "[\"$how\",${json_string(want)},${json_string(all)}]" }
+}
+
+priv fn list_js(how: str, texts: Vec<str>, options: ExpectOptions) -> str {
+    "[${std.text.join([check_words_js(how, text, options) for text in texts], ",")}]"
+}
+
+// ---- JavaScript ------------------------------------------------------------------------------
+
+/// Ready when `look` is not. Tells what `look` saw.
+priv const OPPOSITE_JS: str = r#"(look => async (it, arg, tools) => {
+  const now = await look(it, arg, tools);
+  if (["ambiguous", "invalid", "unusable"].includes(now.state)) return now;
+  return now.state ? {} : { state: now.list ? "still list" : now.plain ? "still plain" : "still", what: now.what, detail: now.detail };
+})"#
+
+/// For all matches: `look` at the only one, and ready when there is none.
+priv const ONE_OR_NONE_JS: str = r#"(look => (found, arg, tools) => found.length === 0 ? {} : found.length > 1 ? { state: "ambiguous" } : look(found[0], arg, tools))"#
+
+/// For all matches.
+priv const LOOK_DETACHED: str = r#"found => found.length === 0 ? {} : { state: found.length > 1 ? "ambiguous" : "attached" }"#
+
+/// The argument is the name of the state.
+priv const LOOK_STATE_JS: str = r#"(stateOf => (el, want, { hiddenWhy, isDisabled, focusedIn, nameOf, cut }) => {
+  const unusable = detail => ({ state: "unusable", detail }), yes = { what: "element", detail: want, plain: true };
+  if (want === "attached") return yes;
+  if (want === "enabled") return isDisabled(el) ? { state: "disabled" } : yes;
+  if (want === "disabled") return isDisabled(el) ? yes : { state: "enabled" };
+  if (want === "editable") {
+    const field = ["input", "select", "textarea"].includes(el.localName);
+    const role = ["checkbox", "combobox", "grid", "gridcell", "listbox", "radiogroup", "searchbox", "slider", "spinbutton", "switch", "textbox", "treegrid"].includes(el.getAttribute("role"));
+    if (!field && !el.isContentEditable && !role) return unusable("is nothing that can be edited");
+    return isDisabled(el) ? { state: "disabled" } : el.readOnly || el.getAttribute("aria-readonly") === "true" ? { state: "readonly" } : yes;
+  }
+  if (want === "focused") {
+    const now = focusedIn(el);
+    return now === el ? yes : { state: "not focused", detail: now && now !== el.ownerDocument.body ? nameOf(now) : "" };
+  }
+  if (want === "empty") {
+    const text = ["input", "textarea"].includes(el.localName) ? el.value : el.textContent.trim();
+    return text === "" ? yes : { state: "not empty", detail: cut(text, 201) };
+  }
+  const { checked, mixed } = stateOf(el);
+  if (checked === undefined) return unusable("is not a checkbox, a radio button or a switch");
+  const now = mixed ? "indeterminate" : checked ? "checked" : "unchecked";
+  return (want === "indeterminate" ? mixed : checked === (want === "checked")) ? yes : { state: now };
+})"#
+
+/// The argument is JSON: the kind of string, the name of the attribute or property, and the words.
+priv const LOOK_FOR_STRING: str = r#"(el, arg, { cut, squeeze, matcher, about }) => {
+  const [kind, name, words] = JSON.parse(arg), [how, want, flags = ""] = words;
+  const now = {
+    "attribute": () => el.getAttribute(name),
+    "class": () => el.classList.toString(),
+    "CSS property": () => el.ownerDocument.defaultView.getComputedStyle(el).getPropertyValue(name),
+    "id": () => el.id,
+    "role": () => about.roleOf(el),
+    "accessible name": () => about.nameOf(el),
+    "accessible description": () => about.descriptionOf(el),
+    "accessible error message": () => about.errorOf(el),
+    "value": () => el.value,
+  }[kind](), what = name ? `${kind} ${JSON.stringify(name)}` : kind;
+  if (now === null) return { state: "without it", what };
+  if (typeof now !== "string") return { state: "unusable", detail: "is not a form control and has no value" };
+  const passes = how === "classes" ? squeeze(want).split(" ").every(one => el.classList.contains(one)) : matcher(words)(now), detail = cut(now, 201);
+  if (passes) return { what, detail };
+  if (how === "pattern") return { state: "no match of", what, detail, value: `/${want}/${flags}` };
+  return { state: how === "classes" ? "no part of" : "other value", what, detail, value: want };
+}"#
+
+/// For all matches. The argument is JSON: what to compare, whether `all` or only `some` of the
+/// matches must fit, and the words for each.
+priv const LOOK_FOR_LIST: str = r#"(found, arg, { cut, squeeze, textOf, matcher }) => {
+  const [source, mode, wanted] = JSON.parse(arg), what = source === "classes" ? "classes" : "texts";
+  const now = found.map(el => source === "classes" ? el.classList.toString() : source === "content" ? el.textContent : textOf(el));
+  const tests = wanted.map(([how, want, flags]) => how === "classes" ? text => squeeze(want).split(" ").every(one => text.split(/\s+/).includes(one)) : matcher([how, want, flags]));
+  let passes = now.length === tests.length && now.every((text, i) => tests[i](text));
+  if (mode === "some") {
+    let next = 0;
+    for (const text of now) if (next < tests.length && tests[next](text)) next++;
+    passes = next === tests.length;
+  }
+  const detail = cut(JSON.stringify(now.map(squeeze)), 201);
+  const value = JSON.stringify(wanted.map(([how, want, flags = ""]) => how === "pattern" ? `/${want}/${flags}` : want));
+  return passes ? { what, detail, list: true } : { state: mode === "some" ? "no part of list" : "other list", what, detail, value };
+}"#
+
+/// The argument is a JSON array with the words for each value.
+priv const LOOK_FOR_VALUES: str = r#"(el, arg, { cut, matcher }) => {
+  if (el.localName !== "select" || !el.multiple) return { state: "unusable", detail: "is not a <select multiple>" };
+  const wanted = JSON.parse(arg), now = [...el.selectedOptions].map(option => option.value), what = "picked values", detail = cut(JSON.stringify(now), 201);
+  if (now.length === wanted.length && wanted.every((words, i) => matcher(words)(now[i]))) return { what, detail, list: true };
+  return { state: "other list", what, detail, value: JSON.stringify(wanted.map(([how, want, flags = ""]) => how === "pattern" ? `/${want}/${flags}` : want)) };
+}"#
+
+// ---- States right now ------------------------------------------------------------------------
+
+/// Whether a checkbox, a radio button or a switch is checked. Waits only until the element exists,
+/// as do `is_disabled`, `is_editable` and `is_enabled`.
+pub fn Locator.is_checked(l: Locator) -> bool needs { Browser } fails { Error } { ask_state(l, "is_checked", "checked")? }
+
+/// Whether the element is disabled, by itself or by what it is in.
+pub fn Locator.is_disabled(l: Locator) -> bool needs { Browser } fails { Error } { ask_state(l, "is_disabled", "disabled")? }
+
+/// Whether the element is enabled and not `readonly`. What can never be edited is `Error.Selector`.
+pub fn Locator.is_editable(l: Locator) -> bool needs { Browser } fails { Error } { ask_state(l, "is_editable", "editable")? }
+
+/// Whether the element is not disabled.
+pub fn Locator.is_enabled(l: Locator) -> bool needs { Browser } fails { Error } { ask_state(l, "is_enabled", "enabled")? }
+
+priv fn ask_state(l: Locator, action: str, state: str) -> bool needs { Browser } fails { Error } {
+    await_element(l, action, "$ASK_JS(${state_look(state).js})", state)?.value == .Some("yes")
+}
+
+/// Turns the answer of a look into a value that is there at once.
+priv const ASK_JS: str = r#"(look => (el, arg, tools) => {
+  const now = look(el, arg, tools);
+  return now.state === "unusable" ? now : { value: now.state ? "no" : "yes" };
+})"#
+
+// ---- The page --------------------------------------------------------------------------------
+
+/// What `Page.expect` can wait for. All of them also wait until the document is parsed.
+@derive(std.Eq, std.Show)
+pub enum PageCheck {
+    /// The title is this and nothing more. Space does not matter.
+    Title(str),
+    TitleMatching(str),
+    /// The address is this. One without a host, such as `/login`, is on the site of the page.
+    Url(str),
+    UrlContains(str),
+    UrlMatching(str),
+    /// The address fits a glob: `**` is anything, `*` anything but `/`, and `{a,b}` is either.
+    UrlGlob(str),
+}
+
+/// The check as messages show it: `Title("Inbox")`.
+pub fn PageCheck.to_string(c: PageCheck) -> str {
+    match c {
+        .Title(text) => "Title(${json_string(text)})",
+        .TitleMatching(pattern) => "TitleMatching(${json_string(pattern)})",
+        .Url(url) => "Url(${json_string(url)})",
+        .UrlContains(part) => "UrlContains(${json_string(part)})",
+        .UrlMatching(pattern) => "UrlMatching(${json_string(pattern)})",
+        .UrlGlob(glob) => "UrlGlob(${json_string(glob)})",
+    }
+}
+
+/// Waits until `check` holds for the page. Fails as `Locator.expect` does.
+pub fn Page.expect(p: Page, check: PageCheck, options: ExpectOptions = ExpectOptions {}) needs { Browser } fails { Error } {
+    expect_page(p, "expect(${quoted(check.to_string())})", check, options, true)?
+}
+
+/// Waits until `check` does not hold for the page.
+pub fn Page.expect_not(p: Page, check: PageCheck, options: ExpectOptions = ExpectOptions {}) needs { Browser } fails { Error } {
+    expect_page(p, "expect_not(${quoted(check.to_string())})", check, options, false)?
+}
+
+priv fn expect_page(p: Page, action: str, check: PageCheck, options: ExpectOptions, holds: bool) needs { Browser } fails { Error } {
+    let (what, how, text) = match check {
+        .Title(text) => ("title", "exact", text.clone()),
+        .TitleMatching(pattern) => ("title", "pattern", pattern.clone()),
+        .Url(url) => ("URL", "exact", url.clone()),
+        .UrlContains(part) => ("URL", "has", part.clone()),
+        .UrlMatching(pattern) => ("URL", "pattern", pattern.clone()),
+        .UrlGlob(glob) => ("URL", "glob", glob.clone()),
+    }
+    let wait = wait_start(action, "", p.timeout_ms)
+    let _ = wait_ready(mut wait, p.session, "$PAGE_CHECK_JS(\"$what\", ${check_words_js(how, text, options)}, $holds)")?
+}
+
+priv const PAGE_CHECK_JS: str = r##"((what, [how, want, flags = ""], holds) => {
+  const url = what === "URL", now = url ? location.href : document.title.replace(/\s+/g, " ").trim();
+  const seen = { state: url ? "elsewhere" : "other title", detail: now.slice(0, 201) };
+  const escaped = text => text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+  const fromGlob = glob => glob.split(/(\*+|\{[^{}]*\})/).map((part, i) =>
+    i % 2 === 0 ? escaped(part) : part === "*" ? "[^/]*" : part[0] === "*" ? ".*" : `(?:${part.slice(1, -1).split(",").map(fromGlob).join("|")})`).join("");
+  let source = want;
+  if (how === "glob") source = `^${fromGlob(want)}$`;
+  if (how === "exact" && url) { try { source = `^${escaped(new URL(want, location.origin === "null" ? undefined : location.origin).href)}$`; } catch { source = `^${escaped(want)}$`; } }
+  if (how === "exact" && !url) source = `^${escaped(want.replace(/\s+/g, " ").trim())}$`;
+  if (how === "has") source = escaped(want);
+  let pattern;
+  try { pattern = new RegExp(source, flags); } catch (e) { return { state: "invalid", detail: `not a valid pattern: ${e.message}` }; }
+  if ((now.search(pattern) >= 0) !== holds) return seen;
+  return { state: document.readyState === "loading" ? "loading" : "ready" };
+})"##

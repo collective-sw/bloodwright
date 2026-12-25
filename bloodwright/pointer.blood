@@ -1,0 +1,208 @@
+// The mouse: what a click, a double click, a hover and a check have in common. Every one of them
+// asks `LOOK_ACTIONABLE` for a point, moves there and does its part.
+
+namespace bloodwright
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MouseButton { Left, Right, Middle }
+
+/// A key that is held during an action. `ControlOrMeta` is Meta on macOS and Control elsewhere.
+@derive(Copy, std.Eq, std.Show)
+pub enum Modifier { Alt, Control, Meta, Shift, ControlOrMeta }
+
+/// A place in an element, in CSS pixels from the top left corner of its padding box, which is where
+/// its border ends.
+@derive(Copy, std.Eq, std.Show)
+pub struct Point { pub x: f64, pub y: f64 }
+
+/// How `click` and `dblclick` go about it.
+pub struct ClickOptions {
+    pub button: MouseButton = .Left,
+    /// How many clicks follow each other. `dblclick` always makes two.
+    pub click_count: u64 = 1,
+    /// Keys to hold meanwhile. Without any, those that `Page.key_down` holds count.
+    pub modifiers: Vec<Modifier> = [],
+    /// Where to click. Without it, the middle of the element.
+    pub position: Option<Point> = .None,
+    /// Click without waiting for the element to be enabled, at rest and not covered. What is on top
+    /// of it gets the click. It must still be visible.
+    pub force: bool = false,
+    /// Wait until the element is ready, and do not click.
+    pub trial: bool = false,
+    /// How long the button stays down.
+    pub delay_ms: u64 = 0,
+    /// In how many moves the mouse goes there, from where the last action on this document left it.
+    pub steps: u64 = 1,
+}
+
+/// How `hover` goes about it. The fields are those of `ClickOptions`.
+pub struct HoverOptions {
+    pub modifiers: Vec<Modifier> = [],
+    pub position: Option<Point> = .None,
+    pub force: bool = false,
+    pub trial: bool = false,
+    pub steps: u64 = 1,
+}
+
+/// How `check` and `uncheck` go about it. The fields are those of `ClickOptions`.
+@derive(Copy)
+pub struct CheckOptions {
+    pub position: Option<Point> = .None,
+    pub force: bool = false,
+    pub trial: bool = false,
+}
+
+/// The argument of `LOOK_ACTIONABLE` for an action that is not the usual one.
+priv fn plan_js(act: str, position: Option<Point>, force: bool) -> str {
+    let at = if position is .Some(at) { "[${at.x},${at.y}]" } else { "null" }
+    "{\"act\":\"$act\",\"at\":$at,\"force\":$force}"
+}
+
+/// Clicks the element with the mouse: the left button, in its middle, unless `options` say more.
+///
+/// Waits until the element is visible, enabled, at rest and not covered, and scrolls to it when it
+/// has to. If something else gets in the way at the last moment, that does not get the click, and
+/// the wait goes on. Returns when the page has handled the click. A navigation that it starts goes
+/// on: the next call waits by itself, or use `wait_for_url`.
+pub fn Locator.click(l: Locator, options: ClickOptions = ClickOptions {}) needs { Browser } fails { Error } { click_as(l, "click", options, options.click_count)? }
+
+/// Clicks twice, so that the page gets two clicks and a `dblclick`.
+///
+/// The first click is that of `click`. The second one follows at once in the same place, whatever
+/// is there by then.
+pub fn Locator.dblclick(l: Locator, options: ClickOptions = ClickOptions {}) needs { Browser } fails { Error } { click_as(l, "dblclick", options, 2)? }
+
+priv fn click_as(l: Locator, action: str, options: ClickOptions, count: u64) needs { Browser } fails { Error } {
+    let wait = watching_wait(l, action)
+    let act = if options.trial { "look" } else { "click" }
+    let arg = if options.position.is_none() && !options.force && !options.trial { "click" } else { plan_js(act, options.position, options.force) }
+    let js = chain_js(l, .One, LOOK_ACTIONABLE, arg)
+    if options.trial {
+        let _ = wait_ready(mut wait, l.session, js)?
+        return
+    }
+    let _ = click_until_landed(l, mut wait, js, options, count)?
+}
+
+/// Clicks when the probe `js` is ready, until the click lands on the element. Returns the probe of
+/// that click. A probe with a `value` says that no click is needed.
+priv fn click_until_landed(l: Locator, mut wait: Wait, js: str, options: ClickOptions, count: u64) -> Probe needs { Browser } fails { Error } {
+    loop {
+        let found = wait_ready(mut wait, l.session, js)?
+        if found.value.is_some() { return found }
+        let landed = click_at(wait, l.session, found, options, count)?
+        if landed.is_empty() { return found }
+        wait_retry(mut wait, "the click landed on $landed")?
+    }
+}
+
+/// The clicks at the point of `found`. Returns what was there instead of the element that the guard
+/// is for, if anything.
+///
+/// The guard is also asked while the button is down, because a page that has replaced the one that
+/// was looked at must not get the rest of the click.
+priv fn click_at(w: Wait, session: str, found: Probe, options: ClickOptions, count: u64) -> str needs { Browser } fails { Error } {
+    let own = held_bits(options.modifiers, found)
+    let mouse = MouseAt { x: found.x ?? 0.0, y: found.y ?? 0.0, button: options.button, held: if own > 0 { own } else { keys_down(session) } }
+    try {
+        hold_modifiers(w, session, own)?
+        let clicked = try {
+            move_mouse(w, session, found, options.steps, mouse.held)?
+            let landed = first_click(w, session, mouse, options)?
+            // The guard kept a click that went wrong from the page. More of them would get there.
+            if landed.is_empty() {
+                for n in 1..count { one_more_click(w, session, mouse, n + 1, options.delay_ms)? }
+            }
+            landed
+        }
+        // After a failure too, so that no key stays down.
+        let freed = try free_modifiers(w, session, own)
+        let landed = clicked?
+        freed?
+        landed
+    } catch { e => fail during(w, e, NO_REPLY) }
+}
+
+/// Where the mouse is, and what is held while it clicks. `held` are Chrome's bits for the keys.
+@derive(Copy)
+priv struct MouseAt { x: f64, y: f64, button: MouseButton, held: u64 }
+
+/// The first click, with the guard asked twice about it.
+priv fn first_click(w: Wait, session: str, mouse: MouseAt, options: ClickOptions) -> str needs { Browser } fails { Error } {
+    cdp_mouse_button(session, mouse, true, 1, answer_time(w))?
+    if options.delay_ms > 0 { Browser.pause(options.delay_ms)? }
+    if options.force {
+        last_event(try cdp_mouse_button(session, mouse, false, 1, answer_time(w)))?
+        return ""
+    }
+    let asked = try ask_guard(session, PRESSED_JS, answer_time(w))
+    let pressed_on = match move asked {
+        .Ok(name) => name,
+        .Err(e) => if is_context_lost(e) { "another page" } else { fail e },
+    }
+    last_event(try cdp_mouse_button(session, mouse, false, 1, answer_time(w)))?
+    if !pressed_on.is_empty() { return pressed_on }
+    // The page has the click now. If it cannot answer any more, that is what the click did.
+    ask_guard(session, RELEASED_JS, answer_time(w)) ?? ""
+}
+
+/// The click number `n` of several in a row.
+priv fn one_more_click(w: Wait, session: str, mouse: MouseAt, n: u64, delay_ms: u64) needs { Browser } fails { Error } {
+    last_event(try cdp_mouse_button(session, mouse, true, n, answer_time(w)))?
+    if delay_ms > 0 { Browser.pause(delay_ms)? }
+    last_event(try cdp_mouse_button(session, mouse, false, n, answer_time(w)))?
+}
+
+/// Moves the mouse to the point of `found`, in `steps` moves of the same length.
+priv fn move_mouse(w: Wait, session: str, found: Probe, steps: u64, held: u64) needs { Browser } fails { Error } {
+    let x = found.x ?? 0.0
+    let y = found.y ?? 0.0
+    if steps > 1 && found.rect is .Some(from) {
+        for i in 1..steps {
+            let part = i.to_f64() / steps.to_f64()
+            cdp_mouse_glide(session, from.x + (x - from.x) * part, from.y + (y - from.y) * part, false, held, answer_time(w))?
+        }
+    }
+    if held == 0 { cdp_mouse_move(session, x, y)? } else { cdp_mouse_glide(session, x, y, false, held, answer_time(w))? }
+}
+
+// ---- Keys that are held ----------------------------------------------------------------------
+
+/// Chrome's bits for `modifiers`. The page itself has said in `found` whether it is on a Mac.
+priv fn held_bits(modifiers: Vec<Modifier>, found: Probe) -> u64 {
+    let bits: u64 = 0
+    for modifier in modifiers {
+        let bit: u64 = match modifier {
+            .Alt => 1,
+            .Control => 2,
+            .Meta => 4,
+            .Shift => 8,
+            .ControlOrMeta => if found.what == "mac" { 4 } else { 2 },
+        }
+        if bits / bit % 2 == 0 { bits += bit }
+    }
+    bits
+}
+
+/// Chrome's bits for the modifiers that `Page.key_down` holds.
+priv fn keys_down(session: str) -> u64 needs { Browser } { modifier_bits(Browser.page_state(session).held) }
+
+priv fn hold_modifiers(w: Wait, session: str, bits: u64) needs { Browser } fails { Error } {
+    let down: u64 = 0
+    for (key, code, windows_code, bit) in move modifier_keys() {
+        if bits / bit % 2 == 1 {
+            down += bit
+            cdp_modifier_key(session, Key { key, code, windows_code, text: "", shift: false }, true, down, answer_time(w))?
+        }
+    }
+}
+
+priv fn free_modifiers(w: Wait, session: str, bits: u64) needs { Browser } fails { Error } {
+    let down = bits
+    for (key, code, windows_code, bit) in move modifier_keys() {
+        if bits / bit % 2 == 1 {
+            down -= bit
+            last_event(try cdp_modifier_key(session, Key { key, code, windows_code, text: "", shift: false }, false, down, answer_time(w)))?
+        }
+    }
+}

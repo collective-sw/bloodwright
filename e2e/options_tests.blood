@@ -1,0 +1,300 @@
+namespace e2e
+
+// The options of the actions, on a page that writes down every event it gets.
+
+const RECORDER: str = r##"
+    <style>body { margin: 0 } #pad { position: absolute; left: 100px; top: 50px; width: 200px; height: 80px; border: 10px solid; padding: 5px }</style>
+    <div id=pad tabindex=0>pad</div>
+    <button id=off disabled style="position: absolute; left: 100px; top: 200px">Off</button>
+    <button id=under style="position: absolute; left: 100px; top: 260px; width: 80px">Under</button><div id=over style="position: absolute; left: 90px; top: 250px; width: 200px; height: 60px"></div>
+    <script>
+      window.log = [];
+      const keys = e => (e.altKey ? "A" : "") + (e.ctrlKey ? "C" : "") + (e.metaKey ? "M" : "") + (e.shiftKey ? "S" : "");
+      for (const kind of ["mousedown", "mouseup", "click", "dblclick", "auxclick", "contextmenu"])
+        addEventListener(kind, e => { log.push([kind, e.target.id, e.button, e.detail, keys(e), e.clientX, e.clientY, performance.now()]); e.preventDefault(); }, true);
+      window.said = (...fields) => log.map(entry => fields.map(i => entry[i]).join(" ")).join(", ");
+      window.moves = []; addEventListener("mousemove", e => moves.push([e.clientX, e.clientY]), true);
+      window.down = []; addEventListener("keydown", e => down.push(e.key + " " + keys(e)), true); addEventListener("keyup", e => down.push("-" + e.key), true);
+      window.fresh = () => { log.length = moves.length = down.length = 0; };
+    </script>"##
+
+fn click_with(l: bloodwright.Locator, options: bloodwright.ClickOptions, fields: str) -> str needs { bloodwright.Browser } fails { bloodwright.Error } {
+    l.page().run("fresh()")?
+    l.click(options)?
+    l.page().eval<str>("said($fields)")?
+}
+
+@tag("chrome")
+test "a click takes a button, a count, a place and a pause" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(RECORDER)?
+        let pad = page.locator("#pad")
+        assert click_with(pad, bloodwright.ClickOptions { button: .Middle }, "0, 1, 2, 3")? == "mousedown pad 1 1, mouseup pad 1 1, auxclick pad 1 1"
+        let right = click_with(pad, bloodwright.ClickOptions { button: .Right }, "0, 1, 2")?
+        assert right.contains("mousedown pad 2") && right.contains("contextmenu pad 2") && right.contains("auxclick pad 2") && !right.contains(", click")
+        assert click_with(pad, bloodwright.ClickOptions { click_count: 3 }, "0, 3")? == "mousedown 1, mouseup 1, click 1, mousedown 2, mouseup 2, click 2, dblclick 2, mousedown 3, mouseup 3, click 3"
+        // From the padding box: 100 and the border of 10, 50 and 10.
+        assert click_with(pad, bloodwright.ClickOptions { position: .Some(bloodwright.Point { x: 3.0, y: 4.0 }) }, "5, 6")? == "113 64, 113 64, 113 64"
+        let _ = click_with(pad, bloodwright.ClickOptions { delay_ms: 60 }, "0")?
+        assert page.eval<bool>("log[1][7] - log[0][7] >= 55")?
+        page.run("fresh()")?
+        pad.dblclick(bloodwright.ClickOptions { button: .Right, position: .Some(bloodwright.Point { x: 1.0, y: 1.0 }) })?
+        assert page.eval<str>("log.filter(e => e[0] === 'mousedown').map(e => [e[2], e[3], e[5], e[6]].join(' ')).join(', ')")? == "2 1 111 61, 2 2 111 61"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "modifiers are held during an action and free after it" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(RECORDER)?
+        let pad = page.locator("#pad")
+        assert click_with(pad, bloodwright.ClickOptions { modifiers: [.Shift, .Alt] }, "0, 4")? == "mousedown AS, mouseup AS, click AS"
+        assert page.eval<Vec<str>>("down")? == ["Alt A", "Shift AS", "-Alt", "-Shift"]
+        let mac = page.eval<bool>("/Mac/.test(navigator.platform)")?
+        assert click_with(pad, bloodwright.ClickOptions { modifiers: [.ControlOrMeta] }, "4")?.starts_with(if mac { "M, M" } else { "C, C" })
+        assert click_with(pad, bloodwright.ClickOptions {}, "4")? == ", , "
+        page.run("fresh(); window.held = ''; addEventListener('mousemove', e => { held = keys(e) })")?
+        pad.hover(bloodwright.HoverOptions { modifiers: [.Shift], position: .Some(bloodwright.Point { x: 20.0, y: 2.0 }) })?
+        assert page.eval<str>("held")? == "S"
+        assert page.eval<Vec<f64>>("moves.at(-1)")? == [130.0, 62.0]
+        assert page.eval<Vec<str>>("down")? == ["Shift S", "-Shift"]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "force acts at once on what is not ready, and trial does not act at all" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(RECORDER)?
+        let quick = page.with_timeout(60)
+        assert before_count(message(try quick.locator("#under").click())) == "click locator(\"#under\"): timed out after 60ms; element was covered by <div#over>"
+        assert click_with(quick.locator("#under"), bloodwright.ClickOptions { force: true }, "0, 1")? == "mousedown over, mouseup over, click over"
+        quick.locator("#off").hover(bloodwright.HoverOptions { force: true })?
+        assert before_count(message(try quick.locator("#off").hover())) == "hover locator(\"#off\"): timed out after 60ms; element was disabled"
+        // Even force needs a place to click.
+        quick.run("pad.hidden = true; document.getElementById('pad').style.display = 'none'")?
+        assert before_count(message(try quick.locator("#pad").click(bloodwright.ClickOptions { force: true }))) == "click locator(\"#pad\"): timed out after 60ms; element was hidden: <div#pad> is not displayed"
+        quick.run("pad.style.display = ''; pad.hidden = false; pad.style.display = 'block'")?
+        let trial = bloodwright.ClickOptions { trial: true }
+        assert click_with(quick.locator("#pad"), trial, "0")?.is_empty()
+        quick.locator("#pad").dblclick(trial)?
+        quick.locator("#pad").hover(bloodwright.HoverOptions { trial: true })?
+        assert quick.eval<u64>("log.length + moves.length")? == 0
+        // Nor does it keep the next click from the page, wherever that goes.
+        quick.run("window.through = 0; over.onclick = () => { through++ }")?
+        quick.locator("#pad").click(trial)?
+        quick.mouse_click(130.0, 280.0)?
+        assert quick.eval<u64>("through")? == 1
+        assert quick.eval<str>("said(0, 1)")? == "mousedown over, mouseup over, click over"
+        assert before_count(message(try quick.locator("#under").click(trial))) == "click locator(\"#under\"): timed out after 60ms; element was covered by <div#over>"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the mouse goes in steps from where it was" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(RECORDER)?
+        let pad = page.locator("#pad")
+        pad.click(bloodwright.ClickOptions { position: .Some(bloodwright.Point { x: 0.0, y: 0.0 }) })?
+        page.run("fresh()")?
+        pad.click(bloodwright.ClickOptions { position: .Some(bloodwright.Point { x: 40.0, y: 20.0 }), steps: 4 })?
+        assert page.eval<Vec<Vec<f64>>>("moves")? == [[120.0, 65.0], [130.0, 70.0], [140.0, 75.0], [150.0, 80.0]]
+        page.run("fresh()")?
+        pad.hover(bloodwright.HoverOptions { position: .Some(bloodwright.Point { x: 0.0, y: 20.0 }), steps: 2 })?
+        assert page.eval<Vec<Vec<f64>>>("moves")?.len() >= 2
+        assert page.eval<Vec<f64>>("moves[0]")? == [130.0, 80.0]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a place outside the window is scrolled to, and a covered place is not clicked" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<body style='margin: 0'><div id=long style='height: 5000px' onclick='window.at = event.offsetY'><div id=lid style='position: absolute; top: 100px; left: 0; width: 100%; height: 50px' onclick='event.stopPropagation()'></div></div><div id=cap style='position: absolute; top: 200px; left: 0; width: 100%; height: 50px'></div>")?
+        let long = page.locator("#long")
+        long.click(bloodwright.ClickOptions { position: .Some(bloodwright.Point { x: 5.0, y: 4800.0 }) })?
+        assert page.eval<f64>("window.at")? == 4800.0
+        assert before_count(message(try long.with_timeout(60).click(bloodwright.ClickOptions { position: .Some(bloodwright.Point { x: 5.0, y: 220.0 }) }))) == "click locator(\"#long\"): timed out after 60ms; element was covered by <div#cap>"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "fill, clear, check and select_option take force" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<input id=t value=old readonly><input id=c type=checkbox><input id=r type=checkbox style='position: absolute; left: 200px; top: 200px; width: 40px; height: 40px; margin: 0'><div id=lid style='position: absolute; left: 190px; top: 190px; width: 25px; height: 25px'></div><select id=s disabled><option>a<option>b</select><textarea id=a>text</textarea>")?
+        let page = page.with_timeout(60)
+        let force = bloodwright.ForceOptions { force: true }
+        assert before_count(message(try page.locator("#t").clear())) == "clear locator(\"#t\"): timed out after 60ms; element was readonly"
+        page.locator("#a").clear()?
+        assert page.locator("#a").value()?.is_empty()
+        page.locator("#a").fill("new", force)?
+        assert page.locator("#a").value()? == "new"
+        // One without a size counts as hidden, but takes text.
+        page.set_content(page.eval<str>("document.body.innerHTML + '<input id=z style=\"width: 0; height: 0; padding: 0; border: 0\">'")?)?
+        assert (try page.locator("#z").fill("x")).is_err()
+        page.locator("#z").fill("x", force)?
+        assert page.locator("#z").value()? == "x"
+        page.locator("#s").select_option("b", force)?
+        assert page.locator("#s").value()? == "b"
+        // Only the corner away from the lid can be clicked.
+        let r = page.locator("#r")
+        r.check(bloodwright.CheckOptions { position: .Some(bloodwright.Point { x: 35.0, y: 35.0 }) })?
+        assert r.is_checked()?
+        assert before_count(message(try r.uncheck(bloodwright.CheckOptions { position: .Some(bloodwright.Point { x: 5.0, y: 5.0 }) }))) == "uncheck locator(\"#r\"): timed out after 60ms; element was covered by <div#lid>"
+        r.set_checked(false)?
+        assert !r.is_checked()?
+        r.set_checked(true, bloodwright.CheckOptions { trial: true })?
+        assert !r.is_checked()?
+        r.set_checked(true)?
+        assert r.is_checked()?
+        assert before_count(message(try page.locator("#none").set_checked(true))) == "set_checked locator(\"#none\"): timed out after 60ms; element was missing"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "press takes modifiers and a pause" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<input id=a value=abc><input id=b><script>window.keys = []; for (const kind of ['keydown', 'keyup']) addEventListener(kind, e => keys.push([kind, e.key, e.shiftKey, performance.now()]), true)</script>")?
+        let b = page.locator("#b")
+        b.press("Tab", bloodwright.PressOptions { modifiers: [.Shift] })?
+        page.locator("#a").expect(.Focused)?
+        assert page.eval<str>("keys.map(k => k[0] + ' ' + k[1]).join(', ')")? == "keydown Shift, keydown Tab, keyup Tab, keyup Shift"
+        b.press("x", bloodwright.PressOptions { modifiers: [.Shift] })?
+        b.press("1", bloodwright.PressOptions { modifiers: [.Shift] })?
+        b.press("y", bloodwright.PressOptions { delay_ms: 60 })?
+        assert b.value()? == "X!y"
+        assert page.eval<bool>("keys.at(-1)[3] - keys.at(-2)[3] >= 55")?
+        // A command, and not a letter.
+        b.press("a", bloodwright.PressOptions { modifiers: [.ControlOrMeta] })?
+        assert b.value()? == "X!y"
+        b.press("Delete")?
+        assert b.value()?.is_empty()
+        // The keys of the menus work, though headless Chrome has none.
+        b.fill("cut me")?
+        b.press("ControlOrMeta+a")?
+        b.press("ControlOrMeta+x")?
+        assert b.value()?.is_empty()
+        // The same by name.
+        b.fill("one two")?
+        b.press("ControlOrMeta+a")?
+        b.press("Backspace")?
+        assert b.value()?.is_empty()
+        page.run("keys.length = 0")?
+        b.press("Control+Shift+ArrowLeft")?
+        assert page.eval<str>("keys.map(k => k[0] + ' ' + k[1]).join(', ')")? == "keydown Control, keydown Shift, keydown ArrowLeft, keyup ArrowLeft, keyup Control, keyup Shift"
+        assert message(try b.press("Shift+nope")).starts_with("press(\"Shift+nope\"): not a key; use ")
+        // What the page holds counts, and stays down.
+        page.run("keys.length = 0")?
+        page.key_down("Shift")?
+        b.press("q")?
+        b.press("Shift+Alt+F2")?
+        assert b.value()? == "Q"
+        assert page.eval<str>("keys.map(k => k[0] + ' ' + k[1]).join(', ')")? == "keydown Shift, keydown Q, keyup Q, keydown Alt, keydown F2, keyup F2, keyup Alt"
+        page.run("window.click_shift = false; addEventListener('click', e => { click_shift = e.shiftKey })")?
+        b.click()?
+        assert page.eval<bool>("click_shift")?
+        page.key_up("Shift")?
+        b.click()?
+        assert !page.eval<bool>("click_shift")?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "press_sequentially types every character with a key of its own" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<textarea id=t>[]</textarea><script>window.keys = []; t.addEventListener('keydown', e => keys.push([e.key, performance.now()])); t.setSelectionRange(1, 1)</script><input id=no disabled>")?
+        let t = page.locator("#t")
+        t.press_sequentially("Hé 1!\nb")?
+        assert t.value()? == "[Hé 1!\nb]"
+        assert page.eval<Vec<str>>("keys.map(k => k[0])")? == ["H", " ", "1", "!", "Enter", "b"]
+        page.run("keys.length = 0")?
+        t.press_sequentially("abc", 40)?
+        assert page.eval<bool>("keys[2][1] - keys[0][1] >= 75")?
+        assert before_count(message(try page.locator("#no").with_timeout(60).press_sequentially("x"))) == "press_sequentially locator(\"#no\"): timed out after 60ms; element was not taking the focus"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "several options are picked by value, label or place" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("$LOG<select id=m multiple><option value=1>One<option value=2>Two<option value=3 selected>Three<option value=4 disabled>Four</select><select id=s><option value=a>A<option value=b>B</select>")?
+        let m = page.locator("#m")
+        assert m.select_options([.Value("1"), .Label(" Two ")])? == ["1", "2"]
+        assert page.eval<Vec<str>>("log")? == ["input m", "change m"]
+        assert m.select_options([.Index(2), .Either("One")])? == ["1", "3"]
+        m.expect(.Values(["1", "3"]))?
+        assert m.select_options([])?.is_empty()
+        assert page.locator("#s").select_options([.Index(1)])? == ["b"]
+        let quick = m.clone().with_timeout(60)
+        assert before_count(message(try quick.select_options([.Value("One")]))) == "select_options locator(\"#m\"): timed out after 60ms; element had no option \"value One\""
+        assert before_count(message(try quick.select_options([.Label("1")]))).ends_with("element had no option \"label 1\"")
+        assert before_count(message(try quick.select_options([.Index(9)]))).ends_with("element had no option \"index 9\"")
+        assert before_count(message(try quick.select_options([.Value("4")]))).ends_with("the option \"value 4\" was disabled")
+        assert message(try page.locator("#s").select_options([.Index(0), .Index(1)])) == "locator(\"#s\"): <select#s> takes only one option, because it is not a <select multiple>"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "blur, select_text, set_value and dispatch_event" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("$LOG<input id=i value='some text'><p id=p>a <b>word</b></p><input id=d type=date><input id=c type=color><input id=r type=range max=10><div id=x hidden></div>")?
+        let i = page.locator("#i")
+        i.focus()?
+        i.expect(.Focused)?
+        i.blur()?
+        i.expect_not(.Focused)?
+        i.select_text()?
+        assert page.eval<Vec<u64>>("[i.selectionStart, i.selectionEnd]")? == [0, 9]
+        i.expect(.Focused)?
+        page.locator("#p").select_text()?
+        assert page.eval<str>("getSelection().toString()")? == "a word"
+        assert before_count(message(try page.locator("#x").with_timeout(60).select_text())) == "select_text locator(\"#x\"): timed out after 60ms; element was hidden: <div#x> is not displayed"
+        page.locator("#x").select_text(bloodwright.ForceOptions { force: true })?
+
+        page.locator("#d").set_value("2026-12-24")?
+        page.locator("#c").set_value("#FF0000")?
+        page.locator("#r").set_value("7")?
+        assert page.locator("#d").value()? == "2026-12-24" && page.locator("#c").value()? == "#ff0000" && page.locator("#r").value()? == "7"
+        assert page.eval<Vec<str>>("log")? == ["input d", "change d", "input c", "change c", "input r", "change r"]
+        assert message(try page.locator("#d").set_value("24.12.2026")) == "locator(\"#d\"): <input#d> of type date does not take the value \"24.12.2026\""
+        assert message(try i.set_value("x")) == "locator(\"#i\"): <input#i> is not an input for a date, a time, a color or a range"
+
+        page.run("window.got = []; for (const kind of ['click', 'keydown', 'dragstart', 'party']) document.addEventListener(kind, e => { got.push([e.constructor.name, e.type, e.key ?? e.detail ?? '', e.bubbles, e.cancelable, e.composed].join(' ')) })")?
+        let x = page.locator("#x")
+        x.dispatch_event("click")?
+        x.dispatch_event("keydown", "{ key: 'a' }")?
+        x.dispatch_event("dragstart", "{ dataTransfer: new DataTransfer(), cancelable: false }")?
+        x.dispatch_event("party")?
+        assert page.eval<Vec<str>>("got")? == ["MouseEvent click 0 true true true", "KeyboardEvent keydown a true true true", "DragEvent dragstart 0 true false true", "Event party  true true true"]
+        assert message(try x.dispatch_event("click", "nope.x")) == "JavaScript threw: ReferenceError: nope is not defined"
+        assert before_count(message(try page.locator("#none").with_timeout(60).dispatch_event("click"))) == "dispatch_event locator(\"#none\"): timed out after 60ms; element was missing"
+        context.close()?
+    }
+}

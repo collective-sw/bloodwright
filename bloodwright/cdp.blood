@@ -666,3 +666,104 @@ priv fn cdp_mouse_second_click(session: str, x: f64, y: f64, timeout_ms: u64) ne
         let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
     }
 }
+
+// ---- For the locators of 0.3 -----------------------------------------------------------------
+
+/// Presses or releases a mouse button, as the click number `count` of a row. Returns when the page
+/// has handled that.
+priv fn cdp_mouse_button(session: str, mouse: MouseAt, down: bool, count: u64, timeout_ms: u64) needs { Browser } fails { Error } {
+    let kind = if down { "mousePressed" } else { "mouseReleased" }
+    let (name, bit): (str, u64) = match mouse.button {
+        .Left => ("left", 1),
+        .Right => ("right", 2),
+        .Middle => ("middle", 4),
+    }
+    let buttons: u64 = if down { bit } else { 0 }
+    let params = "{\"type\":\"$kind\",\"x\":${mouse.x},\"y\":${mouse.y},\"button\":\"$name\",\"buttons\":$buttons,\"clickCount\":$count${held_member(mouse.held)}}"
+    let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
+}
+
+/// Moves the mouse, with the left button down when `pressed`, and waits until the page has handled
+/// that.
+priv fn cdp_mouse_glide(session: str, x: f64, y: f64, pressed: bool, held: u64, timeout_ms: u64) needs { Browser } fails { Error } {
+    let button = if pressed { ",\"button\":\"left\",\"buttons\":1" } else { "" }
+    let _ = cdp_call(session, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y$button${held_member(held)}}", timeout_ms)?
+}
+
+priv fn held_member(held: u64) -> str { if held == 0 { "" } else { ",\"modifiers\":$held" } }
+
+/// Presses or releases a key that types nothing here, while the modifiers `held` are down.
+priv fn cdp_modifier_key(session: str, key: Key, down: bool, held: u64, timeout_ms: u64) needs { Browser } fails { Error } {
+    let kind = if down { "rawKeyDown" } else { "keyUp" }
+    let params = "{\"type\":\"$kind\",\"key\":${json_string(key.key)},\"code\":\"${key.code}\",\"windowsVirtualKeyCode\":${key.windows_code},\"modifiers\":$held}"
+    let _ = cdp_call(session, "Input.dispatchKeyEvent", params, timeout_ms)?
+}
+
+/// Presses a key while the modifiers `held` are down. `command` is what the editor of macOS does
+/// with it, such as `selectAll`, or empty.
+priv fn cdp_chord_key(session: str, key: Key, held: u64, command: str, timeout_ms: u64) needs { Browser } fails { Error } {
+    let kind = if key.text.is_empty() { "rawKeyDown" } else { "keyDown" }
+    let text = if key.text.is_empty() { "" } else { ",\"text\":${json_string(key.text)}" }
+    let commands = if command.is_empty() { "" } else { ",\"commands\":[\"$command\"]" }
+    let params = "{\"type\":\"$kind\",\"key\":${json_string(key.key)},\"code\":\"${key.code}\",\"windowsVirtualKeyCode\":${key.windows_code},\"modifiers\":$held$text$commands}"
+    let _ = cdp_call(session, "Input.dispatchKeyEvent", params, timeout_ms)?
+}
+
+@derive(std.Json)
+priv struct ObjectResult { objectId: str }
+
+@derive(std.Json)
+priv struct ObjectReply { result: ObjectResult }
+
+/// Chooses `files`, which are whole paths, in the file input that the JavaScript `input` gives.
+priv fn cdp_set_files(session: str, input: str, files: Vec<str>, timeout_ms: u64) needs { Browser } fails { Error } {
+    let found = cdp_command<ObjectReply>(session, "Runtime.evaluate", "{\"expression\":${json_string(input)}}", timeout_ms)?.result.objectId
+    let paths = std.text.join([json_string(file) for file in files], ",")
+    let r = try cdp_call(session, "DOM.setFileInputFiles", "{\"files\":[$paths],\"objectId\":${json_string(found)}}", timeout_ms)
+    let _ = cdp_call(session, "Runtime.releaseObject", "{\"objectId\":${json_string(found)}}", timeout_ms)?
+    let _ = r?
+}
+
+/// Whether HTML drags come to us, as an event that `cdp_drag_data` reads, instead of to the system.
+priv fn cdp_intercept_drags(session: str, on: bool, timeout_ms: u64) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Input.setInterceptDrags", "{\"enabled\":$on}", timeout_ms)?
+}
+
+/// What is dragged, as the JSON that `cdp_drag_event` takes, when `event` says that a drag began.
+priv fn cdp_drag_data(event: str) -> Option<str> {
+    let cursor = std.json.Cursor.new(event)
+    if (cursor.str_or("method", "") ?? "") != "Input.dragIntercepted" { return .None }
+    try { .Some(raw_json(cursor.field("params")?.field("data")?)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// One step of a drag: `dragEnter`, `dragOver` or `drop`.
+priv fn cdp_drag_event(session: str, kind: str, x: f64, y: f64, data: str, timeout_ms: u64) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Input.dispatchDragEvent", "{\"type\":\"$kind\",\"x\":$x,\"y\":$y,\"data\":$data}", timeout_ms)?
+}
+
+/// Puts one finger on the screen. Returns when the page has handled that.
+priv fn cdp_touch_start(session: str, x: f64, y: f64, held: u64, timeout_ms: u64) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Input.dispatchTouchEvent", "{\"type\":\"touchStart\",\"touchPoints\":[{\"x\":$x,\"y\":$y}],\"modifiers\":$held}", timeout_ms)?
+}
+
+/// Takes the finger away.
+priv fn cdp_touch_end(session: str, held: u64, timeout_ms: u64) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Input.dispatchTouchEvent", "{\"type\":\"touchEnd\",\"touchPoints\":[],\"modifiers\":$held}", timeout_ms)?
+}
+
+/// Whether the page has a touch screen.
+priv fn cdp_set_touch(session: str, on: bool) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Emulation.setTouchEmulationEnabled", "{\"enabled\":$on}", COMMAND_TIMEOUT_MS)?
+}
+
+/// The bytes of a PNG of one part of the document, whose place is counted from the top left corner
+/// of the document. `beyond` also takes what is outside the window.
+priv fn cdp_clipped_screenshot(session: str, part: Rect, beyond: bool, timeout_ms: u64) -> Vec<u8> needs { Browser } fails { Error } {
+    let method = "Page.captureScreenshot"
+    let clip = "{\"x\":${part.x},\"y\":${part.y},\"width\":${part.width},\"height\":${part.height},\"scale\":1}"
+    let reply = cdp_call(session, method, "{\"format\":\"png\",\"clip\":$clip,\"captureBeyondViewport\":$beyond}", timeout_ms)?
+    try { std.enc.base64_decode_vec(std.json.Cursor.new(reply).field("data")?.as_str_raw()?, .Standard)? } catch {
+        std.json.Bad { at, field, expected, found } => fail unexpected_reply(method, std.json.Bad { at, field, expected, found }),
+        std.Malformed { .. } => fail .Protocol { method, detail: "the image is not base64" },
+    }
+}

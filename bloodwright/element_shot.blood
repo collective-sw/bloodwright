@@ -1,0 +1,118 @@
+// Screenshots of one element.
+
+namespace bloodwright
+
+/// How `Locator.screenshot` takes its picture.
+pub struct ShotOptions {
+    /// Stop animations and hide the text cursor, as `expect_screenshot` does.
+    pub hold_still: bool = false,
+    /// Covers every match of these with a plain pink box, for what is different each time.
+    pub mask: Vec<Locator> = [],
+}
+
+/// A PNG of the element, cut to its box, with whatever is in front of it there.
+///
+/// Scrolls to it and waits until it is visible and at rest. An element that is larger than the window
+/// is taken as a whole.
+pub fn Locator.screenshot(l: Locator, options: ShotOptions = ShotOptions {}) -> Png needs { Browser } fails { Error } {
+    let wait = watching_wait(l, "screenshot")
+    if !options.hold_still { return Png { bytes: shoot(l, mut wait, options.mask)? } }
+    defer thaw_quietly(l.owner)
+    hold_still(l, mut wait, SnapshotOptions {})?
+    Png { bytes: shoot(l, mut wait, options.mask)? }
+}
+
+/// Fails unless the element looks like the baseline `<name>.png`.
+///
+/// Takes screenshots of the element until two in a row are the same, for as long as the timeout of
+/// the locator. Meanwhile animations stand still, the text cursor is hidden, and every match of
+/// `mask` is covered. Then compares, with the rules of `Png.expect_snapshot`.
+pub fn Locator.expect_screenshot(l: Locator, name: str, options: SnapshotOptions = SnapshotOptions {}, mask: Vec<Locator> = [])
+    needs { Browser, std.sys.Fs, std.sys.Env } fails { Error }
+{
+    // Before the browser does anything, because a bad name or folder is found at once.
+    let place = find_place(name, ".png", options)?
+    settle_image(place, steady_element(l, options, mask)?, options.compare)?
+}
+
+priv fn steady_element(l: Locator, options: SnapshotOptions, mask: Vec<Locator>) -> Png needs { Browser } fails { Error } {
+    let wait = watching_wait(l, "expect_screenshot")
+    defer thaw_quietly(l.owner)
+    let previous: Vec<u8> = []
+    loop {
+        // Again before every screenshot, because the page may have started something new.
+        hold_still(l, mut wait, options)?
+        let shot = shoot(l, mut wait, mask)?
+        if shot == previous { return Png { bytes: move shot } }
+        let first = previous.is_empty()
+        previous = move shot
+        // One screenshot says nothing about change, so there is always time for a second.
+        if first { Browser.pause(FIRST_PAUSE_MS)? } else { wait_retry(mut wait, "the element was still changing")? }
+    }
+}
+
+/// Holds the page still, and waits until its fonts are there.
+priv fn hold_still(l: Locator, mut wait: Wait, options: SnapshotOptions) needs { Browser } fails { Error } {
+    let js = "(async () => ({ state: await $FREEZE_JS(${!options.allow_motion}, ${!options.show_caret}, $FONTS_PATIENCE_MS) ? \"ready\" : \"waiting for the fonts of the page\" }))()"
+    let _ = wait_ready(mut wait, l.session, js)?
+}
+
+/// One picture of the element. Boxes over the matches of `mask` are there only while it is taken.
+priv fn shoot(l: Locator, mut wait: Wait, mask: Vec<Locator>) -> Vec<u8> needs { Browser } fails { Error } {
+    defer unmask_quietly(l, mask)
+    for hidden in mask {
+        if hidden.session != l.session { fail .Selector { target: locator_target(l), detail: "a locator to mask belongs to another page" } }
+        let _ = wait_answer(mut wait, l.session, chain_js(hidden, .Every, LOOK_MASK, ""))?
+    }
+    let found = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_SHOT, ""))?
+    let part = found.rect ?? fail .Decode { detail: "the element has no box" }
+    try { cdp_clipped_screenshot(l.session, part, found.what == "beyond", answer_time(wait))? } catch { e => fail during(wait, e, "the browser had not drawn the page") }
+}
+
+priv fn unmask_quietly(l: Locator, mask: Vec<Locator>) needs { Browser } {
+    if !mask.is_empty() { cdp_run(l.session, UNMASK_JS, MIN_ANSWER_MS) ?? return }
+}
+
+/// Scrolls the element into the window, waits until it is at rest, and tells its box in whole pixels
+/// of the document. `what` is `beyond` when it does not fit in the window.
+priv const LOOK_SHOT: str = r#"async (el, _, { hiddenWhy, ratioOf, boxOf }) => {
+  const unready = () => { const detail = hiddenWhy(el); return detail && { state: "hidden", detail }; };
+  const early = unready();
+  if (early) return early;
+  if (await ratioOf(el) < 1) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  const frame = () => new Promise(done => requestAnimationFrame(done));
+  await frame();
+  const before = JSON.stringify(boxOf(el));
+  await frame();
+  await frame();
+  if (!el.isConnected) return { state: "removed" };
+  const late = unready();
+  if (late) return late;
+  const box = boxOf(el);
+  if (JSON.stringify(box) !== before) return { state: "moving" };
+  const left = Math.floor(box.x + 1e-3), top = Math.floor(box.y + 1e-3), right = Math.ceil(box.x + box.width - 1e-3), bottom = Math.ceil(box.y + box.height - 1e-3);
+  const fits = left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight;
+  return { rect: { x: left + scrollX, y: top + scrollY, width: right - left, height: bottom - top }, what: fits ? "" : "beyond" };
+}"#
+
+/// For all matches: puts a pink box over each.
+priv const LOOK_MASK: str = r#"(found, _, { boxOf }) => {
+  const key = Symbol.for("bloodwright.masks"), masks = document[key] ??= [];
+  for (const el of found) {
+    const { x, y, width, height } = boxOf(el), box = document.createElement("div");
+    box.style.cssText = `all: initial; position: absolute; z-index: 2147483647; background: #ff00ff; left: 0; top: 0; width: ${width}px; height: ${height}px`;
+    document.documentElement.append(box);
+    // Wherever the page has its origin, the box ends up on the element.
+    const own = box.getBoundingClientRect();
+    box.style.left = `${x - own.x}px`;
+    box.style.top = `${y - own.y}px`;
+    masks.push(box);
+  }
+  return {};
+}"#
+
+priv const UNMASK_JS: str = r#"(() => {
+  const key = Symbol.for("bloodwright.masks");
+  for (const box of document[key] ?? []) box.remove();
+  delete document[key];
+})()"#
