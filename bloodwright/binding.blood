@@ -118,7 +118,24 @@ priv fn add_context_scripts(p: Page, context: str) needs { Browser } fails { Err
     for one in Browser.contexts() {
         if one.context.id != context { continue }
         for script in one.scripts { install_script(p, script)? }
+        for script in one.inits { p.add_init_script(script)? }
     }
+}
+
+/// Runs `script` before any script of the page, in every document that the pages of the context open
+/// from now on, frames too. That goes for the pages that are open and for those to come, pop ups too.
+///
+/// As with `Page.add_init_script`, a document that is open now does not run it. The same script again
+/// changes nothing. One that is not valid JavaScript is `Error.Script`: at once when a page is open,
+/// and from `new_page` when there is none yet.
+pub fn Context.add_init_script(c: Context, script: str) needs { Browser } fails { Error } {
+    for one in Browser.contexts() { if one.context.id == c.id && one.inits.contains(script) { return } }
+    let open = c.pages()?
+    if !open.is_empty() { check_init_script(open[0], script)? }
+    // A pop up that comes from here on gets it from the list.
+    let pages = Browser.pages(c.id)
+    Browser.change_life(.InitAdded { context: c.id.clone(), script: script.clone() })
+    for page in pages { cdp_add_init_script(page.session, script)? }
 }
 
 /// The next call that the page has made of the function `name`. Waits for it if it was not made yet.

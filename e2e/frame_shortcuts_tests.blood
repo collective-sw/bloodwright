@@ -23,9 +23,13 @@ const NEST_MID: str = r#"<!DOCTYPE html><title>Mid</title><body style="margin:0"
 layer Nest: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/blank", 0)?
+        b.add(.Post, "/blank", 7)?
         b.add(.Get, "/form", 1)?
         b.add(.Get, "/mid", 2)?
         b.add(.Get, "/hello", 3)?
+        b.add(.Get, "/early", 4)?
+        b.add(.Get, "/sw.js", 5)?
+        b.add(.Get, "/worker.js", 6)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -34,6 +38,9 @@ layer Nest: http.App {
             1 => html(200, NEST_FORM),
             2 => html(200, NEST_MID),
             3 => html(200, "<!DOCTYPE html><title>Hello</title><button onclick=\"this.textContent = 'done'\">Hello</button>"),
+            4 => html(200, "<!DOCTYPE html><title>Early</title><a target=_blank href=/early>more</a><script>window.early = window.INIT ?? 'none'</script>"),
+            5 => script("addEventListener('install', () => skipWaiting()); addEventListener('message', e => fetch(e.data, { method: 'POST', body: 'sent' }).then(() => e.source.postMessage('sent')))"),
+            6 => script("fetch('/blank?worker')"),
             _ => html(200, "<!DOCTYPE html><title>Blank</title>"),
         }
     }

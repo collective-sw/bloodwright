@@ -249,6 +249,26 @@ test "roles in a frame have all the options of a page" {
     }
 }
 
+// The example of `docs/0.4-frames.md`.
+
+@tag("chrome")
+test "a card is paid in the frame of the bank" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content("<h1>Shop</h1><iframe name=bank src=\"data:text/html,<label>Card <input></label><button onclick='this.textContent = `Paid`'>Pay</button>\"></iframe>")?
+
+        // By locators, from the page into the frame.
+        let bank = page.frame_locator("iframe[name=bank]")
+        bank.by_label("Card").fill("4242")?
+        bank.by_role("button").named("Pay").click()?
+        bank.by_role("button").expect(.Text("Paid"))?
+
+        // Or with the frame itself.
+        let frame = page.frame("bank")? ?? fail bloodwright.Error.Closed { during: "the search for the frame" }
+        assert frame.value("input")? == "4242"
+    }
+}
+
 // Without `--site-per-process`, Chrome keeps such frames in the process of the page. Scripts cannot look
 // into them all the same.
 

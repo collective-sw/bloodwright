@@ -1748,3 +1748,9 @@ priv fn cdp_scrolled(session: str) -> (f64, f64) needs { Browser } fails { Error
     let both = try { std.json.decode<Vec<f64>>(json)? } catch { bad => fail unexpected_reply("Runtime.evaluate", bad) }
     (both.get(0) ?? 0.0, both.get(1) ?? 0.0)
 }
+
+/// Adds a script for every new document of a session that is still to be named.
+priv fn cdp_init_command(script: str) -> Command { Command { session: "", method: "Page.addScriptToEvaluateOnNewDocument", params: "{\"source\":${json_string(script)}}" } }
+
+/// Asks for the requests of a worker.
+priv fn cdp_traffic_command(session: str) -> Command { Command { session: session.clone(), method: "Network.enable", params: r#"{"maxPostDataSize":1048576}"# } }

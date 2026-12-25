@@ -1,0 +1,152 @@
+// Which frame or worker a request is from, routes for the requests of frames of other sites, and scripts
+// that a context gives its pages. The site is that of `frame_shortcuts_tests.blood`.
+
+namespace e2e
+
+fn tell_frame(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = nest_page(port, "<iframe name=near src='/blank'></iframe><iframe name=kid src='FAR/form'></iframe>")?
+    let kid = frame_of(page, "kid")?
+    kid.wait_for_load_state(.Load)?
+    let form = page.wait_for_response("**/form")?
+    assert form.frame()?.name()? == "kid" && form.request().frame()?.name()? == "kid"
+    assert form.text()?.contains("Your name")
+    assert page.wait_for_request("**/blank")?.frame()?.parent()?.is_none()
+    kid.run("window.done = fetch('/blank?mine', { method: 'POST', body: new Blob(['a'.repeat(9)]) })")?
+    let mine = page.wait_for_response("**/blank?mine")?
+    assert mine.frame()?.name()? == "kid" && mine.request().frame()?.url()? == kid.url()? && mine.frame()?.eval<u64>("6 * 7")? == 42
+    // The answer is with the process of the frame.
+    assert mine.text()?.contains("Blank") && mine.request().post_data_bytes()?.is_some() && mine.request().service_worker().is_none()
+    page.main_frame().run("fetch('/blank?main')")?
+    assert page.wait_for_request("**/blank?main")?.frame()?.eval<str>("document.title")? == ""
+    page.run("new Worker('/worker.js')")?
+    assert page.wait_for_request("**/blank?worker")?.frame()?.parent()?.is_none()
+    // One that is gone is still told, as detached.
+    page.run("document.querySelector('[name=kid]').remove()")?
+    assert mine.frame()?.is_detached()?
+    let context = page.context()
+    page.close()?
+    let _ = context.pages()?
+    assert refusal(try mine.frame()) == "response.frame failed: the page that sent the request for http://localhost:$port/blank?mine is closed"
+    assert refusal(try mine.request().frame()) == "request.frame failed: the page that sent POST http://localhost:$port/blank?mine is closed"
+}
+
+@tag("chrome")
+test "a request and its answer tell their frame, of any site" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try tell_frame(port))? }?
+    }
+}
+
+fn tell_worker(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = nest_page(port, "")?
+    let context = page.context()
+    assert context.service_worker_requests("**")?.is_empty()
+    page.run("navigator.serviceWorker.register('/sw.js')")?
+    let .ServiceWorker(worker) = context.wait_for_event(.ServiceWorker)? else { fail bloodwright.Error.Closed { during: "ServiceWorker" } }
+    assert page.eval<str>("navigator.serviceWorker.ready.then(r => new Promise(done => { navigator.serviceWorker.onmessage = e => done(e.data); r.active.postMessage('/blank?from-worker') }))")? == "sent"
+    let sent = context.service_worker_requests("**/blank?from-worker")?
+    assert sent.len() == 1 && sent[0].method == "POST" && sent[0].post_data == .Some("sent")
+    assert sent[0].service_worker().map({ move one => one.url() }) == .Some(worker.url())
+    assert refusal(try sent[0].frame()) == "request.frame failed: POST http://127.0.0.1:$port/blank?from-worker was sent by a service worker, which has no frame"
+    let answer = sent[0].response()?
+    assert answer is .Some(got) && got.status == 200 && got.text()?.contains("Blank")
+    // It is none of the page's.
+    assert page.requests("**/blank?from-worker")?.is_empty()
+}
+
+@tag("chrome")
+test "a request of a service worker tells its worker, and has no frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try tell_worker(port))? }?
+    }
+}
+
+fn start_context(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let context = bloodwright.new_context()?
+    let old = context.new_page()?
+    old.goto("http://127.0.0.1:$port/early")?
+    context.add_init_script("window.INIT = (window.INIT ?? '') + 'a'")?
+    // Again, which changes nothing.
+    context.add_init_script("window.INIT = (window.INIT ?? '') + 'a'")?
+    context.add_init_script("window.INIT += 'b'")?
+    assert old.eval<str>("early")? == "none"
+    old.reload()?
+    assert old.eval<str>("early")? == "ab"
+    let page = context.new_page()?
+    page.goto("http://127.0.0.1:$port/early")?
+    assert page.eval<str>("early")? == "ab"
+    for one in [old, page.clone()] {
+        one.locator("a").click()?
+        let popup = one.wait_for_popup()?
+        popup.wait_for_load_state(.Load)?
+        assert popup.eval<str>("early")? == "ab"
+    }
+    page.set_content("<iframe name=kid src='http://localhost:$port/early'></iframe>")?
+    page.frame_locator("iframe").locator("a").wait_for()?
+    assert frame_of(page, "kid")?.eval<str>("early")? == "ab"
+    // Other contexts do not have it.
+    let other = bloodwright.new_context()?
+    let stranger = other.new_page()?
+    stranger.goto("http://127.0.0.1:$port/early")?
+    assert stranger.eval<str>("early")? == "none"
+    assert refusal(try context.add_init_script("not js")).contains("SyntaxError")
+    // Without a page, nobody can compile it before the first one.
+    other.new_page()?.close()?
+    let empty = bloodwright.new_context()?
+    empty.add_init_script("not js")?
+    assert refusal(try empty.new_page()).contains("SyntaxError")
+}
+
+@tag("chrome")
+test "a script of the context runs first in all its pages, frames and pop ups" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try start_context(port))? }?
+    }
+}
+
+fn route_frame(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = nest_page(port, "<iframe name=kid src='FAR/blank'></iframe>")?
+    let kid = frame_of(page, "kid")?
+    kid.wait_for_load_state(.Load)?
+    page.route_manual("**/hello")?
+    let ask = "window.out = fetch('/hello').then(r => r.text(), () => 'failed'); undefined"
+    kid.run(ask)?
+    let held = page.next_route()?
+    assert held.request.frame()?.name()? == "kid"
+    held.fulfill(bloodwright.Fulfillment.text("made up"))?
+    assert kid.eval<str>("out")? == "made up"
+    kid.run(ask)?
+    page.next_route()?.abort()?
+    assert kid.eval<str>("out")? == "failed"
+    kid.run(ask)?
+    page.next_route()?.continue_with()?
+    assert kid.eval<str>("out")?.contains("<title>Hello")
+    kid.run(ask)?
+    let asked = page.next_route()?
+    let answer = asked.fetch()?
+    assert answer.status == 200 && (std.text.from_utf8_slice(answer.body) ?? "").contains("<title>Hello")
+    asked.fulfill(bloodwright.Fulfillment.text("changed"))?
+    assert kid.eval<str>("out")? == "changed"
+    kid.run(ask)?
+    page.next_route()?.fallback()?
+    assert kid.eval<str>("out")?.contains("<title>Hello")
+    // One that nobody answers fails in time.
+    let hasty = page.clone().with_timeout(150)
+    hasty.route_manual("**/hello")?
+    kid.run(ask)?
+    assert kid.eval<str>("out")? == "failed"
+    // One that is held while its route goes is let on.
+    page.unroute_all()?
+    page.route_manual("**/hello")?
+    kid.run(ask)?
+    let _ = page.next_route()?
+    page.unroute_all()?
+    assert kid.eval<str>("out")?.contains("<title>Hello")
+}
+
+@tag("chrome")
+test "a route holds, answers and changes the requests of a frame of another site" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try route_frame(port))? }?
+    }
+}
