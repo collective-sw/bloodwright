@@ -97,7 +97,7 @@ Blood gives a package only the capabilities that you name. Your package must hav
 
 ### Install from a repository
 
-This form needs no copy of the library, but two more grants and longer chains in the others, because Bloodwright is then a fetched package and `http` belongs to it. No release is tagged yet, so the line follows the `main` branch. There is no `workspace.blood` in this form, so `blood test` runs in the folder of the package itself, and the page address in the quick start becomes `file://$folder/$name`. This form was tested against the repository with the two quick start tests:
+This form needs no copy of the library, but one more grant and longer chains in the others, because Bloodwright is then a fetched package and `http` belongs to it. No release is tagged yet, so the line follows the `main` branch. There is no `workspace.blood` in this form, so `blood test` runs in the folder of the package itself, and the page address in the quick start becomes `file://$folder/$name`. This form was tested against the repository with the two quick start tests:
 
 ```blood
 Package {
@@ -110,7 +110,6 @@ Package {
     grants: [
         Grant { via: ["bloodwright", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Grant { via: ["bloodwright", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["bloodwright", "http", "tls"], caps: [.Fs] }
         Grant { via: ["bloodwright", "http", "tls.io"], caps: [.Fs, .Net] }
         Grant { via: ["bloodwright", "tls"], caps: [.Fs] }
     ]

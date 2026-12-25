@@ -29,7 +29,6 @@ Package {
     grants: [
         Grant { via: ["bloodwright", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Grant { via: ["bloodwright", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["bloodwright", "http", "tls"], caps: [.Fs] }
         Grant { via: ["bloodwright", "http", "tls.io"], caps: [.Fs, .Net] }
         Grant { via: ["bloodwright", "tls"], caps: [.Fs] }
     ]
