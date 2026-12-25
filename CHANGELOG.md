@@ -2,7 +2,7 @@
 
 ## After 0.1.0 (unreleased)
 
-The aim of this work is to cover as much of Playwright's API for Chrome as Blood allows. `docs/playwright-coverage.md` lists all 530 members: 368 are done, 74 partly, and 88 will not be built.
+The aim of this work is to cover as much of Playwright's API for Chrome as Blood allows. `docs/playwright-coverage.md` lists all 530 members: 453 are done, 56 partly, and 21 are not built. `docs/coverage-test-api.md` compares the test helpers and the runner with Playwright Test, and `docs/gaps.md` lists what is still open.
 
 ### New
 
@@ -25,6 +25,11 @@ The aim of this work is to cover as much of Playwright's API for Chrome as Blood
 - **HAR recording.** `ContextOptions.record_har`, `context.close_and_save()`, and `update` for `route_from_har`.
 - **Storage.** IndexedDB in a saved login, on request.
 - `bloodwright.expect_ok(try { ... })?` prints the message of an error that ends a test.
+- **Helpers for writing tests.** `page_test(name) { page => .. }` gives a page in a context of its own, prints why a test failed and what its pages showed, and keeps a picture and the HTML. `step`, soft checks, `poll`, `to_pass`, `skip`, `fixme`, `slow`, attachments, annotations, `test_info`, snapshots named after the test, and the settings of a project.
+- **A runner.** `bloodwright-test` runs tests through `blood test` and adds retries, projects with dependencies, shards, `--grep`, `--last-failed`, a web server, set up and tear down commands, a config file, a shared browser, and the reports list, line, dot, json, junit, github, html and blob.
+- **Trace files and videos.** `context.tracing()` writes a `trace.zip` that Playwright's trace viewer opens. `ContextOptions.record_video` and `page.video()` record pages. `page_test` keeps both as `TestOptions.trace` and `.video` or the project say, and `bloodwright-test --trace on` asks for them. HAR files can be a `.zip`.
+- **A code recorder.** `bloodwright-codegen` records clicks, typing and navigations into a Blood test, with a locator for each element. An inspector window shows the code, picks locators and adds checks. `page.pause()` opens it with Resume and Step. `locator.suggest()` gives the locator that the recorder would write.
+- **Element handles.** `page.query`, `query_all`, `eval_on`, `wait_for_selector` and `ElementHandle`. Waits that a closure decides, such as `wait_for_response_where`. `set_default_timeout` as a setting. Selector engines of your own. `locator.highlight()`. `launch_server`.
 
 ### Changed
 
@@ -44,7 +49,8 @@ The aim of this work is to cover as much of Playwright's API for Chrome as Blood
 ### Not there
 
 - Callbacks. Blood cannot keep a function for later, so events are read from a log and nothing is called back.
-- Firefox, Safari, video, Playwright trace files, the code recorder, element handles.
+- Firefox and Safari.
+- WebM video, UI mode, live terminal reports, `beforeAll` and serial mode. `docs/gaps.md` has the list.
 
 ## 0.1.0 (unreleased)
 

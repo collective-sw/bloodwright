@@ -4,7 +4,7 @@ Bloodwright is a browser automation library for the [Blood](https://github.com/a
 
 This is the development version after 0.1.0. It is not released yet.
 
-It has 368 of the 530 members of Playwright's API for Chrome, and 74 more in part. [docs/playwright-coverage.md](docs/playwright-coverage.md) lists every member with its Bloodwright call, and says which ones will not be built and why. This page explains the base of the library. The guides below explain the rest.
+It has 453 of the 530 members of Playwright's API for Chrome, and 56 more in part. It also has helpers for writing tests, a runner with retries, projects, shards and reports, trace files, videos, and a code recorder; [docs/coverage-test-api.md](docs/coverage-test-api.md) compares those with Playwright Test, and [docs/gaps.md](docs/gaps.md) lists what is still open. [docs/playwright-coverage.md](docs/playwright-coverage.md) lists every member with its Bloodwright call, and says which ones will not be built and why. This page explains the base of the library. The guides below explain the rest.
 
 ## Guides
 
@@ -20,6 +20,11 @@ It has 368 of the 530 members of Playwright's API for Chrome, and 74 more in par
 | [Frames](docs/0.4-frames.md) | Locators through frames of any site at any depth, every selector call on a `Frame`, the frame of a request, init scripts of a context |
 | [Files, overlays, pictures and recordings](docs/0.4-files-shots.md) | File choosers, handlers for overlays, JPEG and picture options, HAR recording, labels that stand for their fields, IndexedDB in saved logins |
 | [Snapshots](docs/0.2-snapshots.md) | Pictures and texts compared with a stored baseline |
+| [Writing tests](docs/0.5-testing.md) | `page_test`, steps, soft checks, `poll` and `to_pass`, skips, attachments, what a failed test leaves behind, the settings of a project |
+| [The runner](docs/0.5-runner.md) | `bloodwright-test`: retries, projects, shards, reports, a web server, a config file, a shared browser |
+| [Traces, videos and HAR files](docs/0.5-recordings.md) | Trace files for Playwright's trace viewer, videos of pages, HAR files in a zip, recordings around a test |
+| [The code recorder](docs/0.5-codegen.md) | `bloodwright-codegen`, the inspector window, `page.pause()` with steps, a locator for an element |
+| [Element handles and more](docs/0.5-handles.md) | Element handles, waits that a closure decides, default timeouts as settings, selector engines, highlight |
 
 ## Requirements
 
@@ -389,13 +394,16 @@ Run everything from the root of the repository. The library is in `bloodwright/`
 
 | Command | What it does |
 |---|---|
-| `blood check && blood lint bloodwright e2e` | Checks the code |
+| `blood check && blood lint bloodwright e2e runner codegen` | Checks the code |
 | `blood test --skip-tag chrome` | Runs the unit tests, which need no browser |
 | `blood test --tag chrome` | Runs the tests in Chrome, on local pages only. Set `BLOODWRIGHT_CHROME` first |
 | `tools/soak.sh 20` | Runs the Chrome tests 20 times and lists every test that failed even once |
 | `tools/leak-check.sh` | Checks that no Chrome process and no temporary profile is left after a normal exit, a failure, a trap or `kill -9` |
 | `tools/bench.sh` | Measures single actions, and fails when one is over its budget |
 | `tools/check-cdp-strings.sh` | Checks that only `bloodwright/cdp.blood` names Chrome DevTools Protocol methods |
+| `tools/check-test-helpers.sh` | Runs tests that fail on purpose and checks what they print and leave behind |
+| `tools/runner-check.sh` | Builds `bloodwright-test` and runs it in every way that its guide names. Needs python3 |
+| `tools/codegen-check.sh` | Builds `bloodwright-codegen`, records three sessions without a window, and runs the tests that it wrote |
 | `node tools/compare/run.mjs <work folder>` | Times the login test against Playwright. Needs Node and npm |
 
 Blood remembers the results of tests that passed. Set `BLOOD_NO_VERDICT_CACHE=1` to run them again.
@@ -483,11 +491,11 @@ A web app with 176 Playwright tests was ported to Bloodwright test for test. Bot
 
 - Blood cannot keep a function for later, so nothing takes a callback. Events are read from a log (`page.events`, `page.wait_for_event`), and a route answers with a fixed reply, is held for the test (`route_manual`), or asks a `RouteHandler` service. A handler for an overlay does a fixed action: a click, a key or a script.
 - Chrome only. There is no Firefox and no Safari.
-- No video, no Playwright trace files and no code recorder. Chrome's own trace can be recorded.
-- There are no element handles. A locator does what they did.
+- A video is Motion JPEG in a `.mov` file, not WebM. The code recorder and the inspector window have only been tested without a window so far.
+- The runner's `list`, `line` and `dot` reports print at the end of a run. There is no UI mode, and no `beforeAll` or serial mode: each test is a process of its own.
 - A closed shadow root cannot be reached, and XPath does not enter shadow roots.
 - Locators go through frames of any site. Between two sites there is no HTML drag and drop, and a frame that is rotated or skewed is not supported.
-- A HAR recording is written by `context.close_and_save()`, not by `close()`. It holds cookies and tokens, so look at it before you commit it. There are no `.zip` recordings.
+- A HAR recording is written by `context.close_and_save()`, not by `close()`. It holds cookies and tokens, so look at it before you commit it.
 - When a test run shares one browser (`BLOODWRIGHT_ENDPOINT`), a pop up is not held at its start, so the routes of its context can come too late for its first requests. A test that needs them should launch its own browser with `Wire.Launch`.
 - A second session on the same page (`page.new_cdp_session`) makes Chrome drop the emulated media of that page at its next navigation to another site.
 - API requests without a page always check certificates, and use HTTP/1.1.
