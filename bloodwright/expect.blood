@@ -84,6 +84,8 @@ pub enum Check {
     TextsMatching(Vec<str>),
     /// Among the matches are some that contain these texts, in this order.
     ContainsTexts(Vec<str>),
+    /// The same for texts that match these patterns.
+    ContainsTextsMatching(Vec<str>),
     /// As `Class` for each match.
     Classes(Vec<str>),
     ClassesMatching(Vec<str>),
@@ -137,6 +139,7 @@ pub fn Check.to_string(c: Check) -> str {
         .Texts(texts) => "Texts(${strings_js(texts)})",
         .TextsMatching(texts) => "TextsMatching(${strings_js(texts)})",
         .ContainsTexts(texts) => "ContainsTexts(${strings_js(texts)})",
+        .ContainsTextsMatching(texts) => "ContainsTextsMatching(${strings_js(texts)})",
         .Classes(texts) => "Classes(${strings_js(texts)})",
         .ClassesMatching(texts) => "ClassesMatching(${strings_js(texts)})",
         .ContainsClasses(texts) => "ContainsClasses(${strings_js(texts)})",
@@ -232,6 +235,7 @@ priv fn check_look(check: Check, options: ExpectOptions) -> Look {
         .Texts(texts) => every_look(text_source(options), "all", list_js("exact", texts, options)),
         .TextsMatching(patterns) => every_look(text_source(options), "all", list_js("pattern", patterns, options)),
         .ContainsTexts(texts) => every_look(text_source(options), "some", list_js("has", texts, options)),
+        .ContainsTextsMatching(patterns) => every_look(text_source(options), "some", list_js("pattern", patterns, options)),
         .Classes(classes) => every_look("classes", "all", list_js("exact", classes, options)),
         .ClassesMatching(patterns) => every_look("classes", "all", list_js("pattern", patterns, options)),
         .ContainsClasses(classes) => every_look("classes", "all", list_js("classes", classes, options)),

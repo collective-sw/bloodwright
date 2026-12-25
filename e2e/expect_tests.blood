@@ -214,6 +214,8 @@ test "the order and the number of the texts count" {
         rows.expect_not(.Texts(["Bob", "Ann", "Cid"]))?
         rows.expect_not(.Texts(["An", "Bo", "Ci"]))?
         rows.expect(.ContainsTexts(["Bo"]))?
+        rows.expect(.ContainsTextsMatching(["^A", "d$$"]))?
+        rows.expect_not(.ContainsTextsMatching(["d$$", "^A"]))?
         rows.expect_not(.ContainsTexts(["Cid", "Ann"]))?
         rows.expect_not(.ContainsTexts(["Ann", "Ann"]))?
         page.locator("#many").with_timeout(0).expect_not(.Values(["3", "1"]))?
