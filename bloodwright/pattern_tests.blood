@@ -1,0 +1,97 @@
+namespace bloodwright
+
+fn fits(pattern: str, url: str) -> bool fails { Error } { pattern_fits(read_pattern("route", pattern)?, "GET", url) }
+
+@tag("unit")
+test "globs match as Playwright's do" {
+    let cases: Vec<(str, str, bool)> = [
+        // `*` stops at a slash, `**` does not.
+        ("**/api/events", "http://localhost:3000/api/events", true),
+        ("**/api/events", "http://localhost:3000/api/events/7", false),
+        ("**/api/events", "http://localhost:3000/api/events?x=1", false),
+        ("**/api/events", "http://localhost:3000/myapi/events", false),
+        ("**/api/events*", "http://localhost:3000/api/events?x=1", true),
+        ("**/api/events*", "http://localhost:3000/api/events/7", false),
+        ("**/api/events**", "http://localhost:3000/api/events/7?x=1", true),
+        ("**/api/events/*", "http://localhost:3000/api/events/", true),
+        ("**/api/*/guests", "http://localhost:3000/api/7/guests", true),
+        ("**/api/*/guests", "http://localhost:3000/api/7/8/guests", false),
+        ("**", "http://localhost:3000/", true),
+        ("*", "http://localhost:3000/", false),
+        // `/**/` can stand for one slash.
+        ("http://a.test/**/x", "http://a.test/x", true),
+        ("http://a.test/**/x", "http://a.test/b/c/x", true),
+        ("http://a.test/**/x", "http://a.test/bx", false),
+        ("http://a.test/**/x", "http://a.test//x", false),
+        ("http://a.test/**/b/**/x", "http://a.test/b/x", true),
+        ("http://a.test/***/x", "http://a.test/b/x", true),
+        // A question mark is one. So is a comma outside braces.
+        ("**/a?b=1", "http://a.test/a?b=1", true),
+        ("**/a?b=1", "http://a.test/axb=1", false),
+        ("**/a,b", "http://a.test/a,b", true),
+        ("**/{a,b/c}.{png,jpg}", "http://a.test/b/c.jpg", true),
+        ("**/{a,b/c}.{png,jpg}", "http://a.test/a.gif", false),
+        ("**/{a,}", "http://a.test/", true),
+        ("**/\\*\\{", "http://a.test/*{", true),
+        ("**/\\*", "http://a.test/b", false),
+        // A site without a path, as the browser writes it.
+        ("http://a.test", "http://a.test/", true),
+        ("http://a.test", "http://a.test/b", false),
+        ("*://a.test/", "http://a.test/", true),
+        ("**/", "http://a.test/b/", true),
+    ]
+    for (pattern, url, want) in cases {
+        assert "$pattern $url ${fits(pattern, url)?}" == "$pattern $url $want"
+    }
+}
+
+@tag("unit")
+test "a method before the pattern must be that of the request" {
+    let p = read_pattern("route", "DELETE **/a")?
+    assert pattern_fits(p, "DELETE", "http://h/a")
+    assert !pattern_fits(p, "GET", "http://h/a")
+    assert !pattern_fits(p, "DELETE", "http://h/b")
+}
+
+@tag("unit")
+test "patterns that could never match are refused" {
+    let cases: Vec<(str, str)> = [
+        ("", "not a URL pattern; use one such as \"**/api/events\" or \"POST **/api/events\""),
+        ("GET ", "not a URL pattern; use one such as \"**/api/events\" or \"POST **/api/events\""),
+        ("GET **/a b", "not a URL pattern; use one such as \"**/api/events\" or \"POST **/api/events\""),
+        ("get **/a", "what is before the space is not a method in capitals, such as POST"),
+        (" **/a", "what is before the space is not a method in capitals, such as POST"),
+        ("/api/events", "a URL starts with its scheme; use \"**\" in front"),
+        ("**/{a", "a { without its }"),
+        ("**/a}", "a } without its {"),
+        ("**/{a,{b,c}}", "braces in braces are not supported"),
+        ("**/{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}", "it stands for more than 64 patterns"),
+    ]
+    for (pattern, why) in cases {
+        assert message(try read_pattern("requests", pattern)) == "requests(${json_string(pattern)}): $why"
+    }
+}
+
+@tag("unit")
+test "a pattern that tries hard to be slow is not" {
+    let glob = "*"
+    let url = "http://h/"
+    for _ in 0..200 { glob = "${glob}a*" }
+    for _ in 0..4_000 { url = "${url}a" }
+    let p = read_pattern("route", "**/$glob")?
+    assert pattern_fits(p, "GET", url)
+    assert !pattern_fits(p, "GET", "$url/")
+}
+
+@tag("unit")
+test "Chrome gets patterns that match at least as much" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("**/api/*?x=1", ["*/api/*\\?x=1"]),
+        ("http://a/**/b", ["http://a/*/b", "http://a/b"]),
+        ("**/\\*{a,b}", ["*/\\*a", "*/\\*b"]),
+        ("**", ["*"]),
+    ]
+    for (pattern, want) in cases {
+        assert [wider_glob(glob) for glob in read_pattern("route", pattern)?.globs] == want
+    }
+}

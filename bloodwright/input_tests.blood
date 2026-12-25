@@ -1,0 +1,121 @@
+namespace bloodwright
+
+/// The params of every command sent so far.
+fn params_sent() -> Vec<str> needs { Wire.FakeControl } fails { std.json.Bad } {
+    let all: Vec<str> = []
+    for frame in Wire.FakeControl.sent() { all.push(raw_json(std.json.Cursor.new(frame).field("params")?)?) }
+    all
+}
+
+@tag("unit")
+test "the mouse: the exact events of a drag" {
+    provide { std.sys.Clock.Test, Wire.Fake(events_done("Mouse", 8)), Browser.Live } {
+        let page = test_page()
+        page.mouse_move(10.0, 20.5)?
+        page.mouse_down()?
+        page.mouse_move_steps(40.0, 20.5, 3)?
+        // Another handle of the page moves the same mouse.
+        test_page().mouse_up()?
+        page.mouse_move_steps(0.0, 0.0, 0)?
+        page.mouse_wheel(-1.5, 300.0)?
+        assert params_sent()? == [
+            r#"{"type":"mouseMoved","x":10.0,"y":20.5,"button":"none","buttons":0,"clickCount":0,"modifiers":0}"#,
+            r#"{"type":"mousePressed","x":10.0,"y":20.5,"button":"left","buttons":1,"clickCount":1,"modifiers":0}"#,
+            r#"{"type":"mouseMoved","x":20.0,"y":20.5,"button":"left","buttons":1,"clickCount":0,"modifiers":0}"#,
+            r#"{"type":"mouseMoved","x":30.0,"y":20.5,"button":"left","buttons":1,"clickCount":0,"modifiers":0}"#,
+            r#"{"type":"mouseMoved","x":40.0,"y":20.5,"button":"left","buttons":1,"clickCount":0,"modifiers":0}"#,
+            r#"{"type":"mouseReleased","x":40.0,"y":20.5,"button":"left","buttons":0,"clickCount":1,"modifiers":0}"#,
+            r#"{"type":"mouseMoved","x":0.0,"y":0.0,"button":"none","buttons":0,"clickCount":0,"modifiers":0}"#,
+            r#"{"type":"mouseWheel","x":0.0,"y":0.0,"deltaX":-1.5,"deltaY":300.0,"modifiers":0}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "a held modifier goes along with the mouse and the keys" {
+    let script = events_done("Key", 4)
+    for answer in move events_done("Mouse", 3) { script.push(answer) }
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page()
+        page.key_down("Control")?
+        page.mouse_click(1.0, 2.0)?
+        page.press("c")?
+        page.key_up("Control")?
+        let sent = params_sent()?
+        assert sent[0] == r#"{"type":"rawKeyDown","key":"Control","code":"ControlLeft","windowsVirtualKeyCode":17,"modifiers":2}"#
+        for i in 1..4 { assert sent[i].ends_with(r#""modifiers":2}"#) }
+        assert sent[4] == r#"{"type":"rawKeyDown","key":"c","code":"KeyC","windowsVirtualKeyCode":67,"modifiers":2}"#
+        assert sent[5] == r#"{"type":"keyUp","key":"c","code":"KeyC","windowsVirtualKeyCode":67,"modifiers":2}"#
+        assert sent[6] == r#"{"type":"keyUp","key":"Control","code":"ControlLeft","windowsVirtualKeyCode":17,"modifiers":0}"#
+    }
+}
+
+@tag("unit")
+test "a combination: the exact events" {
+    provide { std.sys.Clock.Test, Wire.Fake(events_done("Key", 10)), Browser.Live } {
+        let page = test_page()
+        page.press("Shift+a")?
+        page.press("Meta+Shift+Z")?
+        assert params_sent()? == [
+            r#"{"type":"rawKeyDown","key":"Shift","code":"ShiftLeft","windowsVirtualKeyCode":16,"modifiers":8}"#,
+            r#"{"type":"keyDown","key":"A","code":"KeyA","windowsVirtualKeyCode":65,"modifiers":8,"text":"A"}"#,
+            r#"{"type":"keyUp","key":"A","code":"KeyA","windowsVirtualKeyCode":65,"modifiers":8}"#,
+            r#"{"type":"keyUp","key":"Shift","code":"ShiftLeft","windowsVirtualKeyCode":16,"modifiers":0}"#,
+            r#"{"type":"rawKeyDown","key":"Meta","code":"MetaLeft","windowsVirtualKeyCode":91,"modifiers":4}"#,
+            r#"{"type":"rawKeyDown","key":"Shift","code":"ShiftLeft","windowsVirtualKeyCode":16,"modifiers":12}"#,
+            r#"{"type":"rawKeyDown","key":"Z","code":"KeyZ","windowsVirtualKeyCode":90,"modifiers":12,"commands":["redo"]}"#,
+            r#"{"type":"keyUp","key":"Z","code":"KeyZ","windowsVirtualKeyCode":90,"modifiers":12}"#,
+            r#"{"type":"keyUp","key":"Shift","code":"ShiftLeft","windowsVirtualKeyCode":16,"modifiers":4}"#,
+            r#"{"type":"keyUp","key":"Meta","code":"MetaLeft","windowsVirtualKeyCode":91,"modifiers":0}"#,
+        ]
+        assert Browser.page_state("S1").held.is_empty()
+    }
+}
+
+@tag("unit")
+test "names of combinations are read at their plus signs" {
+    for (name, modifiers, key) in [("a", "", "a"), ("+", "", "+"), ("Control++", "Control", "+"), ("Shift+Tab", "Shift", "Tab"), ("Control+Alt+Meta+Shift+F5", "Control,Alt,Meta,Shift", "F5"), ("Control+Shift", "Control", "Shift")] {
+        let chord = read_chord(name)?
+        assert std.text.join(chord.modifiers, ",") == modifiers && chord.key == key
+    }
+    provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        for (name, why) in [
+            ("Ctrl+a", "\"Ctrl\" is not Shift, Control, Alt or Meta"),
+            ("a+Shift", "\"a\" is not Shift, Control, Alt or Meta"),
+            ("+a", "\"\" is not Shift, Control, Alt or Meta"),
+            ("Shift+", "not a key; use one character of a US keyboard, F1 to F12, or Enter, Tab, Escape, Backspace, Delete, Space, ArrowLeft, ArrowUp, ArrowRight, ArrowDown, Home, End, PageUp, PageDown"),
+        ] {
+            assert message(try test_page().press(name)) == "press(${json_string(name)}): $why"
+        }
+        assert message(try test_page().key_down("shift")).starts_with("key_down(\"shift\"): not a key; use ")
+        assert message(try test_page().key_up("Enterr")).starts_with("key_up(\"Enterr\"): not a key; use ")
+        assert Wire.FakeControl.sent().is_empty()
+        assert Browser.page_state("S1").held.is_empty()
+    }
+}
+
+@tag("unit")
+test "a combination that fails leaves no modifier held" {
+    provide { std.sys.Clock.Test, Wire.Fake(events_done("Key", 1)), Browser.Live } {
+        assert message(try test_page().press("Shift+Tab")) == "press \"Shift+Tab\": timed out after 5000ms; the page was still handling the last event"
+        assert Browser.page_state("S1").held.is_empty()
+    }
+}
+
+@tag("unit")
+test "type_text presses what is on the keyboard and inserts the rest" {
+    let script = events_done("Key", 6)
+    script.push(Canned { method: "Input.insertText", events: [], result: "{}" })
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        test_page().type_text("A🧪\n1")?
+        assert params_sent()? == [
+            r#"{"type":"keyDown","key":"A","code":"KeyA","windowsVirtualKeyCode":65,"modifiers":8,"text":"A"}"#,
+            r#"{"type":"keyUp","key":"A","code":"KeyA","windowsVirtualKeyCode":65,"modifiers":8}"#,
+            r#"{"text":"🧪"}"#,
+            r#"{"type":"keyDown","key":"Enter","code":"Enter","windowsVirtualKeyCode":13,"modifiers":0,"text":"\r"}"#,
+            r#"{"type":"keyUp","key":"Enter","code":"Enter","windowsVirtualKeyCode":13,"modifiers":0}"#,
+            r#"{"type":"keyDown","key":"1","code":"Digit1","windowsVirtualKeyCode":49,"modifiers":0,"text":"1"}"#,
+            r#"{"type":"keyUp","key":"1","code":"Digit1","windowsVirtualKeyCode":49,"modifiers":0}"#,
+        ]
+    }
+}

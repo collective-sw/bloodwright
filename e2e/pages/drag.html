@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<title>Drag</title>
+<style>
+    body { margin: 0; height: 3000px }
+    #box { position: absolute; left: 100px; top: 100px; width: 40px; height: 40px; background: red; touch-action: none }
+    #source { position: absolute; left: 300px; top: 100px; width: 40px; height: 40px; background: green }
+    #target { position: absolute; left: 400px; top: 100px; width: 80px; height: 80px; background: blue }
+</style>
+<div id="box"></div>
+<div id="source" draggable="true"></div>
+<div id="target"></div>
+<script>
+    // As @dnd-kit does it: a drag starts once the pointer has gone 8 px with the button down, and
+    // from then on the box follows the pointer.
+    const log = []
+    let start = null
+    let dragging = false
+    box.addEventListener('pointerdown', e => {
+        if (e.button !== 0 || !e.isPrimary) return
+        start = { x: e.clientX, y: e.clientY, left: box.offsetLeft, top: box.offsetTop }
+        box.setPointerCapture(e.pointerId)
+    })
+    box.addEventListener('pointermove', e => {
+        if (!start || e.buttons !== 1) return
+        if (!dragging && Math.hypot(e.clientX - start.x, e.clientY - start.y) >= 8) { dragging = true; log.push('start') }
+        if (!dragging) return
+        box.style.left = start.left + e.clientX - start.x + 'px'
+        box.style.top = start.top + e.clientY - start.y + 'px'
+        log.push('move')
+    })
+    box.addEventListener('pointerup', () => { if (dragging) log.push('end'); start = null; dragging = false })
+    // The browser's own drag and drop.
+    source.addEventListener('dragstart', e => e.dataTransfer.setData('text/plain', 'guest 1'))
+    target.addEventListener('dragover', e => e.preventDefault())
+    target.addEventListener('drop', e => { e.preventDefault(); target.textContent = e.dataTransfer.getData('text/plain') })
+</script>

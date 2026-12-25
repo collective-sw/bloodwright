@@ -1,0 +1,87 @@
+namespace e2e
+
+fn dialog(kind: str, message: str) -> bloodwright.Dialog { bloodwright.Dialog { kind: kind.clone(), message: message.clone() } }
+
+const LEAVE: str = "You have unsaved changes. Leave without saving?"
+
+@tag("chrome")
+test "dialogs are answered as asked, page by page, and all of them are remembered" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let other = context.new_page()?
+        let ask = "[confirm('sure?'), prompt('name?', 'ada')]"
+        assert page.dialogs()?.is_empty()
+        assert page.eval<Vec<std.json.Value>>(ask)?.len() == 2
+        assert page.eval<bool>("confirm('a') === false && prompt('b', 'ada') === null")?
+        page.on_dialog(.Accept)?
+        assert page.eval<bool>("confirm('c') === true && prompt('d', 'ada') === ''")?
+        page.on_dialog(.AcceptWith("Bob \"B\" é"))?
+        assert page.eval<bool>("confirm('e') === true && prompt('f', 'ada') === 'Bob \"B\" é'")?
+        // The other page still dismisses.
+        assert other.eval<bool>("confirm('g') === false")?
+        page.on_dialog(.Dismiss)?
+        assert page.eval<bool>("confirm('h') === false")?
+        page.run("alert('i')")?
+        assert page.dialogs()? == [
+            dialog("confirm", "sure?"), dialog("prompt", "name?"), dialog("confirm", "a"), dialog("prompt", "b"), dialog("confirm", "c"),
+            dialog("prompt", "d"), dialog("confirm", "e"), dialog("prompt", "f"), dialog("confirm", "h"), dialog("alert", "i"),
+        ]
+        assert other.dialogs()? == [dialog("confirm", "g")]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a guard against unsaved changes asks, stays on no and leaves on yes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/router/list")?
+            page.run("visit('/router/seating'); dirty = true")?
+            page.go_back()?
+            assert page.wait_for_dialog()? == dialog("confirm", LEAVE)
+            page.wait_for_url("/router/seating")?
+            page.on_dialog(.Accept)?
+            page.run("dirty = true")?
+            page.go_back()?
+            assert page.wait_for_dialog()?.message == LEAVE
+            page.locator("#view").wait_for_text("/router/list")?
+            assert page.dialogs()?.len() == 2
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "wait_for_dialog waits for a late dialog, returns each one once, and says so when none comes" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?.with_timeout(2_000)
+        page.run("setTimeout(() => alert('one'), 50); setTimeout(() => alert('two'), 60)")?
+        assert page.wait_for_dialog()? == dialog("alert", "one")
+        assert page.wait_for_dialog()? == dialog("alert", "two")
+        let impatient = page.clone().with_timeout(100)
+        assert refusal(try impatient.wait_for_dialog()) == "wait_for_dialog: timed out after 100ms; no dialog opened after the 2 before"
+        let fresh = context.new_page()?.with_timeout(100)
+        assert refusal(try fresh.wait_for_dialog()) == "wait_for_dialog: timed out after 100ms; no dialog opened"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the question whether a page may be left gets a yes, and is remembered" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.on_dialog(.Dismiss)?
+        page.goto(page_file("unsaved.html")?)?
+        // Chrome asks only after the user has touched the page.
+        page.mouse_click(5.0, 5.0)?
+        page.goto(page_file("plain.html")?)?
+        assert page.title()? == "Plain"
+        assert page.dialogs()?.map({ d => d.kind.clone() }) == ["beforeunload"]
+        context.close()?
+    }
+}
