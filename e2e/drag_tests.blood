@@ -247,9 +247,8 @@ test "an element is compared with its baseline, once it holds still" {
         a.expect_screenshot("masked", options, mask)?
         // A bad name is found before the browser does anything, and the timeout is that of the locator.
         assert message(try a.expect_screenshot("a/b", options)).contains("a/b")
-        page.run("document.getAnimations = () => { in_.style.width = Math.random() * 15 + 'px'; return []; }")?
-        // On a busy machine the time can also be up during a look.
-        assert message(try a.with_timeout(200).expect_screenshot("a", options)).starts_with("expect_screenshot locator(\"#a\"): timed out after 200ms; ")
+        page.run("let wide = false; document.getAnimations = () => { wide = !wide; in_.style.width = wide ? '15px' : '3px'; return []; }")?
+        assert before_count(message(try a.with_timeout(200).expect_screenshot("a", options))) == "expect_screenshot locator(\"#a\"): timed out after 200ms; the element was still changing"
         context.close()?
     }
 }
