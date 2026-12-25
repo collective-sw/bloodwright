@@ -1,0 +1,315 @@
+// The test helpers without a browser: files in memory, a virtual clock, and an environment of our own.
+
+namespace bloodwright
+
+priv fn run_env(pairs: Vec<(str, str)>) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from(pairs)? }
+
+priv fn result_text(folder: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$folder/result.json") ?? "no report" }
+
+@tag("unit")
+test "a passed test writes its report, and that one alone" {
+    let env = run_env([("BLOODWRIGHT_OUTPUT", "/out"), ("BLOODWRIGHT_PROJECT", "phone"), ("BLOODWRIGHT_RETRY", "2")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        let result = attempt_test("adds: two") { => try { Browser.pause(30)? } }
+        assert result == TestResult {
+            name: "adds: two", status: .Passed, message: "", error: "", soft_failures: [], duration_ms: 30, annotations: [], attachments: [], folder: "/out/adds-two",
+        }
+        assert result_text("/out/adds-two") == "{\"name\":\"adds: two\",\"status\":\"passed\",\"duration_ms\":30,\"error\":null,\"steps\":[],\"attachments\":[],\"annotations\":[],\"soft_failures\":[],\"project\":\"phone\",\"retry\":2}\n"
+        assert std.sys.Fs.list("/out/adds-two")?.len() == 1
+    }
+}
+
+@tag("unit")
+test "without an output folder nothing is written, whatever comes of the test" {
+    provide { std.sys.Clock.Test, std.sys.Env.Empty, std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        let result = attempt_test("fails") { => try {
+            attach_text("a note", "hello")?
+            fail_check("no good")?
+        } }
+        assert result.status == .Failed && result.message == "fails: no good" && result.folder == ""
+        assert result.attachments == [Attachment { name: "a note", path: "", content_type: "text/plain" }]
+        assert !std.sys.Fs.exists("test-results")?
+        assert test_info().output_dir == "test-results/fails"
+    }
+}
+
+@tag("unit")
+test "steps are in the report with their time, inside one another, and with what failed" {
+    let env = run_env([("BLOODWRIGHT_OUTPUT", "/out")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        let result = attempt_test("steps") { => try {
+            let n: u64 = step("count") { Browser.pause(5)?; 3 }?
+            expect_equal("the count", n, 3)?
+            step_if(false, "only on a phone") { fail_check("it ran")? }?
+            step_if(true, "everywhere") { Browser.pause(1)? }?
+            step("outer") {
+                Browser.pause(10)?
+                step("inner") { Browser.pause(20)?; fail_check("no good")? }?
+            }?
+        } }
+        assert result.message == "steps: in step \"outer\" > \"inner\": no good\n  files: /out/steps"
+        assert result_text("/out/steps").contains("\"steps\":[{\"name\":\"count\",\"duration_ms\":5,\"error\":null,\"steps\":[]},{\"name\":\"only on a phone\",\"duration_ms\":0,\"error\":null,\"steps\":[],\"skipped\":true},{\"name\":\"everywhere\",\"duration_ms\":1,\"error\":null,\"steps\":[]},{\"name\":\"outer\",\"duration_ms\":30,\"error\":\"no good\",\"steps\":[{\"name\":\"inner\",\"duration_ms\":20,\"error\":\"no good\",\"steps\":[]}]}]")
+    }
+}
+
+@tag("unit")
+test "a boxed step hides the steps in it, and a failure that was caught is not the one of the test" {
+    let env = run_env([("BLOODWRIGHT_OUTPUT", "/out")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        let result = attempt_test("boxes") { => try {
+            let caught: Result<(), Error> = try step("tries") { fail_check("a try")? }
+            expect_true(caught.is_err(), "the step fails")?
+            soft(try step("soft one") { fail_check("a soft one")? })
+            step("sign in", StepOptions { boxed: true }) { step("type") { fail_check("no field")? }? }?
+        } }
+        assert result.message == "boxes: in step \"sign in\": no field\nbefore that, soft checks failed:\n  1. a soft one\n  files: /out/boxes"
+        assert result_text("/out/boxes").contains("\"steps\":[{\"name\":\"tries\",\"duration_ms\":0,\"error\":\"it failed, and the test went on\",\"steps\":[]},{\"name\":\"soft one\",\"duration_ms\":0,\"error\":\"a soft one\",\"steps\":[]},{\"name\":\"sign in\",\"duration_ms\":0,\"error\":\"no field\",\"steps\":[]}]")
+    }
+}
+
+@tag("unit")
+test "soft checks fail the test at its end, all of them" {
+    let env = run_env([("BLOODWRIGHT_OUTPUT", "/out")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        let reached = false
+        let result = attempt_test("soft") { => try {
+            soft(try expect_equal("seats", 2u64, 3))
+            soft(try expect_true(true, "fine"))
+            let got = soft_value(try to_pass(PollOptions { timeout_ms: .Some(1) }) { try { fail_check("never")? } })
+            expect_true(got.is_none(), "no value")?
+            assert soft_value(try poll_equal(1u64) { 1 }).is_some()
+            Checks { soft: true, message: "the bill" }.equal("total", "12", "13")?
+            Checks { soft: true }.that(false, "it is paid")?
+            reached = true
+        } }
+        assert reached && result.status == .Failed && result.error == ""
+        assert result.soft_failures == ["seats: got 2, not 3", "to_pass: timed out after 1ms; never (tried 2 times)", "the bill: total: got 12, not 13", "it does not hold: it is paid"]
+        assert result.message == "soft: 4 soft checks failed\n  1. seats: got 2, not 3\n  2. to_pass: timed out after 1ms; never (tried 2 times)\n  3. the bill: total: got 12, not 13\n  4. it does not hold: it is paid\n  files: /out/soft"
+        assert result_text("/out/soft").contains("\"status\":\"failed\"") && result_text("/out/soft").contains("\"soft_failures\":[\"seats: got 2, not 3\",")
+        let one = attempt_test("one") { => try { Checks { message: "the bill" }.that(false, "it is paid")? } }
+        assert one.message == "one: the bill: it does not hold: it is paid\n  files: /out/one"
+        // The state of the test before is gone.
+        assert one.soft_failures.is_empty()
+        assert attempt_test("two") { => soft(try fail_check("x")); .Ok(()) }.message == "two: 1 soft check failed\n  1. x\n  files: /out/two"
+    }
+}
+
+@tag("unit")
+test "a test can skip itself, be expected to fail, and carry notes" {
+    let env = run_env([("BLOODWRIGHT_OUTPUT", "/out")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        let went_on = false
+        let skipped = attempt_test("a", TestOptions { annotations: [Annotation { kind: "issue", description: "#7" }] }) { => try { step("one") { skip("no phone")? }?; went_on = true } }
+        assert !went_on && skipped.status == .Skipped && skipped.message == "" && skipped.error == ""
+        assert result_text("/out/a").contains("\"status\":\"skipped\"") && result_text("/out/a").contains("\"annotations\":[{\"type\":\"issue\",\"description\":\"#7\"},{\"type\":\"skip\",\"description\":\"no phone\"}]")
+        let broken = attempt_test("b") { => try { fixme()? } }
+        assert broken.status == .Skipped && broken.annotations == [Annotation { kind: "fixme" }]
+        // A failure before the skip counts.
+        assert attempt_test("c") { => try { soft(try fail_check("x")); skip()? } }.status == .Failed
+
+        let known = attempt_test("d") { => try { expect_failure("#8"); annotate("owner", "Ada"); fail_check("x")? } }
+        assert known.status == .Passed && known.error == "" && known.annotations == [Annotation { kind: "fail", description: "#8" }, Annotation { kind: "owner", description: "Ada" }]
+        assert attempt_test("e") { => expect_failure(); soft(try fail_check("x")); .Ok(()) }.status == .Passed
+        let mended = attempt_test("f") { => expect_failure(); .Ok(()) }
+        assert mended.status == .Failed && mended.message == "f: it was expected to fail, but passed\n  files: /out/f"
+        assert result_text("/out/f").contains("\"status\":\"failed\"") && result_text("/out/f").contains("\"error\":\"it was expected to fail, but passed\"")
+    }
+}
+
+@tag("unit")
+test "the test and its steps have time limits" {
+    provide { std.sys.Clock.Test, std.sys.Env.Empty, std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        // Five sixths of the 30 seconds of `blood test`.
+        let long = attempt_test("long") { => try { Browser.pause(24_999)?; Browser.pause(10)?; Browser.pause(10)? } }
+        assert long.message == "long: the test: timed out after 25000ms" && long.duration_ms == 25_000
+        let own = attempt_test("own", TestOptions { timeout_ms: .Some(100) }) { => try { to_pass() { try { fail_check("not yet")? } }? } }
+        assert own.message == "own: the test: timed out after 100ms; to_pass went on: not yet" && own.duration_ms == 100
+        assert attempt_test("no end", TestOptions { timeout_ms: .Some(0) }) { => try { Browser.pause(1_000_000)? } }.status == .Passed
+        assert attempt_test("slow", TestOptions { timeout_ms: .Some(100) }) { => try { slow("big file"); Browser.pause(299)?; Browser.pause(5)?; Browser.pause(1)? } }.message == "slow: the test: timed out after 300ms"
+        assert attempt_test("set") { => try { set_test_timeout(50); Browser.pause(51)?; Browser.pause(1)? } }.message == "set: the test: timed out after 50ms"
+
+        let stepped = attempt_test("stepped") { => try {
+            let cut: Result<(), Error> = try step("quick", StepOptions { timeout_ms: 40 }) { Browser.pause(60)?; Browser.pause(1)? }
+            expect_equal("the failure", message(cut), "the step \"quick\": timed out after 40ms")?
+            // The limit went with the step.
+            Browser.pause(100)?
+        } }
+        assert stepped.status == .Passed && stepped.duration_ms == 140
+    }
+    let env = run_env([("BLOOD_TEST_TIMEOUT_MS", "60000")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        assert attempt_test("more") { => try { expect_equal("time", test_info().timeout_ms, 50_000)? } }.status == .Passed
+    }
+}
+
+@tag("unit")
+test "poll reads until the value fits, with longer and longer pauses" {
+    provide { std.sys.Clock.Test, Browser.Nowhere } {
+        let start = Browser.now_ms()
+        let times: Vec<u64> = []
+        let got = poll({ n => n == 4 }) { times.push(Browser.now_ms() - start); times.len() }?
+        assert got == 4 && times == [0, 100, 350, 850]
+        times.clear()
+        start = Browser.now_ms()
+        let r = try poll_equal(100) { times.push(Browser.now_ms() - start); times.len() }
+        assert r.err() == .Some(.Timeout { action: "poll_equal", target: "", waited_ms: 5000, last: "the value was 9, not 100 (tried 9 times)" })
+        assert times == [0, 100, 350, 850, 1850, 2850, 3850, 4850, 5000]
+        let named: Result<u64, Error> = try poll({ n => n > 1 }, PollOptions { timeout_ms: .Some(20), intervals_ms: [5], message: "the list" }) { 1 }
+        assert named.err() == .Some(.Timeout { action: "the list: poll", target: "", waited_ms: 20, last: "the value was 1 (tried 5 times)" })
+        // What fails is not read again.
+        let reads: u64 = 0
+        let broken: Result<u64, Error> = try poll({ n => n > 1 }) { reads += 1; fail_check("no page")?; 1 }
+        assert broken.err() == .Some(.Check { detail: "no page" }) && reads == 1
+    }
+}
+
+@tag("unit")
+test "to_pass tries a block until nothing in it fails" {
+    provide { std.sys.Clock.Test, Browser.Nowhere } {
+        let start = Browser.now_ms()
+        let tries: u64 = 0
+        let got = to_pass() { try { tries += 1; expect_true(tries > 6, "enough")?; tries } }?
+        // Without a limit of its own it goes on after 5 seconds.
+        assert got == 7 && Browser.now_ms() - start == 3_850
+        let r: Result<(), Error> = try to_pass(PollOptions { timeout_ms: .Some(120) }) { try { fail_check("no")? } }
+        assert r.err() == .Some(.Timeout { action: "to_pass", target: "", waited_ms: 120, last: "no (tried 3 times)" })
+        let gone: u64 = 0
+        let lost: Result<(), Error> = try to_pass() { gone += 1; .Err(.Closed { during: "click" }) }
+        assert lost.err() == .Some(.Closed { during: "click" }) && gone == 1
+    }
+}
+
+@tag("unit")
+test "names of tests become names of folders" {
+    let rows: Vec<(str, str)> = [
+        ("the menu: opens", "the-menu-opens"), ("a/../../b", "a-b"), ("  x_1  ", "x_1"), ("Zoë", "Zo-1a6f5cbc"), ("", "test-84222325"), ("..", "test-b4a03f2d"),
+    ]
+    for (name, want) in rows { std.r#test.assert_eq_str(name, slug(name), want) }
+    let long = "word ".replace(" ", " word word word word word word word word word word word word word word word word word word ")
+    assert slug(long).len() <= 90 && slug(long) != slug("$long x")
+}
+
+@tag("unit")
+test "a test has a folder for its own files and attachments" {
+    let env = run_env([("BLOODWRIGHT_OUTPUT", "/out")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        std.sys.Fs.make_dir_all("/out/files")?
+        std.sys.write_text("/out/files/result.json", "{}")?
+        std.sys.write_text("/out/files/old.txt", "old")?
+        std.sys.write_text("/bill.csv", "a,b")?
+        let result = attempt_test("files") { => try {
+            // What an earlier run has left is gone, and a report is there from the start.
+            expect_true(!(std.sys.Fs.exists("/out/files/old.txt") ?? true), "no old files")?
+            expect_true(result_text("/out/files").contains("\"error\":\"the process ended before the test was over: by an assert that failed, by a crash, or by the time limit of blood test\""), "the early report")?
+            attach_text("a note", "hello")?
+            attach("the picture", [1, 2], "image/png")?
+            attach_file("the bill", "/bill.csv")?
+            expect_equal("path", output_path("sub/x.bin")?, "/out/files/sub/x.bin")?
+            let _ = output_path("../y")?
+        } }
+        assert result.error == "output_path(\"../y\"): the path must stay in the folder of the test"
+        assert std.sys.Fs.read_text("/out/files/attachments/1-a-note.txt")? == "hello"
+        assert std.sys.Fs.read("/out/files/attachments/2-the-picture.png")? == [1, 2]
+        assert std.sys.Fs.read_text("/out/files/attachments/3-the-bill.csv")? == "a,b"
+        assert std.sys.Fs.exists("/out/files/sub")?
+        assert result_text("/out/files").contains("\"attachments\":[{\"name\":\"a note\",\"path\":\"attachments/1-a-note.txt\",\"content_type\":\"text/plain\"},{\"name\":\"the picture\",\"path\":\"attachments/2-the-picture.png\",\"content_type\":\"image/png\"},{\"name\":\"the bill\",\"path\":\"attachments/3-the-bill.csv\",\"content_type\":\"text/csv\"}]")
+        assert attempt_test("no file") { => try { attach_file("x", "/nope")? } }.error == "attach_file(\"x\"): could not read /nope: no such file or directory"
+        for bad in ["/etc/x", "", "a/../../b"] { assert attempt_test("bad") { => try { let _ = output_path(bad)? } }.status == .Failed }
+    }
+}
+
+@tag("unit")
+test "a folder that no test has made is not emptied" {
+    let env = run_env([("BLOODWRIGHT_OUTPUT", "/out")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        std.sys.Fs.make_dir_all("/out/mine")?
+        std.sys.write_text("/out/mine/letter.txt", "dear Ada")?
+        assert attempt_test("mine") { => .Ok(()) }.status == .Passed
+        assert std.sys.Fs.read_text("/out/mine/letter.txt")? == "dear Ada"
+    }
+}
+
+@tag("unit")
+test "test_info knows the test" {
+    let env = run_env([("BLOODWRIGHT_PROJECT", "phone"), ("BLOODWRIGHT_RETRY", "1"), ("BLOODWRIGHT_SNAPSHOT_DIR", "/shots")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        let info = TestInfo { name: "", title: "", title_path: [], project: "", retry: 0, timeout_ms: 0, expected_status: .Passed, output_dir: "", snapshot_dir: "", annotations: [], attachments: [], soft_failures: [] }
+        let _ = attempt_test("guests > list > sorts") { => expect_failure(); soft(try fail_check("x")); info = test_info(); .Ok(()) }
+        assert info == TestInfo {
+            name: "guests > list > sorts", title: "sorts", title_path: ["guests", "list", "sorts"], project: "phone", retry: 1, timeout_ms: 25_000, expected_status: .Failed,
+            output_dir: "test-results/guests-list-sorts", snapshot_dir: "/shots", annotations: [Annotation { kind: "fail" }], attachments: [], soft_failures: ["x"],
+        }
+        let _ = attempt_test("s", TestOptions { snapshot_dir: "/mine" }) { => try { expect_equal("path", snapshot_path("a.png"), "/mine/a.png")? } }
+    }
+}
+
+@tag("unit")
+test "snapshots without a name take that of the test, a number and the project" {
+    let env = run_env([("BLOODWRIGHT_OUTPUT", "/out"), ("BLOODWRIGHT_PROJECT", "Big Phone")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        let first = attempt_test("the list") { => soft(try expect_own_snapshot("one")); soft(try expect_own_snapshot("two")); .Ok(()) }
+        assert first.soft_failures.len() == 2 && first.soft_failures[0] == "snapshot the-list-1-Big-Phone: there was no baseline, so this run wrote snapshots/the-list-1-Big-Phone.txt. Check it, keep it, and run again"
+        assert std.sys.Fs.read_text("snapshots/the-list-2-Big-Phone.txt")? == "two"
+        let second = attempt_test("the list") { => try { expect_own_snapshot("one")?; expect_own_snapshot("three")? } }
+        assert second.status == .Failed && second.attachments == [
+            Attachment { name: "the-list-2-Big-Phone-expected.txt", path: "the-list-2-Big-Phone-expected.txt", content_type: "text/plain" },
+            Attachment { name: "the-list-2-Big-Phone-actual.txt", path: "the-list-2-Big-Phone-actual.txt", content_type: "text/plain" },
+            Attachment { name: "the-list-2-Big-Phone-diff.txt", path: "the-list-2-Big-Phone-diff.txt", content_type: "text/plain" },
+        ]
+        assert std.sys.Fs.read_text("/out/the-list/the-list-2-Big-Phone-actual.txt")? == "three"
+        assert attempt_test("the list") { => try { expect_own_snapshot("one")?; expect_snapshot("the-list-2-Big-Phone", "two", test_snapshots())? } }.status == .Passed
+    }
+}
+
+@tag("unit")
+test "a test run that is set up wrongly fails with the reason" {
+    let rows: Vec<(str, str, str)> = [
+        ("BLOODWRIGHT_RETRY", "x", "BLOODWRIGHT_RETRY must be a number, not \"x\""),
+        ("BLOODWRIGHT_PROJECT_OPTIONS", "{\"viewPort\":{\"width\":1,\"height\":2},\"colour\":1}", "BLOODWRIGHT_PROJECT_OPTIONS: there is no setting \"colour\""),
+        ("BLOODWRIGHT_PROJECT_OPTIONS", "{\"device\":\"iPhone 99\"}", "BLOODWRIGHT_PROJECT_OPTIONS: there is no device \"iPhone 99\"; there are iPhone 13, Pixel 7, iPad 10 and Desktop Chrome, and the first three with landscape after the name"),
+        ("BLOODWRIGHT_PROJECT_OPTIONS", "{\"screenshot\":\"sometimes\"}", "BLOODWRIGHT_PROJECT_OPTIONS: \"sometimes\" is not off, on, only-on-failure or on-first-failure"),
+        ("BLOODWRIGHT_PROJECT_OPTIONS", "{\"permissions\":[\"fly\"]}", "BLOODWRIGHT_PROJECT_OPTIONS: there is no permission \"fly\""),
+    ]
+    for (name, value, why) in rows {
+        let env = run_env([(name.clone(), value.clone())])?
+        provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+            let ran = false
+            let result = attempt_test("t") { => ran = true; .Ok(()) }
+            assert result.status == .Failed && !ran
+            std.r#test.assert_eq_str(name, result.message, "t: $why")
+        }
+    }
+    let broken = try read_project("[1")
+    assert broken is .Err(.Check { detail }) && detail.starts_with("BLOODWRIGHT_PROJECT_OPTIONS: not JSON with the settings of a project: ")
+}
+
+@tag("unit")
+test "the settings of a project have the names of Playwright, or our own" {
+    let s = read_project(r#"{"device":"Pixel 7","baseURL":"http://127.0.0.1:1","locale":"de-DE","timezoneId":"Europe/Berlin","colorScheme":"dark","reducedMotion":"reduce","permissions":["geolocation","clipboard-read"],
+        "geolocation":{"latitude":1.5,"longitude":2},"javaScriptEnabled":false,"acceptDownloads":true,"testIdAttribute":"data-id","navigationTimeout":7000,"userAgent":"me","extraHTTPHeaders":{"X-A":"1"},
+        "httpCredentials":{"username":"u","password":"p","send":"always"},"offline":true,"ignoreHTTPSErrors":true,"bypassCSP":true,"serviceWorkers":"block","storageState":"s.json","timeout":9,"actionTimeout":8,
+        "proxy":{"server":"127.0.0.1:3128","bypass":"a.test, b.test"},"screenshot":"on","page_files":"off","trace":"on","screen":null}"#)?
+    let phone = bloodwright.devices.pixel_7()
+    assert s.context == ContextOptions {
+        base_url: "http://127.0.0.1:1", locale: "de-DE", timezone: "Europe/Berlin", media: Media { color_scheme: .Some(.Dark), reduced_motion: .Some(true) }, permissions: [.Geolocation, .Clipboard],
+        geolocation: .Some(Geolocation { latitude: 1.5, longitude: 2.0 }), java_script: false, accept_downloads: true, test_id_attribute: "data-id", navigation_timeout_ms: 7000, user_agent: "me",
+        proxy: .Some(Proxy { server: "127.0.0.1:3128", bypass: ["a.test", "b.test"] }), screen: .None, ..phone.clone()
+    }
+    assert s.headers == [("X-A", "1")] && s.credentials == .Some(HttpCredentials { username: "u", password: "p", always: true })
+    assert s.offline && s.any_certificate && s.bypass_csp && s.no_workers && s.state_file == "s.json"
+    assert s.timeout_ms == .Some(9) && s.action_timeout_ms == .Some(8) && s.screenshot == .Some(.On) && s.page_files == .Some(.Off)
+    let turned = read_project(r#"{"viewport":{"width":5,"height":6},"device":"iPad (gen 10) landscape","base_url":"http://x.test"}"#)?.context
+    assert turned.viewport == .Some(Viewport { width: 5, height: 6 }) && turned.screen == .Some(Viewport { width: 1180, height: 820 }) && turned.base_url == "http://x.test"
+
+    // What the test says goes before that.
+    let both = with_options(s, TestOptions { context: ContextOptions { locale: "fr-FR", viewport: .Some(Viewport { width: 1, height: 2 }) }, timeout_ms: .Some(1), screenshot: .Some(.Off) })
+    assert both.context == ContextOptions { locale: "fr-FR", viewport: .Some(Viewport { width: 1, height: 2 }), ..s.context.clone() }
+    assert both.timeout_ms == .Some(1) && both.action_timeout_ms == .Some(8) && both.screenshot == .Some(.Off) && both.page_files == .Some(.Off)
+    let every = ContextOptions {
+        viewport: .Some(Viewport { width: 1, height: 2 }), accept_downloads: true, device_scale_factor: .Some(2.0), screen: .Some(Viewport { width: 3, height: 4 }), is_mobile: true, has_touch: true,
+        user_agent: "a", locale: "b", timezone: "c", geolocation: .Some(Geolocation { latitude: 1.0, longitude: 1.0 }), permissions: [.Midi], media: Media { more_contrast: .Some(true) }, java_script: false,
+        base_url: "d", storage_state: .Some(read_storage_state(r#"{"cookies":[],"origins":[]}"#)?), proxy: .Some(Proxy { server: "e" }), test_id_attribute: "f", downloads_dir: "/g", navigation_timeout_ms: 1,
+        record_har: .Some(HarRecording { path: "/h.har" }),
+    }
+    assert laid_over(ContextOptions {}, every) == every && laid_over(every, ContextOptions {}) == every
+}

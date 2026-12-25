@@ -1,0 +1,67 @@
+// Snapshots that take their name from the test: its name and a counter. The baselines are in the snapshot
+// folder of the test, and what a mismatch leaves is attached to the test.
+
+namespace bloodwright
+
+/// Where the test keeps its snapshots, for the calls that take a name:
+/// `page.expect_screenshot("menu", bloodwright.test_snapshots())?`.
+pub fn test_snapshots() -> SnapshotOptions needs { Test } { in_test(Test.state(), SnapshotOptions {}) }
+
+/// The folders of `options`, where they say nothing, as the test has them.
+priv fn in_test(state: TestState, options: SnapshotOptions) -> SnapshotOptions {
+    let dir = if options.dir.is_empty() { state.snapshot_dir.clone() } else { options.dir.clone() }
+    let results_dir = if options.results_dir.is_empty() && state.writes { state.folder.clone() } else { options.results_dir.clone() }
+    SnapshotOptions { dir, results_dir, ..options.clone() }
+}
+
+/// The path of the baseline `name`, which needs its ending: `snapshot_path("menu.png")`.
+pub fn snapshot_path(name: str) -> str needs { Test } { std.path.join(Test.state().snapshot_dir, name) }
+
+/// The next name: "the-menu-opens-1", and with a project "the-menu-opens-1-phone".
+priv fn next_snapshot() -> str needs { Test } {
+    Test.change(.SnapshotNamed)
+    let state = Test.state()
+    "${slug(state.name)}-${state.unnamed}${if state.setup.project.is_empty() { "" } else { "-${slug(state.setup.project)}" }}"
+}
+
+/// As `Page.expect_screenshot`, with a name from the test. The first one in a test is always the same
+/// one, so the order of these calls must not change.
+pub fn Page.expect_own_screenshot(p: Page, options: SnapshotOptions = SnapshotOptions {}) needs { Browser, Test, std.sys.Fs, std.sys.Env } fails { Error } {
+    let name = next_snapshot()
+    let own = in_test(Test.state(), options)
+    with_evidence(own, name, ".png", "image/png", try p.expect_screenshot(name, own))?
+}
+
+/// As `Locator.expect_screenshot`, with a name from the test.
+pub fn Locator.expect_own_screenshot(l: Locator, options: SnapshotOptions = SnapshotOptions {}) needs { Browser, Test, std.sys.Fs, std.sys.Env } fails { Error } {
+    let name = next_snapshot()
+    let own = in_test(Test.state(), options)
+    with_evidence(own, name, ".png", "image/png", try l.expect_screenshot(name, own))?
+}
+
+/// As `Locator.expect_aria_snapshot`, with a name from the test.
+pub fn Locator.expect_own_aria_snapshot(l: Locator, options: SnapshotOptions = SnapshotOptions {}) needs { Browser, Test, std.sys.Fs, std.sys.Env } fails { Error } {
+    let name = next_snapshot()
+    let own = in_test(Test.state(), options)
+    with_evidence(own, name, ".aria.yml", "text/plain", try l.expect_aria_snapshot(name, own))?
+}
+
+/// As `expect_snapshot`, with a name from the test.
+pub fn expect_own_snapshot(text: str, options: SnapshotOptions = SnapshotOptions {}) needs { Test, std.sys.Fs, std.sys.Env } fails { Error } {
+    let name = next_snapshot()
+    let own = in_test(Test.state(), options)
+    with_evidence(own, name, ".txt", "text/plain", try expect_snapshot(name, text, own))?
+}
+
+/// Attaches the files that a mismatch has left in the folder of the test, and passes the failure on.
+priv fn with_evidence(own: SnapshotOptions, name: str, ending: str, content_type: str, r: Result<(), Error>) needs { Test, std.sys.Fs } fails { Error } {
+    let .Err(e) = r else { return }
+    let state = Test.state()
+    if state.writes && own.results_dir == state.folder && e is .Snapshot { .. } {
+        for what in ["expected", "actual", "diff"] {
+            let file = "$name-$what$ending"
+            if std.sys.Fs.exists(std.path.join(state.folder, file)) ?? false { Test.change(.Attach(Attachment { name: file.clone(), path: file, content_type: content_type.clone() })) }
+        }
+    }
+    fail e.clone()
+}
