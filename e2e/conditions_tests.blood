@@ -64,9 +64,10 @@ test "each wait ends when the page changes" {
 test "each wait says what it saw last" {
     provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
         let context = bloodwright.new_context()?
-        let page = context.new_page()?.with_timeout(60)
+        let page = context.new_page()?
         page.set_content(STATES)?
         page.run("document.title = 'Home'")?
+        let page = page.with_timeout(60)
         let box = page.locator("#box")
         let late = "timed out after 60ms;"
         assert before_count(message(try box.wait_for_hidden())) == "wait_for_hidden locator(\"#box\"): $late element was visible: <div#box>"
@@ -171,6 +172,7 @@ test "the viewport: in it, partly in it, scrolled into it and cut off by a box" 
         page.locator("#cut").scroll_into_view()?
         page.locator("#cut").wait_in_viewport_ratio(1.0)?
         // What is visible in full stays where it is.
+        page.run("scrollBy(0, 60)")?
         let y = page.eval<f64>("scrollY")?
         page.locator("#cut").scroll_into_view()?
         assert page.eval<f64>("scrollY")? == y

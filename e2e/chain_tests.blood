@@ -45,6 +45,8 @@ test "a locator finds inside what another one matched" {
         // One is in the other, and the order is that of the document.
         page.set_content("<div><i>1</i><div><i>2</i></div><i>3</i></div>")?
         assert page.locator("div").locator("i").all_texts()? == ["1", "2", "3"]
+        page.set_content("<div id=outer><p id=inner><i>1</i></p><i>2</i></div>")?
+        assert page.locator("i").parent().first().attr("id")? == .Some("outer")
         context.close()?
     }
 }
@@ -95,8 +97,9 @@ test "exact text and patterns find the smallest element" {
 test "a chain that finds nothing says at which step" {
     provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
         let context = bloodwright.new_context()?
-        let page = context.new_page()?.with_timeout(60)
+        let page = context.new_page()?
         page.set_content(TABLES)?
+        let page = page.with_timeout(60)
         let r = try page.locator("tr").filter_text("Zoe").locator("button").click()
         assert message(move r).starts_with(r#"click locator("tr").filter_text("Zoe").locator("button"): timed out after 60ms; element was missing: nothing matched step 2 of 3 (checked "#)
         let r = try page.locator("tr").first().locator("input").nth(5).text()
