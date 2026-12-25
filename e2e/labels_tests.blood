@@ -71,6 +71,10 @@ test "tags come from files, and are given back" {
             assert page.insert_script_tag(.ModuleContent("window.late = 1"))?.eval<str>("el => el.type")? == "module"
             assert page.insert_style_tag(.Url("/lib.css"))?.eval<str>("el => el.localName + ' ' + el.rel")? == "link stylesheet"
             assert page.insert_style_tag(.Content("p { margin: 3px }"))?.eval<str>("el => el.textContent")? == "p { margin: 3px }"
+            // In a frame, here one of another site.
+            let kid = frame_of(page, "kid")?.document()
+            assert kid.add_script_file(js)?.eval<str>("el => said + ' ' + location.hostname")? == "é localhost"
+            assert kid.add_style_file(css)?.eval<str>("el => el.ownerDocument.location.hostname")? == "localhost"
             assert message(try page.insert_script_tag(.Url("/missing"))).contains("the script from /missing could not be loaded")
         }?
         let gone = "${folder.path()}/none"
