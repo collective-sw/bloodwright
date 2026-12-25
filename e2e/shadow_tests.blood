@@ -1,0 +1,65 @@
+namespace e2e
+
+// Open shadow roots are part of the page for every finder. Closed ones are not reachable.
+
+const SHADOWS: str = r##"<h2>Outside</h2><my-card id=card><span slot=name id=slotted>Ada</span></my-card><my-secret></my-secret>
+    <script>
+      const open = (tag, html, mode = "open") => customElements.define(tag, class extends HTMLElement {
+        constructor() { super(); this.attachShadow({ mode }).innerHTML = html; }
+      });
+      open("my-field", `<label for=f>Guest name</label><input id=f placeholder="Type here"><p part=note data-testid=note>Deep note</p>`);
+      open("my-card", `<section class=box><h2>Inside</h2><slot name=name></slot><button id=go title="Send it" onclick="this.textContent = 'Sent'">Go</button><my-field></my-field><img alt=Logo width=5 height=5></section>`);
+      open("my-secret", `<button>Hidden away</button>`, "closed");
+    </script>"##
+
+@tag("chrome")
+test "every finder goes into open shadow roots, however deep" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(SHADOWS)?
+        assert page.locator("h2").all_texts()? == ["Outside", "Inside"]
+        assert page.by_text_exact("Deep note").count()? == 1
+        assert page.by_role("button").named_exact("Go").count()? == 1
+        assert page.by_label("Guest name").attr("id")? == .Some("f")
+        assert page.by_placeholder("type").count()? == 1 && page.by_title("send").count()? == 1 && page.by_alt_text("logo").count()? == 1
+        assert page.by_test_id("note").text()? == "Deep note"
+        // Combinators cross the borders, on both sides.
+        assert page.locator("#card .box my-field p").count()? == 1
+        assert page.locator("my-card > section > h2").count()? == 1
+        assert page.locator("#card").locator("input").count()? == 1
+        assert page.locator("h2 + my-card button").count()? == 1
+        assert page.locator("my-field").filter_has(page.by_text("Deep note")).count()? == 1
+        assert page.locator("section").filter_text("Deep note").count()? == 1
+        assert page.by_test_id("note").locator_xpath("..").count()? == 0
+        // What is in a slot belongs to the page and is drawn in the root.
+        assert page.locator("#slotted").text()? == "Ada"
+        assert page.locator("#card").text()?.contains("Ada")
+        assert page.by_text_exact("Hidden away").count()? == 0 && page.by_role("button").named("Hidden").count()? == 0
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "actions and checks work inside shadow roots" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(SHADOWS)?
+        page.by_role("button").named("Go").click()?
+        page.locator("#go").expect(.Text("Sent"))?
+        let field = page.by_label("Guest name")
+        field.fill("Ada")?
+        field.expect(.Value("Ada"))?
+        field.expect(.Focused)?
+        field.press_sequentially(" L")?
+        assert field.value()? == "Ada L"
+        // For the page, the element that holds the root has the focus. In the root it is the field.
+        page.locator("#card").expect(.Focused)?
+        assert before_count(message(try page.locator("#go").with_timeout(60).expect(.Focused))) == "expect(Focused) locator(\"#go\"): timed out after 60ms; element was not focused, but <my-field> was"
+        // A lid in the page covers what is in the root.
+        page.run("document.body.insertAdjacentHTML('beforeend', '<div id=lid style=\"position: fixed; inset: 0\"></div>')")?
+        assert before_count(message(try page.locator("#go").with_timeout(60).click())) == "click locator(\"#go\"): timed out after 60ms; element was covered by <div#lid>"
+        context.close()?
+    }
+}

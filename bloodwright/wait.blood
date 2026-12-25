@@ -100,6 +100,9 @@ priv fn not_yet(p: Probe) -> str {
         "no part of" => "${p.what} was \"${quoted(p.detail)}\" and did not contain \"${quoted(p.value ?? "")}\"",
         "other list" => "the ${p.what} were ${quoted(p.detail)}, not ${quoted(p.value ?? "")}",
         "no part of list" => "the ${p.what} were ${quoted(p.detail)} and did not contain ${quoted(p.value ?? "")} in this order",
+        // A tree has lines, so it is not cut to one.
+        "other tree" => "the ${p.what} was\n${p.detail}\n",
+        "still" if p.what == "aria snapshot" => "the ${p.what} was\n${p.detail}\n",
         "still" => "${p.what} was \"${quoted(p.detail)}\"",
         "still plain" => "${p.what} was ${quoted(p.detail)}",
         "still list" => "the ${p.what} were ${quoted(p.detail)}",

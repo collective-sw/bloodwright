@@ -72,6 +72,10 @@ pub enum Check {
     /// The text of `aria-errormessage`. Only an element that is invalid has one.
     ErrorMessage(str),
     ErrorMessageMatching(str),
+    /// The tree of roles and names in it fits this one, which is written as `Locator.aria_snapshot`
+    /// writes it. What the template leaves out does not matter: a name, a state, or an element among
+    /// others. `/pattern/` can stand for a name or a text.
+    AriaSnapshot(str),
     // ---- Checks of several elements ----
     /// Exactly this many elements match.
     Count(u64),
@@ -128,6 +132,7 @@ pub fn Check.to_string(c: Check) -> str {
         .DescriptionMatching(text) => "DescriptionMatching(${json_string(text)})",
         .ErrorMessage(text) => "ErrorMessage(${json_string(text)})",
         .ErrorMessageMatching(text) => "ErrorMessageMatching(${json_string(text)})",
+        .AriaSnapshot(_) => "AriaSnapshot(..)",
         .Count(n) => "Count($n)",
         .Texts(texts) => "Texts(${strings_js(texts)})",
         .TextsMatching(texts) => "TextsMatching(${strings_js(texts)})",
@@ -222,6 +227,7 @@ priv fn check_look(check: Check, options: ExpectOptions) -> Look {
         .DescriptionMatching(pattern) => string_look(Source { kind: "accessible description" }, "pattern", pattern, options),
         .ErrorMessage(text) => string_look(Source { kind: "accessible error message" }, "exact", text, options),
         .ErrorMessageMatching(pattern) => string_look(Source { kind: "accessible error message" }, "pattern", pattern, options),
+        .AriaSnapshot(tree) => Look { reach: .One, js: "$ARIA_JS.check", arg: tree.clone(), roles: true },
         .Count(n) => Look { reach: .Every, js: LOOK_COUNT, arg: "$n" },
         .Texts(texts) => every_look(text_source(options), "all", list_js("exact", texts, options)),
         .TextsMatching(patterns) => every_look(text_source(options), "all", list_js("pattern", patterns, options)),
