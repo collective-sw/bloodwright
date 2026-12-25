@@ -197,3 +197,24 @@ test "a page that stands still is in its video, also after it got another size" 
         }
     }
 }
+
+@tag("chrome")
+test "a trace has the pictures of a page that was open before, and none when it did not ask" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        // The first context has no video, so only the trace asks for pictures. The second has one.
+        for (options, screenshots) in [(bloodwright.ContextOptions {}, true), (filmed("${folder.path()}/videos"), false)] {
+            let context = bloodwright.new_context_with(options)?
+            let page = context.new_page()?
+            page.set_content(DANCE)?
+            page.run("box.className = 'run'")?
+            context.tracing().start(bloodwright.TraceRecording { screenshots })?
+            page.wait_ms(300)?
+            let path = "${folder.path()}/$screenshots.zip"
+            context.tracing().stop(path)?
+            assert trace_lines(unzipped(path)?)?.any({ line => line.r#type == "screencast-frame" }) == screenshots
+            context.close_and_save()?
+        }
+    }
+}
