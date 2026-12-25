@@ -75,7 +75,7 @@ priv fn set_up_page(session: str, context: str, options: ContextOptions) needs {
         Browser.change_page(session, .Device(device))
         cdp_set_device(session, device)?
     } else if options.viewport is .Some(size) { cdp_set_viewport(session, size)? }
-    if options.has_touch { cdp_set_touch(session)? }
+    if options.has_touch { cdp_emulate_touch(session)? }
     if !options.user_agent.is_empty() || !options.locale.is_empty() { cdp_set_user_agent(session, options.user_agent, options.locale, options.is_mobile)? }
     if !options.locale.is_empty() { set_locale(session, options.locale)? }
     if !options.timezone.is_empty() { set_timezone(session, options.timezone)? }

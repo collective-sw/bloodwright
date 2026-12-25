@@ -567,7 +567,7 @@ priv fn read_news(method: str, event: std.json.Cursor) -> News fails { std.json.
         },
         "Page.downloadWillBegin" => {
             let params = event.field("params")?
-            .DownloadBegun { id: params.field("guid")?.as_str()?, name: params.str_or("suggestedFilename", "")? }
+            .DownloadBegun { id: params.field("guid")?.as_str()?, name: params.str_or("suggestedFilename", "")?, url: params.str_or("url", "")? }
         },
         "Browser.downloadProgress" => {
             let params = event.field("params")?
@@ -680,7 +680,7 @@ priv fn cdp_set_device(session: str, device: Device) needs { Browser } fails { E
     let _ = cdp_call(session, "Emulation.setDeviceMetricsOverride", params, COMMAND_TIMEOUT_MS)?
 }
 
-priv fn cdp_set_touch(session: str) needs { Browser } fails { Error } {
+priv fn cdp_emulate_touch(session: str) needs { Browser } fails { Error } {
     let _ = cdp_call(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true,"maxTouchPoints":1}"#, COMMAND_TIMEOUT_MS)?
 }
 
@@ -820,4 +820,9 @@ priv fn cdp_is_action(frame: str) -> bool {
     let name: view str = frame[at + method.len()..frame.len()]
     for start in ["Input.dispatch", "Input.insertText\"", "Page.navigate", "Page.reload\""] { if name.starts_with(start) { return true } }
     false
+}
+
+/// Breaks a download off. Chrome takes it well when that is over.
+priv fn cdp_cancel_download(context: str, id: str) needs { Browser } fails { Error } {
+    let _ = cdp_call("", "Browser.cancelDownload", "{\"guid\":${json_string(id)},\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?
 }

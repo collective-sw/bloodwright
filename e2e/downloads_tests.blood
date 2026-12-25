@@ -1,0 +1,80 @@
+// Downloads while they run, and their files.
+
+namespace e2e
+
+/// Takes the next request on `listener`, sends the head and the first 4 of the 8 bytes of a file, and
+/// runs `body` with the connection, which is closed after it.
+@inline
+fn with_half_a_file(listener: std.os.Fd, body: |std.os.Fd| -> () fails E) needs { std.sys.Net } fails { std.sys.IoError, E } {
+    let socket = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move socket)
+    let request = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(socket, mut request, 65_536)?
+    std.sys.Net.send(socket, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 8\r\nContent-Disposition: attachment; filename=\"plan.zip\"\r\n\r\nhalf"))?
+    body(socket)?
+}
+
+@tag("chrome")
+test "a download can be watched, finished and broken off" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { accept_downloads: true })?
+        let page = context.new_page()?
+
+        page.run("location.href = 'http://127.0.0.1:$port/plan'")?
+        with_half_a_file(listener) { socket =>
+            let whole = page.wait_for_download_start()?
+            assert whole.suggested_name == "plan.zip" && whole.url == "http://127.0.0.1:$port/plan"
+            assert whole.page().eval<u64>("1 + 1")? == 2
+            std.sys.Net.send(socket, std.bytes.of_str("done"))?
+            assert whole.failure()? == .None
+            let made = whole.finish()?
+            assert std.text.from_utf8_lossy(made.read()?) == "halfdone" && made.url == whole.url
+            // Too late, and no harm done.
+            whole.cancel()?
+        }?
+
+        page.run("location.href = 'http://127.0.0.1:$port/again'")?
+        with_half_a_file(listener) { _socket =>
+            let stopped = page.clone().with_timeout(300).wait_for_download_start()?
+            assert refusal(try stopped.finish()) == "finish: timed out after 300ms; \"plan.zip\" was still loading"
+            stopped.cancel()?
+            assert stopped.failure()? == .Some("canceled")
+            assert refusal(try stopped.finish()) == "finish failed: the download of \"plan.zip\" was broken off"
+        }?
+        // Both are told.
+        assert refusal(try page.clone().with_timeout(50).wait_for_download_start()) == "wait_for_download_start: timed out after 50ms; no download has begun"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the file of a download can be read, copied and deleted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = new_profile_path()?
+        defer remove_folder(folder)
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { accept_downloads: true })?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/events")?
+            page.locator("#report").click()?
+            let made = page.wait_for_download()?
+            assert made.url == "http://127.0.0.1:$port/report.csv"
+            let text = "name,seat\r\nAda,1\r\n"
+            assert std.text.from_utf8_lossy(made.read()?) == text
+            for _ in 0..2u64 { made.save_as("$folder/deep/report.csv")? }
+            made.delete()?
+            assert std.sys.Fs.read_text("$folder/deep/report.csv")? == text
+            assert refusal(try made.read()) == "read failed: could not read the download \"report.csv\": No such file or directory"
+            assert refusal(try made.delete()) == "delete failed: could not delete the download \"report.csv\": No such file or directory"
+            assert refusal(try made.save_as("$folder/b.csv")) == "save_as failed: could not copy \"report.csv\" to $folder/b.csv: No such file or directory"
+        }?
+        let closed = bloodwright.new_context()?
+        let r = try closed.new_page()?.with_timeout(20).wait_for_download_start()
+        assert refusal(move r) == "wait_for_download_start: timed out after 20ms; the context of this page refuses downloads; open it with new_context_with and accept_downloads: true"
+        closed.close()?
+        context.close()?
+    }
+}

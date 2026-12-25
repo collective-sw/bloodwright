@@ -378,11 +378,13 @@ pub struct Download {
     /// Where the file is, under a name that Chrome made up. It is deleted with the browser's profile
     /// when the browser is closed.
     pub path: str,
+    /// Where it came from. Empty when Chrome does not say.
+    pub url: str = "",
 }
 
 /// A download that has begun. `end` is known once it is over: its path, or `None` when it failed.
 @derive(Eq, Show)
-priv struct Loading { id: str, name: str, end: Option<Option<str>> = .None }
+priv struct Loading { id: str, name: str, end: Option<Option<str>> = .None, url: str = "" }
 
 /// The next file that the page downloads. Waits until all of it is there.
 ///
@@ -392,15 +394,14 @@ pub fn Page.wait_for_download(p: Page) -> Download needs { Browser } fails { Err
     let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
     loop {
         let state = Browser.page_state(p.session)
-        if first_of(state.downloads) is .Some(Loading { name, end: .Some(end), .. }) {
+        if first_of(state.downloads) is .Some(Loading { name, end: .Some(end), url, .. }) {
             Browser.change_page(p.session, .DownloadTold)
-            let .Some(path) = end else { fail .Protocol { method: "wait_for_download", detail: "the download of ${json_string(quoted(name))} was broken off" } }
-            return Download { suggested_name: name.clone(), path: path.clone() }
+            let .Some(path) = end else { fail broken_off("wait_for_download", name) }
+            return Download { suggested_name: name.clone(), path: path.clone(), url: url.clone() }
         }
         if Browser.now_ms() >= deadline {
             let last = if first_of(state.downloads) is .Some(begun) { "${json_string(quoted(begun.name))} was still loading" }
-                else if p.downloads { "no download has begun" }
-                else { "the context of this page refuses downloads; open it with new_context_with and accept_downloads: true" }
+                else { no_download(p) }
             fail .Timeout { action: "wait_for_download", target: "", waited_ms: p.timeout_ms, last }
         }
         Browser.pause(EVENT_WAIT_MS)?
