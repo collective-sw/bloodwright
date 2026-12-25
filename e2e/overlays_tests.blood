@@ -71,6 +71,11 @@ test "a handler can press a key or run a script, some times or until it is remov
         page.add_locator_handler(page.locator("#p"), .Run("log.push('never')"), bloodwright.HandlerOptions { times: .Some(0) })?
         page.locator("#p").expect(.Visible)?
         assert page.eval<Vec<str>>("log")?.is_empty()
+        // The end of one is not that of another.
+        page.add_locator_handler(page.locator("#p"), .Run("log.push('stays')"), bloodwright.HandlerOptions { no_wait_after: true })?
+        page.remove_locator_handler(page.locator("#box"))
+        page.locator("#p").expect(.Visible)?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["stays"]
         context.close()?
     }
 }

@@ -265,6 +265,10 @@ fn picture_in_frame(port: u16) needs { bloodwright.Browser } fails { bloodwright
         for (x, y) in [(1u64, 1u64), (48, 38)] { assert image_pixel(image, x, y) == RED_PIXEL }
     }
     assert page.eval<f64>("scrollY")? > 0.0 && kid.eval<f64>("scrollY")? > 0.0
+    // Half of it is beyond the right edge, where no scrolling brings it in.
+    page.run("document.querySelector('iframe').style = `position:fixed; border:0; top:0; width:300px; left:$${innerWidth - 25}px`")?
+    let cut = kid.locator("#x").screenshot()?.decode()?
+    assert (cut.width(), cut.height()) == (50, 40) && image_pixel(cut, 49, 39) == [0, 255, 0, 255] && image_pixel(cut, 48, 38) == RED_PIXEL
     // A picture of the document of a frame is one of the page.
     assert kid.document().screenshot(bloodwright.ShotOptions { scale: .Css })?.decode()?.width() == page.screenshot()?.decode()?.width()
     context.close()?

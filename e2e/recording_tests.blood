@@ -269,6 +269,8 @@ test "update writes a HAR file anew, for one page or for all" {
             // From before the call, so it does not count.
             page.goto("http://127.0.0.1:$port/go")?
             page.route_from_har(one, bloodwright.HarOptions { update: true, url: "**/fair" })?
+            // The page is recorded by now, and the context is not.
+            other.goto("http://127.0.0.1:$port/go")?
             context.route_from_har(all, bloodwright.HarOptions { update: true, update_content: .Embed, update_minimal: false })?
             page.goto("http://127.0.0.1:$port/fair")?
             other.goto("http://127.0.0.1:$port/fair")?

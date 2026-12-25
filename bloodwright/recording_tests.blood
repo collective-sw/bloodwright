@@ -76,6 +76,9 @@ test "the body of a form is the same with another mark, and not with another tex
     assert !same_body(entry, .Some(form_body("two", "y")), [("content-type", "${kind}two")])
     assert !same_body(entry, .Some(form_body("two", "x")), [("content-type", "text/plain")])
     assert same_body(entry, .None, [])
+    // No form at all, and a body of the same length.
+    let plain = Recorded { method: "POST", url: "", headers: [], post_data: .Some(std.bytes.of_str("one")), answer: Fulfillment {} }
+    assert same_body(plain, .Some(std.bytes.of_str("one")), []) && !same_body(plain, .Some(std.bytes.of_str("two")), [])
 }
 
 fn given_with(status: u64) -> Verdict { .Give { status, headers: [], body: [1] } }
