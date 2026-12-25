@@ -445,6 +445,12 @@ EOF
     has "  1 failed" "stops it, and only the failure counts"
     has "  1 did not run" "the other has no result"
     fresh
+    touch "$state/fail-first"
+    run -x --reporter json "live >"
+    exits 1 "-x with the json reporter"
+    is "$(json "$work/out" 'd["stats"]["unexpected"]')" "1" "leaves the report whole"
+    if grep -qF "Testing stopped early" "$work/err"; then ok "and says on the other stream that it stopped"; else wrong "and says on the other stream that it stopped"; fi
+    fresh
     touch "$state/fail-a" "$state/fail-b" "$state/fail-c" "$state/fail-d"
     run --max-failures 2 --workers 1 "seat >"
     has "  2 failed" "--max-failures counts the failures as they come"

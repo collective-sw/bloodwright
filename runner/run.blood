@@ -740,7 +740,13 @@ priv fn tell_start(plan: Plan, p: Progress) needs { std.sys.Stdio } {
 priv fn tell_end(plan: Plan, mut p: Progress) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if p.look.tty { for r in p.reporters { if r.name == "line" { say("\r\u{1b}[2K") } } }
     for r in p.reporters { if r.name == "dot" { say("\n") } }
-    if is_over(plan, p) { say("Testing stopped early after ${count_of(plan.max_failures, "failure", "failures")}, which is the limit.\n") }
+    if is_over(plan, p) {
+        let line = "Testing stopped early after ${count_of(plan.max_failures, "failure", "failures")}, which is the limit."
+        // Beside a report that goes to the standard output, such as that of json, the line would break it.
+        let in_words = false
+        for r in p.reporters { if r.name == "list" || r.name == "line" || r.name == "dot" { in_words = true } }
+        if in_words { say("$line\n") } else { std.sys.Stdio.eprintln(line) }
+    }
     // Those that write files come first, so that the summary can show what went wrong with them.
     let programs: Vec<Listener> = std.Vec.new_linear()
     std.mem.swap(mut programs, mut p.programs)
