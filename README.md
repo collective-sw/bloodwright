@@ -2,7 +2,22 @@
 
 Bloodwright is a browser automation library for the [Blood](https://github.com/anomalyco/blood) programming language. It drives Chrome over the Chrome DevTools Protocol, for people who write browser tests and scripts in Blood. It starts Chrome and always stops it, opens isolated contexts and pages, finds elements, clicks, types, reads, runs JavaScript with typed results and takes screenshots. Every action waits until the page is ready for it, so a test never needs to sleep.
 
-This is version 0.1.0. It is not released yet.
+This is the development version after 0.1.0. It is not released yet.
+
+It has 314 of the 530 members of Playwright's API for Chrome, and 107 more in part. [docs/playwright-coverage.md](docs/playwright-coverage.md) lists every member with its Bloodwright call, and says which ones will not be built and why. This page explains the base of the library. The guides below explain the rest.
+
+## Guides
+
+| Guide | What it covers |
+|---|---|
+| [Locators and waits](docs/0.2-locators.md) | Roles and names, labels, chained locators, filters, patterns, waits |
+| [Locators and assertions](docs/0.3-locators.md) | `expect` and `expect_not`, action options, files, drag and drop, touch, shadow roots, XPath, aria snapshots, the calls on a page |
+| [Closer to Playwright](docs/0.3-parity.md) | What each action waits for, how text is matched, and how to see why a test failed |
+| [Pages, contexts and the network](docs/0.2-page-network.md) | Viewport, media, history, mouse and keyboard, dialogs, routes, requests, downloads |
+| [The network](docs/0.3-network.md) | Full requests and responses, routes that decide in code, settings of a context, HAR files, API requests without a page |
+| [Contexts, storage, clocks and launching](docs/0.3-context.md) | Devices, language, time zone, place, permissions, saved logins, a clock for tests, launch options, PDF, coverage |
+| [Events, pages and frames](docs/0.3-events-frames.md) | The log of events, console messages, pop ups, frames of any site, workers, functions the test answers, WebSockets |
+| [Snapshots](docs/0.2-snapshots.md) | Pictures and texts compared with a stored baseline |
 
 ## Requirements
 
@@ -261,7 +276,7 @@ fn read_order(page: bloodwright.Page) -> str needs { bloodwright.Browser } fails
 | Find an element | |
 |---|---|
 | `page.locator(css)` | By CSS selector |
-| `page.by_text(text)` | The smallest element that shows the text, in any case |
+| `page.by_text(text)` | The smallest element whose text contains it, in any case. Hidden text counts too, as in Playwright |
 | `page.by_test_id(id)` | By its `data-testid` attribute |
 | `.nth(i)` | The match with number `i`, counted from 0 |
 
@@ -269,7 +284,7 @@ fn read_order(page: bloodwright.Page) -> str needs { bloodwright.Browser } fails
 |---|---|
 | `click()` | Clicks its middle with the left mouse button |
 | `fill(text)` | Replaces the text in an input, a textarea or a `contenteditable` element. An empty text clears it |
-| `press(key)` | Gives it the focus, then presses one key. `page.press(key)` presses a key wherever the focus is |
+| `press(key)` | Gives it the focus, then presses one key or a combination such as `Shift+Tab`. `page.press(key)` presses it wherever the focus is |
 
 | Read it or wait for it | |
 |---|---|
@@ -280,7 +295,7 @@ fn read_order(page: bloodwright.Page) -> str needs { bloodwright.Browser } fails
 | `is_visible()` | Answers at once. A missing element is not visible |
 
 - A locator is a plain value. It looks for its element again each time it is used, so it still works after the page has replaced the element or gone to another document.
-- A locator means one element. When several match, everything but `count` and `all_texts` fails at once with `Error.Selector`. Add `.nth(i)` or write a narrower selector.
+- A locator means one element. When several match, everything but `count` and `all_texts` fails at once with `Error.Selector`. Add `.nth(i)`, `.first()` or `.last()`, or write a narrower selector.
 - Waits last up to 5 seconds. `page.with_timeout(ms)` changes that for the page and the locators made from it, and `locator.with_timeout(ms)` for one locator. The error says what the wait saw last: `text locator("#total"): timed out after 5000ms; element was missing (checked 103 times)`.
 - `page.wait_for_url(part)` waits until the address contains `part` and the new document is parsed, so the next read does not see half a page. Images may still be loading.
 
@@ -296,9 +311,12 @@ Each action looks for its element, checks that it is ready, and looks again unti
 
 | Action | Waits until the element is there and |
 |---|---|
-| `click`, `press` | visible, enabled, at rest for two frames, and not covered by another element. Scrolls to it when it has to |
+| `click` | visible, enabled, at rest for two frames, and not covered by another element. Scrolls to it when it has to |
 | `fill` | visible, enabled and not `readonly` |
+| `press` | able to take the focus. It may be covered |
 | `text`, `attr`, `value` | nothing more |
+
+The table for every action is in [Closer to Playwright](docs/0.3-parity.md).
 
 - **Enabled** means not `disabled`, and not inside something with `aria-disabled="true"`.
 - **The error says what was wrong last:** `click locator("#go"): timed out after 5000ms; element was covered by <div#modal> (checked 151 times)`.
@@ -443,17 +461,33 @@ export BLOODWRIGHT_CHROME=/path/to/chrome-headless-shell
 node tools/compare/run.mjs /path/to/a/work/folder 12
 ```
 
+### A real suite
+
+A web app with 176 Playwright tests was ported to Bloodwright test for test. Both suites then ran against recorded answers of the app, so that the app server is no part of the time. One test fails against the recorded build in both libraries and was left out. Both sides used the same `chrome-headless-shell`, headless, with the sandbox on. Medians of 10 runs that took turns, on a 10 core Mac:
+
+| 175 tests, whole command, milliseconds | Median | Range |
+|---|---|---|
+| Bloodwright, one shared browser | 9421 | 8864 to 9830 |
+| Playwright, default workers (5) | 11505 | 11436 to 11933 |
+| Bloodwright, a browser for each test | 13568 | 13366 to 13990 |
+| Playwright, 1 worker | 40940 | 40794 to 41084 |
+
+- **With a shared browser Bloodwright is about 18 percent faster than Playwright with its default workers.** With a browser for each test it is about 18 percent slower, because it starts 175 browsers and Playwright starts 5.
+- **Every run passed** in all four rows, and the replay had an answer for every request.
+- The shared browser was already running. Two of the 175 tests still start a browser of their own (see Limits, pop ups).
+
 ## Limits
 
-- There is only the left mouse button and the single click. There is no hover, drag or double click.
-- Keys are pressed one at a time. There are no combinations such as Control and A, or Shift and Tab.
-- `fill` does not set dates, times, colors, ranges, checkboxes or select menus. Click a checkbox, and use `page.run` for the others.
-- `by_text` finds text that is displayed. It does not find hidden text, or the label of an `<input type="submit">`, which is a value.
-- Locators look in the top document only, not inside frames or a shadow root.
-- A screenshot shows the visible part of the page, as a PNG. There is no full page or element screenshot, and no way to set the window size.
-- `confirm` always gives false and `prompt` always gives null.
+- Blood cannot keep a function for later, so nothing takes a callback. Events are read from a log (`page.events`, `page.wait_for_event`), and a route answers with a fixed reply, is held for the test (`route_manual`), or asks a `RouteHandler` service.
+- Chrome only. There is no Firefox and no Safari.
+- No video, no Playwright trace files and no code recorder. Chrome's own trace can be recorded.
+- There are no element handles. A locator does what they did.
+- A closed shadow root cannot be reached, and XPath does not enter shadow roots.
+- `frame_locator` reaches frames of the same site. For a frame of another site use `page.frame(name)` or `page.frame_by_url(pattern)`, then `frame.document()`.
+- When a test run shares one browser (`BLOODWRIGHT_ENDPOINT`), a pop up is not held at its start, so the routes of its context can come too late for its first requests. A test that needs them should launch its own browser with `Wire.Launch`.
+- A second session on the same page (`page.new_cdp_session`) makes Chrome drop the emulated media of that page at its next navigation to another site.
+- API requests without a page always check certificates, and use HTTP/1.1.
 - `set_content` keeps the address and the global variables of the page, so a second one cannot declare the same top level `const` again. Go to `about:blank` first for a clean start.
-- JavaScript runs in the top frame. Frames inside the page and windows that it opens are out of reach, and so is a dialog in such a window.
 - After a page has crashed, every call on it fails at once. Close it and open a new one.
 - Only macOS on Apple silicon has been tested, and only with `chrome-headless-shell` and Chrome for Testing.
 

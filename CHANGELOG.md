@@ -1,5 +1,41 @@
 # Changelog
 
+## After 0.1.0 (unreleased)
+
+The aim of this work is to cover as much of Playwright's API for Chrome as Blood allows. `docs/playwright-coverage.md` lists all 530 members: 314 are done, 107 partly, 21 are planned and 88 will not be built.
+
+### New
+
+- **Assertions.** `expect` and `expect_not` on locators and pages, with about 45 checks: state, text, value, attributes, classes, CSS, role, accessible name, count, viewport, URL and title.
+- **Locators.** By role and accessible name, label, placeholder, alt text, title and XPath. Chained locators, `first`, `last`, `filter_*`, `and`, `or`, patterns, and frames. Open shadow roots are searched.
+- **Actions.** Hover, double click, right and middle click, modifiers, positions, `force` and `trial`, `check`, `select_option`, `press_sequentially`, key combinations, files for a file input, drag and drop, touch `tap`, `dispatch_event`.
+- **Snapshots.** Pictures of a page or an element and texts, compared with a stored baseline, with a PNG decoder and encoder. Aria snapshots.
+- **Pages.** Viewport, media, history, init scripts, full page screenshots, PDF, content helpers, script and style tags, navigation options.
+- **Events.** A log of events for pages and contexts: console messages, page errors, dialogs, pop ups, downloads, requests, workers, WebSockets.
+- **Pop ups and frames.** Pop ups are full pages. Frames of any site can be read, clicked and typed in.
+- **Network.** Full requests and responses, routes for a page or a context that fulfill, abort, change, fall back, are held for the test or ask a `RouteHandler`, extra headers, offline, HTTP passwords, HAR replay, WebSocket routes, and an API client without a page.
+- **Contexts.** Device, scale, touch, user agent, language, time zone, place, permissions, base address, proxy, saved logins in Playwright's file format, cookies, and a clock for tests.
+- **Launching.** Channel, environment, proxy, slow motion, a folder for downloads, a kept profile.
+- **Chrome features.** JavaScript and CSS coverage, a session for raw protocol commands, Chrome's trace.
+- **Workers, handles and bindings.** Workers and service workers, `JsHandle`, and functions that the page calls and the test answers.
+- `bloodwright.expect_ok(try { ... })?` prints the message of an error that ends a test.
+
+### Changed
+
+- Text is matched as Playwright matches it: against the text in the document, shown or not. `by_text` can therefore find more than in 0.1. `filter_visible()` narrows it.
+- `press` only needs the element to take the focus. It no longer waits until nothing covers it.
+- `Locator.press` and `Page.press` take combinations such as `Control+A`.
+- `hover` and the other pointer actions leave the mouse where it is for the raw mouse calls that follow.
+- The calls on a page that take a selector use the first match, as in Playwright. `strict: true` makes several matches an error.
+- Finders enter open shadow roots.
+- `ContextOptions` is no longer `Copy`.
+- Some calls need `std.sys.Fs`: snapshot baselines, saved logins, downloads and files for a file input. They say so in their `needs`.
+
+### Not there
+
+- Callbacks. Blood cannot keep a function for later, so events are read from a log and nothing is called back.
+- Firefox, Safari, video, Playwright trace files, the code recorder, element handles.
+
 ## 0.1.0 (unreleased)
 
 The first version. It is pinned to Blood 0.0.22.
