@@ -1693,3 +1693,58 @@ priv struct AgentReply { userAgent: str }
 priv fn cdp_user_agent() -> str needs { Browser } fails { Error } {
     cdp_command<AgentReply>("", "Browser.getVersion", "{}", COMMAND_TIMEOUT_MS)?.userAgent
 }
+
+// ---- Frames of another site (0.4) ------------------------------------------------------------
+
+/// The error of a document that is gone, which `is_context_lost` knows.
+priv fn cdp_context_lost() -> Error { .Protocol { method: "Runtime.evaluate", detail: "Cannot find context with specified id" } }
+
+@derive(std.Json)
+priv struct NodeRow { frameId: Option<str> }
+
+@derive(std.Json)
+priv struct NodeReply { node: NodeRow }
+
+/// The id of the frame that the `<iframe>` which the JavaScript `frame` gives shows. Empty when that is
+/// no frame. An element that is gone is told as a document that is.
+priv fn cdp_frame_of(session: str, frame: str, timeout_ms: u64) -> str needs { Browser } fails { Error } {
+    let reply = cdp_call(session, "Runtime.evaluate", "{\"expression\":${json_string(frame)}}", timeout_ms)?
+    // Without an object, a new document has taken the place of the one that kept it.
+    let found = std.json.decode<ObjectReply>(reply) ?? fail cdp_context_lost()
+    let id = json_string(found.result.objectId)
+    let r = try cdp_command<NodeReply>(session, "DOM.describeNode", "{\"objectId\":$id}", timeout_ms)
+    Browser.tell(session, "Runtime.releaseObject", "{\"objectId\":$id}")?
+    match move r {
+        .Ok(described) => described.node.frameId ?? "",
+        .Err(.Protocol { detail, .. }) if detail != PAGE_CLOSED && detail != PAGE_CRASHED => fail cdp_context_lost(),
+        .Err(e) => fail e,
+    }
+}
+
+/// Where the document in the `<iframe>` of `frame` starts, in the window of the process that `holder`,
+/// the document around it, is in. Does not scroll.
+priv fn cdp_frame_corner(holder: str, frame: str) -> (f64, f64) needs { Browser } fails { Error } {
+    let ask = cdp_frame_owner_command(holder, frame)
+    let owner = cdp_call(holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
+    let box = try { cdp_owner_box_command(holder, owner)? } catch { bad => fail unexpected_reply(ask.method, bad) }
+    let reply = cdp_call(holder, box.method, box.params, COMMAND_TIMEOUT_MS)?
+    try { cdp_box_corner(reply)? } catch { bad => fail unexpected_reply(box.method, bad) }
+}
+
+/// Scrolls the documents around the `<iframe>` of `frame` until a point of the document in it can be
+/// seen. `holder` is as in `cdp_frame_corner`.
+priv fn cdp_show_in_frame(holder: str, frame: str, x: f64, y: f64) needs { Browser } fails { Error } {
+    let ask = cdp_frame_owner_command(holder, frame)
+    let owner = cdp_call(holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
+    let box = try { cdp_owner_box_command(holder, owner)? } catch { bad => fail unexpected_reply(ask.method, bad) }
+    let reply = cdp_call(holder, box.method, box.params, COMMAND_TIMEOUT_MS)?
+    let show = try { cdp_show_command(holder, owner, reply, x, y)? } catch { bad => fail unexpected_reply(box.method, bad) }
+    let _ = cdp_call(holder, show.method, show.params, COMMAND_TIMEOUT_MS)?
+}
+
+/// How far a document is scrolled, to the right and down.
+priv fn cdp_scrolled(session: str) -> (f64, f64) needs { Browser } fails { Error } {
+    let json = cdp_evaluate(session, "[scrollX, scrollY]", COMMAND_TIMEOUT_MS)? ?? "[]"
+    let both = try { std.json.decode<Vec<f64>>(json)? } catch { bad => fail unexpected_reply("Runtime.evaluate", bad) }
+    (both.get(0) ?? 0.0, both.get(1) ?? 0.0)
+}

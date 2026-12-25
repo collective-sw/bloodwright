@@ -86,7 +86,17 @@ priv fn await_page(p: Page, action: str, target: str, js: str) needs { Browser }
 ///
 /// An element in a frame has its place in the window as well, not in the frame.
 pub fn Locator.bounding_box(l: Locator) -> Rect needs { Browser } fails { Error } {
-    await_element(l, "bounding_box", LOOK_BOX, "")?.rect ?? fail .Decode { detail: "the element has no box" }
+    let wait = locator_wait(l, "bounding_box")
+    let js = chain_js(l, .One, LOOK_BOX, "")
+    loop {
+        let found = wait_ready(mut wait, l.session, js)?
+        let rect = found.rect ?? fail .Decode { detail: "the element has no box" }
+        if !is_in_frame(found.session) { return rect }
+        match try window_corner(found.session) {
+            .Ok((dx, dy)) => return Rect { x: rect.x + dx, y: rect.y + dy, ..rect },
+            .Err(e) => retry_in_frame(mut wait, l, found, e)?,
+        }
+    }
 }
 
 /// Runs a JavaScript expression about the element, which is `el` in it, and decodes its JSON value.

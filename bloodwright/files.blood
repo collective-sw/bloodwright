@@ -20,8 +20,8 @@ pub fn Locator.set_input_files(l: Locator, paths: Vec<str>) needs { Browser, std
         let _ = wait_ready(mut wait, l.session, chain_js(l, .One, "$FILE_INPUT_JS($GIVE_FILES)", "[]"))?
         return
     }
-    let _ = wait_ready(mut wait, l.session, chain_js(l, .One, "$FILE_INPUT_JS($KEEP_INPUT)", "${files.len()}"))?
-    try { cdp_set_files(l.session, KEPT_INPUT_JS, files, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
+    let found = wait_ready(mut wait, l.session, chain_js(l, .One, "$FILE_INPUT_JS($KEEP_INPUT)", "${files.len()}"))?
+    try { cdp_set_files(found.session, KEPT_INPUT_JS, files, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
 }
 
 /// Chooses files that are not on the disk. Otherwise as `set_input_files`.

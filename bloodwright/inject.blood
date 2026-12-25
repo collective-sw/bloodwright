@@ -29,11 +29,18 @@ priv struct Probe {
     /// For the states `other value` and `other json`: what has another value, such as
     /// `attribute "href"`.
     what: str = ""
+    /// Where the answer is from: the session of the locator, or that of a frame of another site that its
+    /// steps led into. Only `look_across` sets it.
+    session: str = ""
 }
 
 /// Finds elements and hands them to `look(it, arg, tools)`: the one element that is meant, or all
 /// of them as an array when `every` is true. `look` may be async, and what it returns is added to
 /// the answer.
+///
+/// When a step leads into a frame of another site, no script here can follow. The frame is kept for
+/// `KEPT_FRAME_JS`, and the answer is `another site` with the number of the steps that are done. `by` is
+/// then `steps from 2` in the document of that frame, and `want` is still all of the steps.
 ///
 /// `by`, `want` and `index` are one step, or `by` is `steps` and `want` an array of them. The first
 /// step searches the document, and each further one searches what the step before it found, or
@@ -321,10 +328,15 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
     if (text.startsWith("text=")) return byTextSelector(scopes, text.slice(5).trim());
     return byCss(scopes, text.startsWith("css=") ? text.slice(4) : selector);
   };
-  const enter = frame => {
+  // `done` is how many steps lead here, or 0 for a locator inside another.
+  const enter = (frame, done) => {
     const no = detail => stop({ state: "unusable", element: nameOf(frame), detail });
     if (frame.contentDocument === undefined) no("is not a frame");
-    if (frame.contentDocument === null) no("is a frame from another origin, and a locator cannot look into it");
+    if (frame.contentDocument === null) {
+      if (!done) no("is a frame from another site, and a locator inside another cannot look into it");
+      window[Symbol.for("bloodwright.frame")] = frame;
+      stop({ state: "another site", element: nameOf(frame), detail: String(done) });
+    }
     return frame.contentDocument.documentElement;
   };
   const byRole = (scopes, name, hidden) => {
@@ -348,7 +360,13 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
   };
   const keepText = (found, words, want) => { const test = matcher(words); return found.filter(el => test(fullText(el)) === want); };
   // A locator in a locator is searched in the documents where we are, unless it goes into frames.
-  const others = (steps, docs) => resolve(steps, steps.some(([kind]) => kind === "frame" || kind === "enter") ? [document] : docs).found;
+  const others = (inner, docs) => {
+    if (!inner.some(([kind]) => kind === "frame" || kind === "enter")) return resolve(inner, docs).found;
+    if (!from) return resolve(inner, [document]).found;
+    // The way to this document cannot be gone again from here. It must be the same one.
+    if (JSON.stringify(inner.slice(0, from)) !== JSON.stringify(steps.slice(0, from))) stop({ state: "invalid", detail: "the locator given to and() or or() leads into another frame" });
+    return resolve(inner, start(), from).found;
+  };
   const FILTER = {
     "has text": (found, words) => keepText(found, words, true),
     "has no text": (found, words) => keepText(found, words, false),
@@ -363,13 +381,19 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
     "parent": found => [...new Set(found.map(above).filter(Boolean))],
     "last": found => found.slice(-1),
     "enter": found => found,
-    "owner": found => [...new Set(found.map(frameOf).filter(Boolean))],
+    "owner": found => {
+      const lost = found.find(el => !frameOf(el) && el.ownerDocument.defaultView?.parent !== el.ownerDocument.defaultView);
+      if (lost) stop({ state: "unusable", element: nameOf(lost), detail: "is in a frame of another site; call owner() on the locator of the frame" });
+      return [...new Set(found.map(frameOf).filter(Boolean))];
+    },
     "foreign": (_, call) => stop({ state: "invalid", detail: `the locator given to ${call} belongs to another page` }),
   };
-  // Takes `steps` one after the other, from the documents or elements in `found` on.
-  const resolve = (steps, found) => {
-    let count = 0, nothingAt = 0, docs = found.map(scope => scope.ownerDocument ?? scope);
+  // Takes `steps` one after the other, from the documents or elements in `found` on. The first `from`
+  // of them are done. `top` for the steps of the locator itself, and not of one inside it.
+  const resolve = (steps, found, from = 0, top = false) => {
+    let count = from ? found.length : 0, nothingAt = 0, docs = found.map(scope => scope.ownerDocument ?? scope);
     for (const [i, [kind, want, index]] of steps.entries()) {
+      if (i < from) continue;
       const last = i === steps.length - 1, search = FIND[kind], inFrame = ["frame", "enter"].includes(steps[i - 1]?.[0]);
       const scopes = search && inFrame ? found.map(root => root.ownerDocument) : found;
       found = (search ?? FILTER[kind])(scopes, want, docs);
@@ -378,18 +402,20 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
       count = found.length;
       if (index !== null) found = found.slice(index, index + 1);
       if (kind === "frame" || kind === "enter") {
-        if (found.length > 1 && !last) stop({ state: "unusable", element: want ? JSON.stringify(want) : "content_frame()", detail: `matched ${count} frames; add .nth(i) or a narrower selector` });
-        found = found.map(enter).filter(Boolean);
+        if (found.length > 1 && (!last || found.some(frame => frame.contentDocument === null))) stop({ state: "unusable", element: want ? JSON.stringify(want) : "content_frame()", detail: `matched ${count} frames; add .nth(i) or a narrower selector` });
+        found = found.map(frame => enter(frame, top ? i + 1 : 0)).filter(Boolean);
         docs = found.map(root => root.ownerDocument);
       }
       if (found.length === 0 && !last) nothingAt ||= i + 1;
     }
     return { found, count, nothingAt };
   };
-  const steps = by === "steps" ? want : [[by, want, index]], about = roles?.(), deep = steps.length > 1;
+  const chain = by.startsWith("steps"), from = chain ? Number(by.slice(11)) : 0;
+  const steps = chain ? want : [[by, want, index]], about = roles?.(), deep = steps.length > 1;
+  const start = () => from ? [document.documentElement].filter(Boolean) : [document];
   let count = 0;
   try {
-    const done = resolve(steps, [document]), { found, nothingAt } = done;
+    const done = resolve(steps, start(), from, true), { found, nothingAt } = done;
     count = done.count;
     const tools = { cut, squeeze, textOf, fullText, nameOf, hiddenWhy, isDisabled, placesOf, boxOf, ratioOf, matcher, within, around, focusedIn, stop, about };
     if (every) return { count, state: "ready", ...await look(found, arg, tools) };
@@ -759,11 +785,21 @@ priv fn chain_js(l: Locator, reach: Reach, look: str, arg: str) -> str { chain_w
 
 /// The same. With `roles`, `look` gets the functions of `ROLES_JS` as `about`, whatever the steps need.
 priv fn chain_with_roles_js(l: Locator, reach: Reach, look: str, arg: str, roles: bool) -> str {
-    if l.before.is_empty() && !roles { return probe_js(l.by, l.index, reach, look, arg) }
+    // Only `steps` can go on in a frame of another site.
+    if l.before.is_empty() && !roles && !(l.by is .Frame(_)) { return probe_js(l.by, l.index, reach, look, arg) }
     let steps = all_steps(l)
     let about = roles || steps_need_roles(steps)
     "$PROBE_JS(\"steps\", ${steps_js(steps)}, null, ${reach == .Every}, $look, ${json_string(arg)}${roles_arg(about)})"
 }
+
+/// The probe `js` of `chain_js` for the document that its first `done` steps lead into.
+priv fn steps_from(js: str, done: str) -> str {
+    let head = "$PROBE_JS(\"steps"
+    if js.starts_with(head) { "$head from $done${js[head.len()..js.len()]}" } else { js.clone() }
+}
+
+/// Gives the frame of another site that a probe has met.
+priv const KEPT_FRAME_JS: str = "(() => { const key = Symbol.for('bloodwright.frame'), frame = window[key]; delete window[key]; return frame; })()"
 
 priv fn roles_arg(needed: bool) -> str { if needed { ", $ROLES_JS" } else { "" } }
 

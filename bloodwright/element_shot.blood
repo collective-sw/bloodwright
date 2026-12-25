@@ -59,19 +59,27 @@ priv fn hold_still(l: Locator, mut wait: Wait, options: SnapshotOptions) needs {
 
 /// One picture of the element. Boxes over the matches of `mask` are there only while it is taken.
 priv fn shoot(l: Locator, mut wait: Wait, mask: Vec<Locator>) -> Vec<u8> needs { Browser } fails { Error } {
-    defer unmask_quietly(l, mask)
+    let masked: Vec<str> = []
+    let shot = try shoot_masked(l, mut wait, mask, mut masked)
+    for session in masked { unmask_quietly(session) }
+    shot?
+}
+
+/// `masked` gets the sessions of the documents with a box in them.
+priv fn shoot_masked(l: Locator, mut wait: Wait, mask: Vec<Locator>, mut masked: Vec<str>) -> Vec<u8> needs { Browser } fails { Error } {
+    if !mask.is_empty() { masked.push(l.session.clone()) }
     for hidden in mask {
         if hidden.session != l.session { fail .Selector { target: locator_target(l), detail: "a locator to mask belongs to another page" } }
-        let _ = wait_answer(mut wait, l.session, chain_js(hidden, .Every, LOOK_MASK, ""))?
+        let covered = wait_answer(mut wait, l.session, chain_js(hidden, .Every, LOOK_MASK, ""))?
+        if !masked.contains(covered.session) { masked.push(covered.session.clone()) }
     }
     let found = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_SHOT, ""))?
-    let part = found.rect ?? fail .Decode { detail: "the element has no box" }
+    let rect = found.rect ?? fail .Decode { detail: "the element has no box" }
+    let part = if is_in_frame(found.session) { try { shown_part(found.session, rect)? } catch { e => fail during(wait, e, NO_REPLY) } } else { rect }
     try { cdp_clipped_screenshot(l.session, part, found.what == "beyond", answer_time(wait))? } catch { e => fail during(wait, e, "the browser had not drawn the page") }
 }
 
-priv fn unmask_quietly(l: Locator, mask: Vec<Locator>) needs { Browser } {
-    if !mask.is_empty() { cdp_run(l.session, UNMASK_JS, MIN_ANSWER_MS) ?? return }
-}
+priv fn unmask_quietly(session: str) needs { Browser } { cdp_run(session, UNMASK_JS, MIN_ANSWER_MS) ?? return }
 
 /// Scrolls the element into the window, waits until it is at rest, and tells its box in whole pixels
 /// of the document. `what` is `beyond` when it does not fit in the window.

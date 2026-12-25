@@ -11,16 +11,29 @@ const NEST_FORM: str = r#"<!DOCTYPE html><title>Form</title><body style="margin:
 <script>window.got = []; for (const kind of ['click', 'dblclick', 'mouseover', 'touchstart', 'party', 'mouseup']) addEventListener(kind, e => got.push(kind + ' ' + e.target.id), true)
 window.had = what => { const yes = got.includes(what); got.length = 0; return yes }</script>"#
 
+/// A page with `/form` of the other site in it, further down than the window shows.
+const NEST_MID: str = r#"<!DOCTYPE html><title>Mid</title><body style="margin:0"><div style="height:500px">tall</div><p id=mid>middle</p><script>
+    const inner = document.createElement('iframe')
+    inner.id = inner.name = 'inner'
+    inner.style = 'margin-left:25px; border:3px solid; width:300px; height:150px'
+    inner.src = `http://${location.hostname === 'localhost' ? '127.0.0.1' : 'localhost'}:${location.port}/form`
+    document.body.append(inner)
+</script>"#
+
 layer Nest: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/blank", 0)?
         b.add(.Get, "/form", 1)?
+        b.add(.Get, "/mid", 2)?
+        b.add(.Get, "/hello", 3)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }
         match req.route_id() {
             1 => html(200, NEST_FORM),
+            2 => html(200, NEST_MID),
+            3 => html(200, "<!DOCTYPE html><title>Hello</title><button onclick=\"this.textContent = 'done'\">Hello</button>"),
             _ => html(200, "<!DOCTYPE html><title>Blank</title>"),
         }
     }

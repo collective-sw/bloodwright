@@ -184,7 +184,7 @@ priv fn live_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, metho
         match cdp_home(method) {
             .Page => (place.page.clone(), params.clone(), false),
             .Window => {
-                let (dx, dy) = reach_frame(mux, place, method, params)?
+                let (dx, dy) = reach_frame(mux, place, method, params, timeout_ms)?
                 let moved = try { cdp_shift(params, dx, dy)? } catch { bad => fail unexpected_reply(method, bad) }
                 if cdp_point(moved) is .Some((x, y)) {
                     std.sync.Shared.with_mutex(mux) { mut m => mux_change_page(mut m, place.page, .MouseAt { x, y }) }
@@ -228,12 +228,13 @@ priv const FRAME_COVERED: str = "another element of the page covers the frame"
 priv const COVERED_WAIT_MS: u64 = 50
 
 /// Where the document that the locators count from starts, in the window of the page. When the mouse
-/// or a finger comes to it, this waits until nothing around the frame covers that point.
-priv fn reach_frame(mux: std.sync.Shared<std.sync.Mutex<Mux>>, place: Spot, method: str, params: str) -> (f64, f64) needs { Wire, std.sys.Clock } fails { Error } {
+/// or a finger comes to it, this waits until nothing around the frame covers that point, for
+/// `timeout_ms`. A command that waits for nothing has 0, and gets the time of the page.
+priv fn reach_frame(mux: std.sync.Shared<std.sync.Mutex<Mux>>, place: Spot, method: str, params: str, timeout_ms: u64) -> (f64, f64) needs { Wire, std.sys.Clock } fails { Error } {
     let frame = outer_frame(mux, place)?
     let look = cdp_is_approach(params)
     let patience = std.sync.Shared.with_mutex(mux) { mut m => if life_page(m.life, place.page) is .Some(i) { m.life.pages[i].page.timeout_ms } else { DEFAULT_TIMEOUT_MS } }
-    let deadline = deadline_after(patience)
+    let deadline = deadline_after(if timeout_ms > 0 { timeout_ms } else { patience })
     loop {
         if frame_corner(mux, place.page, frame, cdp_aim(params), look)? is .Some(corner) { return corner }
         if std.sys.Clock.now() >= deadline { fail .Protocol { method: method.clone(), detail: FRAME_COVERED } }

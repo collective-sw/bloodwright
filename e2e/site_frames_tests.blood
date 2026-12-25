@@ -1,0 +1,270 @@
+// Locators that go through frames of other sites. Each has a process of its own in these tests, as in
+// the full Chrome. The site is that of `frame_shortcuts_tests.blood`.
+
+namespace e2e
+
+fn go_across(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = nest_page(port, NEST_ONE)?
+    let kid = page.frame_locator("iframe")
+    assert kid.locator("#b").text()? == "Go"
+    kid.locator("#b").click()?
+    let frame = frame_of(page, "kid")?
+    assert frame.eval<bool>("had('click b')")?
+    // Every way to find works there, and every kind of answer.
+    assert kid.by_role("button").count()? == 3 && kid.by_role("button").named_exact("Stop").attr("id")? == .Some("b2")
+    assert kid.by_label("City").attr("id")? == .Some("city") && kid.by_text("Stop").is_visible()? && kid.by_placeholder("name").is_enabled()?
+    assert kid.by_title_exact("Tip").attr("id")? == .Some("b") && kid.by_alt_text("cat").count()? == 1
+    assert kid.locator("button").nth(1).text()? == "Stop" && kid.locator("button").last().text()? == "Stop"
+    assert kid.locator("button").filter_text("Stop").attr("id")? == .Some("b2")
+    assert kid.locator("button").and(page.frame_locator("iframe").locator("#b2")).text()? == "Stop"
+    assert kid.locator("#none").or(page.frame_locator("iframe").locator("#b2")).text()? == "Stop"
+    assert kid.locator("body").filter_has(page.locator("#b2")).count()? == 1 && kid.locator("body").filter_has(page.locator("#b3")).count()? == 0
+    assert kid.locator("button").all_texts()? == ["Go", "Stop"] && kid.locator("button").all()?.len() == 2
+    assert page.locator("iframe").content_frame().locator("#b2").text()? == "Stop"
+    assert page.main_frame().frame_locator("iframe").locator("#b2").text()? == "Stop"
+    // The document itself, and the way back.
+    assert kid.locator(":root").count()? == 1 && kid.owner().attr("name")? == .Some("kid")
+    assert page.locator("iframe").content_frame().owner().attr("name")? == .Some("kid")
+    assert kid.locator("#b").eval<str>("el.ownerDocument.title")? == "Form"
+    kid.locator("#b2").expect(.Text("Stop"))?
+    kid.locator("#b").expect_not(.Text("Stop"))?
+    kid.locator("#none").expect(.Hidden)?
+    kid.by_role("button").expect(.Count(3))?
+    // Nothing is left in the page.
+    assert page.eval<bool>("window[Symbol.for('bloodwright.frame')] === undefined")?
+}
+
+@tag("chrome")
+test "a locator goes on in a frame of another site" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try go_across(port))? }?
+    }
+}
+
+fn act_across(port: u16) needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    let page = nest_page(port, NEST_ONE)?
+    let kid = page.frame_locator("iframe")
+    let frame = frame_of(page, "kid")?
+    kid.locator("#t").fill("abc")?
+    kid.locator("#t").press("Backspace")?
+    kid.locator("#t").press_sequentially("xy")?
+    assert kid.locator("#t").value()? == "abxy"
+    kid.locator("#t").press("ControlOrMeta+a")?
+    kid.locator("#t").press("Delete")?
+    assert kid.locator("#t").value()?.is_empty()
+    kid.locator("#c").check()?
+    assert kid.locator("#c").is_checked()?
+    kid.locator("#c").uncheck()?
+    kid.locator("#c").set_checked(true)?
+    assert kid.locator("#c").is_checked()?
+    let _ = kid.locator("#s").select_option("two")?
+    assert kid.locator("#s").value()? == "two"
+    kid.locator("#f").set_input_files(["e2e/pages/plain.html"])?
+    assert frame.eval<str>("f.files[0].name")? == "plain.html"
+    kid.locator("#b").dblclick()?
+    assert frame.eval<bool>("had('dblclick b')")?
+    kid.locator("#b2").hover()?
+    assert frame.eval<bool>("had('mouseover b2')")?
+    kid.locator("#b").click(trial: true)?
+    assert !frame.eval<bool>("had('click b')")?
+    kid.locator("#b").dispatch_event("party")?
+    assert frame.eval<bool>("had('party b')")?
+    kid.locator("#from").drag_to(kid.locator("#to"))?
+    assert frame.eval<bool>("had('mouseup to')")?
+}
+
+@tag("chrome")
+test "every action works in a frame of another site" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try act_across(port))? }?
+    }
+}
+
+fn go_deep(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = nest_page(port, "<body style='margin:0'><div style='height:900px'>tall</div><iframe name=kid src='FAR/mid' style='margin-left:40px; border:7px solid; width:400px; height:300px'></iframe>")?
+    let deep = page.frame_locator("iframe").frame_locator("iframe")
+    assert deep.locator("#b2").text()? == "Stop"
+    deep.locator("#b2").click()?
+    let inner = frame_of(page, "inner")?
+    assert inner.eval<bool>("had('click b2')")?
+    deep.locator("#t").fill("deep")?
+    assert inner.value("#t")? == "deep"
+    // From the frame in the middle on, it is one step.
+    assert frame_of(page, "kid")?.frame_locator("#inner").locator("#b2").text()? == "Stop"
+    assert deep.owner().attr("id")? == .Some("inner")
+    // The numbers in messages count from the page.
+    assert before_count(refusal(try deep.locator("#none").with_timeout(0).text())) == "text frame_locator(\"iframe\").frame_locator(\"iframe\").locator(\"#none\"): timed out after 0ms; element was missing"
+    assert before_count(refusal(try deep.locator("#none").locator("p").with_timeout(0).text())) == "text frame_locator(\"iframe\").frame_locator(\"iframe\").locator(\"#none\").locator(\"p\"): timed out after 0ms; element was missing: nothing matched step 3 of 4"
+}
+
+@tag("chrome")
+test "a locator goes through frames of other sites at any depth" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try go_deep(port))? }?
+    }
+}
+
+fn place_across(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = nest_page(port, "<body style='margin:0'><div style='height:100px'>tall</div><iframe name=kid src='FAR/blank' style='margin-left:40px; border:7px solid; width:400px; height:200px'></iframe>")?
+    frame_of(page, "kid")?.set_content("<body style='margin:0; background:white'><div id=red style='position:absolute; left:10px; top:20px; width:30px; height:15px; background:rgb(255,0,0)'></div>")?
+    let red = page.frame_locator("iframe").locator("#red")
+    let box = red.bounding_box()?
+    assert (box.x, box.y, box.width, box.height) == (57.0, 127.0, 30.0, 15.0)
+    let own = frame_of(page, "kid")?.locator("#red").bounding_box()?
+    assert (own.x, own.y) == (57.0, 127.0)
+    let picture = red.screenshot()?
+    let plain = nest_page(port, "<div id=red style='width:30px; height:15px; background:rgb(255,0,0)'></div>")?
+    let same = plain.locator("#red").screenshot()?
+    assert picture.bytes == same.bytes
+    // Also when the frame, and the element in it, are below what the window shows.
+    page.set_content("<body style='margin:0'><div style='height:2000px'>tall</div><iframe name=kid src='http://localhost:$port/blank' style='margin-left:40px; border:7px solid; width:400px; height:200px'></iframe><div style='height:2000px'>tall</div>")?
+    frame_of(page, "kid")?.set_content("<body style='margin:0; background:white'><div style='height:900px'></div><div id=red style='width:30px; height:15px; background:rgb(255,0,0)'></div>")?
+    assert red.screenshot()?.bytes == same.bytes
+    assert frame_of(page, "kid")?.locator("#red").screenshot()?.bytes == same.bytes
+    let covered = red.screenshot(mask: [page.frame_locator("iframe").locator("#red")])?
+    assert covered.bytes != picture.bytes
+    // The mask is gone again.
+    assert red.screenshot()?.bytes == picture.bytes
+}
+
+@tag("chrome")
+test "the box and the picture of an element in a frame of another site are those of the window" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try place_across(port))? }?
+    }
+}
+
+fn drag_across(port: u16, apart: bool) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = nest_page(port, "<body style='margin:0'><div id=a style='width:30px; height:30px'>a</div><iframe name=kid src='FAR/blank' style='margin-left:40px; border:7px solid; width:400px; height:200px'></iframe><script>window.ups = 0; addEventListener('mouseup', e => { if (e.target.id === 'a') ups++ })</script>")?
+    let frame = frame_of(page, "kid")?
+    frame.set_content("<body style='margin:0'><div style='height:60px'></div><div id=z draggable=true ondragstart='event.dataTransfer.setData(`text/plain`, `z`)' style='width:30px; height:30px'>z</div><div id=y ondragover='event.preventDefault()' ondrop='event.preventDefault(); this.textContent = event.dataTransfer.getData(`text/plain`)' style='width:30px; height:30px'>y</div>")?
+    let kid = page.frame_locator("iframe")
+    kid.locator("#z").drag_to(kid.locator("#y"))?
+    assert kid.locator("#y").text()? == "z"
+    // With the mouse alone, also from one document to the other. Chrome gives no HTML drag to another site.
+    frame.run("addEventListener('mouseup', e => { document.title = e.target.id })")?
+    page.locator("#a").drag_to(kid.locator("#y"))?
+    assert frame.title()? == "y"
+    kid.locator("#y").drag_to(page.locator("#a"))?
+    // Inside one process, Chrome gives the mouse to the frame where the button went down until it is up.
+    assert page.eval<u64>("ups")? == if apart { 1 } else { 0 }
+    // The mouse is up again after a drag that found no place to go to.
+    let failure = refusal(try kid.locator("#y").with_timeout(300).drag_to(kid.locator("#none")))
+    assert before_count(failure) == "drag_to, dropping on frame_locator(\"iframe\").locator(\"#none\"): timed out after 300ms; element was missing"
+    assert frame.title()? == "y"
+}
+
+@tag("chrome")
+test "a drag goes from a page into a frame of another site and back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try drag_across(port, true))? }?
+    }
+}
+
+fn wait_across(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = nest_page(port, "<p>no frame yet</p>")?
+    page.run("setTimeout(() => { const f = document.createElement('iframe'); f.name = 'kid'; f.src = 'http://localhost:$port/blank'; document.body.append(f) }, 100); setTimeout(() => { document.querySelector('iframe').src = 'http://localhost:$port/form' }, 300); setTimeout(() => { document.querySelector('iframe').remove() }, 500); setTimeout(() => { const f = document.createElement('iframe'); f.src = 'http://localhost:$port/hello'; document.body.append(f) }, 700)")?
+    let hello = page.frame_locator("iframe").by_text_exact("Hello")
+    hello.click()?
+    page.frame_locator("iframe").by_text_exact("done").expect(.Visible)?
+    // From one site to the other, which is another process.
+    page.run("setTimeout(() => { document.querySelector('iframe').src = '/form' }, 100)")?
+    assert page.frame_locator("iframe").locator("#b2").text()? == "Stop"
+    page.run("setTimeout(() => { document.querySelector('iframe').src = 'http://localhost:$port/hello' }, 100)")?
+    hello.expect(.Visible)?
+}
+
+@tag("chrome")
+test "a wait goes on while a frame of another site comes, goes and changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try wait_across(port))? }?
+    }
+}
+
+fn cover_across(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = nest_page(port, "<body style='margin:0'><iframe src='FAR/hello' style='width:300px; height:200px'></iframe><div id=over style='position:fixed; inset:0; background:white'></div>")?
+    let hello = page.frame_locator("iframe").locator("button")
+    hello.expect(.Text("Hello"))?
+    let failure = refusal(try hello.clone().with_timeout(300).click())
+    assert before_count(failure) == "click frame_locator(\"iframe\").locator(\"button\"): timed out after 300ms; another element of the page covered the frame"
+    page.run("setTimeout(() => over.remove(), 150)")?
+    hello.click()?
+    hello.expect(.Text("done"))?
+}
+
+@tag("chrome")
+test "a frame of another site that is covered ends the click in time, and one that is freed takes it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try cover_across(port))? }?
+    }
+}
+
+fn refuse_across(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = nest_page(port, "<iframe src='FAR/form'></iframe><iframe src='FAR/form'></iframe><p id=p>p</p><object id=o></object>")?
+    assert refusal(try page.frame_locator("#o").locator("b").text()) == "frame_locator(\"#o\").locator(\"b\"): <object#o> is not a frame"
+    page.frame_locator("iframe").nth(1).locator("#b2").expect(.Text("Stop"))?
+    assert refusal(try page.frame_locator("iframe").locator("#b2").text()).contains("matched 2")
+    assert refusal(try page.frame_locator("#p").locator("b").text()) == "frame_locator(\"#p\").locator(\"b\"): <p#p> is not a frame"
+    let first = page.frame_locator("iframe").first()
+    assert refusal(try page.locator("body").filter_has(page.frame_locator("iframe").first().locator("#b")).text()).contains("is a frame from another site, and a locator inside another cannot look into it")
+    assert refusal(try first.locator("#b").or(page.frame_locator("iframe").last().locator("#b")).text()).contains("the locator given to and() or or() leads into another frame")
+    assert refusal(try page.frames()?[1].locator("#b").owner().text()).contains("is in a frame of another site; call owner() on the locator of the frame")
+    assert refusal(try first.locator("button").text()) == "frame_locator(\"iframe\").nth(0).locator(\"button\"): matched 2 elements; add .nth(i) or a narrower selector"
+}
+
+@tag("chrome")
+test "what a locator cannot do with a frame of another site is told" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try refuse_across(port))? }?
+    }
+}
+
+fn roles_across(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = nest_page(port, "<iframe name=kid src='FAR/blank'></iframe>")?
+    let frame = frame_of(page, "kid")?
+    frame.set_content("<button aria-pressed=true>Bold</button><button aria-pressed=false>Bold too</button><button aria-expanded=true>Menu</button><button aria-expanded=false>More</button><input type=checkbox aria-label=On checked><input type=checkbox aria-label=Off><button disabled>Stuck</button><div role=tablist><div role=tab aria-selected=true>One</div><div role=tab aria-selected=false>Two</div></div><h2>Small</h2><h3>Smaller</h3><button hidden>Secret</button>")?
+    // Once as a frame, and once through a locator.
+    for buttons in [frame.by_role("button"), page.frame_locator("iframe").by_role("button")] {
+        assert buttons.pressed(true).all_texts()? == ["Bold"] && buttons.named("bold").pressed(false).all_texts()? == ["Bold too"]
+        assert buttons.expanded(true).all_texts()? == ["Menu"] && buttons.expanded(false).all_texts()? == ["More"]
+        assert buttons.disabled(true).all_texts()? == ["Stuck"] && buttons.disabled(false).count()? == 4
+        assert buttons.named("bold").count()? == 2 && buttons.named_exact("Bold").count()? == 1 && buttons.named_exact("bold").count()? == 0 && buttons.named_matching("too$").count()? == 1
+    }
+    for boxes in [frame.by_role("checkbox"), page.frame_locator("iframe").by_role("checkbox")] {
+        assert boxes.checked(true).attr("aria-label")? == .Some("On") && boxes.checked(false).attr("aria-label")? == .Some("Off")
+    }
+    for tabs in [frame.by_role("tab"), page.frame_locator("iframe").by_role("tab")] {
+        assert tabs.selected(true).text()? == "One" && tabs.selected(false).text()? == "Two"
+    }
+    assert frame.by_role("heading").level(3).text()? == "Smaller" && page.frame_locator("iframe").by_role("heading").level(2).text()? == "Small"
+    assert frame.by_role("button").named("Secret").count()? == 0 && frame.by_role_or_hidden("button").named("Secret").count()? == 1
+    assert page.frame_locator("iframe").by_role_or_hidden("button").count()? == 6
+    assert before_count(refusal(try frame.by_role("button").pressed(true).named("More").with_timeout(0).text())) == "text by_role(\"button\").pressed(true).named(\"More\"): timed out after 0ms; element was missing"
+}
+
+@tag("chrome")
+test "roles in a frame have all the options of a page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try roles_across(port))? }?
+    }
+}
+
+// Without `--site-per-process`, Chrome keeps such frames in the process of the page. Scripts cannot look
+// into them all the same.
+
+fn stay_in_one(port: u16) needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    go_across(port)?
+    act_across(port)?
+    go_deep(port)?
+    place_across(port)?
+    drag_across(port, false)?
+    wait_across(port)?
+    cover_across(port)?
+}
+
+@tag("chrome")
+test "all of it is so too when Chrome keeps the frames in one process" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(bloodwright.LaunchOptions { args: ["--disable-site-isolation-trials", "--disable-features=IsolateOrigins,site-per-process"] }), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try stay_in_one(port))? }?
+    }
+}
