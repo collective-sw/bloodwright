@@ -210,7 +210,6 @@ test "a recording can leave out bodies and requests, and close alone does not wr
         assert !std.sys.Fs.exists(lost)?
         // It is closed all the same.
         assert (try tab.eval<u64>("1")) is .Err(_)
-        assert refusal(try bloodwright.new_context_with(recorded("a.zip"))) == "record_har failed: \"a.zip\": a packed file cannot be written; name a .har file"
         assert refusal(try bloodwright.new_context_with(recorded(""))) == "record_har failed: the path \"\" names no file"
 
         // A folder cannot be written over. The context is closed, and its error is the one of the file.

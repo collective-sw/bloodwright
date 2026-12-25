@@ -1,0 +1,102 @@
+// HAR files in a zip file, and the requests of `Context.request` in a recording.
+
+namespace e2e
+
+@derive(std.Json)
+struct ApiRow { pageref: Option<str>, _apiRequest: Option<bool>, request: HarAsked, response: HarAnswer }
+
+@derive(std.Json)
+struct ApiLog { entries: Vec<ApiRow> }
+
+@derive(std.Json)
+struct ApiHar { log: ApiLog }
+
+@tag("chrome")
+test "a recording in a zip file has the bodies as files, and answers in place of the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Fair, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = "${folder.path()}/new/fair.zip"
+        let updated = "${folder.path()}/again.zip"
+        let context = bloodwright.new_context_with(recorded(path))?
+        let page = context.new_page()?
+        page.route_from_har(updated, bloodwright.HarOptions { update: true })?
+        let site = ""
+        with_site() { port =>
+            site = "http://127.0.0.1:$port"
+            page.goto("$site/go")?
+            page.run(VOTE_BYTES)?
+            page.run("fetch('/dot').then(r => r.arrayBuffer())")?
+        }?
+        context.close_and_save()?
+        // Only its owner can read it: there are cookies in it.
+        assert std.sys.Fs.stat(path)?.mode % 512 == 384
+
+        let archive = unzipped(path)?
+        let log = std.json.decode<HarFile>(zipped_text(archive, "har.har")?)?.log
+        let image = row_of(log, "/dot")?.response.content
+        let name: str = "${std.enc.hex_str(std.crypto.sha1(dot()))}.dat"
+        assert image._file == .Some(name.clone()) && image.text.is_none() && zip.Archive.bytes(archive, name, zip.Options.default())? == dot()
+        assert log.pages.is_some() && std.json.decode<HarFile>(zipped_text(unzipped(updated)?, "har.har")?)?.log.pages.is_none()
+        // Nothing else was written.
+        assert std.sys.Fs.list("${folder.path()}/new")?.len() == 1
+
+        // The site is gone.
+        for file in [path, updated] {
+            let later = bloodwright.new_context()?
+            later.route_from_har(file)?
+            let replay = later.new_page()?
+            replay.goto("$site/go")?
+            assert replay.url()? == "$site/fair" && replay.locator("#out").text()? == "open"
+            assert replay.eval<str>(VOTE_BYTES)? == "{\"got\":${dot()}}"
+            assert replay.eval<str>("send('three')")? == "failed"
+            assert replay.eval<Vec<u8>>("fetch('/dot').then(r => r.arrayBuffer()).then(b => [...new Uint8Array(b)])")? == dot()
+            later.close()?
+        }
+    }
+}
+
+@tag("chrome")
+test "the API requests of a context are in its recording and in its trace" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live, bloodwright.Http.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = "${folder.path()}/api.har"
+        let context = bloodwright.new_context_with(recorded(path))?
+        let stranger = bloodwright.new_context()?
+        let site = ""
+        with_site() { port =>
+            site = "http://127.0.0.1:$port"
+            let page = context.new_page()?
+            page.goto("$site/")?
+            context.tracing().start(bloodwright.TraceRecording { snapshots: true })?
+            context.request().get("$site/cookies")?.expect_ok()?
+            page.request().get("$site/hop")?.expect_ok()?
+            context.request().post("$site/echo", bloodwright.ApiCall { body: .Text("mine") })?.expect_ok()?
+            context.tracing().stop("${folder.path()}/api.zip")?
+            // Of another context, and of none.
+            stranger.request().get("$site/gone")?.expect_not_ok()?
+            let api = bloodwright.new_api_context()?
+            api.get("$site/gone")?.expect_not_ok()?
+        }?
+        context.close_and_save()?
+        stranger.close()?
+        let rows = std.json.decode<ApiHar>(std.sys.Fs.read_text(path)?)?.log.entries
+        let api = [row.clone() for row in rows if row._apiRequest == .Some(true)]
+        assert std.text.join(["${row.request.method} ${row.request.url.replace(site, "")} ${row.response.status}" for row in api], ", ") == "GET /cookies 200, GET /hop 302, GET /hop2 302, GET /data 200, POST /echo 200"
+        assert api.all({ row => row.pageref.is_none() }) && !rows.any({ row => row.request.url.ends_with("/gone") }) && rows.len() > api.len()
+        assert api[0].response.content.text == .Some("{\"ok\":true}") && [one.name.clone() for one in api[0].response.cookies] == ["first", "second"]
+        assert api[1].response.redirectURL == "$site/hop2" && api[1].request.cookies.len() == 2 && api[3].response.content.text == .Some("{\"n\":7}")
+        assert (api[4].request.postData ?? return assert false).text == "mine"
+
+        // A page gets the same answer from the recording.
+        let later = bloodwright.new_page()?
+        later.route_from_har(path)?
+        later.goto("$site/data")?
+        assert later.locator("body").text()? == "{\"n\":7}"
+        later.close()?
+
+        let traced = zipped_text(unzipped("${folder.path()}/api.zip")?, "trace.network")?
+        assert traced.split("_apiRequest").len() == 6 && traced.contains("$site/hop2") && !traced.contains("/gone")
+    }
+}

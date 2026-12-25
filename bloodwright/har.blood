@@ -43,7 +43,8 @@ priv struct Archive { entries: Vec<Recorded>, not_found: WhenMissing }
 ///
 /// An entry fits a request with the same method and the same whole URL, and for a POST with the same
 /// body if there is one. Of several, the one counts whose headers are most like those of the request.
-/// Bodies can be in the file or in files beside it. A `.zip` must be unpacked first.
+/// Bodies can be in the file or in files beside it. A `.zip` has all of it in one, as
+/// `HarRecording.path` and Playwright write it.
 pub fn Page.route_from_har(p: Page, path: str, options: HarOptions = HarOptions {}) needs { Browser, std.sys.Fs } fails { Error } {
     tape_step(p.session, "route(har)", path)
     if options.update {
@@ -70,31 +71,53 @@ priv fn updated_har(path: str, options: HarOptions) -> HarRecording {
 
 priv fn har_route(path: str, options: HarOptions) -> Route needs { std.sys.Fs } fails { Error } {
     let pattern = read_pattern("route_from_har", options.url)?
-    if path.ends_with(".zip") { fail bad_har(path, "a packed file cannot be read; unpack it and name the .har file in it") }
-    let text = std.text.from_utf8_slice(har_file(path, path)?) ?? fail bad_har(path, "it is not UTF-8 text")
+    let source = if is_zip(path) { unpack_har(path)? } else { HarSource { named: path.clone(), har: path.clone(), folder: std.path.parent(path) ?? ".", archive: .None } }
+    let text = std.text.from_utf8_slice(har_file(source, source.har)?) ?? fail bad_har(path, "it is not UTF-8 text")
     let found = try { read_har(text)? } catch {
         std.json.Bad { .. } => fail bad_har(path, "it is not a HAR file, with a log and its entries"),
         std.Malformed { .. } => fail bad_har(path, "a body in it is not base64"),
     }
     let entries: Vec<Recorded> = []
     for (entry, files) in move found {
-        if !files.answer.is_empty() { entry.answer.body = har_body(path, files.answer)? }
-        if !files.posted.is_empty() { entry.post_data = .Some(har_body(path, files.posted)?) }
+        if !files.answer.is_empty() { entry.answer.body = har_body(source, files.answer)? }
+        if !files.posted.is_empty() { entry.post_data = .Some(har_body(source, files.posted)?) }
         entries.push(entry)
     }
     // What it says is in `archive`. `.Fallback` makes it go on top of a route with the same pattern.
     Route { pattern, reply: .Fallback, archive: .Some(Archive { entries, not_found: options.not_found }) }
 }
 
+/// Where a HAR file and its bodies are: in a folder, or in a packed file.
+priv struct HarSource { named: str, har: str, folder: str, archive: Option<zip.Archive> }
+
+/// The most that is taken out of a packed file, for one part and for all, so that a small file cannot
+/// fill the memory.
+priv const MAX_UNPACKED: u64 = 1024 * 1024 * 1024
+
+priv fn unpack_limits() -> zip.Options { zip.Options { max_entry_bytes: MAX_UNPACKED, max_inflated_bytes: MAX_UNPACKED, max_inflate_bytes: MAX_UNPACKED, ..zip.Options.default() } }
+
+priv fn unpack_har(path: str) -> HarSource needs { std.sys.Fs } fails { Error } {
+    let bytes = read_near(path, path)?
+    let archive = zip.Archive.from_bytes_with(bytes, unpack_limits()) ?? fail bad_har(path, "it is not a zip file, or it is broken")
+    let names = [entry.path.clone() for entry in zip.Archive.entries(archive) if entry.path.ends_with(".har")]
+    if names.is_empty() { fail bad_har(path, "there is no .har file in it") }
+    HarSource { named: path.clone(), har: names[0].clone(), folder: std.path.parent(names[0]) ?? "", archive: .Some(archive) }
+}
+
 /// The file may name what lies beside it, and nothing else.
-priv fn har_body(har: str, file: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    if file.starts_with("/") || file.split("/").contains("..") { fail bad_har(har, "the body ${json_string(file)} is not in the folder of the file") }
-    har_file(har, std.path.join(std.path.parent(har) ?? ".", file))?
+priv fn har_body(source: HarSource, file: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if file.starts_with("/") || file.split("/").contains("..") { fail bad_har(source.named, "the body ${json_string(file)} is not in the folder of the file") }
+    har_file(source, std.path.join(source.folder, file))?
 }
 
 priv fn bad_har(path: str, why: str) -> Error { .Protocol { method: "route_from_har", detail: "${json_string(path)}: $why" } }
 
-priv fn har_file(har: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+priv fn har_file(source: HarSource, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if source.archive is .Some(archive) { return zip.Archive.bytes(archive, path, unpack_limits()) ?? fail bad_har(source.named, "cannot read ${json_string(path)} in the zip file") }
+    read_near(source.har, path)?
+}
+
+priv fn read_near(har: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     try { std.sys.Fs.read(path)? } catch { e => fail bad_har(har, "cannot read ${if path == har { "it" } else { json_string(path) }}: ${std.text.ascii_lower_str(e.kind.message())}") }
 }
 
