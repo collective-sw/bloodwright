@@ -50,6 +50,8 @@ pub struct ContextOptions {
     pub java_script: bool = true,
     /// What a relative address given to `Page.goto` is relative to, such as "http://localhost:3000".
     pub base_url: str = "",
+    /// Cookies and local storage to start with, from `Context.storage_state` or `load_storage_state`.
+    pub storage_state: Option<StorageState> = .None,
 }
 
 /// Opens a context of its own for a test or a login. It lasts until it is closed or our
@@ -64,6 +66,7 @@ pub fn new_context_with(options: ContextOptions) -> Context needs { Browser } fa
     if options.accept_downloads { accept_downloads(id)? }
     let context = Context { id: id.clone(), timeout_ms: DEFAULT_TIMEOUT_MS, options: options.clone() }
     if !options.permissions.is_empty() { context.grant_permissions(options.permissions)? }
+    if options.storage_state is .Some(state) { restore_storage(context, state)? }
     context
 }
 

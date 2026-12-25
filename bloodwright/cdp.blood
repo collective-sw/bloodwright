@@ -759,3 +759,27 @@ priv fn cdp_grant_permissions(context: str, origin: str, permissions: Vec<Permis
 priv fn cdp_reset_permissions(context: str) needs { Browser } fails { Error } {
     let _ = cdp_call("", "Browser.resetPermissions", "{\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?
 }
+
+/// Deletes one cookie, by giving it an end that has passed.
+priv fn cdp_expire_cookie(context: str, cookie: Cookie) needs { Browser } fails { Error } {
+    let fields = "\"name\":${json_string(cookie.name)},\"value\":\"\",\"domain\":${json_string(cookie.domain)},\"path\":${json_string(cookie.path)},\"secure\":${cookie.secure},\"expires\":1"
+    let _ = cdp_call("", "Storage.setCookies", "{\"browserContextId\":${json_string(context)},\"cookies\":[{$fields}]}", COMMAND_TIMEOUT_MS)?
+}
+
+@derive(std.Json)
+priv struct TargetRow { url: str, browserContextId: Option<str> }
+
+@derive(std.Json)
+priv struct TargetsReply { targetInfos: Vec<TargetRow> }
+
+/// The addresses that the pages and workers of `context` are at now.
+priv fn cdp_context_urls(context: str) -> Vec<str> needs { Browser } fails { Error } {
+    let reply = cdp_command<TargetsReply>("", "Target.getTargets", "{}", COMMAND_TIMEOUT_MS)?
+    [row.url.clone() for row in reply.targetInfos if row.browserContextId == .Some(context.clone())]
+}
+
+/// Sends the requests of the page to the network, or to our routes, and not to a service worker.
+priv fn cdp_bypass_service_workers(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Network.enable", "{}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Network.setBypassServiceWorker", r#"{"bypass":true}"#, COMMAND_TIMEOUT_MS)?
+}

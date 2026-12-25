@@ -111,6 +111,7 @@ priv fn mux_hear(mut m: Mux, session: str, move news: News, now_ms: u64) -> Opti
         for page in mut m.pages { let _ = hear(mut page, news.clone(), now_ms) }
         return .None
     }
+    if news is .RequestSent(sent) && sent.id == sent.loader { note_visit(mut m.pages, session, sent.request.url) }
     let i = page_index(mut m, session)
     hear(mut m.pages[i], move news, now_ms)
 }

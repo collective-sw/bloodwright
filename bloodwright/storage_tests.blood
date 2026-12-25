@@ -1,0 +1,96 @@
+// The form of a storage state, and the rules for which cookies an address gets.
+
+namespace bloodwright
+
+const PLAYWRIGHT_STATE: str = r#"{
+  "cookies": [
+    { "name": "sid", "value": "a\"b", "domain": ".shop.test", "path": "/x", "expires": 1800000000.75, "httpOnly": true, "secure": true, "sameSite": "None" },
+    { "name": "s", "value": "", "domain": "localhost", "path": "/", "expires": -1, "httpOnly": false, "secure": false, "sameSite": "Lax", "partitionKey": "x" }
+  ],
+  "origins": [
+    { "origin": "http://localhost:3000", "localStorage": [{ "name": "token", "value": "{\"a\":1}" }], "indexedDB": [] },
+    { "origin": "https://empty.test", "localStorage": [] }
+  ]
+}"#
+
+@tag("unit")
+test "a storage state that Playwright wrote is read, and written in the same form" {
+    let state = read_storage_state(PLAYWRIGHT_STATE)?
+    assert state == StorageState {
+        cookies: [
+            Cookie { name: "sid", value: "a\"b", domain: ".shop.test", path: "/x", http_only: true, secure: true, same_site: .Some(.None), expires: .Some(1_800_000_000) },
+            Cookie { name: "s", value: "", domain: "localhost", same_site: .Some(.Lax) },
+        ],
+        origins: [
+            OriginStorage { origin: "http://localhost:3000", local_storage: [("token", "{\"a\":1}")] },
+            OriginStorage { origin: "https://empty.test" },
+        ],
+    }
+    assert state.to_json() == r#"{"cookies":[{"name":"sid","value":"a\"b","domain":".shop.test","path":"/x","expires":1800000000.0,"httpOnly":true,"secure":true,"sameSite":"None"},{"name":"s","value":"","domain":"localhost","path":"/","expires":-1.0,"httpOnly":false,"secure":false,"sameSite":"Lax"}],"origins":[{"origin":"http://localhost:3000","localStorage":[{"name":"token","value":"{\"a\":1}"}]},{"origin":"https://empty.test","localStorage":[]}]}"#
+    assert read_storage_state(state.to_json())? == state
+    // A cookie with no rule of its own gets the one that Chrome goes by.
+    assert StorageState { cookies: [Cookie { name: "a", value: "b", domain: "c" }] }.to_json().contains("\"sameSite\":\"Lax\"")
+    assert read_storage_state("{}")? == StorageState {}
+}
+
+@tag("unit")
+test "what is no storage state is refused, and a file that is none is named" {
+    assert message(try read_storage_state("[1]")).starts_with("read_storage_state failed: not a storage state: ")
+    assert message(try read_storage_state(r#"{"origins":[{"origin":"https://a.test/x"}]}"#)) == "read_storage_state failed: \"https://a.test/x\" is not a site; write it as in \"https://shop.test\""
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.Fs.write_atomic("/s/a.json", "{")?
+        assert message(try load_storage_state("/s/a.json")).starts_with("load_storage_state failed: /s/a.json is not a storage state: ")
+        std.sys.Fs.write_atomic("/s/b.json", [0xFFu8])?
+        assert message(try load_storage_state("/s/b.json")) == "load_storage_state failed: /s/b.json is not text"
+        assert message(try StorageState {}.save("/s/a.json/b.json")).starts_with("StorageState.save failed: could not write /s/a.json/b.json: ")
+        StorageState {}.save("/s/new/c.json")?
+        assert load_storage_state("/s/new/c.json")? == StorageState {}
+    }
+}
+
+@tag("unit")
+test "a cookie goes to the addresses of its host, its folder and its safety" {
+    let base = Cookie { name: "a", value: "1", domain: "shop.test" }
+    let cases: Vec<(Cookie, str, bool)> = [
+        (base.clone(), "http://shop.test", true),
+        (base.clone(), "http://SHOP.test:8080/x?y#z", true),
+        (base.clone(), "http://ada:pw@shop.test/", true),
+        (base.clone(), "http://www.shop.test/", false),
+        (base.clone(), "http://myshop.test/", false),
+        (Cookie { domain: ".shop.test", ..base.clone() }, "http://www.shop.test/", true),
+        (Cookie { domain: ".shop.test", ..base.clone() }, "http://shop.test/", true),
+        (Cookie { domain: ".shop.test", ..base.clone() }, "http://myshop.test/", false),
+        (Cookie { path: "/a", ..base.clone() }, "http://shop.test/a", true),
+        (Cookie { path: "/a", ..base.clone() }, "http://shop.test/a/b", true),
+        (Cookie { path: "/a", ..base.clone() }, "http://shop.test/ab", false),
+        (Cookie { path: "/a/", ..base.clone() }, "http://shop.test/a/b", true),
+        (Cookie { path: "/a/", ..base.clone() }, "http://shop.test/a?/a/", false),
+        (Cookie { secure: true, ..base.clone() }, "http://shop.test/", false),
+        (Cookie { secure: true, ..base.clone() }, "https://shop.test/", true),
+        (Cookie { secure: true, domain: "localhost", ..base.clone() }, "http://localhost:1/", true),
+        (Cookie { domain: "[::1]", ..base.clone() }, "http://[::1]:80/", true),
+    ]
+    for (cookie, url, goes) in cases { assert goes_to(cookie, read_place("x", url)?) == goes }
+    assert Cookie.for_url("https://shop.test", "n", "v")? == Cookie { name: "n", value: "v", domain: "shop.test", secure: true }
+    assert Cookie.for_url("http://shop.test:1/a/b?/c/", "n", "v")?.path == "/a/"
+}
+
+@tag("unit")
+test "a site is remembered for the context of the page that asked it for a document, once" {
+    let news: Vec<str> = [
+        sent("L1", "GET", "http://a.test:1/x?y", ""),
+        sent("L1", "GET", "http://a.test:1/z", ""),
+        // A redirect, a part of the page, and what has no storage.
+        sent("L1", "GET", "https://b.test", ""),
+        sent("R1", "GET", "https://part.test/a.js", ""),
+        sent("L1", "GET", "file:///a", ""),
+    ]
+    provide { std.sys.Clock.Test, Wire.Fake([deliver(news)]), Browser.Live } {
+        note_in_context("C1", .PageOpened("S1"))
+        note_in_context("C2", .PageOpened("S2"))
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert context_state("C1").origins == ["http://a.test:1", "https://b.test"]
+        assert context_state("C2").origins.is_empty()
+    }
+}

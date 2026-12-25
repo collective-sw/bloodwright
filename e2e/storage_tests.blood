@@ -1,0 +1,134 @@
+// Storage states: what one context has kept starts another, also through a file. And the calls that
+// take or delete some of the cookies of a context.
+
+namespace e2e
+
+fn visits(page: bloodwright.Page) -> str needs { bloodwright.Browser } fails { bloodwright.Error } { page.eval<str>("String(localStorage.visits)")? }
+
+fn names(cookies: Vec<bloodwright.Cookie>) -> str { std.text.join([cookie.name.clone() for cookie in cookies], " ") }
+
+@tag("chrome")
+test "a storage state carries cookies and local storage of all visited sites to a new context" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let first = bloodwright.new_context()?
+        assert first.storage_state()? == bloodwright.StorageState {}
+        let page = first.new_page()?
+        with_site() { port =>
+            let here = "http://127.0.0.1:$port"
+            let there = "http://localhost:$port"
+            page.goto("$here/visits")?
+            page.goto("$there/visits")?
+            page.reload()?
+            page.run("localStorage.setItem('naïve \"key\"', '<b>é\\\\n</b>')")?
+            // It has left both sites, and another page that is closed was on one of them.
+            page.goto("$here/")?
+            page.goto("about:blank")?
+            let state = first.storage_state()?
+            assert state.cookies.len() == 2 && state.cookies[0].http_only
+            assert state.origins == [
+                bloodwright.OriginStorage { origin: here.clone(), local_storage: [("visits", "1")] },
+                bloodwright.OriginStorage { origin: there.clone(), local_storage: [("naïve \"key\"", "<b>é\\n</b>"), ("visits", "2")] },
+            ]
+            // Reading it ran no script of the sites and left no page behind.
+            assert first.storage_state()? == state
+            assert page.url()? == "about:blank"
+
+            let again = bloodwright.new_context_with(bloodwright.ContextOptions { storage_state: .Some(bloodwright.read_storage_state(state.to_json())?) })?
+            let second = again.new_page()?
+            second.goto("$there/visits")?
+            assert visits(second)? == "3"
+            assert second.eval<str>("localStorage.getItem('naïve \"key\"')")? == "<b>é\\n</b>"
+            assert names(again.cookies_for([here.clone()])?) == "visited"
+            // Also for a site that the new context has not been to.
+            assert again.storage_state()?.origins[0] == state.origins[0]
+            again.close()?
+        }?
+        first.close()?
+    }
+}
+
+@tag("chrome")
+test "a storage state has the sites of frames, of pop up windows and of closed pages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        with_site() { port =>
+            let framed = bloodwright.new_context()?
+            let outer = framed.new_page()?
+            // Of the same site as the page, because Chrome gives other frames a storage of their own.
+            outer.goto("http://app.localhost:$port/frame/$port")?
+            outer.close()?
+            assert framed.storage_state()?.origins == [bloodwright.OriginStorage { origin: "http://frames.app.localhost:$port", local_storage: [("visits", "1")] }]
+            framed.close()?
+
+            let opener = bloodwright.new_context()?
+            let page = opener.new_page()?
+            page.goto("http://127.0.0.1:$port/")?
+            page.run("new Promise(done => { addEventListener('message', done, { once: true }); open('http://localhost:$port/visits') })")?
+            assert opener.storage_state()?.origins == [bloodwright.OriginStorage { origin: "http://localhost:$port", local_storage: [("visits", "1")] }]
+            opener.close()?
+        }?
+    }
+}
+
+@tag("chrome")
+test "a service worker of the site does not get between" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://localhost:$port/visits")?
+            page.run("navigator.serviceWorker.register('/worker.js').then(() => navigator.serviceWorker.ready)")?
+            assert context.storage_state()?.origins[0].local_storage == [("visits", "1")]
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a storage state goes through a file that only its owner can read" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = new_profile_path()?
+        defer remove_folder(folder)
+        let path = "$folder/logins/ada.json"
+        let state = bloodwright.StorageState {
+            cookies: [bloodwright.Cookie { name: "session", value: "a\"b", domain: "shop.test", secure: true, same_site: .Some(.None) }],
+            origins: [bloodwright.OriginStorage { origin: "https://shop.test", local_storage: [("theme", "dark")] }],
+        }
+        bloodwright.StorageState {}.save(path)?
+        state.save(path)?
+        assert run("/bin/ls", ["-l", path.clone()])?.starts_with("-rw-------")
+        assert run("/bin/ls", ["$folder/logins"])?.trim() == "ada.json"
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { storage_state: .Some(bloodwright.load_storage_state(path)?) })?
+        let kept = context.storage_state()?
+        assert kept == state
+        context.close()?
+        assert refusal(try bloodwright.load_storage_state("$folder/none.json")) == "load_storage_state failed: could not read $folder/none.json: No such file or directory"
+    }
+}
+
+@tag("chrome")
+test "some of the cookies: by address, and deleted by name, domain and path" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let plain = bloodwright.Cookie { name: "plain", value: "1", domain: "shop.test" }
+        context.add_cookies([
+            plain.clone(),
+            bloodwright.Cookie { name: "wide", domain: ".shop.test", http_only: true, ..plain.clone() },
+            bloodwright.Cookie.for_url("https://shop.test/a/b?c=/d/e", "deep", "2")?,
+            bloodwright.Cookie { name: "plain", domain: "other.test", secure: true, ..plain.clone() },
+        ])?
+        assert names(context.cookies_for(["http://shop.test/"])?) == "plain wide"
+        assert names(context.cookies_for(["https://www.shop.test/", "https://x.test/"])?) == "wide"
+        assert context.cookies_for(["https://shop.test/a/x", "https://other.test"])?.len() == 4
+        assert context.cookies_for([])?.is_empty()
+        context.clear_cookies_where(bloodwright.CookieFilter { name: .Some("plain"), domain: .Some("other.test") })?
+        assert context.cookies()?.len() == 3
+        context.clear_cookies_where(bloodwright.CookieFilter { path: .Some("/a/") })?
+        context.clear_cookies_where(bloodwright.CookieFilter { domain: .Some(".shop.test") })?
+        assert context.cookies()? == [plain]
+        context.clear_cookies_where(bloodwright.CookieFilter {})?
+        assert context.cookies()?.is_empty()
+        assert refusal(try context.cookies_for(["shop.test"])) == "cookies_for failed: \"shop.test\" is not an http or https address"
+        assert refusal(try bloodwright.Cookie.for_url("file:///a", "a", "b")) == "Cookie.for_url failed: \"file:///a\" is not an http or https address"
+        context.close()?
+    }
+}

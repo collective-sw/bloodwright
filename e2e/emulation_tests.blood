@@ -11,18 +11,30 @@ const LAB_PAGE: str = r#"<!DOCTYPE html><meta name="viewport" content="width=dev
 <p id=out>no script</p><button id=go>Go</button><a id=next href="other">Next</a><input id=field>
 <script>out.textContent = "script"; go.onclick = () => { out.textContent = "clicked" }</script>"#
 
+/// Counts in the local storage how often its script has run, and tells the page that opened it.
+const VISITS: str = "<!DOCTYPE html><title>Visits</title><script>localStorage.visits = Number(localStorage.visits ?? 0) + 1; opener?.postMessage(1, '*')</script>"
+
+/// A service worker that answers every page with one that counts.
+const WORKER: str = "onfetch = e => e.respondWith(new Response('<script>localStorage.visits = 1000</script>', { headers: { 'Content-Type': 'text/html' } })); oninstall = () => skipWaiting(); onactivate = e => e.waitUntil(clients.claim())"
+
 /// Beside the pages of `Site`, a site for the tests of contexts.
 layer LabSite: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
         b.add(.Get, "/headers", 1)?
         b.add(.Get, "/deep/{name}", 2)?
+        b.add(.Get, "/visits", 3)?
+        b.add(.Get, "/worker.js", 4)?
+        b.add(.Get, "/frame/{port}", 5)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }
         match req.route_id() {
             0 | 2 => html(200, LAB_PAGE),
+            3 => html(200, VISITS).with_header("Set-Cookie", "visited=yes; Path=/; HttpOnly"),
+            4 => http.Response.text(200, WORKER.clone()).with_content_type("text/javascript"),
+            5 => html(200, "<title>Outer</title><iframe src=\"http://frames.app.localhost:${req.param(0) ?? ""}/visits\"></iframe>"),
             _ => http.Response.json(200, SeenHeaders {
                 language: req.header("Accept-Language") ?? "",
                 agent: req.header("User-Agent") ?? "",

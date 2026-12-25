@@ -11,6 +11,8 @@ priv struct ContextState {
     geolocation: Option<Option<Geolocation>> = .None,
     /// The permissions given so far, by the site they are for. An empty site is every site.
     granted: Vec<Grant> = [],
+    /// Every site that its pages and their frames have asked for a document, for `storage_state`.
+    origins: Vec<str> = [],
 }
 
 /// The permissions of one site.
@@ -24,6 +26,7 @@ priv enum ContextChange {
     /// Adds to what the site may do already.
     Granted(Grant),
     GrantsGone,
+    Visited(str),
 }
 
 priv fn change_context(mut c: ContextState, move change: ContextChange) {
@@ -39,6 +42,15 @@ priv fn change_context(mut c: ContextState, move change: ContextChange) {
             c.granted.push(grant)
         },
         .GrantsGone => { c.granted = [] },
+        .Visited(origin) => if !c.origins.contains(origin) { c.origins.push(origin) },
+    }
+}
+
+/// Notes the site that the page of `session` asks for a document, with the context of the page.
+priv fn note_visit(mut pages: Vec<PageState>, session: str, url: str) {
+    let origin = site_of(url) ?? return
+    for owner in mut pages {
+        if owner.context.pages.contains(session) { return change_context(mut owner.context, .Visited(origin)) }
     }
 }
 
