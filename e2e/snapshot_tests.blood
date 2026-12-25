@@ -200,6 +200,23 @@ test "the caret is hidden only while shooting, even when the page allows no styl
 }
 
 @tag("chrome")
+test "nothing is shot before the fonts are there" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let options = bloodwright.SnapshotOptions { dir: folder.path() }
+        page.run("Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: new Promise(() => {}) } })")?
+        let r = try page.clone().with_timeout(300).expect_screenshot("fonts", options)
+        assert message(move r).starts_with("expect_screenshot \"fonts\": timed out after 300ms; the page's fonts were still loading (checked ")
+        page.run("delete document.fonts")?
+        assert message(try page.expect_screenshot("fonts", options)).contains("there was no baseline")
+        context.close()?
+    }
+}
+
+@tag("chrome")
 test "text from a page against a stored text" {
     provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
         let folder = std.r#test.TempDir.new()?

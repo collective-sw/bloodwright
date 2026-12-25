@@ -288,12 +288,14 @@ test "fonts that never come are a timeout, with no screenshot taken" {
 @tag("unit")
 test "a navigation starts the count of equal screenshots again" {
     let white = plain_png(3, 3, WHITE)?
-    // The first command is lost with the old document.
-    let script: Vec<Canned> = [Canned { method: "Runtime.evaluate", events: [refused(1, "Inspected target navigated or closed")], result: "" }]
-    for answer in move shooting([white.clone(), white.clone()]) { script.push(answer) }
+    // One screenshot of the old document, and then the third command is lost with it.
+    let script = values(["true"])
+    script.push(Canned { method: "Runtime.evaluate", events: [refused(3, "Inspected target navigated or closed")], result: "" })
+    for answer in move shooting([white.clone(), white.clone(), white]) { script.push(answer) }
     provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Env.Test, Wire.Fake(move script), Browser.Live } {
         assert message(try test_page().expect_screenshot("home", in_shots())).contains("there was no baseline")
-        assert Browser.now_ms() == 40
+        assert sent_count("Page.captureScreenshot") == 3
+        assert Browser.now_ms() == 90
     }
 }
 
