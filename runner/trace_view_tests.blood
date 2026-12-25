@@ -1,0 +1,47 @@
+namespace runner
+
+fn zipped(files: Vec<(str, str)>) -> std.bytes.Bytes fails { zip.Error } {
+    let archive = zip.Archive.new()
+    for (path, text) in files { zip.Archive.put(mut archive, path, std.bytes.of_str(text), .Deflated)? }
+    std.bytes.Bytes.from_vec(zip.Archive.to_bytes(archive))
+}
+
+test "a trace becomes one object, and only what is JSON gets into it" {
+    let bytes = zipped([
+        ("trace.trace", "{\"type\":\"context-options\"}\nnot json </script>\n{\"type\":\"before\",\"callId\":\"call@1\"}\n"),
+        ("trace.network", "{\"type\":\"resource-snapshot\"}\n"),
+        ("resources/a.css", "p{}"),
+        ("other/b", "x"),
+    ])?
+    assert trace_model(bytes) == .Some(r#"{"events":[{"type":"context-options"},{"type":"before","callId":"call@1"}],"network":[{"type":"resource-snapshot"}],"files":{"a.css":"cHt9"},"left":0}"#)
+    assert trace_model(zipped([("readme", "x")])?).is_none()
+    assert trace_model(std.bytes.Bytes.from_vec(std.bytes.of_str("not really a zip"))).is_none()
+}
+
+test "the files of a failed snapshot check belong together" {
+    assert side_of("menu-actual.png") == .Some(("menu", "actual"))
+    assert side_of("a-expected-expected.aria.yml") == .Some(("a-expected", "expected"))
+    assert side_of("the-list-2-diff.txt") == .Some(("the-list-2", "diff"))
+    for name in ["actual.png", "menu.png", "menu-actual", "menu-actual.zip", ""] { assert side_of(name).is_none() }
+    let list = [Attachment { name: name.clone(), path: name.clone(), content_type: "image/png" } for name in ["a-actual.png", "a-expected.png", "b-actual.png"]]
+    assert snapshots_of(list) == ["a"]
+}
+
+test "the page of the report compares pictures and names the commit" {
+    let r = a_report()
+    let list = [Attachment { name: "m-$side.png", path: "/$side", content_type: "image/png" } for side in ["expected", "actual"]]
+    r.cases[1].attempts[0].attachments = list
+    r.metadata = r#"{"owner": "<me>", "ci": {"buildHref": "https://ci.test/1", "prHref": "javascript:1"}, "gitDiff": "<x>"}"#
+    let shown: Map<str, Shown> = Map.new()
+    shown.insert("/expected", .Picture { data: "data:image/png;base64,AA" })
+    shown.insert("/actual", .Linked { href: "data/x-m_actual.png" })
+    let page = html_page(r, "", shown)
+    assert page.contains("<figure data-pane=\"expected\"><figcaption>Expected</figcaption><img alt=\"Expected\" src=\"data:image/png;base64,AA\"></figure>")
+    assert page.contains("<figure data-pane=\"actual\"><figcaption>Actual</figcaption><img alt=\"Actual\" src=\"data/x-m_actual.png\"></figure>")
+    assert page.contains("<dt>owner</dt><dd>&lt;me&gt;</dd>") && page.contains("<a href=\"https://ci.test/1\"") && !page.contains("javascript:1")
+    assert page.contains("<pre>&lt;x&gt;</pre>")
+}
+
+test "the texts of the pages have no dashes as pauses" {
+    for text in [PARTS_SCRIPT, PARTS_STYLE, HTML_SCRIPT] { assert !text.contains("—") && !text.contains("–") }
+}

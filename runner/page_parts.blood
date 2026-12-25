@@ -1,0 +1,301 @@
+// What the html report and UI mode have in common: the look, the comparison of pictures, videos,
+// and the view of a trace. The pages load nothing from elsewhere, so all of it is here.
+
+namespace runner
+
+priv const PARTS_STYLE: str = r##"
+.compare, .traced { margin: 12px 0 }
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 }
+.tabs button { padding: 3px 10px; font-size: 13px }
+.panes { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; align-items: start }
+.panes figure { margin: 0; min-width: 0 }
+.panes pre { margin: 4px 0 }
+.stage { position: relative; background: #fff }
+.stage div { position: absolute; inset: 0 }
+.stage img { position: absolute; left: 0; top: 0; max-width: none; border: 0 }
+.slider input { width: 100%; max-width: none; padding: 0 }
+.edge { border-left: 2px solid #c62a2f; pointer-events: none }
+video { max-width: 100%; border: 1px solid var(--line); background: #000 }
+.film { display: flex; gap: 3px; overflow-x: auto; margin: 8px 0 }
+.film button { padding: 0; border-radius: 3px; flex: none; line-height: 0 }
+.film button[aria-pressed=true] { outline: 2px solid var(--ink); outline-offset: -1px }
+.film img { height: 54px; border: 0; max-width: none; border-radius: 2px }
+.trace-main { display: grid; grid-template-columns: minmax(200px, 280px) minmax(0, 1fr); gap: 12px }
+@media (max-width: 760px) { .trace-main { grid-template-columns: 1fr } }
+.trace-steps { list-style: none; margin: 0; padding: 0; max-height: 520px; overflow: auto; border: 1px solid var(--line); border-radius: 6px }
+.trace-steps button { display: flex; gap: 8px; width: 100%; text-align: left; border: 0; border-radius: 0; font-size: 13px; overflow-wrap: anywhere; padding-block: 4px }
+.trace-steps span:first-child { flex: 1 }
+.look { position: relative; overflow: hidden; border: 1px solid var(--line); background: #fff }
+.look iframe { border: 0; transform-origin: 0 0; background: #fff; display: block; color-scheme: light }
+.spot { position: absolute; width: 18px; height: 18px; margin: -9px; border-radius: 50%; background: #c62a2f99; outline: 2px solid #fff; pointer-events: none }
+.address { font: 13px/1.5 ui-monospace, monospace; color: var(--soft); overflow-wrap: anywhere; margin: 4px 0 }
+.rows { width: 100%; border-collapse: collapse; font-size: 13px }
+.rows td, .rows th { text-align: left; vertical-align: top; padding: 4px 8px 4px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere }
+.now { background: var(--shade) }
+dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 14px; font-size: 14px; margin: 8px 0 }
+dt { color: var(--soft) } dd { margin: 0; overflow-wrap: anywhere }
+button:focus-visible, input:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid #2f6fdb; outline-offset: 1px }
+"##
+
+/// Defines `bloodwright.enhance(root)` and `bloodwright.trace(box, model)`. All that comes from a
+/// test goes in as text. A page from a trace is built in a frame that may not run scripts or load
+/// anything.
+priv const PARTS_SCRIPT: str = r##"
+const bloodwright = (() => {
+    const el = (tag, attrs, ...kids) => {
+        const e = document.createElement(tag)
+        for (const [key, value] of Object.entries(attrs ?? {})) {
+            if (key.startsWith("on")) e[key] = value
+            else if (value === true) e.setAttribute(key, "")
+            else if (value !== false && value != null) e.setAttribute(key, value)
+        }
+        e.append(...kids.flat().filter(kid => kid != null && kid !== false))
+        return e
+    }
+    const took = ms => ms < 1000 ? `${Math.round(ms)}ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)}s` : `${(ms / 60000).toFixed(1)}m`
+    /// Buttons of which one is pressed. `list` has [name, function that draws].
+    const tabs = (list, box, first) => {
+        const row = el("div", { class: "tabs", role: "group" })
+        const pick = name => {
+            for (const button of row.children) button.setAttribute("aria-pressed", button.dataset.tab === name)
+            box.replaceChildren(...[list.find(one => one[0] === name)[1]()].flat())
+        }
+        for (const [name, , label] of list) row.append(el("button", { type: "button", "data-tab": name, onclick: () => pick(name) }, label ?? name))
+        pick(first ?? list[0][0])
+        return { row, pick }
+    }
+
+    const ready = image => image.complete ? Promise.resolve() : new Promise(done => { image.onload = image.onerror = done })
+    const slider = (expected, actual) => {
+        const [below, above] = [expected.cloneNode(), actual.cloneNode()]
+        const cover = el("div", {}, above), edge = el("div", { class: "edge" }), stage = el("div", { class: "stage" }, below, cover, edge)
+        const range = el("input", { type: "range", min: 0, max: 100, value: 50, step: "any", "aria-label": "Where the actual picture begins" })
+        const move = () => { cover.style.clipPath = `inset(0 0 0 ${range.value}%)`; edge.style.left = `${range.value}%` }
+        range.oninput = move
+        move()
+        Promise.all([ready(below), ready(above)]).then(() => {
+            const width = Math.max(below.naturalWidth, above.naturalWidth, 1), height = Math.max(below.naturalHeight, above.naturalHeight, 1)
+            stage.style.maxWidth = `${width}px`
+            stage.style.aspectRatio = `${width} / ${height}`
+            for (const one of [below, above]) one.style.width = `${one.naturalWidth / width * 100}%`
+            range.style.maxWidth = `${Math.max(width, 160)}px`
+        })
+        return el("div", { class: "slider" }, el("p", { class: "kind" }, "Expected on the left, actual on the right."), range, stage)
+    }
+    const compare = box => {
+        const panes = box.querySelector(".panes"), part = name => panes.querySelector(`[data-pane=${name}]`)
+        const [expected, actual, diff] = ["expected", "actual", "diff"].map(part)
+        if (!expected?.querySelector("img") || !actual?.querySelector("img")) return
+        const list = [["Side by side", () => [expected, actual]], ["Slider", () => slider(expected.querySelector("img"), actual.querySelector("img"))]]
+        if (diff) list.push(["Difference", () => diff])
+        list.push(["Expected", () => expected], ["Actual", () => actual])
+        panes.before(tabs(list, panes).row)
+    }
+
+    const video = box => {
+        const { src, type } = box.dataset
+        // Some browsers say nothing about a type and play it all the same, so an error is told too.
+        const cannot = () => box.replaceChildren(el("p", { class: "kind" }, "This browser cannot play the video here. Download it to see it."))
+        if (document.createElement("video").canPlayType(type) === "") return cannot()
+        box.replaceChildren(el("video", { controls: true, preload: "metadata", src, onerror: cannot }))
+    }
+
+    // ---- The trace ----
+    const waiting = new Map()
+    window.bloodwrightTrace = (name, model) => { waiting.get(name)?.(model); waiting.delete(name) }
+    const traced = box => {
+        const button = box.querySelector("button")
+        button.onclick = () => {
+            button.disabled = true
+            const failed = () => { button.disabled = false; button.textContent = "The trace could not be loaded. Try again" }
+            waiting.set(box.dataset.name, model => trace(box, model))
+            document.head.append(el("script", { src: box.dataset.src, onerror: failed }))
+        }
+    }
+
+    const read = model => {
+        const steps = new Map(), looks = new Map(), films = [], logs = []
+        let title = ""
+        for (const e of model.events) {
+            if (e.type === "context-options") title = e.title ?? ""
+            else if (e.type === "before") steps.set(e.callId, { ...e, endTime: e.startTime, kids: [] })
+            else if (e.type === "input" && steps.has(e.callId)) steps.get(e.callId).point = e.point
+            else if (e.type === "after" && steps.has(e.callId)) {
+                const { type, callId, ...rest } = e
+                Object.assign(steps.get(e.callId), rest)
+            } else if (e.type === "frame-snapshot" && e.snapshot) {
+                const name = e.snapshot.snapshotName
+                looks.set(name, [...looks.get(name) ?? [], e.snapshot])
+            } else if (e.type === "screencast-frame") films.push(e)
+            else if (e.type === "console") logs.push({ time: e.time, kind: e.messageType, text: e.text, place: e.location })
+            else if (e.type === "event" && e.method === "pageError") logs.push({ time: e.time, kind: "error", text: e.params?.error?.error?.message ?? "An error in the page" })
+        }
+        const top = []
+        for (const step of steps.values()) (steps.get(step.parentId)?.kids ?? top).push(step)
+        const requests = model.network.map(one => one.snapshot).filter(Boolean)
+        const times = [...[...steps.values()].map(s => s.startTime), ...films.map(f => f.timestamp), ...logs.map(l => l.time)].filter(Number.isFinite)
+        const ends = [...[...steps.values()].map(s => s.endTime), ...times].filter(Number.isFinite)
+        const start = times.length ? Math.min(...times) : 0
+        return { title, steps, looks, films, logs, top, requests, start, end: ends.length ? Math.max(...ends) : 0, files: model.files, left: model.left }
+    }
+
+    const named = step => {
+        if (step.title) return step.title
+        const p = step.params ?? {}, what = p.selector ?? p.url ?? p.key ?? p.text ?? p.value
+        return `${step.method ?? step.class ?? "step"}${typeof what === "string" ? " " + what : ""}`
+    }
+
+    const SVG = "http://www.w3.org/2000/svg", MATH = "http://www.w3.org/1998/Math/MathML", XLINK = "http://www.w3.org/1999/xlink"
+    const POLICY = "default-src 'none'; img-src data:; font-src data:; media-src data:; style-src 'unsafe-inline' data:"
+    const without = new Set(["SCRIPT", "NOSCRIPT", "OBJECT", "EMBED", "BASE", "APPLET", "FRAMESET", "FRAME"])
+
+    /// Puts a page of the trace into `frame`.
+    const draw = (frame, look, all, files) => {
+        const doc = frame.contentDocument, base = look.html?.[2]?.[2]?.[1]?.href ?? look.frameUrl, later = []
+        const whole = (value, from) => { try { return new URL(value, from).href } catch { return "" } }
+        const inline = (value, from) => {
+            if (/^data:/i.test(value.trim())) return value
+            const file = files.get(whole(value, from).replace(/#.*/, ""))
+            return file ? `data:${file.type};base64,${file.data}` : ""
+        }
+        const css = (text, from) => text.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]*))\s*\)/g, (_, a, b, c) => `url("${inline(a ?? b ?? c, from)}")`)
+        const style = text => { const e = doc.createElement("style"); e.textContent = text; return e }
+        const build = (node, space, into) => {
+            if (typeof node === "string") { into.append(doc.createTextNode(node)); return }
+            if (!Array.isArray(node) || typeof node[0] !== "string") return
+            const [name, attrs = {}, ...kids] = node, upper = name.toUpperCase()
+            if (without.has(upper) || (upper === "META" && Object.keys(attrs).some(key => key.toLowerCase() === "http-equiv"))) return
+            if (upper === "TEMPLATE" && "__playwright_style_sheet_" in attrs) { into.append(style(css(attrs["__playwright_style_sheet_"], base))); return }
+            if (upper === "TEMPLATE" && "__playwright_shadow_root_" in attrs) {
+                let root = into
+                try { root = into.attachShadow({ mode: "open" }) } catch {}
+                for (const kid of kids) build(kid, null, root)
+                return
+            }
+            if (upper === "LINK") {
+                const file = /stylesheet/i.test(attrs.rel ?? "") && files.get(whole(attrs.href ?? "", base))
+                if (file) into.append(style(css(new TextDecoder().decode(Uint8Array.from(atob(file.data), c => c.charCodeAt(0))), whole(attrs.href, base))))
+                return
+            }
+            const own = upper === "SVG" ? SVG : upper === "MATH" ? MATH : space
+            let e
+            try { e = own ? doc.createElementNS(own, name) : doc.createElement(name) } catch { e = doc.createElement("span") }
+            for (const [key, value] of Object.entries(attrs)) {
+                const small = key.toLowerCase()
+                if (small.startsWith("on") || small.startsWith("__playwright_") || small === "srcset" || small === "ping" || small === "autofocus" || small === "autoplay") continue
+                let text = String(value)
+                if (small === "style") text = css(text, base)
+                else if ((small === "src" || small === "poster" || small === "background") || (own === SVG && small.endsWith("href") && !text.startsWith("#"))) text = inline(text, base)
+                if (upper === "IFRAME" && (small === "src" || small === "sandbox" || small === "allow")) continue
+                try { small.startsWith("xlink:") ? e.setAttributeNS(XLINK, key, text) : e.setAttribute(key, text) } catch {}
+            }
+            if (attrs["__playwright_current_src__"]) e.setAttribute("src", inline(attrs["__playwright_current_src__"], base))
+            if (upper === "STYLE") { e.textContent = css(kids.filter(kid => typeof kid === "string").join(""), base); into.append(e); return }
+            const inside = own === SVG && upper === "FOREIGNOBJECT" ? null : own
+            for (const kid of kids) build(kid, inside, e)
+            if (upper === "IFRAME") {
+                const inner = all.find(one => attrs.src === `/snapshot/${one.frameId}`)
+                e.setAttribute("sandbox", "allow-same-origin")
+                if (inner) e.addEventListener("load", () => draw(e, inner, all, files), { once: true })
+            }
+            if ("__playwright_value_" in attrs) later.push(() => { e.value = attrs["__playwright_value_"] })
+            if ("__playwright_checked_" in attrs) later.push(() => { e.checked = attrs["__playwright_checked_"] === "true" })
+            if ("__playwright_selected_" in attrs) later.push(() => { e.selected = attrs["__playwright_selected_"] === "true" })
+            if ("__playwright_dialog_open_" in attrs) later.push(() => { e.removeAttribute("open"); attrs["__playwright_dialog_open_"] === "modal" ? e.showModal() : e.show() })
+            if ("__playwright_popover_open_" in attrs) later.push(() => e.showPopover())
+            if ("__playwright_scroll_top_" in attrs) later.push(() => { e.scrollTop = Number(attrs["__playwright_scroll_top_"]) })
+            if ("__playwright_scroll_left_" in attrs) later.push(() => { e.scrollLeft = Number(attrs["__playwright_scroll_left_"]) })
+            into.append(e)
+        }
+        while (doc.documentElement) doc.documentElement.remove()
+        const holder = doc.createDocumentFragment()
+        build(look.html, null, holder)
+        doc.append(holder)
+        for (const one of later) { try { one() } catch {} }
+        for (const kind of ["click", "auxclick", "submit"]) doc.addEventListener(kind, event => event.preventDefault(), true)
+    }
+
+    const page = (look, all, files, point) => {
+        const { width = 1280, height = 720 } = look.viewport ?? {}
+        const frame = el("iframe", { sandbox: "allow-same-origin", title: "The page at this step", width, height, srcdoc: `${look.doctype ? "<!DOCTYPE html>" : ""}<meta http-equiv="Content-Security-Policy" content="${POLICY}">` })
+        const box = el("div", { class: "look" }, frame), spot = point && el("div", { class: "spot" })
+        if (spot) box.append(spot)
+        frame.addEventListener("load", () => draw(frame, look, all, files), { once: true })
+        new ResizeObserver(() => {
+            const scale = Math.min(1, box.clientWidth / width)
+            frame.style.transform = `scale(${scale})`
+            box.style.height = `${height * scale}px`
+            if (spot) { spot.style.left = `${point.x * scale}px`; spot.style.top = `${point.y * scale}px` }
+        }).observe(box)
+        return [el("p", { class: "address" }, look.frameUrl ?? ""), box]
+    }
+
+    const trace = (box, model) => {
+        const t = read(model), files = new Map()
+        for (const one of t.requests) {
+            const content = one.response?.content, data = t.files[content?._sha1]
+            if (data !== undefined) files.set((one.request?.url ?? "").replace(/#.*/, ""), { data, type: (content.mimeType ?? "").replace(/[^\w/+.-].*/, "") || "application/octet-stream" })
+        }
+        const order = []
+        const walk = (list, depth) => { for (const step of list) { order.push([step, depth]); walk(step.kids, depth + 1) } }
+        walk(t.top, 0)
+        const pictures = t.films.filter(one => t.files[one.sha1] !== undefined), jpeg = one => `data:image/jpeg;base64,${t.files[one.sha1]}`
+        const wide = Math.ceil(pictures.length / 40) || 1, strip = pictures.filter((_, i) => i % wide === 0)
+        const panel = el("div", {}), side = el("div", {}), buttons = new Map(), thumbs = new Map()
+        let open = "Before", chosen
+        const during = (time, step) => time >= step.startTime && time <= step.endTime
+        const nothing = text => el("p", { class: "kind" }, text)
+        const lookAt = (step, name) => {
+            const all = t.looks.get(name), main = all?.find(one => one.isMainFrame) ?? all?.[0]
+            return main ? page(main, all, files, step.point) : nothing("The trace has no picture of the page at this moment.")
+        }
+        const near = step => pictures.filter(one => one.timestamp <= step.endTime).at(-1) ?? pictures[0]
+        const show = step => {
+            chosen = step
+            for (const [one, button] of buttons) button.setAttribute("aria-pressed", one === step)
+            const film = near(step)
+            for (const [one, button] of thumbs) button.setAttribute("aria-pressed", one === (strip.filter(s => film && s.timestamp <= film.timestamp).at(-1) ?? strip[0]))
+            const list = [
+                ["Before", () => lookAt(step, step.beforeSnapshot)],
+                ["After", () => lookAt(step, step.afterSnapshot)],
+                ["Picture", () => film ? el("img", { alt: "The page as a picture", src: jpeg(film) }) : nothing("The trace has no pictures.")],
+                ["Call", () => call(step)],
+                ["Console", () => consoleRows(step), `Console ${t.logs.length}`],
+                ["Requests", () => requestRows(step), `Requests ${t.requests.length}`],
+            ].map(([name, make, label]) => [name, () => { open = name; return make() }, label])
+            const wanted = open
+            side.replaceChildren(tabs(list, panel, wanted).row, panel)
+        }
+        const call = step => {
+            const rows = [["Begins at", took(step.startTime - t.start)], ["Takes", took(step.endTime - step.startTime)]]
+            for (const [key, value] of Object.entries(step.params ?? {})) rows.push([key, typeof value === "string" ? value : JSON.stringify(value)])
+            for (const place of step.stack ?? []) rows.push(["In", `${place.file}:${place.line}`])
+            return [step.error && el("pre", { class: "error" }, step.error.message ?? "failed"), el("dl", {}, rows.map(([key, value]) => [el("dt", {}, key), el("dd", {}, value ?? "")]))].filter(Boolean)
+        }
+        const consoleRows = step => t.logs.length ? el("table", { class: "rows" }, el("tbody", {}, t.logs.map(one =>
+            el("tr", { class: [during(one.time, step) && "now", one.kind === "error" && "bad"].filter(Boolean).join(" ") }, el("td", {}, took(one.time - t.start)), el("td", {}, one.kind), el("td", {}, one.text), el("td", {}, one.place?.url ? `${one.place.url}:${(one.place.lineNumber ?? 0) + 1}` : ""))))) : nothing("The page wrote nothing to the console.")
+        const requestRows = step => t.requests.length ? el("table", { class: "rows" }, el("thead", {}, el("tr", {}, ["Method", "Address", "Status", "Type", "Time"].map(name => el("th", {}, name)))), el("tbody", {}, t.requests.map(one =>
+            el("tr", { class: [during(one._monotonicTime, step) && "now", !(one.response?.status > 0 && one.response.status < 400) && "bad"].filter(Boolean).join(" ") }, el("td", {}, one.request?.method ?? ""), el("td", {}, one.request?.url ?? ""), el("td", {}, one.response?.status > 0 ? String(one.response.status) : "failed"), el("td", {}, one.response?.content?.mimeType ?? ""), el("td", {}, one.time >= 0 ? took(one.time) : ""))))) : nothing("The page asked for nothing.")
+        const list = el("ol", { class: "trace-steps" }, order.map(([step, depth]) => {
+            const button = el("button", { type: "button", class: step.error ? "bad" : null, style: `padding-left: ${10 + depth * 14}px`, onclick: () => show(step) }, el("span", {}, named(step)), el("span", { class: "time" }, took(step.endTime - step.startTime)))
+            buttons.set(step, button)
+            return el("li", {}, button)
+        }))
+        const film = el("div", { class: "film" }, strip.map(one => {
+            const button = el("button", { type: "button", "aria-label": `The page after ${took(one.timestamp - t.start)}`, onclick: () => show(order.map(s => s[0]).filter(s => s.startTime <= one.timestamp).at(-1) ?? order[0][0]) }, el("img", { alt: "", src: jpeg(one) }))
+            thumbs.set(one, button)
+            return button
+        }))
+        box.replaceChildren(el("h4", {}, t.title ? `Trace of ${t.title}` : "Trace"), el("p", { class: "kind" }, `${order.length} steps in ${took(t.end - t.start)}${t.left ? `, ${t.left} large files are only in the zip` : ""}`), strip.length ? film : "", el("div", { class: "trace-main" }, list, side))
+        if (order.length) show((order.find(([step]) => step.error) ?? order[0])[0])
+        else side.replaceChildren(nothing("The trace has no steps."))
+    }
+
+    const enhance = root => {
+        for (const box of root.querySelectorAll(".compare")) compare(box)
+        for (const box of root.querySelectorAll(".video")) video(box)
+        for (const box of root.querySelectorAll(".traced[data-src]")) traced(box)
+    }
+    return { el, took, tabs, enhance, trace }
+})()
+"##

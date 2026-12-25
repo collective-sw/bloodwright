@@ -29,3 +29,99 @@ test "the page of the html report shows, filters and finds tests" {
         context.close()?
     }
 }
+
+/// A trace, a video, pictures and texts of failed snapshot checks, as the library leaves them.
+fn write_recorded(folder: str) -> Report
+    needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { bloodwright.Error, std.sys.IoError }
+{
+    let context = bloodwright.new_context_with(bloodwright.ContextOptions { viewport: .Some(bloodwright.Viewport { width: 800, height: 500 }) })?
+    let recordings = context.start_recordings(bloodwright.RecordingPlan { trace: .On, video: .On, title: "a <payment>" })?
+    let page = context.new_page()?
+    page.route("https://till.test/", .Fulfill { status: 200, content_type: "text/html", body: TILL_PAGE })?
+    page.route("https://till.test/look.css", .Fulfill { status: 200, content_type: "text/css", body: "h1 { color: rgb(1, 2, 3) }" })?
+    page.goto("https://till.test/")?
+    page.by_label("Amount").fill("12")?
+    page.locator("button").click()?
+    page.locator("p").expect(.Text("Thank you"))?
+    let files = recordings.finish(.Failed { folder: folder.clone() })?
+    context.close()?
+    let bad = attempt(.Failed, 0)
+    bad.attachments = [Attachment { name: f.name.clone(), content_type: f.content_type.clone(), path: f.path.clone() } for f in files]
+    for (name, color) in [("expected", [255u8, 0, 0]), ("actual", [0u8, 0, 255]), ("diff", [0u8, 255, 0])] {
+        let path = "$folder/menu-$name.gif"
+        std.sys.Fs.write(path, one_pixel(color))?
+        bad.attachments.push(Attachment { name: "menu-$name.png", content_type: "image/gif", path })
+        std.sys.write_text("$folder/list-$name.txt", "the $name <text>")?
+        bad.attachments.push(Attachment { name: "list-$name.txt", content_type: "text/plain", path: "$folder/list-$name.txt" })
+    }
+    let report = a_report()
+    report.metadata = r#"{"team": "a <b>", "gitCommit": {"shortHash": "abc", "subject": "One", "author": {"name": "Ada"}}, "ci": {"buildHref": "javascript:alert(1)"}, "gitDiff": "+line"}"#
+    report.cases = [a_case("pays", [bad])]
+    report
+}
+
+const TILL_PAGE: str = r#"<!DOCTYPE html><title>Till</title><link rel="stylesheet" href="look.css"><h1>Till</h1>
+<label>Amount <input id="amount"></label> <button>Pay</button> <p></p>
+<script>
+    window.parent.bad = 1
+    console.log("ready", 7)
+    document.querySelector("button").onclick = () => { document.querySelector("p").textContent = "Thank you" }
+</script>"#
+
+/// A GIF of one pixel.
+fn one_pixel(color: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 128, 0, 0]
+    for c in color { out.push(c) }
+    for b in [0u8, 0, 0, 44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 68, 1, 0, 59] { out.push(b) }
+    out
+}
+
+@tag("chrome")
+test "the html report shows a trace, compares snapshots and names the commit, without a server" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        std.sys.Fs.make_dir_all("$root/files")?
+        write_html(write_recorded("$root/files")?, "$root/report", "")?
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.goto("file://$root/report/index.html")?
+        // The commit is named, and an address that is not a page is no link.
+        page.locator(".about summary").first().click()?
+        page.locator(".about").expect(.ContainsText("abc One"))?
+        assert page.eval<u64>("document.querySelectorAll('.about a').length")? == 0
+
+        // Pictures beside each other, then the slider.
+        let compare = page.locator(".compare").first()
+        compare.locator("[data-pane=expected] img").expect(.Visible)?
+        compare.locator("[data-pane=actual] img").expect(.Visible)?
+        compare.locator("[data-tab=Slider]").click()?
+        page.eval<bool>("(() => { const r = document.querySelector('.slider input'); r.value = 25; r.oninput(); return true })()")?
+        assert page.eval<str>("document.querySelector('.stage div').style.clipPath")? == "inset(0px 0px 0px 25%)"
+        compare.locator("[data-tab=Difference]").click()?
+        compare.locator("[data-pane=diff] img").expect(.Visible)?
+        page.locator(".compare").nth(1).expect(.ContainsText("the actual <text>"))?
+
+        // Chrome has no player for the videos of the library, or it has one. The page says which.
+        page.locator(".video > *").first().expect(.Visible)?
+
+        page.locator(".traced button").click()?
+        page.locator(".trace-steps").expect(.ContainsText("fill"))?
+        page.locator(".trace-steps button").filter_text("click").click()?
+        let look = page.frame_locator(".look iframe")
+        look.locator("#amount").expect(.Value("12"))?
+        look.locator("h1").expect(.Css("color", "rgb(1, 2, 3)"))?
+        look.locator("p").expect(.Text(""))?
+        page.locator("[data-tab=After]").click()?
+        page.locator("[data-tab=Requests]").click()?
+        page.locator(".rows").expect(.ContainsText("https://till.test/look.css"))?
+        page.locator("[data-tab=Console]").click()?
+        page.locator(".rows").expect(.ContainsText("ready 7"))?
+        page.locator("[data-tab=Picture]").click()?
+        page.locator(".traced .film img").first().expect(.Visible)?
+        // Nothing of the page of the test has run.
+        assert page.eval<bool>("window.bad === undefined")?
+        context.close()?
+    }
+}
