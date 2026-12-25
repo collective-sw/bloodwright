@@ -12,7 +12,7 @@ pub struct ForceOptions {
 
 /// How `press` goes about it.
 pub struct PressOptions {
-    /// Keys to hold meanwhile: `PressOptions { modifiers: [.ControlOrMeta] }`.
+    /// Keys to hold meanwhile, besides those in the name of the key.
     pub modifiers: Vec<Modifier> = [],
     /// How long the key stays down.
     pub delay_ms: u64 = 0,
@@ -88,62 +88,88 @@ priv const LOOK_SELECT_TEXT: str = r#"(el, _, { hiddenWhy }) => {
 
 // ---- Keys ------------------------------------------------------------------------------------
 
-/// Focuses the element, then presses one key.
+/// Focuses the element, then presses one key, or several together such as "Shift+Tab" and
+/// "ControlOrMeta+a".
 ///
-/// Waits as `click` does. The names of the keys are those of `Page.press`. For a combination such as
-/// Shift and Tab, give the others as `PressOptions.modifiers`. An element that cannot have the
-/// focus is `Error.Selector`.
+/// Waits as `click` does. The names of the keys are those of `Page.press`, and `ControlOrMeta` is
+/// Meta on macOS and Control elsewhere. An element that cannot have the focus is `Error.Selector`.
 pub fn Locator.press(l: Locator, key: str, options: PressOptions = PressOptions {}) needs { Browser } fails { Error } {
-    let known = find_key(key)?
+    let known = find_chord(key)?
     let wait = watching_wait(l, "press")
     let _ = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_ACTIONABLE, "press"))?
-    if options.modifiers.is_empty() && options.delay_ms == 0 { return press_key(wait, l.session, known)? }
-    if options.modifiers.is_empty() { return press_held(wait, l.session, known, 0, options.delay_ms)? }
+    let down = keys_down(l.session)
+    if known.modifiers.is_empty() && options.modifiers.is_empty() && options.delay_ms == 0 && down == 0 { return press_key(wait, l.session, known.key)? }
     // Whether `ControlOrMeta` is Meta is for the page to say.
-    let mac = wait_answer(mut wait, l.session, "({ state: 'ready', what: /Mac/.test(navigator.platform) ? 'mac' : '' })")?
-    press_held(wait, l.session, known, held_bits(options.modifiers, mac), options.delay_ms)?
+    let all = known.modifiers.clone()
+    for modifier in options.modifiers { all.push(modifier) }
+    let page = if all.contains(.ControlOrMeta) { wait_answer(mut wait, l.session, "({ state: 'ready', what: /Mac/.test(navigator.platform) ? 'mac' : '' })")? } else {
+        Probe { state: "ready", value: .None }
+    }
+    let own = without_bits(held_bits(all, page), down)
+    press_held(wait, l.session, known.key, own, own + down, options.delay_ms)?
 }
 
-/// Presses `key` for `delay_ms` while the modifiers `held` are down.
-priv fn press_held(w: Wait, session: str, move key: Key, held: u64, delay_ms: u64) needs { Browser } fails { Error } {
-    let shifted = held / 8 % 2 == 1
-    let given = if shifted { key_with_shift(move key) } else { key }
-    // With Control, Alt or Meta, a key is a command and types nothing.
-    let sent = if held % 8 > 0 { Key { text: "", ..given } } else { given }
-    let bits = if sent.shift && !shifted { held + 8 } else { held }
+/// A key and the modifiers that its name asks for.
+priv struct KnownChord { modifiers: Vec<Modifier>, key: Key }
+
+/// Fails for a name that is no key, before anything is sent to Chrome.
+priv fn find_chord(name: str) -> KnownChord fails { Error } {
+    let modifiers: Vec<Modifier> = []
+    let rest = name.clone()
+    loop {
+        let next: Option<(Modifier, u64)> = if rest.starts_with("Shift+") { .Some((.Shift, 6)) }
+            else if rest.starts_with("Control+") { .Some((.Control, 8)) }
+            else if rest.starts_with("Alt+") { .Some((.Alt, 4)) }
+            else if rest.starts_with("Meta+") { .Some((.Meta, 5)) }
+            else if rest.starts_with("ControlOrMeta+") { .Some((.ControlOrMeta, 14)) }
+            else { .None }
+        let .Some((modifier, len)) = next else { break }
+        modifiers.push(modifier)
+        rest = rest[len..rest.len()].clone()
+    }
+    // An unknown key is told with the whole name.
+    let key = try { find_key(rest)? } catch {
+        Error.Selector { detail, .. } => fail .Selector { target: "press(${json_string(name)})", detail },
+        e => fail e,
+    }
+    KnownChord { modifiers, key }
+}
+
+/// `bits` without those that `down` has too.
+priv fn without_bits(bits: u64, down: u64) -> u64 {
+    let left: u64 = 0
+    for (_, _, _, bit) in modifier_keys() {
+        if bits / bit % 2 == 1 && down / bit % 2 == 0 { left += bit }
+    }
+    left
+}
+
+/// Presses `key` for `delay_ms`. The modifiers `held` are down meanwhile, and of these `own` only for
+/// this key.
+priv fn press_held(w: Wait, session: str, move key: Key, own: u64, held: u64, delay_ms: u64) needs { Browser } fails { Error } {
+    let sent = with_modifiers(move key, held)
+    // A key such as "A" or "?" implies Shift, held or not.
+    let bits = if sent.shift && held < 8 { held + 8 } else { held }
     try {
-        hold_modifiers(w, session, held)?
+        hold_modifiers(w, session, own)?
         let pressed = try {
             cdp_chord_key(session, sent, bits, edit_command(sent.code, held), answer_time(w))?
             if delay_ms > 0 { Browser.pause(delay_ms)? }
             last_event(try cdp_modifier_key(session, sent, false, bits, answer_time(w)))?
         }
-        let freed = try free_modifiers(w, session, held)
+        let freed = try free_modifiers(w, session, own)
         pressed?
         freed?
     } catch { e => fail during(w, e, NO_REPLY) }
 }
 
-/// The key as Shift makes it: "a" gives "A" and "1" gives "!".
-priv fn key_with_shift(move key: Key) -> Key {
-    if key.shift || key.text.is_empty() || key.key.len() != 1 || key.key == " " { return key }
-    let character = std.text.ascii_upper_str(key.key)
-    for (plain, shifted, _, _) in move symbol_keys() {
-        if plain == key.key { character = shifted }
-    }
-    Key { key: character.clone(), text: character, shift: true, ..key }
-}
-
 /// What the menus of macOS do for a key with Meta. Headless Chrome has no menus.
 priv fn edit_command(code: str, held: u64) -> str {
-    if held != 4 && held != 12 { return "" }
     match code {
-        "KeyA" if held == 4 => "selectAll",
         "KeyC" if held == 4 => "copy",
         "KeyV" if held == 4 => "paste",
         "KeyX" if held == 4 => "cut",
-        "KeyZ" => if held == 4 { "undo" } else { "redo" },
-        _ => "",
+        _ => editing_command(code, held),
     }
 }
 
@@ -268,15 +294,16 @@ pub fn Locator.hover(l: Locator, options: HoverOptions = HoverOptions {}) needs 
     let arg = if options.position.is_none() && !options.force && !options.trial { "point" } else { plan_js(act, options.position, options.force) }
     let found = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_ACTIONABLE, arg))?
     if options.trial { return }
-    let held = held_bits(options.modifiers, found)
+    let own = held_bits(options.modifiers, found)
+    let held = if own > 0 { own } else { keys_down(l.session) }
     try {
-        hold_modifiers(wait, l.session, held)?
+        hold_modifiers(wait, l.session, own)?
         let moved = try {
             if options.steps > 1 { move_mouse(wait, l.session, found, options.steps, held)? }
             if held == 0 { cdp_mouse_hover(l.session, found.x ?? 0.0, found.y ?? 0.0, answer_time(wait))? }
             else { cdp_mouse_glide(l.session, found.x ?? 0.0, found.y ?? 0.0, false, held, answer_time(wait))? }
         }
-        let freed = try free_modifiers(wait, l.session, held)
+        let freed = try free_modifiers(wait, l.session, own)
         moved?
         freed?
     } catch { e => fail during(wait, e, NO_REPLY) }

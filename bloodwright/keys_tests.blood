@@ -51,8 +51,9 @@ test "any other name fails at once, lists the keys and sends nothing" {
     provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
         for name in ["", "enter", "Return", "Control+a", "Shift+Tab", "ab", "é", "F0", "F13", "\n"] {
             let want = "press(${json_string(name)}): not a key; use $known"
-            // `Page.press` takes combinations since 0.2.
-            if !name.contains("+") { assert message(try test_page().press(name)) == want }
+            // Combinations are keys since 0.2 for `Page.press`, and since 0.3 for `Locator.press`.
+            if name.contains("+") { continue }
+            assert message(try test_page().press(name)) == want
             assert message(try test_page().locator("#q").press(name)) == want
         }
         assert Wire.FakeControl.sent().is_empty()

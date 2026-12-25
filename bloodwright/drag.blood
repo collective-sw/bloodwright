@@ -163,11 +163,11 @@ pub fn Locator.tap(l: Locator, options: TapOptions = TapOptions {}) needs { Brow
     let look = "$NEEDS_TOUCH_JS($LOOK_ACTIONABLE)"
     let found = wait_ready(mut wait, l.session, chain_js(l, .One, look, plan_js("look", options.position, options.force)))?
     if options.trial { return }
-    let held = held_bits(options.modifiers, found)
+    let own = held_bits(options.modifiers, found)
     try {
-        hold_modifiers(wait, l.session, held)?
-        let tapped = try tap_at(l.session, wait, found.x ?? 0.0, found.y ?? 0.0, held)
-        let freed = try free_modifiers(wait, l.session, held)
+        hold_modifiers(wait, l.session, own)?
+        let tapped = try tap_at(l.session, wait, found.x ?? 0.0, found.y ?? 0.0, if own > 0 { own } else { keys_down(l.session) })
+        let freed = try free_modifiers(wait, l.session, own)
         tapped?
         freed?
     } catch { e => fail during(wait, e, NO_REPLY) }
@@ -178,7 +178,7 @@ pub fn Locator.tap(l: Locator, options: TapOptions = TapOptions {}) needs { Brow
 pub fn Page.touch_tap(p: Page, x: f64, y: f64) needs { Browser } fails { Error } {
     let wait = wait_start("touch_tap", "", p.timeout_ms)
     let _ = wait_ready(mut wait, p.session, "navigator.maxTouchPoints > 0 ? { state: 'ready' } : { state: 'invalid', detail: '$NO_TOUCH' }")?
-    try { tap_at(p.session, wait, x, y, 0)? } catch { e => fail during(wait, e, NO_REPLY) }
+    try { tap_at(p.session, wait, x, y, keys_down(p.session))? } catch { e => fail during(wait, e, NO_REPLY) }
 }
 
 priv fn tap_at(session: str, w: Wait, x: f64, y: f64, held: u64) needs { Browser } fails { Error } {

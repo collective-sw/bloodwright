@@ -176,6 +176,27 @@ test "press takes modifiers and a pause" {
         assert b.value()? == "X!y"
         b.press("Delete")?
         assert b.value()?.is_empty()
+        // The same by name.
+        b.fill("one two")?
+        b.press("ControlOrMeta+a")?
+        b.press("Backspace")?
+        assert b.value()?.is_empty()
+        page.run("keys.length = 0")?
+        b.press("Control+Shift+ArrowLeft")?
+        assert page.eval<str>("keys.map(k => k[0] + ' ' + k[1]).join(', ')")? == "keydown Control, keydown Shift, keydown ArrowLeft, keyup ArrowLeft, keyup Control, keyup Shift"
+        assert message(try b.press("Shift+nope")).starts_with("press(\"Shift+nope\"): not a key; use ")
+        // What the page holds counts, and stays down.
+        page.run("keys.length = 0")?
+        page.key_down("Shift")?
+        b.press("q")?
+        assert b.value()? == "Q"
+        assert page.eval<str>("keys.map(k => k[0] + ' ' + k[1]).join(', ')")? == "keydown Shift, keydown Q, keyup Q"
+        page.run("window.click_shift = false; addEventListener('click', e => { click_shift = e.shiftKey })")?
+        b.click()?
+        assert page.eval<bool>("click_shift")?
+        page.key_up("Shift")?
+        b.click()?
+        assert !page.eval<bool>("click_shift")?
         context.close()?
     }
 }

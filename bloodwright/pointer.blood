@@ -20,7 +20,7 @@ pub struct ClickOptions {
     pub button: MouseButton = .Left,
     /// How many clicks follow each other. `dblclick` always makes two.
     pub click_count: u64 = 1,
-    /// Keys to hold meanwhile.
+    /// Keys to hold meanwhile. Without any, those that `Page.key_down` holds count.
     pub modifiers: Vec<Modifier> = [],
     /// Where to click. Without it, the middle of the element.
     pub position: Option<Point> = .None,
@@ -102,9 +102,10 @@ priv fn click_until_landed(l: Locator, mut wait: Wait, js: str, options: ClickOp
 /// The guard is also asked while the button is down, because a page that has replaced the one that
 /// was looked at must not get the rest of the click.
 priv fn click_at(w: Wait, session: str, found: Probe, options: ClickOptions, count: u64) -> str needs { Browser } fails { Error } {
-    let mouse = MouseAt { x: found.x ?? 0.0, y: found.y ?? 0.0, button: options.button, held: held_bits(options.modifiers, found) }
+    let own = held_bits(options.modifiers, found)
+    let mouse = MouseAt { x: found.x ?? 0.0, y: found.y ?? 0.0, button: options.button, held: if own > 0 { own } else { keys_down(session) } }
     try {
-        hold_modifiers(w, session, mouse.held)?
+        hold_modifiers(w, session, own)?
         let clicked = try {
             move_mouse(w, session, found, options.steps, mouse.held)?
             let landed = first_click(w, session, mouse, options)?
@@ -115,7 +116,7 @@ priv fn click_at(w: Wait, session: str, found: Probe, options: ClickOptions, cou
             landed
         }
         // After a failure too, so that no key stays down.
-        let freed = try free_modifiers(w, session, mouse.held)
+        let freed = try free_modifiers(w, session, own)
         let landed = clicked?
         freed?
         landed
@@ -167,11 +168,6 @@ priv fn move_mouse(w: Wait, session: str, found: Probe, steps: u64, held: u64) n
 
 // ---- Keys that are held ----------------------------------------------------------------------
 
-/// The keys that change what others do: name, `code`, Windows key code and Chrome's bit.
-priv fn held_keys() -> Vec<(str, str, u64, u64)> {
-    [("Alt", "AltLeft", 18, 1), ("Control", "ControlLeft", 17, 2), ("Meta", "MetaLeft", 91, 4), ("Shift", "ShiftLeft", 16, 8)]
-}
-
 /// Chrome's bits for `modifiers`. The page itself has said in `found` whether it is on a Mac.
 priv fn held_bits(modifiers: Vec<Modifier>, found: Probe) -> u64 {
     let bits: u64 = 0
@@ -188,9 +184,12 @@ priv fn held_bits(modifiers: Vec<Modifier>, found: Probe) -> u64 {
     bits
 }
 
+/// Chrome's bits for the modifiers that `Page.key_down` holds.
+priv fn keys_down(session: str) -> u64 needs { Browser } { modifier_bits(Browser.page_state(session).held) }
+
 priv fn hold_modifiers(w: Wait, session: str, bits: u64) needs { Browser } fails { Error } {
     let down: u64 = 0
-    for (key, code, windows_code, bit) in move held_keys() {
+    for (key, code, windows_code, bit) in move modifier_keys() {
         if bits / bit % 2 == 1 {
             down += bit
             cdp_modifier_key(session, Key { key, code, windows_code, text: "", shift: false }, true, down, answer_time(w))?
@@ -200,7 +199,7 @@ priv fn hold_modifiers(w: Wait, session: str, bits: u64) needs { Browser } fails
 
 priv fn free_modifiers(w: Wait, session: str, bits: u64) needs { Browser } fails { Error } {
     let down = bits
-    for (key, code, windows_code, bit) in move held_keys() {
+    for (key, code, windows_code, bit) in move modifier_keys() {
         if bits / bit % 2 == 1 {
             down -= bit
             last_event(try cdp_modifier_key(session, Key { key, code, windows_code, text: "", shift: false }, false, down, answer_time(w)))?
