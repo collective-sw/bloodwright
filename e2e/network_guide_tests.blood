@@ -1,0 +1,61 @@
+// The example of docs/0.3-network.md.
+
+namespace e2e
+
+@derive(std.Json, std.Eq, std.Show)
+struct Stock { item: str, left: u64 }
+
+const STOCK_PAGE: str = r#"<title>Stock</title>
+<p id="left">...</p>
+<button id="buy">Buy</button>
+<script>
+    const show = async () => {
+        const answer = await fetch("/api/stock")
+        left.textContent = answer.ok ? (await answer.json()).left + " left" : "closed: " + answer.status
+    }
+    buy.onclick = async () => {
+        const answer = await fetch("/api/buy", { method: "POST", body: new URLSearchParams({ item: "plate", count: 2 }) })
+        if (!answer.ok) left.textContent = answer.headers.get("X-Reason")
+        else await show()
+    }
+    show()
+</script>"#
+
+/// The shop, as far as the page can tell.
+layer Shop: bloodwright.RouteHandler {
+    fn answer(request: bloodwright.Request) -> bloodwright.Reply {
+        if request.url.ends_with("/stock") { return .Respond(bloodwright.Fulfillment.json(Stock { item: "plate", left: 12 })) }
+        for (name, value) in request.form() {
+            if name == "count" && value == "2" { return .Json("{}") }
+        }
+        .Respond(bloodwright.Fulfillment { status: 409, headers: [("X-Reason", "two at a time")] })
+    }
+}
+
+@tag("chrome")
+test "buying a plate: answers from code, a request in the hand, and one that fails" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), Shop, bloodwright.Browser.Answering } {
+        let context = bloodwright.new_context()?
+        context.route("**/api/*", .Ask)?
+        let page = context.new_page()?
+        page.route("https://shop.test/", .Respond(bloodwright.Fulfillment.html(STOCK_PAGE)))?
+        let home = page.goto_response("https://shop.test/")? ?? fail bloodwright.Error.Decode { detail: "no answer" }
+        assert home.ok() && home.header_value("content-type")? == .Some("text/html; charset=utf-8")
+        page.locator("#left").wait_for_text("12 left")?
+
+        // The next look at the stock waits for the test, which says how it goes on.
+        page.route_manual("**/api/stock", bloodwright.RouteOptions { times: .Some(1) })?
+        page.locator("#buy").click()?
+        let bought = page.wait_for_request_finished("POST **/api/buy")?
+        assert bought.form() == [("item", "plate"), ("count", "2")] && bought.resource_type() == "fetch"
+        page.next_route()?.fulfill(bloodwright.Fulfillment { status: 503 })?
+        page.locator("#left").wait_for_text("closed: 503")?
+
+        // The network breaks for one request.
+        page.route("**/api/buy", .AbortWith(.ConnectionReset), bloodwright.RouteOptions { times: .Some(1) })?
+        page.locator("#buy").click()?
+        let lost = page.wait_for_request_failed("POST **/api/buy")?
+        assert lost.failure()? == .Some("net::ERR_CONNECTION_RESET")
+        context.close()?
+    }
+}

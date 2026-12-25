@@ -515,7 +515,7 @@ pub fn ContextRequest.fetch(r: ContextRequest, method: str, url: str, call: ApiC
 
 priv fn ask_shared(r: ContextRequest, name: str, method: str, url: str, call: ApiCall) -> ApiResponse needs { Http, Browser } fails { Error } {
     let client = new_api_context(r.options)?
-    for cookie in cdp_context_cookies(r.context)? { client.jar.push(cookie.clone()) }
+    client.jar = cdp_context_cookies(r.context)?
     client.agent = cdp_user_agent()?
     if !r.context.is_empty() {
         let settings = Browser.page_state("$CONTEXT_KEY${r.context}").settings
