@@ -1,0 +1,200 @@
+// The settings of a project, which `BLOODWRIGHT_PROJECT_OPTIONS` gives as JSON.
+//
+// The names are those of `use` in a Playwright config, such as `baseURL`, and those of `ContextOptions`
+// work too, such as `base_url`: only letters count, without regard to their case.
+
+namespace bloodwright
+
+/// What the settings of a project and the options of a test come to.
+@derive(Eq, Show)
+priv struct ProjectSettings {
+    context: ContextOptions = ContextOptions {},
+    // What a context gets by a call and not by an option.
+    headers: Vec<(str, str)> = [],
+    credentials: Option<HttpCredentials> = .None,
+    offline: bool = false,
+    any_certificate: bool = false,
+    bypass_csp: bool = false,
+    no_workers: bool = false,
+    /// The file of `storageState`.
+    state_file: str = "",
+    timeout_ms: Option<u64> = .None,
+    action_timeout_ms: Option<u64> = .None,
+    screenshot: Option<ArtifactMode> = .None,
+    page_files: Option<ArtifactMode> = .None,
+}
+
+priv fn bad_project(why: str) -> Error { .Check { detail: "BLOODWRIGHT_PROJECT_OPTIONS: $why" } }
+
+priv fn read_project(json: str) -> ProjectSettings fails { Error } {
+    if json.is_empty() { return ProjectSettings {} }
+    try { read_settings(json)? } catch {
+        std.json.Bad { at, field, expected, found } => fail bad_project("not JSON with the settings of a project: ${std.json.Bad { at, field, expected, found }.format()}"),
+        other => fail other,
+    }
+}
+
+/// The letters and digits of a name, in small letters: "baseurl" for `baseURL` and `base_url`.
+priv fn plain_name(name: str) -> str { std.text.ascii_lower_str(name.replace("_", "").replace("-", "").replace(" ", "")) }
+
+priv fn read_settings(json: str) -> ProjectSettings fails { Error, std.json.Bad } {
+    let s = ProjectSettings {}
+    // A device comes first, wherever it is written, so that the others can change it.
+    let first = std.json.Cursor.new(json)
+    if first.opt_str("device")? is .Some(name) { s.context = device_named(name)? }
+    let all = std.json.Cursor.new(json)
+    while all.next_field()? is .Some(member) {
+        let key = std.text.from_utf8_lossy(member.key_raw)
+        let v = member.value
+        let nothing = v.kind()? == .Null
+        match plain_name(key) {
+            "device" => {},
+            "viewport" => { s.context.viewport = if nothing { .None } else { .Some(read_size(v)?) } },
+            "screen" => { s.context.screen = if nothing { .None } else { .Some(read_size(v)?) } },
+            _ if nothing => {},
+            "devicescalefactor" => { s.context.device_scale_factor = .Some(v.as_f64()?) },
+            "ismobile" => { s.context.is_mobile = v.as_bool()? },
+            "hastouch" => { s.context.has_touch = v.as_bool()? },
+            "useragent" => { s.context.user_agent = v.as_str()? },
+            "locale" => { s.context.locale = v.as_str()? },
+            "timezoneid" | "timezone" => { s.context.timezone = v.as_str()? },
+            "baseurl" => { s.context.base_url = v.as_str()? },
+            "testidattribute" => { s.context.test_id_attribute = v.as_str()? },
+            "acceptdownloads" => { s.context.accept_downloads = v.as_bool()? },
+            "javascriptenabled" | "javascript" => { s.context.java_script = v.as_bool()? },
+            "navigationtimeout" | "navigationtimeoutms" => { s.context.navigation_timeout_ms = v.as_u64()? },
+            "geolocation" => { s.context.geolocation = .Some(Geolocation { latitude: v.field("latitude")?.as_f64()?, longitude: v.field("longitude")?.as_f64()?, accuracy: v.f64_or("accuracy", 0.0)? }) },
+            "permissions" => {
+                s.context.permissions = []
+                while v.next_elem()? is .Some(one) { s.context.permissions.push(permission_named(one.as_str()?)?) }
+            },
+            "proxy" => {
+                let bypass = v.str_or("bypass", "")?
+                s.context.proxy = .Some(Proxy { server: v.field("server")?.as_str()?, bypass: [host.trim().clone() for host in bypass.split(",") if !host.trim().is_empty()] })
+            },
+            "colorscheme" => {
+                s.context.media.color_scheme = match v.as_str()? {
+                    "light" => .Some(.Light), "dark" => .Some(.Dark), "no-preference" => .None,
+                    other => fail bad_project("colorScheme is ${json_string(quoted(other))}, and not light, dark or no-preference"),
+                }
+            },
+            "reducedmotion" => {
+                s.context.media.reduced_motion = if v.kind()? == .Bool { .Some(v.as_bool()?) } else { .Some(v.as_str()? == "reduce") }
+            },
+            "storagestate" => { s.state_file = v.as_str()? },
+            "extrahttpheaders" => {
+                while v.next_field()? is .Some(header) { s.headers.push((std.text.from_utf8_lossy(header.key_raw), header.value.as_str()?)) }
+            },
+            "httpcredentials" => {
+                s.credentials = .Some(HttpCredentials { username: v.field("username")?.as_str()?, password: v.field("password")?.as_str()?, origin: v.opt_str("origin")?, always: v.str_or("send", "")? == "always" })
+            },
+            "offline" => { s.offline = v.as_bool()? },
+            "ignorehttpserrors" => { s.any_certificate = v.as_bool()? },
+            "bypasscsp" => { s.bypass_csp = v.as_bool()? },
+            "serviceworkers" => { s.no_workers = v.as_str()? == "block" },
+            "timeout" | "timeoutms" => { s.timeout_ms = .Some(v.as_u64()?) },
+            "actiontimeout" | "actiontimeoutms" => { s.action_timeout_ms = .Some(v.as_u64()?) },
+            "screenshot" => { s.screenshot = .Some(mode_named(v.as_str()?)?) },
+            "pagefiles" => { s.page_files = .Some(mode_named(v.as_str()?)?) },
+            // For whom the runner is there, and not the test.
+            "trace" | "video" | "browsername" | "headless" | "channel" => {},
+            _ => fail bad_project("there is no setting ${json_string(quoted(key))}"),
+        }
+    }
+    s
+}
+
+priv fn read_size(v: std.json.Cursor) -> Viewport fails { std.json.Bad } { Viewport { width: v.field("width")?.as_u64()?, height: v.field("height")?.as_u64()? } }
+
+priv fn mode_named(name: str) -> ArtifactMode fails { Error } {
+    match name {
+        "off" => .Off, "on" => .On, "only-on-failure" => .OnlyOnFailure, "on-first-failure" => .OnFirstFailure,
+        _ => fail bad_project("${json_string(quoted(name))} is not off, on, only-on-failure or on-first-failure"),
+    }
+}
+
+/// The device that Playwright calls `name`, of those in `bloodwright.devices`.
+priv fn device_named(name: str) -> ContextOptions fails { Error } {
+    let (upright, turned) = if name.ends_with(" landscape") { (name[0..name.len() - 10].clone(), true) } else { (name.clone(), false) }
+    let device = match plain_name(upright) {
+        "iphone13" => bloodwright.devices.iphone_13(),
+        "pixel7" => bloodwright.devices.pixel_7(),
+        "ipad10" | "ipad(gen10)" => bloodwright.devices.ipad_10(),
+        "desktopchrome" => bloodwright.devices.desktop_chrome(),
+        _ => fail bad_project("there is no device ${json_string(quoted(name))}; there are iPhone 13, Pixel 7, iPad 10 and Desktop Chrome, and the first three with landscape after the name"),
+    }
+    if turned { bloodwright.devices.landscape(device) } else { device }
+}
+
+/// The permission that Playwright calls `name`.
+priv fn permission_named(name: str) -> Permission fails { Error } {
+    match plain_name(name) {
+        "geolocation" => .Geolocation, "notifications" => .Notifications, "camera" => .Camera, "microphone" => .Microphone,
+        "clipboard" | "clipboardread" | "clipboardwrite" => .Clipboard, "midi" => .Midi, "midisysex" => .MidiSysex, "backgroundsync" => .BackgroundSync,
+        "sensors" | "accelerometer" | "gyroscope" | "magnetometer" | "ambientlightsensor" => .Sensors, "localfonts" => .LocalFonts,
+        "paymenthandler" => .PaymentHandler, "storageaccess" => .StorageAccess, "localnetwork" | "localnetworkaccess" => .LocalNetwork,
+        _ => fail bad_project("there is no permission ${json_string(quoted(name))}"),
+    }
+}
+
+/// The settings of the project with what the test says itself on top.
+priv fn with_options(base: ProjectSettings, own: TestOptions) -> ProjectSettings {
+    let s = base.clone()
+    s.context = laid_over(base.context, own.context)
+    if own.timeout_ms.is_some() { s.timeout_ms = own.timeout_ms }
+    if own.action_timeout_ms.is_some() { s.action_timeout_ms = own.action_timeout_ms }
+    if own.screenshot.is_some() { s.screenshot = own.screenshot }
+    if own.page_files.is_some() { s.page_files = own.page_files }
+    // A state of the test's own takes the place of the project's file.
+    if own.context.storage_state.is_some() { s.state_file = "" }
+    s
+}
+
+/// `top` where it says something else than `ContextOptions {}`, and `base` everywhere else.
+priv fn laid_over(base: ContextOptions, top: ContextOptions) -> ContextOptions {
+    let none = ContextOptions {}
+    let c = base.clone()
+    if top.viewport != none.viewport { c.viewport = top.viewport }
+    if top.accept_downloads != none.accept_downloads { c.accept_downloads = top.accept_downloads }
+    if top.device_scale_factor != none.device_scale_factor { c.device_scale_factor = top.device_scale_factor }
+    if top.screen != none.screen { c.screen = top.screen }
+    if top.is_mobile != none.is_mobile { c.is_mobile = top.is_mobile }
+    if top.has_touch != none.has_touch { c.has_touch = top.has_touch }
+    if top.user_agent != none.user_agent { c.user_agent = top.user_agent.clone() }
+    if top.locale != none.locale { c.locale = top.locale.clone() }
+    if top.timezone != none.timezone { c.timezone = top.timezone.clone() }
+    if top.geolocation != none.geolocation { c.geolocation = top.geolocation }
+    if top.permissions != none.permissions { c.permissions = top.permissions.clone() }
+    if top.media != none.media { c.media = top.media }
+    if top.java_script != none.java_script { c.java_script = top.java_script }
+    if top.base_url != none.base_url { c.base_url = top.base_url.clone() }
+    if top.storage_state != none.storage_state { c.storage_state = top.storage_state.clone() }
+    if top.proxy != none.proxy { c.proxy = top.proxy.clone() }
+    if top.test_id_attribute != none.test_id_attribute { c.test_id_attribute = top.test_id_attribute.clone() }
+    if top.downloads_dir != none.downloads_dir { c.downloads_dir = top.downloads_dir.clone() }
+    if top.navigation_timeout_ms != none.navigation_timeout_ms { c.navigation_timeout_ms = top.navigation_timeout_ms }
+    if top.record_har != none.record_har { c.record_har = top.record_har.clone() }
+    c
+}
+
+/// A context with all of these settings.
+priv fn open_test_context(s: ProjectSettings) -> Context needs { Browser, std.sys.Fs } fails { Error } {
+    let options = s.context.clone()
+    if !s.state_file.is_empty() { options.storage_state = .Some(load_storage_state(s.state_file)?) }
+    let context = new_context_with(options)?
+    errdefer dispose_quietly(context.id)
+    if !s.headers.is_empty() { context.set_extra_http_headers(s.headers)? }
+    if s.credentials.is_some() { context.set_http_credentials(s.credentials)? }
+    if s.offline { context.set_offline(true)? }
+    if s.any_certificate { context.set_ignore_https_errors(true)? }
+    if s.bypass_csp { context.set_bypass_csp(true)? }
+    if s.no_workers { context.block_service_workers()? }
+    if s.action_timeout_ms is .Some(ms) { context.with_timeout(ms) } else { context }
+}
+
+/// A context as `page_test` opens it, set up by the project and then by `options`. For `run_test`, which
+/// opens none. The test closes it itself.
+pub fn new_test_context(options: ContextOptions = ContextOptions {}) -> Context needs { Test, Browser, std.sys.Fs } fails { Error } {
+    let own = TestOptions { context: options.clone() }
+    open_test_context(with_options(read_project(Test.state().setup.settings)?, own))?
+}

@@ -1,0 +1,343 @@
+// The test helpers against Chrome. What a failing test leaves behind is looked at with
+// `attempt_page_test`, which gives the outcome. `tools/check-test-helpers.sh` runs tests that fail for
+// real, as programs of their own.
+
+namespace e2e
+
+/// The environment of a test run that keeps its files in `folder`.
+fn kept_in(folder: str) -> std.sys.EnvPatch fails { std.Malformed } { std.sys.EnvPatch.new().set("BLOODWRIGHT_OUTPUT", folder)? }
+
+@derive(std.Json, std.Show)
+struct SeenStep { name: str, duration_ms: u64, error: Option<str>, steps: Vec<SeenStep>, skipped: bool = false }
+
+@derive(std.Json, std.Eq, std.Show)
+struct SeenFile { name: str, path: str, content_type: str }
+
+@derive(std.Json, std.Eq, std.Show)
+struct SeenNote { r#type: str, description: str }
+
+@derive(std.Json, std.Show)
+struct SeenResult {
+    name: str, status: str, duration_ms: u64, error: Option<str>, steps: Vec<SeenStep>, attachments: Vec<SeenFile>, annotations: Vec<SeenNote>,
+    soft_failures: Vec<str>, project: str, retry: u64,
+}
+
+fn seen_result(folder: str) -> SeenResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } { std.json.decode<SeenResult>(std.sys.Fs.read_text("$folder/result.json")?)? }
+
+@tag("chrome")
+test "page_test gives a page, and closes its context afterwards" {
+    provide { bloodwright.ChromeTest } {
+        let text = ""
+        bloodwright.page_test("a short test") { page => try {
+            page.set_content("<p id=text>hello</p>")?
+            text = page.locator("#text").text()?
+        } }?
+        assert text == "hello"
+        assert bloodwright.contexts().is_empty()
+        assert !std.sys.Fs.exists("test-results")?
+    }
+}
+
+const BROKEN_SHOP: str = "data:text/html,<title>Shop</title><h1>Menu</h1><script>console.error('no soup'); console.log('hi'); setTimeout(() => { throw new TypeError('bad spoon') }, 0)</script>"
+
+/// The names of the attachments, in their order.
+fn kept(result: bloodwright.TestResult) -> str { std.text.join([one.path.clone() for one in result.attachments], " ") }
+
+@tag("chrome")
+test "a failed test says what failed, in which step, and what the page showed, and keeps its files" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        provide { bloodwright.ChromeTest, std.sys.Env.Overlay(kept_in(dir)?) } {
+            let result = bloodwright.attempt_page_test("the menu: opens") { page => try {
+                page.goto(BROKEN_SHOP)?
+                let _ = page.wait_for_page_error("bad spoon")?
+                bloodwright.step("order") {
+                    bloodwright.step("find the soup") { page.locator("#soup").with_timeout(50).click()? }?
+                }?
+            } }
+            assert result.status == .Failed && result.folder == "$dir/the-menu-opens"
+            assert result.error.starts_with("click locator(\"#soup\"): timed out after 50ms; element was missing (checked ")
+            std.r#test.assert_eq_str("message", result.message, "the menu: opens: in step \"order\" > \"find the soup\": ${result.error}\n  page 1: $BROKEN_SHOP \"Shop\"\n    error: TypeError: bad spoon\n    console error: no soup\n  files: ${result.folder}")
+
+            let seen = seen_result(result.folder)?
+            assert seen.name == "the menu: opens" && seen.status == "failed" && seen.error == .Some(result.error.clone())
+            assert seen.steps.len() == 1 && seen.steps[0].name == "order" && seen.steps[0].steps[0].name == "find the soup"
+            assert seen.steps[0].error == .Some(result.error.clone()) && seen.steps[0].steps[0].error == .Some(result.error.clone())
+            assert seen.steps[0].duration_ms >= 50 && seen.duration_ms >= seen.steps[0].duration_ms
+            assert seen.attachments == [
+                SeenFile { name: "page 1", path: "page-1.png", content_type: "image/png" },
+                SeenFile { name: "HTML of page 1", path: "page-1.html", content_type: "text/html" },
+                SeenFile { name: "console of page 1", path: "page-1.txt", content_type: "text/plain" },
+            ]
+            assert std.sys.Fs.read("${result.folder}/page-1.png")?[1] == 'P'
+            assert std.sys.Fs.read_text("${result.folder}/page-1.html")?.contains("<h1>Menu</h1>")
+            let log = std.sys.Fs.read_text("${result.folder}/page-1.txt")?
+            assert log.starts_with("address: $BROKEN_SHOP\ntitle: Shop\n\nerrors:\nTypeError: bad spoon\n")
+            assert log.contains("\nconsole:\nerror: no soup") && log.contains("\nlog: hi")
+            assert bloodwright.contexts().is_empty()
+        }
+    }
+}
+
+@tag("chrome")
+test "every page of a failed test is told of, and none from before the test" {
+    provide { bloodwright.ChromeTest } {
+        let before = bloodwright.new_context()?
+        before.new_page()?.set_content("<title>before</title>")?
+        let result = bloodwright.attempt_page_test("pages") { page => try {
+            page.set_content("<title>one</title>")?
+            page.context().new_page()?.set_content("<title>two</title>")?
+            bloodwright.new_context()?.new_page()?.set_content("<title>three</title>")?
+            bloodwright.fail_check("no")?
+        } }
+        assert result.message == "pages: no\n  page 1: about:blank \"one\"\n  page 2: about:blank \"two\"\n  page 3: about:blank \"three\""
+        assert result.attachments.is_empty() && !std.sys.Fs.exists("test-results")?
+        // Only the context of `page_test` itself is closed.
+        assert bloodwright.contexts().len() == 2
+    }
+}
+
+@tag("chrome")
+test "files are kept as the modes say" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { bloodwright.ChromeTest, std.sys.Env.Overlay(kept_in(temp.path())?.set("BLOODWRIGHT_RETRY", "1")?) } {
+            let cases: Vec<(bloodwright.ArtifactMode, bool, str)> = [
+                (.Off, true, ""), (.On, false, "page-1.png page-1.html page-1.txt"), (.OnlyOnFailure, false, ""), (.OnlyOnFailure, true, "page-1.png page-1.html page-1.txt"), (.OnFirstFailure, true, ""),
+            ]
+            for (mode, fails_, want) in cases {
+                let result = bloodwright.attempt_page_test("modes", bloodwright.TestOptions { screenshot: .Some(mode), page_files: .Some(mode) }) { page => try {
+                    page.set_content("<p>x</p>")?
+                    if fails_ { bloodwright.fail_check("no")? }
+                } }
+                std.r#test.assert_eq_str("${std.text.show(mode)} $fails_", kept(result), want)
+                assert std.sys.Fs.exists("${result.folder}/page-1.png")? == want.contains("png")
+            }
+            // One that was expected to fail has not failed.
+            assert kept(bloodwright.attempt_page_test("known") { page => try { bloodwright.expect_failure(); page.locator("#x").with_timeout(1).click()? } }) == ""
+            let picture_only = bloodwright.attempt_page_test("one", bloodwright.TestOptions { page_files: .Some(.Off) }) { _ => try { bloodwright.fail_check("no")? } }
+            assert kept(picture_only) == "page-1.png"
+        }
+    }
+}
+
+@tag("chrome")
+test "soft checks of locators and pages let the test go on" {
+    provide { bloodwright.ChromeTest } {
+        let result = bloodwright.attempt_page_test("soft") { page => try {
+            page.set_content("<title>Bill</title><p id=total>12</p>")?
+            let quick = bloodwright.Checks { timeout_ms: .Some(60), soft: true }
+            let total = page.locator("#total")
+            quick.locator(total, .Text("13"))?
+            quick.locator(total, .Text("12"))?
+            quick.not_locator(total, .Text("12"))?
+            quick.page(page, .Title("Receipt"))?
+            quick.not_page(page, .Title("Bill"))?
+            quick.outcome(try total.expect(.Text("12")))?
+            bloodwright.soft(try total.clone().with_timeout(40).expect(.Text("14")))
+            let hard = bloodwright.Checks { timeout_ms: .Some(30), message: "the bill" }
+            hard.locator(total, .Text("15"))?
+        } }
+        assert result.soft_failures.len() == 5
+        for (i, part) in [(0u64, "60ms"), (1, "60ms"), (2, "60ms"), (3, "60ms"), (4, "40ms")] { assert result.soft_failures[i].contains("timed out after $part") }
+        assert result.error.starts_with("the bill: ") && result.error.contains("timed out after 30ms")
+        assert result.message.contains("\nbefore that, soft checks failed:\n  1. ")
+    }
+}
+
+@tag("chrome")
+test "poll and to_pass wait for what a page does later" {
+    provide { bloodwright.ChromeTest } {
+        bloodwright.page_test("later") { page => try {
+            page.set_content("<p id=n>0</p><script>let n = 0; window.t = setInterval(() => { document.querySelector('#n').textContent = String(++n) }, 5)</script>")?
+            let quick = bloodwright.PollOptions { intervals_ms: [5] }
+            let n = bloodwright.poll({ n => n >= 3 }, quick) { page.eval<u64>("n")? }?
+            bloodwright.expect_true(n >= 3, "three ticks")?
+            bloodwright.poll_equal(true, quick) { page.eval<bool>("n > 6")? }?
+            bloodwright.to_pass(quick) { try {
+                let text = page.locator("#n").text()?
+                bloodwright.expect_true(text.len() == 2, "ten ticks")?
+            } }?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the time of a test and of a step ends a wait of the page" {
+    provide { bloodwright.ChromeTest } {
+        let result = bloodwright.attempt_page_test("long", bloodwright.TestOptions { timeout_ms: .Some(300) }) { page => try { page.locator("#never").click()? } }
+        assert result.message.starts_with("long: the test: timed out after 300ms; click locator(\"#never\") went on: element was missing (checked ") && result.duration_ms >= 300 && result.duration_ms < 4_000
+        // The page is still asked what it shows.
+        assert result.message.contains("\n  page 1: about:blank")
+        let stepped = bloodwright.attempt_page_test("stepped") { page => try {
+            bloodwright.step("wait", bloodwright.StepOptions { timeout_ms: 80 }) { page.locator("#never").click()? }?
+        } }
+        assert stepped.message.starts_with("stepped: in step \"wait\": the step \"wait\": timed out after 80ms; click locator(\"#never\") went on: element was missing (checked ")
+        let hung = bloodwright.attempt_page_test("hung", bloodwright.TestOptions { timeout_ms: .Some(200) }) { page => try { page.run("(() => { while (true) {} })()")? } }
+        assert hung.message == "hung: the test: timed out after 200ms; run went on: the JavaScript had not finished\n  page 1: it does not answer"
+    }
+}
+
+@tag("chrome")
+test "a page that has crashed is told of" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { bloodwright.ChromeTest, std.sys.Env.Overlay(kept_in(temp.path())?) } {
+            let result = bloodwright.attempt_page_test("crash") { page => try { page.goto("chrome://crash")? } }
+            assert result.status == .Failed && result.message.contains("\n  page 1: it does not answer\n")
+            // Nothing more is asked of it.
+            assert !result.message.contains("no picture")
+            assert kept(result) == "page-1.txt"
+        }
+    }
+}
+
+@tag("chrome")
+test "the settings of the project are those of the page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site } {
+        with_site { port =>
+            let settings = "{\"device\":\"iPhone 13\",\"baseURL\":\"http://127.0.0.1:$port\",\"locale\":\"de-DE\",\"extraHTTPHeaders\":{\"X-Team\":\"blue\"},\"actionTimeout\":70}"
+            let patch = std.sys.EnvPatch.new().set("BLOODWRIGHT_PROJECT", "phone")?.set("BLOODWRIGHT_PROJECT_OPTIONS", settings)?
+            provide { bloodwright.ChromeTest, std.sys.Env.Overlay(move patch) } {
+                bloodwright.page_test("a phone", bloodwright.TestOptions { context: bloodwright.ContextOptions { locale: "fr-FR" } }) { page => try {
+                    page.goto("/second")?
+                    bloodwright.expect_equal("the page", page.locator("#text").text()?, "second")?
+                    bloodwright.expect_equal("the screen", page.eval<u64>("screen.width")?, 390)?
+                    bloodwright.expect_equal("the language", page.eval<str>("navigator.language")?, "fr-FR")?
+                    bloodwright.expect_equal("the project", bloodwright.test_info().project, "phone")?
+                    let late = (try page.locator("#never").click()).err()
+                    bloodwright.expect_true(late is .Some(.Timeout { waited_ms, .. }) && waited_ms == 70, "the time of an action")?
+                } }?
+                bloodwright.run_test("a context of its own") { => try {
+                    let context = bloodwright.new_test_context()?
+                    let page = context.new_page()?
+                    page.goto("/")?
+                    bloodwright.expect_equal("the language", page.eval<str>("navigator.language")?, "de-DE")?
+                    context.close()?
+                } }?
+            }
+        }?
+    }
+}
+
+@tag("chrome")
+test "headers, passwords, cookies and the like of the project reach the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = "${temp.path()}/state.json"
+        std.sys.write_text(state, r#"{"cookies":[{"name":"sid","value":"7","domain":"127.0.0.1","path":"/","expires":-1,"httpOnly":false,"secure":false,"sameSite":"Lax"}],"origins":[]}"#)?
+        with_site() { port =>
+            let settings = "{\"baseURL\":\"http://127.0.0.1:$port\",\"extraHTTPHeaders\":{\"X-Mine\":\"blue\"},\"httpCredentials\":{\"username\":\"ada\",\"password\":\"pw\"},\"bypassCSP\":true,\"serviceWorkers\":\"block\",\"storageState\":\"$state\"}"
+            provide { bloodwright.ChromeTest, std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODWRIGHT_PROJECT_OPTIONS", settings)?) } {
+                bloodwright.page_test("all of them") { page => try {
+                    bloodwright.expect_equal("the private page", page.goto_status("/private")?, 200)?
+                    page.goto("/strict")?
+                    bloodwright.expect_equal("the script", page.eval<u64>("window.ran || 0")?, 1)?
+                    let seen = page.eval<Seen>("fetch('/echo').then(r => r.json())")?
+                    bloodwright.expect_equal("the header", seen.mine, "blue")?
+                    bloodwright.expect_equal("the cookie", seen.cookie, "sid=7")?
+                    page.goto("/")?
+                    page.run("window.done = navigator.serviceWorker.register('/sw.js').then(() => 'yes'); undefined")?
+                    // The browser works on one after the other, so the second is over only after the first.
+                    let worker = page.eval<str>("Promise.race([done, ServiceWorkerContainer.prototype.register.call(navigator.serviceWorker, '/sw.js?2').then(() => 'no')])")?
+                    bloodwright.expect_equal("the service worker", worker, "no")?
+                } }?
+                // A state of the test's own takes the place of the file.
+                let own = bloodwright.ContextOptions { storage_state: .Some(bloodwright.StorageState {}) }
+                bloodwright.page_test("no cookies", bloodwright.TestOptions { context: move own }) { page => try {
+                    page.goto("/")?
+                    bloodwright.expect_equal("the cookies", page.eval<str>("document.cookie")?, "")?
+                } }?
+            }
+            provide { bloodwright.ChromeTest, std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOODWRIGHT_PROJECT_OPTIONS", "{\"offline\":true}")?) } {
+                bloodwright.page_test("offline") { page => try { bloodwright.expect_true((try page.goto("http://127.0.0.1:$port/")).is_err(), "no server is reached")? } }?
+            }
+        }?
+    }
+}
+
+@tag("chrome")
+test "tests share the browser of BLOODWRIGHT_ENDPOINT, each with contexts of its own" {
+    provide { std.sys.Host } {
+        let profile = new_profile_path()?
+        defer remove_folder(profile)
+        provide { bloodwright.Wire.Launch(bloodwright.LaunchOptions { profile_dir: profile.clone() }), bloodwright.Browser.Live } {
+            let pid = browser_pid()?
+            for name in ["one", "two"] {
+                let patch = endpoint_patch(.Some(endpoint_of(profile)?))?
+                provide { std.sys.Env.Overlay(move patch), bloodwright.TestTools, bloodwright.Wire.Usual } {
+                    bloodwright.page_test(name) { page => try {
+                        page.set_content("<p>hello</p>")?
+                        bloodwright.expect_equal("contexts", bloodwright.contexts().len(), 1)?
+                    } }?
+                    assert browser_pid()? == pid
+                }
+            }
+        }
+    }
+}
+
+@tag("chrome")
+test "own snapshots are named after the test, and a mismatch is attached" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        provide { bloodwright.ChromeTest, std.sys.Env.Overlay(kept_in("$dir/out")?.set("BLOODWRIGHT_SNAPSHOT_DIR", "$dir/base")?) } {
+            for (round, colour) in [(1u64, "red"), (2, "red"), (3, "blue")] {
+                let result = bloodwright.attempt_page_test("a box") { page => try {
+                    page.set_content("<style>body { margin: 0 } #b { width: 40px; height: 40px; background: $colour }</style><button id=b>${if round == 3 { "Go" } else { "Stop" }}</button>")?
+                    bloodwright.soft(try page.expect_own_screenshot())
+                    bloodwright.soft(try page.locator("#b").expect_own_screenshot())
+                    bloodwright.soft(try page.locator("body").expect_own_aria_snapshot())
+                } }
+                assert result.status == (if round == 2 { bloodwright.TestStatus.Passed } else { .Failed })
+                for name in ["a-box-1.png", "a-box-2.png", "a-box-3.aria.yml"] { assert std.sys.Fs.exists("$dir/base/$name")? }
+                if round == 3 {
+                    assert kept(result).starts_with("a-box-1-expected.png a-box-1-actual.png a-box-1-diff.png a-box-2-expected.png a-box-2-actual.png a-box-2-diff.png a-box-3-expected.aria.yml a-box-3-actual.aria.yml")
+                    for one in result.attachments { assert std.sys.Fs.exists("${result.folder}/${one.path}")? }
+                }
+            }
+        }
+    }
+}
+
+@tag("chrome")
+test "the HAR file of a page_test is written when it ends" {
+    provide { bloodwright.ChromeTest } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = "${temp.path()}/calls.har"
+        let context = bloodwright.ContextOptions { record_har: .Some(bloodwright.HarRecording { path: path.clone() }) }
+        bloodwright.page_test("recorded", bloodwright.TestOptions { context }) { page => try { page.goto("data:text/html,<p>x")? } }?
+        assert std.sys.Fs.read_text(path)?.contains("\"log\"")
+        // Below a file there can be no other, so this one cannot be written.
+        let lost = bloodwright.ContextOptions { record_har: .Some(bloodwright.HarRecording { path: "$path/calls.har" }) }
+        let result = bloodwright.attempt_page_test("lost", bloodwright.TestOptions { context: lost }) { page => try { page.goto("data:text/html,<p>x")? } }
+        assert result.status == .Failed && result.error.starts_with("the context could not be closed: ")
+    }
+}
+
+// This one has no browser at all, so it is no Chrome test.
+@tag("unit")
+test "a test of an API needs no browser, and has the same helpers" {
+    provide { bloodwright.ApiTest, std.tasks.PoolTasks, Site } {
+        with_site { port =>
+            let result = bloodwright.attempt_test("api") { => try {
+                let api = bloodwright.new_api_context()?
+                let quick = bloodwright.Checks { soft: true }
+                let echo = bloodwright.step("ask") { api.get("http://127.0.0.1:$port/echo")? }?
+                quick.response_ok(echo)?
+                quick.response_not_ok(echo)?
+                quick.response_ok(api.get("http://127.0.0.1:$port/missing")?)?
+                let _ = bloodwright.new_context()?
+            } }
+                assert result.soft_failures.len() == 2 && result.error.contains("this test has no browser; provide ChromeTest in place of ApiTest")
+        }?
+    }
+}

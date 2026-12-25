@@ -1,0 +1,714 @@
+// The test helpers: `page_test` and `run_test` around the body of a test, its steps, and what a test
+// can ask and say about itself.
+//
+// `blood test` gives each test a process of its own and knows nothing of what is in it. So the state of
+// the test is here, in the layer `Test.Live`, and the helpers of the other files (`soft.blood`,
+// `artifacts.blood`, `own_snapshots.blood`) change it with `Test.change`.
+//
+// Blood cannot catch the failures of a closure of any type. So the body of a test gives its outcome as a
+// value, which a `try { .. }` block makes, and the body of a step passes its failure on. A step learns
+// what the failure was when the body of the test ends with it.
+
+namespace bloodwright
+
+// ---- What a test provides ------------------------------------------------------------------------
+
+/// The running test: its name, its steps, what was attached to it, and how long it may take.
+pub service Test {
+    fn change(move change: TestChange)
+    /// The test as far as it has come.
+    fn state() -> TestState
+    /// The limit that ends first, of the test or of one of its steps. `None`: there is none.
+    fn limit() -> Option<TimeLimit>
+}
+
+priv fn new_test_cell() -> std.sync.Shared<std.sync.Mutex<TestState>> needs { std.sys.Env } { std.sync.Shared.new_mutex(TestState { setup: read_setup() }) }
+
+priv fn free_test_cell(move cell: std.sync.Shared<std.sync.Mutex<TestState>>) { std.sync.Shared.release_mutex(move cell) }
+
+/// The one real `Test`. It reads the settings of the test run from the environment.
+pub layer Test.Live: Test needs { std.sys.Clock, std.sys.Env } {
+    let cell: std.sync.Shared<std.sync.Mutex<TestState>> = new_test_cell()
+    defer free_test_cell(move cell)
+
+    fn change(move change: TestChange) {
+        let now = std.sys.Clock.now() / NS_PER_MS
+        std.sync.Shared.with_mutex(cell) { mut t => change_test(mut t, move change, now) }
+    }
+    fn state() -> TestState { std.sync.Shared.with_mutex(cell) { mut t => t.clone() } }
+    fn limit() -> Option<TimeLimit> {
+        let now = std.sys.Clock.now() / NS_PER_MS
+        std.sync.Shared.with_mutex(cell) { mut t =>
+            // The browser asks. So the test goes on, and has caught the failure of a step before.
+            if t.unexplained { explain_steps(mut t, CAUGHT) }
+            first_limit(t.limits, now)
+        }
+    }
+}
+
+/// `Browser.Live` with the time limits of the test and its steps. Put it after `Browser.Live`.
+///
+/// When a limit is over, the clock of the browser jumps ahead. So whatever waits comes to its own end, and
+/// can still say what it saw last. `overdue` then makes the limit the reason.
+pub layer Browser.InTest: Browser needs { Browser, Test } {
+    fn call(session: str, method: str, params: str, timeout_ms: u64) -> str fails { Error } {
+        let .Some(limit) = Test.limit() else { return Browser.call(session, method, params, timeout_ms)? }
+        if limit.over_ms > GRACE_MS { fail time_is_up(limit) }
+        Browser.call(session, method, params, std.num.min(timeout_ms, limit.left_ms + GRACE_MS - limit.over_ms))?
+    }
+    fn pause(ms: u64) fails { Error } {
+        let .Some(limit) = Test.limit() else { return Browser.pause(ms)? }
+        if limit.left_ms == 0 { fail time_is_up(limit) }
+        Browser.pause(std.num.min(ms, limit.left_ms))?
+    }
+    fn now_ms() -> u64 {
+        let now = Browser.now_ms()
+        if Test.limit() is .Some(limit) && limit.left_ms == 0 { now.saturating_add(AHEAD_MS) } else { now }
+    }
+    fn tell(session: str, method: str, params: str) fails { Error } { Browser.tell(session, method, params)? }
+    fn take_events(session: str) -> Vec<str> { Browser.take_events(session) }
+    fn page_state(session: str) -> PageState { Browser.page_state(session) }
+    fn change_page(session: str, move change: PageChange) { Browser.change_page(session, move change) }
+    fn exchanges(session: str, query: TrafficQuery) -> Vec<Exchange> { Browser.exchanges(session, query) }
+    fn change_life(move change: LifeChange) { Browser.change_life(move change) }
+    fn events(query: EventQuery) -> Vec<Event> { Browser.events(query) }
+    fn next_event(query: EventQuery) -> Option<Event> { Browser.next_event(query) }
+    fn frames(session: str) -> Vec<FrameState> { Browser.frames(session) }
+    fn pages(context: str) -> Vec<Page> { Browser.pages(context) }
+    fn origin(session: str) -> (str, Option<Page>) { Browser.origin(session) }
+    fn workers(source: EventSource) -> Vec<Worker> { Browser.workers(source) }
+    fn scope(session: str) -> Option<(str, u64)> { Browser.scope(session) }
+    fn contexts() -> Vec<ContextLife> { Browser.contexts() }
+    fn is_lost() -> bool { Browser.is_lost() }
+}
+
+/// How long after the end of a limit the page is still asked, for a last look.
+priv const GRACE_MS: u64 = 250
+
+/// Further ahead than any wait goes: a year.
+priv const AHEAD_MS: u64 = 31_536_000_000
+
+priv fn time_is_up(limit: TimeLimit) -> Error { .Timeout { action: limit.what.clone(), target: "", waited_ms: limit.allowed_ms, last: "" } }
+
+/// `Wire.Auto` without options, for `ChromeTest`: a layer in a bundle can have none.
+pub layer Wire.Usual: Wire
+    needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let cell: std.sync.Shared<std.sync.Mutex<LiveBrowser>> = usual_browser()?
+    defer stop(move cell)
+
+    fn send(frame: str) fails { Error } { std.sync.Shared.with_mutex(cell) { mut browser => ws_send(mut browser.ws, frame)? } }
+    fn recv(deadline_ns: u64) -> Option<str> fails { Error } { std.sync.Shared.with_mutex(cell) { mut browser => ws_recv(mut browser.ws, deadline_ns)? } }
+    fn owns_browser() -> bool { std.sync.Shared.with_mutex(cell) { mut browser => browser.chrome.is_some() } }
+}
+
+priv fn usual_browser() -> std.sync.Shared<std.sync.Mutex<LiveBrowser>>
+    needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{ connect_or_launch(LaunchOptions {})? }
+
+priv const NO_BROWSER: str = "this test has no browser; provide ChromeTest in place of ApiTest"
+
+/// The place of a browser in a test that needs none, such as one of an API. Waiting works. Whatever asks
+/// the browser fails.
+pub layer Browser.Nowhere: Browser needs { std.sys.Clock } {
+    fn call(session: str, method: str, params: str, timeout_ms: u64) -> str fails { Error } { fail .Protocol { method: method.clone(), detail: NO_BROWSER } }
+    fn tell(session: str, method: str, params: str) fails { Error } { fail .Protocol { method: method.clone(), detail: NO_BROWSER } }
+    fn pause(ms: u64) { std.sys.Clock.sleep(std.time.nanos(ms.saturating_mul(NS_PER_MS))) }
+    fn now_ms() -> u64 { std.sys.Clock.now() / NS_PER_MS }
+    fn take_events(session: str) -> Vec<str> { [] }
+    fn page_state(session: str) -> PageState { PageState { session: session.clone() } }
+    fn change_page(session: str, move change: PageChange) {}
+    fn exchanges(session: str, query: TrafficQuery) -> Vec<Exchange> { [] }
+    fn change_life(move change: LifeChange) {}
+    fn events(query: EventQuery) -> Vec<Event> { [] }
+    fn next_event(query: EventQuery) -> Option<Event> { .None }
+    fn frames(session: str) -> Vec<FrameState> { [] }
+    fn pages(context: str) -> Vec<Page> { [] }
+    fn origin(session: str) -> (str, Option<Page>) { ("", .None) }
+    fn workers(source: EventSource) -> Vec<Worker> { [] }
+    fn scope(session: str) -> Option<(str, u64)> { .None }
+    fn contexts() -> Vec<ContextLife> { [] }
+    fn is_lost() -> bool { false }
+}
+
+/// All that a test in Chrome needs: `provide { bloodwright.ChromeTest } { .. }`.
+///
+/// The browser is that of `BLOODWRIGHT_ENDPOINT`, or one of its own.
+pub bundle ChromeTest = { std.sys.Host, Wire.Usual, Browser.Live, Browser.InTest, Test.Live, Http.Live }
+
+/// `ChromeTest` without the connection, for a test that starts its browser with options:
+/// `provide { bloodwright.TestTools, bloodwright.Wire.Auto(options) } { .. }`.
+pub bundle TestTools = { std.sys.Host, Browser.Live, Browser.InTest, Test.Live, Http.Live }
+
+/// All that a test without a browser needs, such as one of an API.
+pub bundle ApiTest = { std.sys.Host, Browser.Nowhere, Browser.InTest, Test.Live, Http.Live }
+
+// ---- The state of a test -------------------------------------------------------------------------
+
+/// What the environment says about the test run.
+@derive(Eq, Show)
+priv struct TestSetup {
+    /// `BLOODWRIGHT_OUTPUT`. Empty: not set.
+    output: str = "",
+    /// `BLOODWRIGHT_PROJECT`.
+    project: str = "",
+    /// `BLOODWRIGHT_PROJECT_OPTIONS`.
+    settings: str = "",
+    /// `BLOODWRIGHT_RETRY`.
+    retry: str = "",
+    snapshots: str = "",
+    /// How long `blood test` lets a test run.
+    patience_ms: u64 = BLOOD_TEST_MS,
+}
+
+/// The time that `blood test` gives a test when nothing else is said.
+priv const BLOOD_TEST_MS: u64 = 30_000
+
+priv fn read_setup() -> TestSetup needs { std.sys.Env } {
+    let said = std.sys.Env.var_non_empty("BLOOD_TEST_TIMEOUT_MS") ?? ""
+    TestSetup {
+        output: std.sys.Env.var_non_empty("BLOODWRIGHT_OUTPUT") ?? "",
+        project: std.sys.Env.var_non_empty("BLOODWRIGHT_PROJECT") ?? "",
+        settings: std.sys.Env.var_non_empty("BLOODWRIGHT_PROJECT_OPTIONS") ?? "",
+        retry: std.sys.Env.var_non_empty("BLOODWRIGHT_RETRY") ?? "",
+        snapshots: std.sys.Env.var_non_empty("BLOODWRIGHT_SNAPSHOT_DIR") ?? "",
+        patience_ms: std.num.parse_u64(said) ?? BLOOD_TEST_MS,
+    }
+}
+
+/// How long something may still take, or for how long it should have been over.
+@derive(Eq, Show)
+pub struct TimeLimit { pub what: str, pub allowed_ms: u64, pub left_ms: u64, pub over_ms: u64 }
+
+/// A limit of the test (`step` is `None`) or of a step.
+@derive(Eq, Show)
+priv struct Limit { what: str, allowed_ms: u64, ends: u64, step: Option<u64> = .None }
+
+priv fn first_limit(limits: Vec<Limit>, now: u64) -> Option<TimeLimit> {
+    let first: Option<Limit> = .None
+    for one in limits {
+        let sooner = if first is .Some(known) { one.ends < known.ends } else { true }
+        if sooner { first = .Some(one.clone()) }
+    }
+    let .Some(limit) = first else { return .None }
+    .Some(TimeLimit { what: limit.what.clone(), allowed_ms: limit.allowed_ms, left_ms: limit.ends.saturating_sub(now), over_ms: now.saturating_sub(limit.ends) })
+}
+
+/// The limit that ends first, if it is over.
+priv fn over_limit(limits: Vec<Limit>, now: u64) -> Option<TimeLimit> {
+    let .Some(limit) = first_limit(limits, now) else { return .None }
+    if limit.left_ms == 0 { .Some(limit) } else { .None }
+}
+
+/// What came of a test, or is expected of it.
+@derive(Copy, Eq, Show)
+pub enum TestStatus { Passed, Failed, Skipped }
+
+/// A note about a test for its report, such as `skip` with a reason, or `issue` with a link.
+@derive(Eq, Show)
+pub struct Annotation { pub kind: str, pub description: str = "" }
+
+/// A file that belongs to a test.
+@derive(Eq, Show)
+pub struct Attachment {
+    pub name: str,
+    /// From the folder of the test on. Empty when the test run keeps no files.
+    pub path: str,
+    pub content_type: str,
+}
+
+@derive(Copy, Eq, Show)
+priv enum StepEnd { Open, Done, Failed, Skipped }
+
+/// A step of a test, in the order in which they began.
+@derive(Eq, Show)
+priv struct TestStep {
+    name: str,
+    parent: Option<u64>,
+    boxed: bool,
+    began: u64,
+    duration_ms: u64 = 0,
+    end: StepEnd = .Open,
+    /// Why it has failed. Empty until that is known.
+    error: str = "",
+}
+
+/// All that is remembered of the running test. Only the library can look inside.
+pub struct TestState {
+    priv setup: TestSetup,
+    priv name: str = "",
+    priv running: bool = false,
+    priv began: u64 = 0,
+    priv retry: u64 = 0,
+    priv limits: Vec<Limit> = [],
+    priv allowed_ms: u64 = 0,
+    priv expected: TestStatus = .Passed,
+    priv steps: Vec<TestStep> = [],
+    /// Whether a step has failed, and nobody has said why.
+    priv unexplained: bool = false,
+    /// The limit that was over when that step failed, and the one that was over at the end of the body.
+    priv late_step: Option<TimeLimit> = .None,
+    priv late: Option<TimeLimit> = .None,
+    /// The steps that are under way, the innermost last.
+    priv open: Vec<u64> = [],
+    priv soft: Vec<str> = [],
+    priv attachments: Vec<Attachment> = [],
+    priv annotations: Vec<Annotation> = [],
+    /// The folder of the test, and whether anything is written there.
+    priv folder: str = "",
+    priv writes: bool = false,
+    priv snapshot_dir: str = "",
+    /// How many snapshots without a name there were.
+    priv unnamed: u64 = 0,
+}
+
+/// One change of a `TestState`, made by a call of the library.
+pub enum TestChange {
+    Begin(TestStart),
+    StepBegins { name: str, boxed: bool, timeout_ms: u64 },
+    StepEnds(StepOutcome),
+    /// Why the steps failed that have just failed.
+    Because(str),
+    Soft(str),
+    Attach(Attachment),
+    Annotate(Annotation),
+    /// The test may take this long, counted from its start. 0: as long as it likes.
+    Allow(u64),
+    /// It is an error if it passes.
+    ExpectFailure,
+    SnapshotNamed,
+    BodyEnds,
+    /// What is done after the body gets this long.
+    WrapUp(u64),
+    Over,
+}
+
+/// How a step has ended.
+@derive(Copy, Eq, Show)
+pub enum StepOutcome { Done, Failed, Skipped }
+
+/// What is known of a test when it begins.
+pub struct TestStart {
+    priv name: str,
+    priv retry: u64,
+    priv allowed_ms: u64,
+    priv folder: str,
+    priv writes: bool,
+    priv snapshot_dir: str,
+    priv annotations: Vec<Annotation>,
+}
+
+priv const CAUGHT: str = "it failed, and the test went on"
+
+priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
+    match move change {
+        .Begin(start) => {
+            let setup = t.setup.clone()
+            let TestStart { name, retry, allowed_ms, folder, writes, snapshot_dir, annotations } = move start
+            t = TestState { setup, name, running: true, began: now, retry, folder, writes, snapshot_dir, annotations }
+            allow(mut t, allowed_ms)
+        },
+        .StepBegins { name, boxed, timeout_ms } => {
+            explain_steps(mut t, CAUGHT)
+            let at = t.steps.len()
+            let parent: Option<u64> = if t.open.is_empty() { .None } else { .Some(t.open[t.open.len() - 1]) }
+            if timeout_ms > 0 { t.limits.push(Limit { what: "the step ${json_string(name)}", allowed_ms: timeout_ms, ends: now.saturating_add(timeout_ms), step: .Some(at) }) }
+            t.steps.push(TestStep { name, parent, boxed, began: now })
+            t.open.push(at)
+        },
+        .StepEnds(outcome) => {
+            let at = t.open.pop() ?? return
+            if outcome == .Done { explain_steps(mut t, CAUGHT) }
+            if outcome == .Failed {
+                t.unexplained = true
+                if t.late_step.is_none() { t.late_step = over_limit(t.limits, now) }
+            }
+            t.steps[at].end = match outcome { .Done => .Done, .Failed => .Failed, .Skipped => .Skipped }
+            t.steps[at].duration_ms = now.saturating_sub(t.steps[at].began)
+            t.limits.retain({ limit => limit.step != .Some(at) })
+        },
+        .Because(why) => explain_steps(mut t, why),
+        .Soft(why) => {
+            explain_steps(mut t, why)
+            t.soft.push(why)
+        },
+        .Attach(one) => t.attachments.push(one),
+        .Annotate(one) => t.annotations.push(one),
+        .Allow(ms) => allow(mut t, ms),
+        .ExpectFailure => { t.expected = .Failed },
+        .SnapshotNamed => { t.unnamed += 1 },
+        .BodyEnds => { t.late = over_limit(t.limits, now) },
+        .WrapUp(ms) => { t.limits = [Limit { what: "what is done after the test", allowed_ms: ms, ends: now.saturating_add(ms) }] },
+        .Over => { t.running = false; t.limits = [] },
+    }
+}
+
+priv fn allow(mut t: TestState, ms: u64) {
+    t.allowed_ms = ms
+    t.limits.retain({ limit => limit.step.is_some() })
+    if ms > 0 { t.limits.push(Limit { what: "the test", allowed_ms: ms, ends: t.began.saturating_add(ms) }) }
+}
+
+/// Tells the steps that have failed, and do not know why yet, that this is why.
+priv fn explain_steps(mut t: TestState, why: str) {
+    t.unexplained = false
+    t.late_step = .None
+    for step in mut t.steps { if step.end == .Failed && step.error.is_empty() { step.error = why.clone() } }
+}
+
+/// Where the test failed: the names of the steps around the failure, the outermost first. A boxed step
+/// hides those in it.
+priv fn failed_steps(steps: Vec<TestStep>) -> Vec<str> {
+    let names: Vec<str> = []
+    let inside: Option<u64> = .None
+    for i in 0..steps.len() {
+        // Those that the failure went through have not been explained yet.
+        if steps[i].end != .Failed || !steps[i].error.is_empty() || steps[i].parent != inside { continue }
+        names.push(steps[i].name.clone())
+        if steps[i].boxed { return names }
+        inside = .Some(i)
+    }
+    names
+}
+
+// ---- Steps ---------------------------------------------------------------------------------------
+
+/// How `step` runs its body.
+@derive(Copy)
+pub struct StepOptions {
+    /// Reports a failure as that of this step, and leaves the steps inside it out of the report.
+    pub boxed: bool = false,
+    /// How long the step may take. 0: as long as the test. The browser keeps to it, so a step that asks
+    /// nothing of the browser is not cut off.
+    pub timeout_ms: u64 = 0,
+}
+
+/// Runs `body` as a step of the test, which the report shows with its time and its failure. Steps can be
+/// inside steps. Gives what `body` gives:
+///
+///     step("sign in") { page.by_role("button").named("Sign in").click()? }?
+pub fn step<T>(name: str, options: StepOptions = StepOptions {}, body: () -> T fails E) -> T needs { Test } fails { E } {
+    Test.change(.StepBegins { name: name.clone(), boxed: options.boxed, timeout_ms: options.timeout_ms })
+    errdefer Test.change(.StepEnds(.Failed))
+    let value = body()?
+    Test.change(.StepEnds(.Done))
+    value
+}
+
+/// Runs `body` as a step if `condition` holds. If not, the step is in the report as a skipped one.
+pub fn step_if(condition: bool, name: str, options: StepOptions = StepOptions {}, body: () -> () fails E) needs { Test } fails { E } {
+    Test.change(.StepBegins { name: name.clone(), boxed: options.boxed, timeout_ms: options.timeout_ms })
+    if !condition { return Test.change(.StepEnds(.Skipped)) }
+    errdefer Test.change(.StepEnds(.Failed))
+    body()?
+    Test.change(.StepEnds(.Done))
+}
+
+// ---- The test itself -----------------------------------------------------------------------------
+
+/// How a test runs. What is `None` is as the project says, and then as the comment says.
+pub struct TestOptions {
+    /// How the context of `page_test` is set up. It goes before what the project says, field by field. A
+    /// field that is as in `ContextOptions {}` counts as not set.
+    pub context: ContextOptions = ContextOptions {},
+    /// How long the test may take, without the start of the browser. 0: as long as it likes. `None`: five
+    /// sixths of `BLOOD_TEST_TIMEOUT_MS`, so 25 seconds. A test cannot see `blood test --timeout`. When `blood test` itself ends a
+    /// test, there is no time left to say what the page looked like.
+    pub timeout_ms: Option<u64> = .None,
+    /// How long each action and wait of the page may take. `None`: 5 seconds.
+    pub action_timeout_ms: Option<u64> = .None,
+    /// When to keep a picture of every page. `None`: after a failure if `BLOODWRIGHT_OUTPUT` is set, and
+    /// else never.
+    pub screenshot: Option<ArtifactMode> = .None,
+    /// When to keep the HTML of every page, its address, its console and its errors. `None`: as above.
+    pub page_files: Option<ArtifactMode> = .None,
+    pub trace: RecordingMode = .Off,
+    pub video: RecordingMode = .Off,
+    /// The folder of the snapshots. Empty: `$BLOODWRIGHT_SNAPSHOT_DIR`, or else "snapshots".
+    pub snapshot_dir: str = "",
+    pub annotations: Vec<Annotation> = [],
+}
+
+/// What came of a test.
+@derive(Eq, Show)
+pub struct TestResult {
+    pub name: str,
+    /// `Passed` also for a test that was expected to fail and did.
+    pub status: TestStatus,
+    /// All there is to say about a failure: what failed, in which step, and what the pages showed.
+    pub message: str,
+    /// What ended the body of the test. Empty when nothing did.
+    pub error: str,
+    pub soft_failures: Vec<str>,
+    pub duration_ms: u64,
+    pub annotations: Vec<Annotation>,
+    pub attachments: Vec<Attachment>,
+    /// Where its files are. Empty when it has none.
+    pub folder: str,
+}
+
+/// Runs `body` as a test, with a page in a context of its own:
+///
+///     provide { bloodwright.ChromeTest } {
+///         bloodwright.page_test("the menu opens") { page => try {
+///             page.goto("/")?
+///             page.by_role("button").named("Menu").click()?
+///         } }?
+///     }
+///
+/// The context is closed afterwards. When the body fails, or a soft check has, the test fails with the
+/// message of the error, the steps around it, and what every page of the test shows.
+pub fn page_test(name: str, options: TestOptions = TestOptions {}, body: Page -> Result<(), Error>)
+    needs { Test, Browser, std.sys.Fs, std.r#test.Asserts } fails { Error }
+{
+    let result = attempt_page_test(name, options, { page => body(page) })
+    end_of_test(result)?
+}
+
+/// Runs `body` as `page_test` does, and opens nothing. For a test that opens its contexts itself, and for
+/// one without a browser.
+pub fn run_test(name: str, options: TestOptions = TestOptions {}, body: () -> Result<(), Error>)
+    needs { Test, Browser, std.sys.Fs, std.r#test.Asserts } fails { Error }
+{
+    let result = attempt_test(name, options, { => body() })
+    end_of_test(result)?
+}
+
+priv fn end_of_test(result: TestResult) needs { std.r#test.Asserts } fails { Error } {
+    if result.status != .Failed { return }
+    std.r#test.fail_msg(result.message)
+    fail .Check { detail: result.message.clone() }
+}
+
+/// As `page_test`, but gives what came of it and lets the caller go on.
+pub fn attempt_page_test(name: str, options: TestOptions = TestOptions {}, body: Page -> Result<(), Error>) -> TestResult
+    needs { Test, Browser, std.sys.Fs }
+{
+    let plan = match try begin_test(name, options) { .Ok(plan) => plan.clone(), .Err(e) => return finish_test(TestPlan {}, .Err(e.clone()), .None) }
+    match try open_test_page(plan) {
+        .Ok((context, page)) => {
+            let outcome = body(page)
+            finish_test(plan, move outcome, .Some(context.clone()))
+        },
+        .Err(e) => finish_test(plan, .Err(e.clone()), .None),
+    }
+}
+
+/// As `run_test`, but gives what came of it and lets the caller go on.
+pub fn attempt_test(name: str, options: TestOptions = TestOptions {}, body: () -> Result<(), Error>) -> TestResult
+    needs { Test, Browser, std.sys.Fs }
+{
+    let plan = match try begin_test(name, options) { .Ok(plan) => plan.clone(), .Err(e) => return finish_test(TestPlan {}, .Err(e.clone()), .None) }
+    let outcome = body()
+    finish_test(plan, move outcome, .None)
+}
+
+/// What `begin_test` has found out for the rest of the test.
+priv struct TestPlan {
+    settings: ProjectSettings = ProjectSettings {},
+    screenshot: ArtifactMode = .Off,
+    page_files: ArtifactMode = .Off,
+    /// The contexts that were open before the test. Their pages are not pages of the test.
+    others: Vec<str> = [],
+    recordings: Recordings = Recordings {},
+}
+
+/// Where the files go when `BLOODWRIGHT_OUTPUT` is not set and a file is wanted all the same.
+priv const USUAL_OUTPUT: str = "test-results"
+
+priv const USUAL_SNAPSHOTS: str = "snapshots"
+
+priv fn begin_test(name: str, options: TestOptions) -> TestPlan needs { Test, Browser, std.sys.Fs } fails { Error } {
+    let setup = Test.state().setup
+    let wanted: Option<ArtifactMode> = if setup.output.is_empty() { .None } else { .Some(.OnlyOnFailure) }
+    let folder = std.path.join(if setup.output.is_empty() { USUAL_OUTPUT } else { setup.output }, slug(name))
+    let start = TestStart {
+        name: name.clone(), retry: 0, allowed_ms: options.timeout_ms ?? setup.patience_ms / 6 * 5, folder, writes: wanted.is_some(),
+        snapshot_dir: if !options.snapshot_dir.is_empty() { options.snapshot_dir.clone() } else if !setup.snapshots.is_empty() { setup.snapshots.clone() } else { USUAL_SNAPSHOTS },
+        annotations: options.annotations.clone(),
+    }
+    // The test has begun before anything can go wrong, so that this is told as a failure of the test.
+    Test.change(.Begin(start.clone()))
+    if name.is_empty() { fail .Check { detail: "a test needs a name" } }
+    if !setup.retry.is_empty() { start.retry = std.num.parse_u64(setup.retry) ?? fail .Check { detail: "BLOODWRIGHT_RETRY must be a number, not ${json_string(quoted(setup.retry))}" } }
+    let settings = with_options(read_project(setup.settings)?, options)
+    start.allowed_ms = settings.timeout_ms ?? start.allowed_ms
+    let screenshot = settings.screenshot ?? wanted ?? ArtifactMode.Off
+    let page_files = settings.page_files ?? wanted ?? ArtifactMode.Off
+    start.writes = wanted.is_some() || screenshot != .Off || page_files != .Off
+    let writes = start.writes
+    Test.change(.Begin(start))
+    if writes { prepare_folder()? }
+    TestPlan { settings, screenshot, page_files, others: [one.context.id.clone() for one in Browser.contexts()], recordings: begin_recordings(options) }
+}
+
+/// The context and the page of `page_test`.
+priv fn open_test_page(plan: TestPlan) -> (Context, Page) needs { Browser, std.sys.Fs } fails { Error } {
+    let context = open_test_context(plan.settings)?
+    errdefer dispose_quietly(context.id)
+    let page = context.new_page()?
+    (context, page)
+}
+
+/// How long the files may take, and then closing the context.
+priv const WRAP_UP_MS: u64 = 4_000
+
+/// Ends the test: finds out what came of it, keeps the files that are wanted, and writes the report.
+priv fn finish_test(plan: TestPlan, move outcome: Result<(), Error>, own: Option<Context>) -> TestResult needs { Test, Browser, std.sys.Fs } {
+    Test.change(.BodyEnds)
+    let state = Test.state()
+    let ended = verdict(state, overdue(move outcome, state.late_step, state.late))
+    // The steps around the failure have failed for the same reason.
+    Test.change(.Because(if ended.error.is_empty() { CAUGHT } else { ended.error.clone() }))
+    Test.change(.WrapUp(WRAP_UP_MS))
+    let took = Browser.now_ms().saturating_sub(state.began)
+    let failed = ended.status == .Failed
+    let notes: Vec<str> = []
+    let pages: Vec<Page> = []
+    for one in Browser.contexts() { if !plan.others.contains(one.context.id) { for page in Browser.pages(one.context.id) { pages.push(page.clone()) } } }
+    for i in 0..pages.len() { keep_page(plan, pages[i], i + 1, failed, state.retry, mut notes) }
+    if own is .Some(context) {
+        // Pages that did not answer must not take the time for this.
+        Test.change(.WrapUp(WRAP_UP_MS))
+        // Closing is also what writes a HAR file.
+        let closed = try context.clone().close_and_save()
+        if closed is .Err(e) { add_fault(mut ended, "the context could not be closed: ${e.message()}") }
+    }
+    if end_recordings(plan.recordings, failed) is .Some(why) { add_fault(mut ended, why) }
+    if ended.status == .Failed && state.writes { notes.push("files: ${state.folder}") }
+    let after = Test.state()
+    let result = TestResult {
+        name: state.name.clone(), status: ended.status, message: "", error: ended.error.clone(), soft_failures: after.soft.clone(), duration_ms: took,
+        annotations: after.annotations.clone(), attachments: after.attachments.clone(), folder: if state.writes { state.folder.clone() } else { "" },
+    }
+    if state.writes {
+        let written = try write_result(after, result)
+        if written is .Err(e) {
+            add_fault(mut ended, e.message())
+            result.status = ended.status
+        }
+    }
+    if result.status == .Failed {
+        result.message = ended.message.clone()
+        for note in notes { result.message.push("\n  ${note.replace("\n", "\n  ")}") }
+    }
+    Test.change(.Over)
+    result
+}
+
+/// The outcome of the body, with the limit that was over as the reason: the one at the failure of its step,
+/// or the one at its end.
+priv fn overdue(move outcome: Result<(), Error>, late_step: Option<TimeLimit>, late: Option<TimeLimit>) -> Result<(), Error> {
+    let known = if late_step.is_some() && outcome.is_err() { late_step.clone() } else { late.clone() }
+    let .Some(over) = known else { return outcome }
+    match move outcome {
+        .Ok(_) => .Err(time_is_up(over)),
+        .Err(.Timeout { action, target, last, .. }) if action != over.what =>
+            .Err(.Timeout { action: over.what.clone(), target: "", waited_ms: over.allowed_ms, last: "$action${if target.is_empty() { "" } else { " $target" }} went on${if last.is_empty() { "" } else { ": $last" }}" }),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// What came of a test, and the words for it.
+@derive(Eq, Show)
+priv struct TestVerdict { status: TestStatus, message: str = "", error: str = "" }
+
+priv fn verdict(state: TestState, outcome: Result<(), Error>) -> TestVerdict {
+    let error = match outcome { .Ok(_) => "", .Err(e) => e.message() }
+    if outcome is .Err(.Skipped { .. }) && state.soft.is_empty() { return TestVerdict { status: .Skipped } }
+    let broke = !error.is_empty() || !state.soft.is_empty()
+    if state.expected == .Failed {
+        if broke { return TestVerdict { status: .Passed } }
+        return TestVerdict { status: .Failed, error: "it was expected to fail, but passed", message: "${state.name}: it was expected to fail, but passed" }
+    }
+    if !broke { return TestVerdict { status: .Passed } }
+    let lines: Vec<str> = []
+    if !error.is_empty() {
+        let steps = std.text.join([json_string(name) for name in failed_steps(state.steps)], " > ")
+        lines.push("${state.name}: ${if steps.is_empty() { "" } else { "in step $steps: " }}$error")
+    } else { lines.push("${state.name}: ${state.soft.len()} soft ${if state.soft.len() == 1 { "check" } else { "checks" }} failed") }
+    if !state.soft.is_empty() {
+        if !error.is_empty() { lines.push("before that, soft checks failed:") }
+        for i in 0..state.soft.len() { lines.push("  ${i + 1}. ${state.soft[i]}") }
+    }
+    TestVerdict { status: .Failed, message: std.text.join(lines, "\n"), error }
+}
+
+/// Something that went wrong after the body. It fails a test that has passed.
+priv fn add_fault(mut v: TestVerdict, why: str) {
+    if v.status == .Failed { v.message.push("\nafter that, $why"); return }
+    v.status = .Failed
+    v.message = why.clone()
+    v.error = why.clone()
+}
+
+// ---- What a test says about itself ---------------------------------------------------------------
+
+/// Ends the test here and counts it as skipped. Use it as `if phone { skip("no menu on a phone")? }`.
+///
+/// `blood test` has no such state and shows the test as passed. The report says `skipped`.
+pub fn skip(reason: str = "") needs { Test } fails { Error } {
+    Test.change(.Annotate(Annotation { kind: "skip", description: reason.clone() }))
+    fail .Skipped { reason: reason.clone() }
+}
+
+/// As `skip`, for a test that is broken and will be mended.
+pub fn fixme(reason: str = "") needs { Test } fails { Error } {
+    Test.change(.Annotate(Annotation { kind: "fixme", description: reason.clone() }))
+    fail .Skipped { reason: reason.clone() }
+}
+
+/// From now on the test must fail, and it is an error if it passes. For what is known to be broken.
+///
+/// An `assert` that fails ends the process, and nobody can take that for a success. Use `expect_true` or
+/// `expect_equal` in such a test.
+pub fn expect_failure(reason: str = "") needs { Test } {
+    Test.change(.Annotate(Annotation { kind: "fail", description: reason.clone() }))
+    Test.change(.ExpectFailure)
+}
+
+/// Gives the test three times its time. `blood test` must allow that too: set `BLOOD_TEST_TIMEOUT_MS`.
+pub fn slow(reason: str = "") needs { Test } {
+    Test.change(.Annotate(Annotation { kind: "slow", description: reason.clone() }))
+    Test.change(.Allow(Test.state().allowed_ms.saturating_mul(3)))
+}
+
+/// Gives the test this long, counted from its start. 0: as long as it likes.
+pub fn set_test_timeout(ms: u64) needs { Test } { Test.change(.Allow(ms)) }
+
+/// Adds a note to the report of the test, such as `annotate("issue", "https://..")`.
+pub fn annotate(kind: str, description: str = "") needs { Test } { Test.change(.Annotate(Annotation { kind: kind.clone(), description: description.clone() })) }
+
+/// What there is to know about the running test.
+@derive(Eq, Show)
+pub struct TestInfo {
+    pub name: str,
+    /// The last part of a name such as "guests > the list > sorts by name", and all of its parts.
+    pub title: str,
+    pub title_path: Vec<str>,
+    /// The name of the project. Empty without one.
+    pub project: str,
+    /// 0 for the first time, 1 for the first try after that.
+    pub retry: u64,
+    /// 0: as long as it likes.
+    pub timeout_ms: u64,
+    pub expected_status: TestStatus,
+    /// The folder for the files of the test. It may not be there yet: `output_path` makes it.
+    pub output_dir: str,
+    pub snapshot_dir: str,
+    pub annotations: Vec<Annotation>,
+    pub attachments: Vec<Attachment>,
+    pub soft_failures: Vec<str>,
+}
+
+pub fn test_info() -> TestInfo needs { Test } {
+    let t = Test.state()
+    let path: Vec<str> = [part.trim().clone() for part in t.name.split(" > ")]
+    TestInfo {
+        name: t.name.clone(), title: path[path.len() - 1].clone(), title_path: path.clone(), project: t.setup.project.clone(), retry: t.retry, timeout_ms: t.allowed_ms,
+        expected_status: t.expected, output_dir: t.folder.clone(), snapshot_dir: t.snapshot_dir.clone(),
+        annotations: t.annotations.clone(), attachments: t.attachments.clone(), soft_failures: t.soft.clone(),
+    }
+}

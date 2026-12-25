@@ -1,0 +1,29 @@
+// The example of docs/0.5-testing.md, as it is there.
+
+namespace e2e
+
+/// A check of your own is a function.
+fn expect_total(page: bloodwright.Page, want: u64) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let text = page.locator("#total").text()?
+    bloodwright.expect_equal("the total", text, "$want guests")?
+}
+
+const GUESTS: str = "<title>Guests</title><ul><li>Ada<li>Bob</ul><p id=total>2 guests</p><button onclick=\"setTimeout(() => { total.textContent = '3 guests' }, 20)\">Add</button>"
+
+@tag("chrome")
+test "a guest can be added" {
+    provide { bloodwright.ChromeTest } {
+        bloodwright.page_test("guests > a guest can be added") { page => try {
+            page.set_content(GUESTS)?
+            bloodwright.step("the list as it was") {
+                // The test goes on when a soft check fails, and fails at its end.
+                bloodwright.soft(try page.expect(.Title("Guests")))
+                expect_total(page, 2)?
+            }?
+            bloodwright.step("add one") {
+                page.by_role("button").named("Add").click()?
+                bloodwright.to_pass() { try { expect_total(page, 3)? } }?
+            }?
+        } }?
+    }
+}
