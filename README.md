@@ -477,6 +477,7 @@ A web app with 176 Playwright tests was ported to Bloodwright test for test. Bot
 - **With a shared browser Bloodwright is about 18 percent faster than Playwright with its default workers.** With a browser for each test it is about 18 percent slower, because it starts 175 browsers and Playwright starts 5.
 - **Every run passed** in all four rows, and the replay had an answer for every request.
 - The shared browser was already running. Two of the 175 tests still start a browser of their own (see Limits, pop ups).
+- These numbers are from before locators could go through frames of other sites. That work made this suite about 3 percent slower on a shared browser (9124 against 8892 ms, medians of 8 runs that took turns).
 
 ## Limits
 
