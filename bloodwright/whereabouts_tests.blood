@@ -1,0 +1,166 @@
+// What a test knows of itself when `bloodwright-test` runs it, with the files of the runner in memory.
+
+namespace bloodwright
+
+const RUN_FILE: str = r#"{"config":{"root_dir":"/w","workers":4,"later":true},"projects":[{"name":"phone","retries":2}],"tests":[
+    {"name":"shop.a","helper":"guests > a","project":"desk","repeat":0,"id":"d","file":"/w/s_tests.blood","line":1,"column":1},
+    {"name":"shop.a","helper":"guests > a","project":"phone","repeat":0,"id":"p","file":"/w/s_tests.blood","line":4,"column":2,"tags":["money"],"group":"s_tests.blood > guests"},
+    {"name":"shop.b","project":"phone","repeat":0,"id":"b","file":"/w/s_tests.blood","line":9,"column":1,"group":"s_tests.blood > guests"},
+    {"name":"shop.c","project":"phone","repeat":0,"id":"c"},{"name":"till.c","project":"phone","repeat":0,"id":"tc"}]}"#
+
+/// What a test finds, in a process of its own: it takes a seat and gives it back at the end.
+fn found_by(name: str, retry: str) -> Whereabouts needs { std.sys.Fs } {
+    let words = RunnerWords { info: "/run/run.json", repeat: "0" }
+    let cell: std.sync.Shared<std.sync.Mutex<SeatCell>> = std.sync.Shared.new_mutex(SeatCell { words, seats: std.Vec.new_linear() })
+    defer free_seat_cell(move cell)
+    let state = state_in(name, retry)
+    std.sync.Shared.with_mutex(cell) { mut c => find_whereabouts(mut c, state) }
+}
+
+fn state_in(name: str, retry: str) -> TestState { TestState { setup: TestSetup { project: "phone", retry: retry.clone() }, name: name.clone() } }
+
+/// What `once` gives a test, or its message.
+fn once_in(name: str, retry: str, work: Result<str, Error>) -> str needs { std.sys.Fs } {
+    let got = try once_for(state_in(name, retry), found_by(name, retry), "sign in", .Group, { => work.clone() })
+    match got { .Ok(v) => v.clone(), .Err(e) => e.message() }
+}
+
+fn put_run_file() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/run")?
+    std.sys.write_text("/run/run.json", RUN_FILE)?
+}
+
+@tag("unit")
+test "a test finds itself in the file of the runner" {
+    provide { std.sys.MemFs } {
+        put_run_file()?
+        assert found_by("guests > a", "0").facts.id == "p"
+        assert found_by("b", "0").facts.id == "b"
+        assert found_by("some > b", "0").facts.line == 9
+        assert found_by("shop.c", "0").facts.id == "c"
+        // Two tests have this title.
+        assert found_by("c", "0").facts.id == "" && found_by("nobody", "0").facts.id == ""
+    }
+}
+
+@tag("unit")
+test "test_info has what the runner knows" {
+    let env = run_env([("BLOODWRIGHT_RUN_INFO", "/run/run.json"), ("BLOODWRIGHT_PROJECT", "phone"), ("BLOODWRIGHT_REPEAT", "0")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        put_run_file()?
+        let a = test_info()
+        assert a.config.workers == 4 && a.file == ""
+        let _ = attempt_test("guests > a") { => a = test_info(); .Ok(()) }
+        assert a.file == "/w/s_tests.blood" && a.line == 4 && a.column == 2 && a.tags == ["money"] && a.test_id == "p"
+        assert a.title == "a" && a.title_path == ["s_tests.blood", "guests", "a"]
+        assert a.config.root_dir == "/w" && a.config.workers == 4 && a.project_config.retries == 2 && a.project_config.name == "phone"
+    }
+}
+
+@tag("unit")
+test "without the runner all of it is empty, and once works for each test" {
+    provide { std.sys.Clock.Test, std.sys.Env.Empty, std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        let result = attempt_test("g > t") { => try {
+            let info = test_info()
+            expect_true(info.file.is_empty() && info.tags.is_empty() && info.config == RunConfig {} && info.project_config == RunProject {} && info.worker_index == 0, "empty")?
+            expect_equal("made", once("x") { .Ok("v") }?, "v")?
+            expect_equal("again", once("x") { .Ok("w") }?, "w")?
+            expect_true(made_once("x").is_empty(), "nothing is kept")?
+            start_helper("mail", "true")?
+        } }
+        assert result.error == "start_helper(\"mail\"): only bloodwright-test can hold a program for a group of tests"
+        assert (std.sys.Fs.list("/") ?? []).is_empty()
+    }
+}
+
+@tag("unit")
+test "a file of the runner that cannot be read leaves the test alone" {
+    provide { std.sys.MemFs } {
+        assert found_by("a", "0").facts.file == ""
+        std.sys.Fs.make_dir_all("/run")?
+        std.sys.write_text("/run/run.json", "{")?
+        assert found_by("a", "0").facts.file == ""
+    }
+}
+
+@tag("unit")
+test "a seat keeps its worker while tests end well, and gets a new one for a retry" {
+    provide { std.sys.MemFs } {
+        put_run_file()?
+        assert found_by("a", "0").worker == 0
+        assert found_by("b", "0").worker == 0
+        // While a test runs, nothing says that its worker is good. So one that is killed leaves none behind.
+        let words = RunnerWords { info: "/run/run.json", repeat: "0" }
+        let cell: std.sync.Shared<std.sync.Mutex<SeatCell>> = std.sync.Shared.new_mutex(SeatCell { words, seats: std.Vec.new_linear() })
+        let state = state_in("b", "0")
+        std.sync.Shared.with_mutex(cell) { mut c => sit_down(mut c, state) }
+        assert (std.sys.Fs.read_text("/run/seats/0.worker") ?? "none") == "none"
+        free_seat_cell(move cell)
+        assert std.sys.Fs.read_text("/run/seats/0.worker")? == "0"
+        std.sys.Fs.remove("/run/seats/0.worker")?
+        assert found_by("b", "0").worker == 1
+        let again = found_by("b", "1")
+        assert again.worker == 2 && again.parallel == 0
+        // The seat is taken: the next one is free.
+        let other = std.sys.Fs.open("/run/seats/0", .ReadWriteCreateNoFollow)?
+        defer std.sys.Fs.close(move other) ?? ()
+        std.sys.Fs.lock(other, .ExclusiveNonBlocking)?
+        let beside = found_by("a", "1")
+        assert beside.parallel == 1 && beside.worker == 3
+        let log = std.sys.Fs.read_text("/run/workers.log")?
+        assert log.starts_with("0\t0\t\"phone\\n0\\n0\"\t\"a\"\n")
+    }
+}
+
+@tag("unit")
+test "once does its work for the first test of a group, and again for a retry" {
+    provide { std.sys.MemFs } {
+        put_run_file()?
+        assert once_in("guests > a", "0", .Ok("one")) == "one"
+        assert once_in("b", "0", .Ok("two")) == "one"
+        // Another group.
+        assert once_in("hosts > z", "0", .Ok("three")) == "three"
+        assert once_in("b", "1", .Ok("four")) == "four"
+        assert values_made(state_in("b", "0"), found_by("b", "0"), "sign in", .Group) == ["one", "four"]
+        assert values_made(state_in("b", "0"), found_by("b", "0"), "sign out", .Group).is_empty()
+    }
+}
+
+@tag("unit")
+test "a set-up that fails fails every test that asks, until a retry" {
+    provide { std.sys.MemFs } {
+        put_run_file()?
+        assert once_in("guests > a", "0", .Err(.Check { detail: "wrong password" })) == "wrong password"
+        assert once_in("b", "0", .Ok("two")) == "once(\"sign in\") has failed in another test: wrong password"
+        assert once_in("b", "1", .Err(.Skipped { reason: "closed" })) == "the test was skipped: closed"
+        assert once_in("guests > a", "1", .Ok("x")) == "the test was skipped: closed"
+        assert once_in("guests > a", "2", .Ok("fine")) == "fine"
+    }
+}
+
+@tag("unit")
+test "a set-up that was cut off says so" {
+    provide { std.sys.MemFs } {
+        put_run_file()?
+        let during = ""
+        let made = try once_for(state_in("b", "0"), found_by("b", "0"), "sign in", .Group) { =>
+            for one in std.sys.Fs.list("/run/once") ?? [] { during = std.sys.Fs.read_text("/run/once/${one.name}/0.json") ?? "nothing" }
+            .Ok("one")
+        }
+        assert made is .Ok(_)
+        // What stays there if the process ends now.
+        assert during.contains("\"done\":false")
+        let folder = "/run/once/${std.sys.Fs.list("/run/once")?[0].name}"
+        std.sys.write_text("$folder/0.json", "{\"retry\":0}")?
+        assert once_in("b", "0", .Ok("two")) == "once(\"sign in\") has failed in another test: that test ended in the middle of it"
+    }
+}
+
+@tag("unit")
+test "a test has the time that the runner says for it" {
+    let env = run_env([("BLOOD_TEST_TIMEOUT_MS", "30000"), ("BLOODWRIGHT_TEST_TIMEOUTS", "{\"g > a\":60000}")])?
+    provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        assert attempt_test("g > a") { => try { expect_equal("time", test_info().timeout_ms, 50_000)? } }.status == .Passed
+        assert attempt_test("b") { => try { expect_equal("time", test_info().timeout_ms, 25_000)? } }.status == .Passed
+    }
+}

@@ -39,6 +39,12 @@ pub struct Plan {
     pub shared_browser: bool,
     pub browser_script: str,
     pub git: GitWish = GitWish {},
+    /// Empty when there is none.
+    pub config_file: str,
+    /// `all`, `changed`, `missing` or `none`. Empty: nobody has said.
+    pub snapshot_mode: str,
+    /// Where the tests of this run leave things for one another. Deleted at the end.
+    pub run_folder: str,
 }
 
 pub struct Project {
@@ -66,6 +72,9 @@ pub struct Project {
     /// Asked for itself. The others run only because a project needs them, and in full: the
     /// filters of the command line and the shard are not for them.
     pub chosen: bool,
+    /// Whether the tests of a file run side by side when their groups do not say.
+    pub fully_parallel: bool,
+    pub respect_git_ignore: bool,
 }
 
 /// The time that `blood test` gives a test when nobody says otherwise.
@@ -78,7 +87,8 @@ priv fn make_plan(args: Args, config: Config, root: str, cores: u64, in_ci: bool
     let common = config.common
     let output = below(root, text_of(args.output, common.output_dir, "test-results"))
     // As with Playwright, the only server is where relative addresses go when it is given by its port.
-    let shared = common.options.clone()
+    let shared = merge_objects(common.passed_on, common.options)
+    let snapshots = text_of(args.update_snapshots, config.update_snapshots, "")
     if config.servers.len() == 1 && config.servers[0].port > 0 && shared.get_view("baseURL").is_none() {
         shared = with_member(shared, "baseURL", .Str { value: "http://localhost:${config.servers[0].port}" })
     }
@@ -94,9 +104,14 @@ priv fn make_plan(args: Args, config: Config, root: str, cores: u64, in_ci: bool
         if slugs.contains(name_slug) { name_slug = "$name_slug-$index" }
         slugs.push(name_slug.clone())
         let own = p.own
-        let options = merge_objects(shared, own.options)
+        let options = merge_objects(shared, merge_objects(own.passed_on, own.options))
         if args.trace is .Some(mode) { options = with_member(options, "trace", .Str { value: mode.clone() }) }
         if args.headed { options = with_member(options, "headless", .Bool { value: false }) }
+        if args.debug { options = with_member(options, "debug", .Bool { value: true }) }
+        // For `{testDir}` in the template of the snapshot paths. Without it that is the folder of the run.
+        if own.test_dir.is_some() || common.test_dir.is_some() { options = with_member(options, "testDir", .Str { value: below(root, text_of(own.test_dir, common.test_dir, ".")) }) }
+        if args.ignore_snapshots { options = with_member(options, "ignoreSnapshots", .Bool { value: true }) }
+        if !snapshots.is_empty() { options = with_member(options, "updateSnapshots", .Str { value: snapshots.clone() }) }
         let greps = either(own.grep, common.grep)
         let inverts = either(own.grep_invert, common.grep_invert)
         let matches = either(own.test_match, common.test_match)
@@ -120,11 +135,14 @@ priv fn make_plan(args: Args, config: Config, root: str, cores: u64, in_ci: bool
             dependencies: p.dependencies.clone(),
             teardown: p.teardown.clone(),
             chosen,
+            fully_parallel: args.fully_parallel || (own.fully_parallel ?? (common.fully_parallel ?? true)),
+            respect_git_ignore: own.respect_git_ignore ?? (common.respect_git_ignore ?? false),
         })
     }
     Plan {
         root: root.clone(),
         title: text_of(config.name, .None, ""),
+        run_folder: "$output/.run",
         output,
         projects,
         reporters: pick_reporters(args.reporters, config.reporters, in_ci, is_tty)?,
@@ -144,16 +162,20 @@ priv fn make_plan(args: Args, config: Config, root: str, cores: u64, in_ci: bool
         list: args.list,
         quiet: args.quiet || config.quiet,
         preserve_output: text_of(config.preserve_output, .None, "always"),
-        update_snapshots: match text_of(args.update_snapshots, config.update_snapshots, "") { "" => .None, "none" => .Some("0"), _ => .Some("1") },
+        // For tests that do not read the mode: they can only write all or none.
+        update_snapshots: match snapshots { "" => .None, "none" | "missing" => .Some("0"), _ => .Some("1") },
         slow: config.slow,
         tags: config.tags.clone(),
         metadata: config.common.metadata.clone(),
         servers: config.servers.clone(),
         global_setup: config.global_setup.clone(),
         global_teardown: config.global_teardown.clone(),
-        shared_browser: args.shared_browser || config.shared_browser,
+        // The shared browser has no window, and a test that finds it starts none of its own.
+        shared_browser: (args.shared_browser || config.shared_browser) && !args.headed,
         browser_script: config.browser_script.clone(),
         git: config.git,
+        config_file: config.file.clone(),
+        snapshot_mode: snapshots.clone(),
     }
 }
 

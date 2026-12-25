@@ -43,6 +43,8 @@ priv enum Answer {
     Done { verdict: Verdict },
     /// Stopped by us, because a signal came or the time for the whole run was over.
     Stopped { why: Halt },
+    /// Stopped by the caller.
+    Enough,
 }
 
 /// What ends a run early.
@@ -74,8 +76,9 @@ priv const BEAT_NS: u64 = 50_000_000
 /// How long `blood test` has to stop its tests before it is stopped by force.
 priv const STOP_NS: u64 = 5_000_000_000
 
-/// Runs `blood --json test` with `words` in `root` and reads the answer.
-priv fn ask_blood(root: str, words: Vec<str>, env: Vec<(str, str)>, watch: Watch) -> Answer
+/// Runs `blood --json test` with `words` in `root` and reads the answer. `on_beat` is called again and again
+/// while it runs, and ends it by saying yes.
+priv fn ask_blood(root: str, words: Vec<str>, env: Vec<(str, str)>, watch: Watch, on_beat: () -> bool) -> Answer
     needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Trouble }
 {
     let program = blood_program()
@@ -88,6 +91,7 @@ priv fn ask_blood(root: str, words: Vec<str>, env: Vec<(str, str)>, watch: Watch
     let child = try { std.sys.spawn_io(cmd, streams)? } catch { e => fail io_trouble("cannot start $program", e) }
     let halt: Option<Halt> = .None
     let broken: Option<Trouble> = .None
+    let enough = false
     loop {
         match try child.wait_within(BEAT_NS) {
             .Ok(.Some(_)) => break,
@@ -96,17 +100,18 @@ priv fn ask_blood(root: str, words: Vec<str>, env: Vec<(str, str)>, watch: Watch
         }
         halt = look_out(watch)
         if halt.is_some() { break }
+        if on_beat() { enough = true; break }
     }
     if broken is .Some(trouble) {
         std.sys.IoChild.abort(move child)
         fail trouble.clone()
     }
-    if halt is .Some(why) {
+    if halt.is_some() || enough {
         // It stops the tests it has started, which are in process groups of their own.
         child.close_stdin()
         let _ = child.wait_within(STOP_NS) ?? .None
         std.sys.IoChild.abort(move child)
-        return .Stopped { why }
+        return match halt { .Some(why) => .Stopped { why }, .None => .Enough }
     }
     let output = try { std.sys.IoChild.close(move child)? } catch { e => fail io_trouble("cannot read the answer of blood test", e) }
     if output.status == (std.sys.Exit.Code { code: 127 }) { fail Trouble { message: "cannot start $program; it must be in PATH, or BLOOD must name it" } }
@@ -116,6 +121,11 @@ priv fn ask_blood(root: str, words: Vec<str>, env: Vec<(str, str)>, watch: Watch
     if !verdict.message.is_empty() { fail Trouble { message: "blood test: ${verdict.message}" } }
     .Done { verdict }
 }
+
+/// The same without anything to do meanwhile.
+priv fn ask_and_wait(root: str, words: Vec<str>, watch: Watch) -> Answer
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Trouble }
+{ ask_blood(root, words, [], watch) { => false }? }
 
 priv fn first_lines(text: str, count: u64) -> str {
     let lines = text.trim().lines()

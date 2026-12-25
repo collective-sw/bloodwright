@@ -12,6 +12,12 @@ pub struct Place {
     pub file: str,
     pub line: u64,
     pub tags: Vec<str> = [],
+    /// Where `test` stands in its line, from 1.
+    pub column: u64 = 1,
+    /// The name that the body gives to `page_test` or `run_test`. Empty without one.
+    pub helper: str = "",
+    /// Whether it has `@timeout`.
+    pub timed: bool = false,
 }
 
 /// The tests in one file. It reads line by line: a test begins with `test "` at the start of a
@@ -20,6 +26,7 @@ pub fn places_in(file: str, source: str) -> Vec<Place> {
     let out: Vec<Place> = []
     let space = ""
     let tags: Vec<str> = []
+    let timed = false
     let number: u64 = 0
     for raw in source.split("\n") {
         number += 1
@@ -34,20 +41,37 @@ pub fn places_in(file: str, source: str) -> Vec<Place> {
         while rest.starts_with("@") {
             let end = attribute_end(rest)
             if rest.starts_with("@tag(") { for t in move quoted_texts(rest[0..end]) { tags.push(t) } }
+            if rest.starts_with("@timeout(") { timed = true }
             rest = rest[end..rest.len()].trim()
         }
         if rest.is_empty() {
-            if line.is_empty() { tags.clear() }
+            if line.is_empty() { tags.clear(); timed = false }
             continue
         }
         if rest.starts_with("test \"") && !raw.starts_with(" ") && !raw.starts_with("\t") {
             let titles = quoted_texts(rest)
-            if !titles.is_empty() { out.push(Place { name: if space.is_empty() { titles[0].clone() } else { "$space.${titles[0]}" }, title: titles[0].clone(), file: file.clone(), line: number, tags: tags.clone() }) }
+            if !titles.is_empty() { out.push(Place { name: if space.is_empty() { titles[0].clone() } else { "$space.${titles[0]}" }, title: titles[0].clone(), file: file.clone(), line: number, tags: tags.clone(), column: line.len() - rest.len() + 1, timed }) }
+        }
+        if !out.is_empty() && !rest.starts_with("//") {
+            let last = out.len() - 1
+            if out[last].helper.is_empty() { out[last].helper = helper_name(rest) }
         }
         // A comment may stand between the tags and the test.
-        if !rest.starts_with("//") { tags.clear() }
+        if !rest.starts_with("//") { tags.clear(); timed = false }
     }
     out
+}
+
+/// The first name in quotes that `line` gives to a test helper, or "". One that is put together while
+/// the test runs cannot be read here.
+priv fn helper_name(line: str) -> str {
+    for call in ["page_test(\"", "run_test(\""] {
+        let at = line.find(call) ?? continue
+        let from = at + call.len() - 1
+        let name = (quoted_texts(line[from..line.len()]).get(0) ?? "").clone()
+        if !line[from..line.len()].contains("$${") { return name }
+    }
+    ""
 }
 
 /// Where the attribute at the start of `text` ends.

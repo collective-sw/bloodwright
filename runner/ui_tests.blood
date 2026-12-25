@@ -152,7 +152,7 @@ test "UI mode stops a run and lists again when a file changes" {
 }
 
 test "a change runs the watched tests of the file, or all of them when the file has none" {
-    let cases: Vec<Case> = [case_in("a", "x_tests.blood"), case_in("b", "y_tests.blood"), case_in("c", "y_tests.blood")]
+    let cases: Vec<Case> = [ui_case("a", "x_tests.blood"), ui_case("b", "y_tests.blood"), ui_case("c", "y_tests.blood")]
     let watched: Set<str> = Set.new()
     watched.insert("a")
     watched.insert("b")
@@ -162,7 +162,7 @@ test "a change runs the watched tests of the file, or all of them when the file 
     assert tests_to_repeat(cases, Set.new(), ["pages.blood"]).is_empty()
 }
 
-fn case_in(id: str, file: str) -> Case { Case { id: id.clone(), project: "", name: id.clone(), title: id.clone(), file: file.clone() } }
+fn ui_case(id: str, file: str) -> Case { Case { id: id.clone(), project: "", name: id.clone(), title: id.clone(), file: file.clone() } }
 
 test "the child gets the words of the command line without those of UI mode" {
     assert child_words(["--ui", "-g", "a b", "--ui-port", "0", "--ui-host=::1", "--reporter", "html", "--output=x", "--reporter=list", "--no-open", "shop"]) == ["-g", "a b", "shop"]

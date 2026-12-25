@@ -1,0 +1,184 @@
+namespace runner
+
+const GUESTS: str = r#"namespace shop
+
+@tag("describe-serial", "describe-retries-2")
+test "cart > adds" { run_it() }
+
+@timeout(ms: 9)
+test "cart > pays" { run_it() }
+
+@tag("describe-timeout-1500")
+test "cart > gift > wraps" { run_it() }
+
+@tag("describe-after") test "cart > empties the cart" {}
+
+test "sorts" {
+    // page_test("not > this one")
+    bloodwright.page_test("list > sorts") { page => try {} }?
+}
+
+@tag("describe-skip")
+test "list > is off" {}
+"#
+
+fn plans_of(source: str) -> Map<str, GroupPlan> fails { Trouble } {
+    let places: Map<str, Place> = Map.new()
+    for p in move places_in("a_tests.blood", source) { places.insert(p.name.clone(), p) }
+    plan_groups(places)?
+}
+
+fn settled(source: str, config: str, args: Args) -> Vec<Case> fails { Trouble } {
+    let places: Map<str, Place> = Map.new()
+    let tests: Vec<Listed> = []
+    for p in move places_in("a_tests.blood", source) { tests.push(Listed { name: p.name.clone(), timeout_ms: 1, skip_reason: .None }); places.insert(p.name.clone(), p) }
+    let plan = make_plan(args, parse_config(config, "c")?, "/w", 8, false, false)?
+    pick_cases(plan, tests, places, Narrowing {})?
+}
+
+fn titles(cases: Vec<Case>) -> str { std.text.join([c.title.clone() for c in cases], ", ") }
+
+test "a place has its column, the name of its helper and whether it has a time" {
+    let found = places_in("a_tests.blood", GUESTS)
+    assert [p.column for p in found] == [1, 1, 1, 24, 1, 1]
+    assert [p.timed for p in found] == [false, true, false, false, false, false]
+    assert [p.helper.clone() for p in found] == ["", "", "", "", "list > sorts", ""]
+    assert places_in("a", "namespace a\ntest \"x\" {\n  run_test(\"at $${n}\") {}\n}")[0].helper == ""
+}
+
+test "a tag speaks for its group and the groups in it, and the inner one wins" {
+    let plans = plans_of(GUESTS)?
+    let adds = plans.lookup("shop.cart > adds") ?? GroupPlan {}
+    assert adds.groups == ["cart"] && adds.mode == .Some(.Serial) && adds.unit == "a_tests.blood > cart" && adds.retries == .Some(2) && adds.timeout_ms.is_none()
+    let wraps = plans.lookup("shop.cart > gift > wraps") ?? GroupPlan {}
+    assert wraps.unit == "a_tests.blood > cart" && wraps.timeout_ms == .Some(1500) && wraps.retries == .Some(2)
+    let sorts = plans.lookup("shop.sorts") ?? GroupPlan {}
+    assert sorts.groups == ["list"] && sorts.mode.is_none() && sorts.unit == "" && sorts.skip == "skip"
+    // The order in the source does not count.
+    for source in ["@tag(\"describe-retries-1\") test \"g > x\" {}\n@tag(\"describe-retries-3\") test \"g > h > y\" {}\n", "@tag(\"describe-retries-3\") test \"g > h > y\" {}\n@tag(\"describe-retries-1\") test \"g > x\" {}\n"] {
+        assert (plans_of("namespace a\n$source")?.lookup("a.g > h > y") ?? GroupPlan {}).retries == .Some(3)
+    }
+    let parallel = plans_of("namespace a\n@tag(\"describe-serial\") test \"x\" {}\n@tag(\"describe-parallel\") test \"g > y\" {}\n@tag(\"describe-default\") test \"h > z\" {}\n")?
+    assert (parallel.lookup("a.x") ?? GroupPlan {}).unit == "a_tests.blood"
+    assert (parallel.lookup("a.g > y") ?? GroupPlan {}).unit == ""
+    let z = parallel.lookup("a.h > z") ?? GroupPlan {}
+    assert z.unit == "a_tests.blood" && z.block == "a_tests.blood" && z.mode == .Some(.Serial)
+    let inner = plans_of("namespace a\n@tag(\"describe-default\") test \"x\" {}\n@tag(\"describe-serial\") test \"g > y\" {}\n")?.lookup("a.g > y") ?? GroupPlan {}
+    assert inner.unit == "a_tests.blood" && inner.block == "a_tests.blood > g"
+}
+
+test "a group tag that is not there is an error with its place" {
+    for bad in ["describe-sorted", "describe-retries", "describe-retries-x", "describe-"] {
+        match try plans_of("namespace a\n\n@tag(\"$bad\")\ntest \"x\" {}\n") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message == "a_tests.blood:4: there is no tag \"$bad\"; there are describe-serial, describe-default, describe-parallel, describe-only, describe-skip, describe-fixme, describe-after, describe-retries-N and describe-timeout-MS",
+        }
+    }
+}
+
+test "a case has what its groups say" {
+    let cases = settled(GUESTS, "{}", Args {})?
+    assert titles(cases) == "cart > adds, cart > pays, cart > gift > wraps, sorts, list > is off, cart > empties the cart"
+    assert [!c.block.is_empty() for c in cases] == [true, true, true, false, false, true]
+    assert cases[2].group_timeout_ms == .Some(1500) && cases[0].group_timeout_ms.is_none()
+    assert cases[3].skip_reason == "describe-skip" && cases[4].skip_reason == "describe-skip"
+    assert cases[5].after && cases[5].column == 24 && cases[3].helper == "list > sorts"
+    // `@timeout` on the test itself wins.
+    let timed = settled("namespace a\n@tag(\"describe-timeout-5\") @timeout(ms: 9)\ntest \"x\" {}\ntest \"y\" {}\n", "{}", Args {})?
+    assert timed[0].group_timeout_ms.is_none() && timed[1].group_timeout_ms == .Some(5)
+}
+
+test "describe-only leaves out all but the group, and is forbidden with the rest" {
+    let source = "namespace a\n@tag(\"describe-only\") test \"g > x\" {}\ntest \"g > y\" {}\ntest \"z\" {}\n"
+    assert titles(settled(source, "{}", Args {})?) == "g > x, g > y"
+    match try settled(source, "{}", Args { forbid_only: true }) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.starts_with("--forbid-only: these tests have the tag \"only\":\n  a_tests.blood:2 a.g > x"),
+    }
+}
+
+test "what cleans up runs with a test of its group, and only then" {
+    assert titles(settled(GUESTS, "{}", Args { filters: ["pays"] })?) == "cart > pays, cart > empties the cart"
+    assert titles(settled(GUESTS, "{}", Args { filters: ["sorts"] })?) == "sorts"
+    assert titles(settled(GUESTS, "{}", Args { filters: ["empties"] })?) == ""
+    // Also when the project names its tests.
+    assert titles(settled(GUESTS, r#"{"projects": [{"name": "p", "grep": "pays"}]}"#, Args {})?) == "cart > pays, cart > empties the cart"
+    let twice = settled(GUESTS, "{}", Args { filters: ["pays"], repeat_each: .Some(2) })?
+    assert [c.repeat for c in twice] == [0, 1, 0, 1]
+}
+
+test "without fullyParallel the tests of a file have an order" {
+    let source = "namespace a\ntest \"x\" {}\n@tag(\"describe-parallel\") test \"g > y\" {}\n"
+    assert [c.unit.clone() for c in settled(source, r#"{"fullyParallel": false}"#, Args {})?] == ["a_tests.blood", ""]
+    assert [c.unit.clone() for c in settled(source, "{}", Args {})?] == ["", ""]
+    assert [c.unit.clone() for c in settled(source, r#"{"fullyParallel": false}"#, Args { fully_parallel: true })?] == ["", ""]
+    assert [c.unit.clone() for c in settled(source, r#"{"fullyParallel": false, "projects": [{"name": "p", "fullyParallel": true}]}"#, Args {})?] == ["", ""]
+    let serial = settled("namespace a\n@tag(\"describe-serial\") test \"g > x\" {}\n", r#"{"fullyParallel": false}"#, Args {})?[0].clone()
+    assert serial.unit == "a_tests.blood" && serial.block == "a_tests.blood > g"
+}
+
+test "a serial group is in one shard, and comes back whole after a failure" {
+    let source = "namespace a\n@tag(\"describe-serial\") test \"g > x\" {}\ntest \"g > y\" {}\ntest \"g > z\" {}\ntest \"h\" {}\ntest \"i\" {}\n"
+    assert titles(settled(source, "{}", Args { shard: .Some(Shard { current: 1, total: 2 }) })?) == "g > x, g > y, g > z, i"
+    assert titles(settled(source, "{}", Args { shard: .Some(Shard { current: 2, total: 2 }) })?) == "h"
+    let places: Map<str, Place> = Map.new()
+    for p in move places_in("a_tests.blood", source) { places.insert(p.name.clone(), p) }
+    let plan = make_plan(Args {}, Config {}, "/w", 1, false, false)?
+    let again = pick_cases(plan, listed(["a.g > x", "a.g > y", "a.g > z", "a.h", "a.i"]), places, Narrowing { failed_ids: .Some([case_id("", "a.g > y", 0), case_id("", "a.i", 0)]) })?
+    assert titles(again) == "g > x, g > y, g > z, i"
+}
+
+test "the tags of the config are tags of every test" {
+    let cases = settled(GUESTS, r#"{"tag": "nightly"}"#, Args { grep: .Some("@nightly") })?
+    assert cases.len() == 6 && cases[0].tags.contains("nightly")
+}
+
+test "a filter is also a regular expression for the path, and a line can have a column" {
+    assert titles(settled(GUESTS, "{}", Args { filters: ["a_.*blood$$"] })?).starts_with("cart > adds")
+    assert titles(settled(GUESTS, "{}", Args { filters: ["b_.*blood$$"] })?) == ""
+    assert titles(settled(GUESTS, "{}", Args { filters: ["a_tests.blood:7:1"] })?) == "cart > pays, cart > empties the cart"
+    assert split_line("a.blood:12:3") == ("a.blood", .Some(12))
+    assert split_line("a:b") == ("a:b", .None)
+    // Not a regular expression, and no error.
+    assert titles(settled(GUESTS, "{}", Args { filters: ["(("] })?) == ""
+}
+
+test "a window or a pause is passed on, and then there is no shared browser without a window" {
+    let headed = make_plan(parse_args(["--headed", "--shared-browser"])?, Config {}, "/w", 1, false, false)?
+    assert headed.projects[0].options.encode() == r#"{"headless":false}"#
+    assert !headed.shared_browser
+    let debug = make_plan(parse_args(["--debug"])?, parse_config(r#"{"sharedBrowser": true, "timeout": 5000, "workers": 4}"#, "c")?, "/w", 8, false, false)?
+    assert debug.projects[0].options.encode() == r#"{"headless":false,"debug":true}"#
+    assert !debug.shared_browser
+    assert debug.projects[0].timeout_ms == .Some(0)
+    assert debug.projects[0].workers == 1
+    assert debug.max_failures == 1
+    assert make_plan(parse_args(["--shared-browser"])?, Config {}, "/w", 1, false, false)?.shared_browser
+    let dirs = make_plan(Args {}, parse_config(r#"{"testDir": "all", "projects": [{"name": "a"}, {"name": "b", "testDir": "own"}]}"#, "c")?, "/w", 1, false, false)?
+    assert dirs.projects[0].options.encode() == r#"{"testDir":"/w/all"}"#
+    assert dirs.projects[1].options.encode() == r#"{"testDir":"/w/own"}"#
+}
+
+test "options for the test helpers are passed on as they are" {
+    let plan = make_plan(Args { ignore_snapshots: true }, parse_config(r#"{"snapshotPathTemplate": "{testDir}/x", "expect": {"timeout": 9}, "use": {"unheardOf": [1]}, "projects": [{"name": "a", "ignoreSnapshots": false, "use": {"mine": null}}, {"name": "b", "expect": {"timeout": 1}}]}"#, "c")?, "/w", 1, false, false)?
+    assert plan.projects[0].options.encode() == r#"{"expect":{"timeout":9},"snapshotPathTemplate":"{testDir}/x","unheardOf":[1],"mine":null,"ignoreSnapshots":true}"#
+    assert plan.projects[1].options.encode() == r#"{"snapshotPathTemplate":"{testDir}/x","unheardOf":[1],"expect":{"timeout":1},"ignoreSnapshots":true}"#
+    for mode in ["all", "changed", "missing", "none"] {
+        let one = make_plan(Args { update_snapshots: .Some(mode.clone()) }, Config {}, "/w", 1, false, false)?
+        assert one.projects[0].options.encode() == "{\"updateSnapshots\":\"$mode\"}"
+        assert one.update_snapshots == .Some(if mode == "all" || mode == "changed" { "1" } else { "0" })
+    }
+}
+
+test "files that git ignores are left out when the config says so" {
+    let places = places_of([("a", "")])
+    let plan = make_plan(Args {}, parse_config(r#"{"respectGitIgnore": true}"#, "c")?, "/w", 1, false, false)?
+    assert pick_cases(plan, listed(["shop.a"]), places, Narrowing { ignored: ["e2e/shop_tests.blood"] })?.is_empty()
+    assert pick_cases(plan, listed(["shop.a"]), places, Narrowing {})?.len() == 1
+    let all = make_plan(Args {}, Config {}, "/w", 1, false, false)?
+    assert pick_cases(all, listed(["shop.a"]), places, Narrowing { ignored: ["e2e/shop_tests.blood"] })?.len() == 1
+}
+
+test "a test that uses a changed file counts as changed" {
+    assert picked("{}", Args {}, Narrowing { changed: .Some(["shop.blood"]), reached: ["shop.d"] })? == "d"
+}

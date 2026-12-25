@@ -1,0 +1,148 @@
+// $SHOP_STATE names a folder where the tests leave notes for tools/runner-check.sh.
+
+namespace desk
+
+fn state(name: str) -> str needs { std.sys.Env } { "${std.sys.Env.var("SHOP_STATE") ?? "."}/$name" }
+
+/// Adds a line to a note. Each test is a process, and a short line is written as a whole.
+fn note(name: str, text: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(state(name), .Append)?
+    defer std.sys.Fs.close(move file) ?? ()
+    std.sys.Fs.write_all(file, "$text\n")?
+}
+
+fn is_there(name: str) -> bool needs { std.sys.Env, std.sys.Fs } { std.sys.Fs.exists(state(name)) ?? false }
+
+/// Waits for a file that somebody else makes. The time of the test is the limit.
+fn wait_for(name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } { while !is_there(name) { std.sys.Clock.sleep(std.time.millis(20)) } }
+
+fn bad(e: std.sys.IoError) -> bloodwright.Error { .Check { detail: "$e" } }
+
+/// The body of most tests: a line in the note "order", and a failure when the note "fail-NAME" is there and
+/// this is the first try.
+fn step(name: str) -> Result<(), bloodwright.Error> needs { bloodwright.Test, std.sys.Env, std.sys.Fs } {
+    let info = bloodwright.test_info()
+    note("order", "$name${info.retry}") ?? ()
+    if is_there("fail-$name") && info.retry == 0 { return .Err(.Check { detail: "$name fails" }) }
+    .Ok(())
+}
+
+test "live > ends first" {
+    provide { bloodwright.ApiTest } { bloodwright.run_test("live > ends first") { => step("first") }? }
+}
+
+test "live > waits for the script" {
+    provide { bloodwright.ApiTest } { bloodwright.run_test("live > waits for the script") { => wait_for("go"); .Ok(()) }? }
+}
+
+// In a serial group the order is that of the source and not of the names.
+@tag("describe-serial")
+test "steps > three" {
+    provide { bloodwright.ApiTest } { bloodwright.run_test("steps > three") { => step("three") }? }
+}
+
+test "steps > two" {
+    provide { bloodwright.ApiTest } { bloodwright.run_test("steps > two") { => step("two") }? }
+}
+
+test "steps > one" {
+    provide { bloodwright.ApiTest } { bloodwright.run_test("steps > one") { => step("one") }? }
+}
+
+@tag("describe-after")
+test "steps > sweeps up" {
+    provide { bloodwright.ApiTest } { bloodwright.run_test("steps > sweeps up") { => step("sweep") }? }
+}
+
+/// Signs in once for the group, and notes what the test got.
+fn use_login(name: str) -> Result<(), bloodwright.Error> needs { bloodwright.Browser, bloodwright.Test, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try {
+        let login = bloodwright.once("sign in") { => try {
+            note("signed-in", "x") ?? ()
+            // Long enough for the other tests to come and ask too.
+            std.sys.Clock.sleep(std.time.millis(300))
+            if is_there("no-login") { fail bloodwright.Error.Check { detail: "the door is shut" } }
+            "login of ${std.sys.Process.pid()}"
+        } }?
+        note("logins", login) ?? ()
+        if is_there("fail-$name") && bloodwright.test_info().retry == 0 { fail bloodwright.Error.Check { detail: "$name fails" } }
+    }
+}
+
+test "shared > a" { provide { bloodwright.ApiTest } { bloodwright.run_test("shared > a") { => use_login("a") }? } }
+
+test "shared > b" { provide { bloodwright.ApiTest } { bloodwright.run_test("shared > b") { => use_login("b") }? } }
+
+test "shared > c" { provide { bloodwright.ApiTest } { bloodwright.run_test("shared > c") { => use_login("c") }? } }
+
+@tag("describe-after")
+test "shared > signs out" {
+    provide { bloodwright.ApiTest } {
+        bloodwright.run_test("shared > signs out") { =>
+            for login in bloodwright.made_once("sign in") { note("signed-out", login) ?? () }
+            .Ok(())
+        }?
+    }
+}
+
+/// Asks for a program that lives as long as the group.
+fn use_helper(name: str) -> Result<(), bloodwright.Error> needs { bloodwright.Browser, bloodwright.Test, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    try {
+        bloodwright.start_helper("mail", "cd \"$$SHOP_STATE\"; [ ! -s helper.pid ] || ! kill -0 $$(tail -1 helper.pid) || echo two >both; echo $$$$ >>helper.pid; sleep 300")?
+        wait_for("helper.pid")
+        note("helped", name) ?? ()
+        if is_there("hold") { wait_for("go") }
+        if is_there("fail-$name") && bloodwright.test_info().retry == 0 { fail bloodwright.Error.Check { detail: "$name fails" } }
+    }
+}
+
+test "helped > a" { provide { bloodwright.ApiTest } { bloodwright.run_test("helped > a") { => use_helper("a") }? } }
+
+test "helped > b" { provide { bloodwright.ApiTest } { bloodwright.run_test("helped > b") { => use_helper("b") }? } }
+
+test "helped > gets no program" {
+    provide { bloodwright.ApiTest } { bloodwright.run_test("helped > gets no program") { => try { bloodwright.start_helper("nothing", "")? } }? }
+}
+
+/// Takes its seat, and stays until another test has one too.
+fn sit(name: str) -> Result<(), bloodwright.Error> needs { bloodwright.Test, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let info = bloodwright.test_info()
+    note("seats", "${info.parallel_index}") ?? ()
+    note("workers", "${info.worker_index}") ?? ()
+    std.sys.Clock.sleep(std.time.millis(150))
+    if is_there("fail-$name") && info.retry == 0 { return .Err(.Check { detail: "$name fails" }) }
+    .Ok(())
+}
+
+test "seat > a" { provide { bloodwright.ApiTest } { bloodwright.run_test("seat > a") { => sit("a") }? } }
+
+test "seat > b" { provide { bloodwright.ApiTest } { bloodwright.run_test("seat > b") { => sit("b") }? } }
+
+test "seat > c" { provide { bloodwright.ApiTest } { bloodwright.run_test("seat > c") { => sit("c") }? } }
+
+test "seat > d" { provide { bloodwright.ApiTest } { bloodwright.run_test("seat > d") { => sit("d") }? } }
+
+@tag("money", "describe-timeout-4000")
+test "facts > of a test" {
+    provide { bloodwright.ApiTest } {
+        bloodwright.run_test("facts > of a test") { =>
+            let i = bloodwright.test_info()
+            note("facts", "${i.file}|${i.line}|${i.column}|${std.text.join(i.tags, ",")}|${std.text.join(i.title_path, " > ")}|${i.project_config.name}|${i.project_config.retries}|${i.config.workers}|${i.config.root_dir}|${i.config.config_file}|${i.config.metadata}|${i.repeat_each_index}|${i.timeout_ms}|${i.test_id}") ?? ()
+            .Ok(())
+        }?
+    }
+}
+
+@tag("describe-timeout-1000")
+test "timed > hangs" {
+    provide { bloodwright.ApiTest } { bloodwright.run_test("timed > hangs") { => wait_for("never"); .Ok(()) }? }
+}
+
+@tag("describe-skip")
+test "closed > is not run" { assert false }
+
+test "alone > is known to fail" {
+    provide { bloodwright.ApiTest } {
+        bloodwright.run_test("alone > is known to fail") { => bloodwright.expect_failure("a bug"); .Err(.Check { detail: "as expected" }) }?
+    }
+}

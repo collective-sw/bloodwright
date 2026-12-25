@@ -4,22 +4,23 @@ namespace runner
 
 /// An address on this machine, taken apart.
 @derive(std.Eq, std.Show)
-priv struct Address { host: str, port: u16, path: str }
+priv struct Address { host: str, port: u16, path: str, secure: bool = false }
 
 priv fn parse_url(url: str) -> Address fails { Trouble } {
-    if url.starts_with("https://") { fail Trouble { message: "webServer: \"$url\" is https, which the runner cannot ask; wait for its port instead" } }
-    if !url.starts_with("http://") { fail Trouble { message: "webServer: \"$url\" must start with http://" } }
-    let rest: view str = url[7..url.len()]
+    let secure = url.starts_with("https://")
+    if !secure && !url.starts_with("http://") { fail Trouble { message: "webServer: \"$url\" must start with http:// or https://" } }
+    let from: u64 = if secure { 8 } else { 7 }
+    let rest: view str = url[from..url.len()]
     let end = rest.find("/") ?? (rest.find("?") ?? rest.len())
     let authority: view str = rest[0..end]
     let path = if end == rest.len() { "/" } else if rest.byte(end) == '?' { "/${rest[end..rest.len()]}" } else { rest[end..rest.len()].clone() }
     for host in ["localhost", "127.0.0.1", "[::1]"] {
         if !authority.starts_with(host) { continue }
         let tail: view str = authority[host.len()..authority.len()]
-        if tail.is_empty() { return Address { host: host.clone(), port: 80, path } }
+        if tail.is_empty() { return Address { host: host.clone(), port: if secure { 443 } else { 80 }, path, secure } }
         if !tail.starts_with(":") { continue }
         let port: u64 = std.num.parse_u64(tail[1..tail.len()]) ?? 0
-        if port >= 1 && port <= 65_535 { return Address { host: host.clone(), port: port.to_u16(), path } }
+        if port >= 1 && port <= 65_535 { return Address { host: host.clone(), port: port.to_u16(), path, secure } }
     }
     fail Trouble { message: "webServer: \"$url\" must be on this machine, as in http://localhost:3000/ or http://127.0.0.1:3000/" }
 }
@@ -48,10 +49,29 @@ priv fn port_is_open(port: u16) -> bool needs { std.sys.Net } {
 
 /// Whether a server answers at the address with a status that means it is ready: 200 to 403, as
 /// Playwright has it.
-priv fn url_answers(at: Address) -> bool needs { std.sys.Net, std.sys.Clock } {
-    let status = http_status(at)
-    if status == 404 && at.path == "/" { status = http_status(Address { host: at.host.clone(), port: at.port, path: "/index.html" }) }
+priv fn url_answers(at: Address, any_certificate: bool) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let status = status_at(at, any_certificate)
+    if status == 404 && at.path == "/" { status = status_at(Address { host: at.host.clone(), port: at.port, path: "/index.html", secure: at.secure }, any_certificate) }
     status >= 200 && status < 404
+}
+
+priv fn status_at(at: Address, any_certificate: bool) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if at.secure { https_status(at, any_certificate) } else { http_status(at) }
+}
+
+/// The status of a GET over TLS, or 0. `curl` asks: it comes with macOS and most of Linux, and it trusts what
+/// the system trusts. It gets no settings of the user and no proxy.
+priv fn https_status(at: Address, any_certificate: bool) -> u64 needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-q", "-s", "-o", "/dev/null", "--max-time", "2", "--noproxy", "*", "-w", "%{http_code}"]
+    if any_certificate { cmd.args.push("-k") }
+    cmd.args.push("https://${at.host}:${at.port}${at.path}")
+    cmd.env = .Some(child_env([]))
+    let streams = std.sys.SpawnOptions.piped()
+    streams.stdin = .Null
+    streams.stderr = .Null
+    let child = match try std.sys.spawn_io(cmd, streams) { .Ok(child) => child, .Err(_) => return 0 }
+    match try std.sys.IoChild.close(move child) { .Ok(output) => std.num.parse_u64(output.stdout.trim()) ?? 0, .Err(_) => 0 }
 }
 
 /// The status of a GET, or 0 when there was no answer within two seconds.
@@ -87,9 +107,9 @@ priv fn status_of(answer: str) -> u64 {
     std.num.parse_u64(answer[9..12]) ?? 0
 }
 
-priv fn is_up(s: ServerConfig) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn is_up(s: ServerConfig) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env } {
     if s.port > 0 { return port_is_open(s.port.to_u16()) }
-    if (try parse_url(s.url)) is .Ok(at) { url_answers(at) } else { false }
+    if (try parse_url(s.url)) is .Ok(at) { url_answers(at, s.any_certificate) } else { false }
 }
 
 priv fn place_of(s: ServerConfig) -> str { if s.port > 0 { "port ${s.port}" } else { s.url.clone() } }

@@ -250,6 +250,9 @@ if part "reports"; then
     exits 1 "merge-reports without blobs"
 fi
 
+# Whatever still runs from here has the name of this folder in its command.
+left() { ps -axo pid=,ppid=,command= | grep -F "$work" | grep -vF 'grep -' | grep -v -- "$1"; }
+
 # A web server that notes its own process id. Port 0 is not possible: the config needs the number.
 cat >"$work/server.py" <<'E'
 import http.server, os, signal, socketserver, sys, time
@@ -292,6 +295,29 @@ if part "server"; then
     config "{\"webServer\": {\"command\": \"python3 -I '$work/server.py' $port '$work/state' 0\", \"url\": \"http://127.0.0.1:$port/\", \"timeout\": 1500}}"
     run "sees its"
     exits 1 "a server that only answers with errors is not ready"
+    # The same with TLS, and a certificate that nobody knows.
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
+    cat >"$work/tls.py" <<'E'
+import http.server, os, socketserver, ssl, sys
+open(sys.argv[2] + "/server.pid", "w").write(str(os.getpid()))
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); context.load_cert_chain(sys.argv[3] + "/cert.pem", sys.argv[3] + "/key.pem")
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self): self.send_response(200); self.end_headers()
+    def log_message(self, *a): pass
+class S(socketserver.TCPServer):
+    allow_reuse_address = True
+    def handle_error(self, *a): pass
+server = S(("127.0.0.1", int(sys.argv[1])), H)
+server.socket = context.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+E
+    config "{\"webServer\": {\"command\": \"python3 -I '$work/tls.py' $port '$work/state' '$work'\", \"url\": \"https://127.0.0.1:$port/\", \"ignoreHTTPSErrors\": true}}"
+    run "shop_tests.blood:5"
+    exits 0 "a server with https and ignoreHTTPSErrors"
+    gone "$(cat "$work/state/server.pid")" "is stopped too"
+    config "{\"webServer\": {\"command\": \"python3 -I '$work/tls.py' $port '$work/state' '$work'\", \"url\": \"https://127.0.0.1:$port/\", \"timeout\": 1500}}"
+    run "shop_tests.blood:5"
+    exits 1 "and without it the certificate counts"
     # One that is there already.
     config "{\"webServer\": {\"command\": \"$serve\", \"url\": \"http://127.0.0.1:$port/ready\"}}"
     python3 -I "$work/server.py" "$port" "$work/state" 0 >/dev/null 2>&1 &
@@ -356,8 +382,254 @@ if [ -n "${BLOODWRIGHT_CHROME:-}" ] && part "browser"; then
     if python3 -I -c "import socket; socket.create_connection(('127.0.0.1',$port),1)" 2>/dev/null; then wrong "it is stopped at the end"; else ok "it is stopped at the end"; fi
 fi
 
-# Whatever still runs from here has the name of this folder in its command.
-left() { ps -axo pid=,ppid=,command= | grep -F "$work" | grep -vF 'grep -' | grep -v -- "$1"; }
+# The rest runs tests that use the test helpers: a workspace with the library and a second fixture.
+mkdir "$work/desk"
+cp -R "$repo/bloodwright" "$repo/package.lock" "$work/desk/"
+find "$work/desk/bloodwright" -name '*_tests.blood' -exec rm {} +
+cp -R "$repo/tools/runner-fixture-helpers" "$work/desk/desk"
+sed 's/members: .*/members: ["bloodwright", "desk"]/' "$repo/workspace.blood" >"$work/desk/workspace.blood"
+cd "$work/desk" || exit 1
+state=$work/state
+notes() { cat "$state/$1" 2>/dev/null | tr '\n' ' ' | sed 's/ $//'; }
+# behind ARGS...: runs the program in the background, with signals as they are by default.
+behind() {
+    python3 -I -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])' "$work/bloodwright-test" "$@" >"$work/out" 2>"$work/err" &
+    runner=$!
+}
+# until_there TEXT FILE: waits for the text, or 40 seconds.
+until_there() { for _ in $(seq 400); do grep -qF -- "$1" "$2" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
+
+if part "live"; then
+    for reporter in list dot; do
+        rm -f "$state/go"
+        behind --reporter $reporter "live >"
+        case $reporter in list) sign="ends first" ;; dot) sign="·" ;; esac
+        if until_there "$sign" "$work/out"; then ok "$reporter tells a test while another still runs"; else wrong "$reporter tells a test while another still runs"; fi
+        hasnt "  2 passed" "$reporter: and the run has not ended"
+        touch "$state/go"
+        wait "$runner"; code=$?
+        exits 0 "$reporter: the run ends well"
+        [ $reporter = dot ] || is "$(grep -c 'ends first (' "$work/out")" "1" "$reporter: each test is told once"
+    done
+    # A reporter that is a program hears of a test when it ends: this one lets the other test go on.
+    rm -f "$state/go" "$state/heard"
+    cat >hears.sh <<'EOF'
+#!/bin/sh
+while IFS= read -r line; do
+    printf '%s\n' "$line" >>"$SHOP_STATE/heard"
+    case $line in *'"event":"onTestEnd"'*) touch "$SHOP_STATE/go" ;; esac
+done
+EOF
+    chmod +x hears.sh
+    behind --reporter ./hears.sh "live >"
+    if until_there '"event":"onEnd"' "$state/heard"; then ok "a program hears of a test while another still runs"; else kill "$runner" 2>/dev/null; touch "$state/go"; wrong "a program hears of a test while another still runs"; fi
+    wait "$runner"; code=$?
+    exits 0 "program: the run ends well"
+    is "$(grep -c '"event":"onTestBegin"' "$state/heard") $(grep -c '"event":"onTestEnd"' "$state/heard") $(grep -c '"status":"passed"' "$state/heard")" "2 2 3" "program: each test begins and ends once, and the run passes"
+    is "$(grep -o '"event":"on[A-Za-z]*"' "$state/heard" | head -1) $(grep -o '"event":"on[A-Za-z]*"' "$state/heard" | tail -1)" '"event":"onBegin" "event":"onExit"' "program: between the begin and the exit of the run"
+    rm -f hears.sh
+    fresh
+    config '{"retries": 1, "projects": [{"name": "one"}, {"name": "two"}]}'
+    touch "$state/fail-first"
+    behind "live >"
+    if until_there "FAIL 1 [one]" "$work/out"; then ok "a failure is told before its retry"; else wrong "a failure is told before its retry"; fi
+    touch "$state/go"
+    wait "$runner"; code=$?
+    exits 0 "live with retries and projects"
+    is "$(grep -cE '^ *(ok|FAIL) ' "$work/out")" "6" "every attempt is told once"
+    is "$(grep -E '^ *(ok|FAIL) ' "$work/out" | awk '{print $2}' | tr '\n' ' ')" "1 2 3 4 5 6 " "and counted in the order of telling"
+    fresh
+    touch "$state/fail-first"
+    run -x "live >"
+    exits 1 "-x while another test runs"
+    has "  1 failed" "stops it, and only the failure counts"
+    has "  1 did not run" "the other has no result"
+    fresh
+    touch "$state/fail-a" "$state/fail-b" "$state/fail-c" "$state/fail-d"
+    run --max-failures 2 --workers 1 "seat >"
+    has "  2 failed" "--max-failures counts the failures as they come"
+    # The third may have begun before the runner saw the second fail.
+    if [ "$(notes seats | wc -w)" -lt 4 ]; then ok "and does not start the rest"; else wrong "and does not start the rest"; fi
+fi
+
+if part "workers"; then
+    run --workers 2 "seat >"
+    exits 0 "two workers"
+    is "$(sort -u "$state/seats" | tr '\n' ' ')" "0 1 " "parallel_index is below the number of workers"
+    fresh
+    run --workers 1 "seat >"
+    is "$(notes workers)" "0 0 0 0" "one worker keeps its number"
+    fresh
+    touch "$state/fail-a"
+    run --workers 1 --retries 1 "seat >"
+    # The order of the tests is that of blood test. Up to the failure it is worker 0, then 1, and 2 for the retry.
+    before=$(grep -n '^FAIL' "$work/out" | head -1 | cut -d: -f1)
+    expected=$(python3 -I -c "n=$before-1; print(*[0]*n, *[1]*(4-n), 2)")
+    is "$(notes workers)" "$expected" "a failure and a retry start a new worker"
+    fresh
+    config '{"fullyParallel": false}'
+    touch "$state/fail-three"
+    run "steps >"
+    is "$(notes order)" "three0 sweep0" "a serial group stops also without fullyParallel"
+    fresh
+    config '{"fullyParallel": false, "workers": "50%"}'
+    run "seat > a" "seat > b" "steps > one" "live > ends"
+    exits 0 "fullyParallel false"
+    is "$(notes order)" "first0 one0 sweep0" "the tests of a file run in the order of the file"
+    is "$(notes seats)" "0 0" "and one at a time"
+fi
+
+if part "facts"; then
+    config '{"metadata": {"build": 7}, "tag": "nightly", "projects": [{"name": "phone", "retries": 2, "repeatEach": 2, "timeout": 9000}]}'
+    run --workers 3 "facts >"
+    exits 0 "a test that asks about itself"
+    first=$(grep '|0|3330|' "$state/facts")
+    is "$(echo "$first" | cut -d'|' -f1-13)" "$work/desk/desk/desk_tests.blood|$(grep -n 'test "facts >' desk/desk_tests.blood | cut -d: -f1)|1|money,nightly|desk/desk_tests.blood > facts > of a test|phone|2|3|$work/desk|$work/desk/bloodwright.config.json|{\"build\":7}|0|3330" "file, line, column, tags, titles, project, config, repeat, time"
+    is "$(cut -d'|' -f12 "$state/facts" | sort | tr '\n' ' ')" "0 1 " "repeat_each_index"
+    is "$(cut -d'|' -f14 "$state/facts" | sort -u | wc -l | tr -d ' ')" "2" "each repeat has an id of its own"
+    id=$(echo "$first" | cut -d'|' -f14)
+    fresh
+    config '{"projects": [{"name": "phone"}]}'
+    run --reporter json "facts >"
+    is "$(json "$work/out" '[p["id"] for s in d["suites"] for p in s["specs"]]')" "['$id']" "test_id is that of the reports, and the same in the next run"
+    fresh
+    SHOP_STATE=$state blood test "desk.facts > of a test" >"$work/out" 2>"$work/err"; code=$?
+    exits 0 "blood test without the runner"
+    is "$(cut -d'|' -f1-11 "$state/facts")" "|0|0||facts > of a test||0|0|||{}" "knows nothing of it, and nothing fails"
+fi
+
+if part "groups"; then
+    run "steps >"
+    exits 0 "a serial group"
+    is "$(notes order)" "three0 two0 one0 sweep0" "runs in the order of the file, and cleans up last"
+    fresh
+    touch "$state/fail-two"
+    run "steps >"
+    exits 1 "a serial group with a failure"
+    is "$(notes order)" "three0 two0 sweep0" "leaves out the rest, and still cleans up"
+    has "1 did not run" "and says so"
+    run --last-failed --list
+    has "Total: 4 tests" "--last-failed takes the whole group"
+    fresh
+    touch "$state/fail-two"
+    run --retries 1 "steps >"
+    exits 0 "a serial group with a retry"
+    is "$(notes order)" "three0 two0 three1 two1 one1 sweep0" "is tried again as a whole"
+    has "  1 flaky" "and only the test that failed is flaky"
+    fresh
+    run "timed >"
+    exits 1 "describe-timeout"
+    has "Test timeout of 1000ms exceeded." "is the time of each test"
+    run "closed >"
+    exits 0 "describe-skip"
+    has "1 skipped" "skips the group"
+    run "alone >"
+    exits 0 "a test that is expected to fail"
+    sed 's/^test "alone/@tag("describe-only") test "alone/' "$repo/tools/runner-fixture-helpers/desk_tests.blood" >desk/desk_tests.blood
+    run
+    has "Running 1 test " "describe-only"
+    exits 0 "with expect_failure it is test.fail.only"
+    run --forbid-only
+    exits 1 "--forbid-only knows describe-only"
+    sed 's/describe-skip/describe-skipp/' "$repo/tools/runner-fixture-helpers/desk_tests.blood" >desk/desk_tests.blood
+    run
+    exits 1 "a wrong word in a tag"
+    has "there is no tag \"describe-skipp\"; there are describe-serial" "is told with those that there are"
+    cp "$repo/tools/runner-fixture-helpers/desk_tests.blood" desk/
+fi
+
+if part "once"; then
+    for workers in 1 4; do
+        fresh
+        run --workers $workers "shared >"
+        exits 0 "a set-up for a group with $workers workers"
+        is "$(notes signed-in)" "x" "runs once"
+        is "$(sort -u "$state/logins" | wc -l | tr -d ' ') $(wc -l <"$state/logins" | tr -d ' ')" "1 3" "every test gets the same value"
+        is "$(notes signed-out)" "$(sort -u "$state/logins")" "and the clean-up too"
+    done
+    fresh
+    touch "$state/no-login"
+    run "shared >"
+    exits 1 "a set-up that fails"
+    is "$(notes signed-in)" "x" "is not tried by every test"
+    has "  3 failed" "but fails them all"
+    has 'once("sign in") has failed in another test: the door is shut' "with its reason"
+    is "$(notes signed-out)" "" "there is nothing to clean up"
+    fresh
+    touch "$state/fail-b"
+    run --retries 1 "shared >"
+    exits 0 "a retry"
+    is "$(notes signed-in)" "x x" "has a set-up of its own"
+    is "$(wc -l <"$state/signed-out" | tr -d ' ')" "2" "and both are cleaned up"
+    for shard in 1 2; do
+        fresh
+        run --shard $shard/2 "shared >"
+        is "$(notes signed-in) $(wc -l <"$state/signed-out" | tr -d ' ')" "x 1" "shard $shard sets up and cleans up for itself"
+    done
+    is "$(find . -name .run)" "" "the values are deleted at the end"
+fi
+
+if part "helpers"; then
+    run "helped >"
+    exits 0 "a program for a group"
+    is "$(wc -l <"$state/helper.pid" | tr -d ' ')" "1" "is started once"
+    gone "$(notes helper.pid)" "and stopped at the end"
+    fresh
+    touch "$state/fail-a"
+    run --retries 1 "helped > a" "helped > b"
+    exits 0 "a retry with a program"
+    is "$(wc -l <"$state/helper.pid" | tr -d ' ')" "2" "has a new one"
+    is "$(notes both)" "" "after the old one has stopped"
+    for pid in $(notes helper.pid); do gone "$pid" "and none is left"; done
+    for how in x time INT TERM KILL; do
+        fresh
+        touch "$state/hold"
+        case $how in
+            x) touch "$state/fail-first"; run -x "helped > a" "live >"; exits 1 "stopped by -x" ;;
+            time) run --global-timeout 6000 "helped > a"; exits 1 "stopped by --global-timeout" ;;
+            *)
+                behind "helped > a"
+                until_there a "$state/helped"
+                kill -s $how "$runner"
+                wait "$runner"; code=$?
+                case $how in INT) want=130 ;; TERM) want=143 ;; KILL) want=137 ;; esac
+                exits $want "stopped by $how"
+                ;;
+        esac
+        # With -x the program may not have been asked for yet.
+        for pid in $(notes helper.pid); do gone "$pid" "its program is gone after $how"; done
+        for _ in $(seq 100); do [ -z "$(left --internal-)" ] && break; sleep 0.1; done
+        is "$(left --internal-)" "" "no process is left after $how"
+        [ $how = KILL ] || is "$(find . -name .run)" "" "nor what the tests shared"
+    done
+    is "$(stat -f %Lp test-results/.run 2>/dev/null || stat -c %a test-results/.run)" "700" "what is left after KILL is for this user only"
+    run "live > ends"
+    is "$(find . -name .run)" "" "and the next run deletes it"
+fi
+
+if part "passing on"; then
+    config '{"updateSnapshots": "missing", "projects": [{"name": "phone", "expect": {"timeout": 1}, "use": {"unheardOf": true}}]}'
+    cp -R "$work/shop" "$work/plain"; cp bloodwright.config.json "$work/plain/"
+    (cd "$work/plain" && "$work/bloodwright-test" "sees its" >"$work/out" 2>"$work/err")
+    is "$(grep '^BLOODWRIGHT_PROJECT_OPTIONS=' "$state/env-phone")" 'BLOODWRIGHT_PROJECT_OPTIONS={"expect":{"timeout":1},"unheardOf":true,"updateSnapshots":"missing"}' "options that the runner does not know reach the tests"
+    is "$(grep '^BLOODWRIGHT_UPDATE_SNAPSHOTS=' "$state/env-phone")" "BLOODWRIGHT_UPDATE_SNAPSHOTS=0" "missing writes nothing with a library that cannot"
+    cd "$work/plain" || exit 1
+    rm bloodwright.config.json
+    git init -q . && printf '.blood\ntest-results\nreport_tests.blood\n' >.gitignore && git add -A &&
+        git -c user.name=check -c user.email=check@localhost -c commit.gpgsign=false commit -qm one
+    echo >>shop.blood
+    run --list --only-changed
+    has "shop_tests.blood:5 shop.adds" "--only-changed finds tests that use what has changed"
+    hasnt "report_tests.blood" "and no others"
+    config '{"respectGitIgnore": true}'
+    run --list
+    hasnt "report_tests.blood" "respectGitIgnore"
+    rm bloodwright.config.json
+    run --list "shop_.*blood$"
+    hasnt "report_tests.blood" "a filter can be a regular expression"
+    cd "$work/desk" || exit 1
+fi
+
 for _ in $(seq 50); do [ -z "$(left --internal-)" ] && break; sleep 0.1; done
 is "$(left --internal-)" "" "no process is left behind"
 # `blood test` keeps a compiler process for its next call. It ends by itself after some seconds.

@@ -24,42 +24,69 @@ priv struct Narrowing {
     changed: Option<Vec<str>> = .None,
     names: Option<Vec<str>> = .None,
     left_out: Vec<str> = [],
+    /// The names of tests that use a changed file.
+    reached: Vec<str> = [],
+    /// Files that git ignores.
+    ignored: Vec<str> = [],
 }
 
 /// The cases of all projects in the order they run in, each project with its repeats.
 priv fn pick_cases(plan: Plan, tests: Vec<Listed>, places: Map<str, Place>, narrow: Narrowing) -> Vec<Case> fails { Trouble } {
     let cases: Vec<Case> = []
-    let chosen: Vec<bool> = []
+    // What cleans up after a group. It runs when a test of the group does, whatever the filters say.
+    let afters: Vec<Case> = []
+    let groups = plan_groups(places)?
     for project in plan.projects {
+        // The serial groups of which a test failed the last time.
+        let broken: Set<str> = Set.new()
         for t in tests {
-            let c = make_case(project, t, places)
-            if !in_project(project, plan.root, c) { continue }
-            if project.chosen && !asked_for(plan, narrow, c) { continue }
+            let c = make_case(project, t, places, groups, plan.tags)
+            if !c.after && !in_project(project, plan.root, c) { continue }
+            if project.respect_git_ignore && narrow.ignored.contains(c.file) { continue }
+            if project.chosen && !c.after && !asked_for(plan, narrow, c) { continue }
             for repeat in 0..project.repeat_each {
                 let again = c.clone()
                 again.repeat = repeat
                 again.id = case_id(project.name, t.name, repeat)
-                if project.chosen && narrow.failed_ids is .Some(ids) { if !ids.contains(again.id) { continue } }
+                if c.after { afters.push(again); continue }
+                if !c.block.is_empty() && narrow.failed_ids is .Some(ids) { if ids.contains(again.id) { broken.insert("$repeat ${c.block}") } }
                 cases.push(again)
-                chosen.push(project.chosen)
             }
+        }
+        if !project.chosen { continue }
+        if narrow.failed_ids is .Some(ids) {
+            // The tests of a serial group need those before them.
+            cases.retain({ c => c.project != project.name || ids.contains(c.id) || broken.contains("${c.repeat} ${c.block}") })
         }
     }
     let only: Vec<str> = [c.label() for c in cases if c.tags.contains(ONLY_TAG)]
     if plan.forbid_only && !only.is_empty() {
         fail Trouble { message: "--forbid-only: these tests have the tag \"$ONLY_TAG\":\n  ${std.text.join(only, "\n  ")}" }
     }
+    let chosen: Set<str> = Set.new()
+    for project in plan.projects { if project.chosen { chosen.insert(project.name.clone()) } }
     let out: Vec<Case> = []
     let turn: u64 = 0
+    // Tests that must run in order are on one machine.
+    let of_unit: Map<str, bool> = Map.new()
     let asked: u64 = 0
     for i in 0..cases.len() {
-        if chosen[i] {
+        if chosen.contains(cases[i].project) {
             if !only.is_empty() && !cases[i].tags.contains(ONLY_TAG) { continue }
             if plan.shard is .Some(s) {
                 // Taken in turn from the sorted list, so that slow neighbours spread over the
                 // shards, and every machine comes to the same split.
-                turn += 1
-                if (turn - 1) % s.total != s.current - 1 { continue }
+                let unit = if cases[i].unit.is_empty() { "" } else { "${cases[i].project}\n${cases[i].repeat}\n${cases[i].unit}" }
+                let mine = match of_unit.lookup(unit) {
+                    .Some(known) if !unit.is_empty() => known,
+                    _ => {
+                        turn += 1
+                        let now = (turn - 1) % s.total == s.current - 1
+                        if !unit.is_empty() { of_unit.insert(unit, now) }
+                        now
+                    },
+                }
+                if !mine { continue }
             }
             asked += 1
         }
@@ -67,10 +94,22 @@ priv fn pick_cases(plan: Plan, tests: Vec<Listed>, places: Map<str, Place>, narr
     }
     // Set-up is for the tests that need it. Without those there is nothing to set up.
     if asked == 0 { out.clear() }
-    out
+    let whole: Vec<Case> = []
+    for project in plan.projects {
+        let own: Vec<Case> = [c.clone() for c in out if c.project == project.name]
+        for c in own { whole.push(c.clone()) }
+        for a in afters { if a.project == project.name && has_group(own, a) { whole.push(a.clone()) } }
+    }
+    whole
 }
 
-priv fn make_case(project: Project, t: Listed, places: Map<str, Place>) -> Case {
+/// Whether one of `cases` is in the group that `a` cleans up for, and is not left out.
+priv fn has_group(cases: Vec<Case>, a: Case) -> bool {
+    for c in cases { if c.repeat == a.repeat && c.file == a.file && is_within(c.groups, a.groups) && c.skip_reason.is_empty() { return true } }
+    false
+}
+
+priv fn make_case(project: Project, t: Listed, places: Map<str, Place>, groups: Map<str, GroupPlan>, run_tags: Vec<str>) -> Case {
     let c = Case { id: "", project: project.name.clone(), name: t.name.clone(), title: t.name.clone(), timeout_ms: t.timeout_ms }
     if places.get_view(t.name) is .Some(place) {
         c.title = place.title.clone()
@@ -79,6 +118,13 @@ priv fn make_case(project: Project, t: Listed, places: Map<str, Place>) -> Case 
         c.tags = place.tags.clone()
     }
     if t.skip_reason is .Some(why) { c.skip_reason = if why.is_empty() { "left out" } else { why.clone() } }
+    // As with Playwright, the tags of the config are tags of every test.
+    for tag in run_tags { if !c.tags.contains(tag) { c.tags.push(tag.clone()) } }
+    if places.get_view(t.name) is .Some(place) {
+        c.column = place.column
+        c.helper = place.helper.clone()
+        if groups.get_view(t.name) is .Some(g) { settle_group(mut c, g.clone(), project.fully_parallel, place.timed) }
+    }
     c
 }
 
@@ -98,7 +144,7 @@ priv fn asked_for(plan: Plan, narrow: Narrowing, c: Case) -> bool {
     let subject = grep_subject(c)
     if plan.grep is .Some(p) { if !p.fits(subject) { return false } }
     if plan.grep_invert is .Some(p) { if p.fits(subject) { return false } }
-    if narrow.changed is .Some(files) { if !files.contains(c.file) { return false } }
+    if narrow.changed is .Some(files) { if !files.contains(c.file) && !narrow.reached.contains(c.name) { return false } }
     if narrow.names is .Some(names) { if !is_named(names, c) { return false } }
     if is_named(narrow.left_out, c) { return false }
     if plan.filters.is_empty() { return true }
@@ -113,14 +159,34 @@ priv fn grep_subject(c: Case) -> str {
     s
 }
 
-/// A part of the path or of the name, or the path with the line of the test.
+/// A part of the path or of the name, a regular expression for the path, or the path with the line of the
+/// test.
 priv fn filter_fits(root: str, filter: str, c: Case) -> bool {
     if c.name.contains(filter) { return true }
     if c.file.is_empty() { return false }
     let path = "$root/${c.file}"
     let wanted = if filter.starts_with("./") { filter[2..filter.len()].clone() } else { filter.clone() }
     if path.contains(wanted) { return true }
-    "$path:${c.line}".ends_with(wanted) && wanted.contains(":")
+    let (file, line) = split_line(wanted)
+    if line == .None {
+        // What is no regular expression can still be a part of a name.
+        return match try Pattern.parse(file) { .Ok(p) => p.fits(path), .Err(_) => false }
+    }
+    path.ends_with(file) && line == .Some(c.line)
+}
+
+/// "shop_tests.blood:12" and "shop_tests.blood:12:1" as the file and the line.
+priv fn split_line(filter: str) -> (str, Option<u64>) {
+    let parts = filter.split(":")
+    let numbers: Vec<u64> = []
+    while parts.len() > 1 && numbers.len() < 2 {
+        let n: Option<u64> = try std.num.parse_u64(parts[parts.len() - 1])
+        let .Some(number) = n else { break }
+        numbers.push(number)
+        parts.truncate(parts.len() - 1)
+    }
+    if numbers.is_empty() { return (filter.clone(), .None) }
+    (std.text.join(parts, ":"), .Some(numbers[numbers.len() - 1]))
 }
 
 /// Whether a line of a --test-list file is this test: its name, or its line in --list.
@@ -135,21 +201,26 @@ priv fn read_test_list(path: str) -> Vec<str> needs { std.sys.Fs } fails { Troub
     [line.trim() for line in text.lines() if !line.trim().is_empty() && !line.trim().starts_with("#")]
 }
 
+/// The files of tests that git ignores.
+priv fn ignored_files(root: str) -> Vec<str> needs { std.sys.Process } fails { Trouble } {
+    git_lines("respectGitIgnore", root, ["ls-files", "--others", "--ignored", "--exclude-standard", "--", "*.blood"])?
+}
+
 /// The files that git sees as changed since `since`, new ones included.
 priv fn changed_files(root: str, since: str) -> Vec<str> needs { std.sys.Process } fails { Trouble } {
     if since.starts_with("-") { fail Trouble { message: "--only-changed: \"$since\" is not a git revision" } }
-    let files = git_lines(root, ["diff", "--name-only", "--relative", if since.is_empty() { "HEAD" } else { since.clone() }, "--"])?
-    for f in move git_lines(root, ["ls-files", "--others", "--exclude-standard"])? { files.push(f) }
+    let files = git_lines("--only-changed", root, ["diff", "--name-only", "--relative", if since.is_empty() { "HEAD" } else { since.clone() }, "--"])?
+    for f in move git_lines("--only-changed", root, ["ls-files", "--others", "--exclude-standard"])? { files.push(f) }
     files
 }
 
-priv fn git_lines(root: str, words: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Trouble } {
+priv fn git_lines(what: str, root: str, words: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Trouble } {
     let cmd = std.sys.command("git")
     cmd.args = words.clone()
     cmd.cwd = root.clone()
     let out = try { std.sys.Process.run(cmd)? } catch {
-        std.sys.Nonzero { output } => fail Trouble { message: "--only-changed: git ${words[0]} failed: ${output.stderr.trim()}" },
-        std.sys.IoError { kind, .. } => fail Trouble { message: "--only-changed: cannot run git: ${kind.message()}" },
+        std.sys.Nonzero { output } => fail Trouble { message: "$what: git ${words[0]} failed: ${output.stderr.trim()}" },
+        std.sys.IoError { kind, .. } => fail Trouble { message: "$what: cannot run git: ${kind.message()}" },
     }
     [line.clone() for line in out.stdout.lines() if !line.is_empty()]
 }

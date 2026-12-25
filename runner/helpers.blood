@@ -1,0 +1,69 @@
+// Programs that a test asks for with `start_helper`, for all tests of its group. The runner holds them, since
+// a test ends long before its group does. They run under the same guard as a web server, so they also stop when
+// the runner is killed.
+
+namespace runner
+
+priv struct Helper {
+    guard: Guard,
+    heard: std.bytes.Bytes,
+    /// The request, without its ending. The answers stand beside it.
+    path: str,
+    /// The same for every try of the group.
+    key: str,
+    told: u64 = 0,
+}
+
+/// Starts what was asked for since the last look, and tells the tests how it went.
+priv fn look_after_helpers(plan: Plan, env: Vec<(str, str)>, mut helpers: Vec<Helper>, mut seen: Set<str>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    for entry in std.sys.Fs.list("${plan.run_folder}/helpers") ?? [] {
+        if !entry.name.ends_with(".request") || seen.contains(entry.name) { continue }
+        seen.insert(entry.name.clone())
+        let path = "${plan.run_folder}/helpers/${entry.name[0..entry.name.len() - 8]}"
+        let request = std.json.Value.parse(std.sys.Fs.read_text("$path.request") ?? "") ?? std.json.Value.Null
+        let key = said(request, ["key"])
+        stop_same(mut helpers, key)
+        let all = env.clone()
+        all.push(("BLOODWRIGHT_GUARD_NAME", said(request, ["name"])))
+        all.push(("BLOODWRIGHT_GUARD_SIGNAL", "TERM"))
+        all.push(("BLOODWRIGHT_GUARD_TRIES", "50"))
+        all.push(("BLOODWRIGHT_GUARD_OUT", "0"))
+        all.push(("BLOODWRIGHT_GUARD_ERR", "1"))
+        match try start_guard("the helper", SERVER_GUARD, [said(request, ["command"])], plan.root, all, 8_000) {
+            .Ok(guard) => std.Vec.push_linear(mut helpers, Helper { guard: move guard, heard: std.bytes.Bytes.new(), path, key }),
+            .Err(e) => std.sys.write_text("$path.ended", e.message) ?? (),
+        }
+    }
+    for h in mut helpers { tell_helper(mut h) }
+}
+
+/// Stops the program that an earlier try of the group has started: two would want the same port.
+priv fn stop_same(mut helpers: Vec<Helper>, key: str) needs { std.sys.Process } {
+    let all: Vec<Helper> = std.Vec.new_linear()
+    std.mem.swap(mut all, mut helpers)
+    std.Vec.drain_with(move all) { move helper =>
+        if helper.key != key { std.Vec.push_linear(mut helpers, move helper) } else {
+            let Helper { guard, .. } = move helper
+            stop_guard(move guard)
+        }
+    }
+}
+
+/// Leaves a note for the tests when the program has started, and when it has ended.
+priv fn tell_helper(mut h: Helper) needs { std.sys.Fs } {
+    let lines = guard_said(mut h.guard, mut h.heard)
+    while h.told < lines.len() {
+        let line = lines[h.told].clone()
+        h.told += 1
+        if line.starts_with("started ") { std.sys.write_text("${h.path}.started", line[8..line.len()]) ?? () }
+        if line.starts_with("exited ") { std.sys.write_text("${h.path}.ended", "it ended with exit code ${line[7..line.len()]}") ?? () }
+    }
+}
+
+priv fn stop_helpers(move helpers: Vec<Helper>) needs { std.sys.Process } {
+    helpers.reverse()
+    std.Vec.drain_with(move helpers) { move helper =>
+        let Helper { guard, .. } = move helper
+        stop_guard(move guard)
+    }
+}

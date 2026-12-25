@@ -101,9 +101,9 @@ priv fn put_attachments(mut w: std.json.Writer, list: Vec<Attachment>) {
 
 priv fn put_attempt(mut w: std.json.Writer, report: Report, c: Case, a: Attempt) {
     w.object() { mut w =>
-        // `blood test` does not say which worker ran a test.
-        w.field_i64("workerIndex", -1)
-        w.field_i64("parallelIndex", -1)
+        // Only a test with the test helpers says which worker ran it.
+        if a.worker is .Some(n) { w.field_u64("workerIndex", n) } else { w.field_i64("workerIndex", -1) }
+        if a.parallel is .Some(n) { w.field_u64("parallelIndex", n) } else { w.field_i64("parallelIndex", -1) }
         if report.shard is .Some(s) { w.field_u64("shardIndex", s.current) }
         w.field_str("status", a.status.word())
         w.field_u64("duration", a.duration_ms)
@@ -270,6 +270,6 @@ priv fn put_spec(mut w: std.json.Writer, report: Report, first: Case) {
         w.field_str("id", first.id)
         w.field_str("file", first.file)
         w.field_u64("line", first.line)
-        w.field_u64("column", 0)
+        w.field_u64("column", first.column)
     }
 }

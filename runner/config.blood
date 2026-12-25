@@ -29,6 +29,8 @@ pub struct Config {
     /// The script that starts it. Empty: look for tools/start-browser.sh.
     pub browser_script: str = "",
     pub git: GitWish = GitWish {},
+    /// Its own path. Empty when there is no file.
+    pub file: str = "",
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -49,6 +51,10 @@ pub struct Selection {
     pub snapshot_dir: Option<str> = .None,
     pub options: std.json.Value = std.json.Value.Null,
     pub metadata: std.json.Value = std.json.Value.Null,
+    pub fully_parallel: Option<bool> = .None,
+    pub respect_git_ignore: Option<bool> = .None,
+    /// What the test helpers read and the runner only passes on.
+    pub passed_on: std.json.Value = std.json.Value.Null,
 }
 
 pub struct ProjectConfig {
@@ -74,6 +80,8 @@ pub struct ServerConfig {
     pub port: u64 = 0,
     pub name: str = "WebServer",
     pub reuse_existing: bool = false,
+    /// Whether any certificate of an https address will do.
+    pub any_certificate: bool = false,
     pub timeout_ms: u64 = 60_000,
     pub show_stdout: bool = false,
     pub show_stderr: bool = true,
@@ -86,21 +94,24 @@ priv struct Fields { value: std.json.Value, place: str }
 
 priv const SELECTION_KEYS: Vec<str> = [
     "name", "testDir", "testMatch", "testIgnore", "outputDir", "grep", "grepInvert", "retries", "repeatEach", "timeout",
-    "workers", "snapshotDir", "use", "metadata",
+    "workers", "snapshotDir", "use", "metadata", "fullyParallel", "respectGitIgnore", "expect", "ignoreSnapshots", "snapshotPathTemplate",
 ]
+/// Those of them that are for the test helpers. They reach the tests beside what is under `use`.
+priv const PASSED_ON: Vec<str> = ["expect", "ignoreSnapshots", "snapshotPathTemplate"]
 priv const TOP_KEYS: Vec<str> = [
-    "$$schema", "preserveOutput", "globalTimeout", "maxFailures", "forbidOnly", "failOnFlakyTests", "passWithNoTests", "fullyParallel",
+    "$$schema", "preserveOutput", "globalTimeout", "maxFailures", "forbidOnly", "failOnFlakyTests", "passWithNoTests",
     "quiet", "reporter", "reportSlowTests", "shard", "updateSnapshots", "tag", "projects", "webServer", "globalSetup",
     "globalTeardown", "sharedBrowser", "captureGitInfo",
 ]
-priv const PROJECT_KEYS: Vec<str> = ["dependencies", "teardown", "fullyParallel"]
+priv const PROJECT_KEYS: Vec<str> = ["dependencies", "teardown"]
 priv const SERVER_KEYS: Vec<str> = [
     "command", "cwd", "env", "url", "port", "name", "reuseExistingServer", "timeout", "stdout", "stderr", "gracefulShutdown",
+    "ignoreHTTPSErrors",
 ]
 /// In Playwright's config, but without a meaning here or not built.
 priv const FOREIGN_KEYS: Vec<str> = [
-    "build", "expect", "ignoreSnapshots", "respectGitIgnore", "snapshotPathTemplate", "tsconfig",
-    "updateSourceMethod", "ignoreHTTPSErrors", "wait",
+    "build", "tsconfig",
+    "updateSourceMethod", "wait",
 ]
 
 /// Reads the text of a config file. `shown` is its name for messages.
@@ -130,7 +141,6 @@ pub fn parse_config(text: str, shown: str) -> Config fails { Trouble } {
         global_setup: top.texts("globalSetup")?,
         global_teardown: top.texts("globalTeardown")?,
     }
-    top.check_parallel()?
     if config.preserve_output is .Some(mode) {
         if mode != "always" && mode != "never" && mode != "failures-only" { fail top.wrong("preserveOutput", "\"always\", \"never\" or \"failures-only\"") }
     }
@@ -248,9 +258,14 @@ priv fn Fields.object(f: Fields, key: str) -> std.json.Value fails { Trouble } {
     v
 }
 
-/// `blood test` runs tests at the same time and has no groups that must not.
-priv fn Fields.check_parallel(f: Fields) fails { Trouble } {
-    if (f.flag("fullyParallel")? ?? true) == false { fail Trouble { message: "${f.place}fullyParallel cannot be false, because Blood has no order between tests; set workers to 1 instead" } }
+/// The options for the test helpers. Only their kind is looked at here.
+priv fn Fields.passed_on(f: Fields) -> std.json.Value fails { Trouble } {
+    let _ = f.object("expect")?
+    let _ = f.flag("ignoreSnapshots")?
+    let _ = f.text("snapshotPathTemplate")?
+    let out = std.json.object()
+    for key in PASSED_ON { if f.get(key) is .Some(v) { out.push(key, v) } }
+    std.json.ObjectBuilder.finish(move out)
 }
 
 priv fn Fields.selection(f: Fields) -> Selection fails { Trouble } {
@@ -273,12 +288,14 @@ priv fn Fields.selection(f: Fields) -> Selection fails { Trouble } {
         snapshot_dir: f.text("snapshotDir")?,
         options: f.object("use")?,
         metadata: f.object("metadata")?,
+        fully_parallel: f.flag("fullyParallel")?,
+        respect_git_ignore: f.flag("respectGitIgnore")?,
+        passed_on: f.passed_on()?,
     }
 }
 
 priv fn Fields.project(f: Fields) -> ProjectConfig fails { Trouble } {
     f.only([SELECTION_KEYS, PROJECT_KEYS])?
-    f.check_parallel()?
     let .Some(name) = f.text("name")? else { fail f.wrong("name", "there") }
     ProjectConfig { name, dependencies: f.texts("dependencies")?, teardown: f.text("teardown")? ?? "", own: f.selection()? }
 }
@@ -293,6 +310,7 @@ priv fn Fields.server(f: Fields) -> ServerConfig fails { Trouble } {
         port: f.number("port")? ?? 0,
         name: f.text("name")? ?? "WebServer",
         reuse_existing: f.flag("reuseExistingServer")? ?? false,
+        any_certificate: f.flag("ignoreHTTPSErrors")? ?? false,
         timeout_ms: f.number("timeout")? ?? 60_000,
         show_stdout: f.piped("stdout", false)?,
         show_stderr: f.piped("stderr", true)?,

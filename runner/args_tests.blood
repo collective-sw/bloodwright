@@ -48,20 +48,34 @@ test "a shard is a part of a whole" {
 }
 
 test "update-snapshots has a mode or none" {
-    assert parsed("-u")?.update_snapshots == .Some("all")
+    assert parsed("-u")?.update_snapshots == .Some("changed")
     let a = parsed("-u none pay")?
     assert a.update_snapshots == .Some("none")
     assert a.filters == ["pay"]
     let b = parsed("-u pay")?
-    assert b.update_snapshots == .Some("all")
+    assert b.update_snapshots == .Some("changed")
     assert b.filters == ["pay"]
-    assert args_error("-u missing") == "writing only missing snapshots is not supported; use all, changed or none"
+    assert parsed("-u missing")?.update_snapshots == .Some("missing")
+    assert args_error("--update-snapshots=some") == "snapshots can be updated in the mode all, changed, missing or none, not \"some\""
 }
 
 test "only-changed has a revision or none" {
     assert parsed("--only-changed")?.only_changed == .Some("")
     assert parsed("--only-changed main")?.only_changed == .Some("main")
     assert parsed("--only-changed --list")?.only_changed == .Some("")
+}
+
+test "debug is a window, one worker, no time limit and a stop at the first failure, each unless given" {
+    let a = parsed("--debug")?
+    assert a.debug && a.headed
+    assert a.timeout == .Some(0)
+    assert a.workers == .Some("1")
+    assert a.max_failures == .Some(1)
+    let own = parsed("--debug --timeout 500 --workers 3 --max-failures 4")?
+    assert own.timeout == .Some(500)
+    assert own.workers == .Some("3")
+    assert own.max_failures == .Some(4)
+    assert !parsed("--headed")?.debug
 }
 
 test "merge-reports is a command of its own" {
@@ -80,7 +94,7 @@ test "the errors of a command line say what is wrong" {
 }
 
 test "the help names every option that the reader knows, and has no dashes as pauses" {
-    for name in ["--grep", "--grep-invert", "--project", "--no-deps", "--shard", "--last-failed", "--only-changed", "--test-list", "--test-list-invert", "--list", "--retries", "--repeat-each", "--workers", "--timeout", "--global-timeout", "-x", "--max-failures", "--forbid-only", "--fail-on-flaky-tests", "--pass-with-no-tests", "--update-snapshots", "--trace", "--headed", "--shared-browser", "--reporter", "--ui", "--ui-host", "--ui-port", "--no-open", "show-report", "--output", "--quiet", "--config", "--help", "--version"] {
+    for name in ["--grep", "--grep-invert", "--project", "--no-deps", "--shard", "--last-failed", "--only-changed", "--test-list", "--test-list-invert", "--list", "--retries", "--repeat-each", "--workers", "--timeout", "--global-timeout", "-x", "--max-failures", "--forbid-only", "--fail-on-flaky-tests", "--pass-with-no-tests", "--update-snapshots", "--trace", "--headed", "--debug", "--shared-browser", "--reporter", "--ui", "--ui-host", "--ui-port", "--no-open", "show-report", "--fully-parallel", "--ignore-snapshots", "--output", "--quiet", "--config", "--help", "--version"] {
         assert HELP.contains(name)
     }
     assert !HELP.contains("—") && !HELP.contains("–") && !HELP.contains(" - ")

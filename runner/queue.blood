@@ -1,0 +1,81 @@
+// The order in which the tests of a project run. `blood test` runs what one call names side by side, and in
+// an order of its own. So what must run in order goes into calls that follow one another: each call has the
+// next test of every group, and the first one has all the tests that need no order.
+
+namespace runner
+
+/// Tests that run one after the other. A test that needs no order is alone in its line.
+@derive(std.Eq, std.Show)
+priv struct Line {
+    cases: Vec<u64>,
+    /// The serial group of each of them, or "".
+    blocks: Vec<str>,
+    /// The next one.
+    at: u64 = 0,
+    retry: u64 = 0,
+}
+
+/// What came of a test in a call.
+@derive(Copy, std.Eq, std.Show)
+priv enum Turn {
+    Good,
+    Bad,
+    /// The call ended before it was its turn.
+    Missed,
+}
+
+/// The lines for `picked`, which are places in `cases`.
+priv fn make_lines(cases: Vec<Case>, picked: Vec<u64>) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let of_unit: Map<str, u64> = Map.new()
+    // In the order of the source, and not in that of the names. The tests of a serial group are together.
+    let sorted = picked.clone()
+    sorted.sort_by({ (a: u64, b: u64) -> std.Ordering => match cases[a].file.cmp(cases[b].file) { .Equal => cases[a].line.cmp(cases[b].line), other => other } })
+    let taken: Set<u64> = Set.new()
+    for first in sorted {
+        let block = cases[first].block
+        for i in sorted {
+            if taken.contains(i) || (i != first && (block.is_empty() || cases[i].block != block)) { continue }
+            taken.insert(i)
+            let c = cases[i]
+            let at = of_unit.lookup(c.unit) ?? out.len()
+            if at == out.len() {
+                if !c.unit.is_empty() { of_unit.insert(c.unit.clone(), at) }
+                out.push(Line { cases: [], blocks: [] })
+            }
+            out[at].cases.push(i)
+            out[at].blocks.push(block.clone())
+        }
+    }
+    out
+}
+
+/// Which lines take part in the next call: all that are at the same retry, since a call has one number for
+/// all its tests. First tries go first. With a limit for failures it is the other way round, so that it is
+/// known early whether a failure stays one.
+priv fn next_lines(lines: Vec<Line>, limited: bool) -> Vec<u64> {
+    let retry: Option<u64> = .None
+    for l in lines {
+        if l.at >= l.cases.len() { continue }
+        let known = retry ?? l.retry
+        retry = .Some(if limited { std.num.max(known, l.retry) } else { std.num.min(known, l.retry) })
+    }
+    [i for i in 0..lines.len() if lines[i].at < lines[i].cases.len() && lines[i].retry == (retry ?? 0)]
+}
+
+/// Moves a line on after its test has had its turn. Says whether the failure stays one.
+priv fn move_on(mut l: Line, turn: Turn, retries: u64) -> bool {
+    if turn == .Missed { return false }
+    let block = l.blocks[l.at].clone()
+    if turn == .Bad && l.retry < retries {
+        l.retry += 1
+        while !block.is_empty() && l.at > 0 && l.blocks[l.at - 1] == block { l.at -= 1 }
+        return false
+    }
+    l.at += 1
+    // The rest of a serial group does not run after a failure.
+    while turn == .Bad && !block.is_empty() && l.at < l.cases.len() && l.blocks[l.at] == block { l.at += 1 }
+    // In a serial group, the tests after the one that failed are at the same retry as it.
+    if block.is_empty() || l.at >= l.cases.len() || l.blocks[l.at] != block { l.retry = 0 }
+    turn == .Bad
+}

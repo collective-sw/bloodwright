@@ -1,0 +1,79 @@
+namespace runner
+
+fn put_result(folder: str, name: str, status: str, ms: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text("$folder/result.json", "{\"name\":\"$name\",\"status\":\"$status\",\"duration_ms\":$ms,\"error\":\"${if ms == 0 { "the process ended before the test was over: by a crash" } else { "" }}\"}")?
+}
+
+test "a result is told once, when the test has ended" {
+    provide { std.sys.MemFs } {
+        let cases: Vec<Case> = [Case { id: "1", project: "", name: "s.a", title: "a", helper: "g > a" }, Case { id: "2", project: "", name: "s.b", title: "b" }, Case { id: "3", project: "", name: "t.b", title: "b" }]
+        let index_of: Map<str, u64> = Map.new()
+        for i in 0..3 { index_of.insert(cases[i].name.clone(), i) }
+        let live = Live { folder: "/o", index_of }
+        assert look_for_results(mut live, cases) == ([], [])
+        put_result("/o/a", "g > a", "failed", 0)?
+        let first = look_for_results(mut live, cases)
+        assert first.0 == [0] && first.1.is_empty()
+        put_result("/o/a", "g > a", "failed", 7)?
+        let second = look_for_results(mut live, cases)
+        assert second.0.is_empty() && [i for (i, _) in second.1] == [0]
+        assert live_attempt(second.1[0].1, 5).status is .Failed
+        assert look_for_results(mut live, cases).1.is_empty()
+        // Two tests have the title. Which one it was is only known at the end.
+        put_result("/o/b", "b", "passed", 7)?
+        assert look_for_results(mut live, cases) == ([], [])
+        assert live.files.len() == 2
+        // A test that calls itself by its name twice is still told once.
+        live.told.insert(0, .Failed)
+        put_result("/o/again", "g > a", "passed", 7)?
+        assert look_for_results(mut live, cases).1.is_empty()
+        std.sys.write_text("/o/a/result.json", "{\"na")?
+        assert look_for_results(mut live, cases).1.is_empty()
+    }
+}
+
+test "a name that two tests give themselves belongs to neither" {
+    let index_of: Map<str, u64> = Map.new()
+    index_of.insert("s.a", 0)
+    index_of.insert("s.b", 1)
+    let f = TestFile { folder: "/o/x", name: "page", status: "passed", duration_ms: .Some(3), error: "", soft_failures: [], steps: [], attachments: [], annotations: [] }
+    let cases: Vec<Case> = [Case { id: "1", project: "", name: "s.a", title: "a", helper: "page" }, Case { id: "2", project: "", name: "s.b", title: "b", helper: "page" }]
+    assert own_result([f.clone()], cases, 0, index_of).is_none() && own_result([f.clone()], cases, 1, index_of).is_none()
+    cases[1].helper = "other"
+    assert own_result([f], cases, 0, index_of).is_some()
+}
+
+test "a live attempt has what the test wrote" {
+    let f = TestFile { folder: "/o/a", name: "a", status: "skipped", duration_ms: .Some(3), error: "", soft_failures: [], steps: [], attachments: [], annotations: [] }
+    assert live_attempt(f, 5).status is .Skipped
+    f.status = "passed"
+    let a = live_attempt(f, 5)
+    assert a.status is .Passed && a.duration_ms == 3 && a.folder == "/o/a"
+}
+
+test "who sat where is read for one round only" {
+    let log = "0\t0\t\"p\\n0\\n0\"\t\"a\"\n3\t1\t\"p\\n0\\n1\"\t\"a\"\nbroken\n4\t1\t\"p\\n0\\n0\"\t\"b > c\"\n"
+    let first = read_seats(log, "p", 0, 0)
+    assert first.len() == 2 && first.lookup("a") == .Some((0, 0)) && first.lookup("b > c") == .Some((4, 1))
+    assert read_seats(log, "p", 0, 1).lookup("a") == .Some((3, 1))
+    assert read_seats(log, "q", 0, 0).is_empty()
+}
+
+test "the time of a group is told to blood test in seconds and to the helpers in milliseconds" {
+    assert whole_seconds(1) == 1 && whole_seconds(1_000) == 1 && whole_seconds(1_001) == 2 && whole_seconds(0) == 86_400
+    let cases: Vec<Case> = [Case { id: "1", project: "", name: "s.a", title: "a", helper: "g > a", group_timeout_ms: .Some(1_500) }, Case { id: "2", project: "", name: "s.b", title: "b" }, Case { id: "3", project: "", name: "s.c", title: "c", group_timeout_ms: .Some(3_000) }]
+    assert own_timeouts(cases, [0, 1, 2]) == "{\"g > a\":2000,\"c\":3000}"
+    assert own_timeouts(cases, [1]) == ""
+}
+
+test "the file for the tests has the run, its projects and every test" {
+    let plan = make_plan(Args { workers: .Some("2"), grep: .Some("x") }, parse_config(r#"{"metadata": {"m": 1}, "projects": [{"name": "p", "use": {"a": 1}, "retries": 3}]}"#, "c")?, "/w", 8, false, false)?
+    let c = Case { id: "77", project: "p", name: "s.a", title: "a", file: "s_tests.blood", line: 4, column: 2, helper: "g > a", groups: ["g"], tags: ["t"] }
+    let v = json_of(run_info(plan, Report { root: "/w", started_ms: 0, workers: 2, cases: [c] }))
+    assert (v.get("tests") ?? std.json.Value.Null).encode() == r#"[{"name":"s.a","helper":"g > a","project":"p","repeat":0,"id":"77","file":"/w/s_tests.blood","line":4,"column":2,"tags":["t"],"group":"s_tests.blood > g"}]"#
+    let config = v.get("config") ?? std.json.Value.Null
+    assert said(config, ["root_dir"]) == "/w" && said(config, ["metadata"]) == "{\"m\":1}" && whole_ms(config, "workers") == .Some(2)
+    let project = items(v, "projects")[0]
+    assert said(project, ["options"]) == "{\"a\":1}" && whole_ms(project, "retries") == .Some(3) && said(project, ["test_dir"]) == "/w"
+}
