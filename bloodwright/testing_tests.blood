@@ -314,6 +314,9 @@ test "a test run that is set up wrongly fails with the reason" {
             std.r#test.assert_eq_str(name, result.message, "t: $why")
         }
     }
+    provide { std.sys.Clock.Test, std.sys.Env.Empty, std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
+        assert attempt_test("") { => .Ok(()) }.error == "a test needs a name"
+    }
     let broken = try read_project("[1")
     assert broken is .Err(.Check { detail }) && detail.starts_with("BLOODWRIGHT_PROJECT_OPTIONS: not JSON with the settings of a project: ")
 }

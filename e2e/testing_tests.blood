@@ -309,6 +309,10 @@ test "the HAR file of a page_test is written when it ends" {
         let context = bloodwright.ContextOptions { record_har: .Some(bloodwright.HarRecording { path: path.clone() }) }
         bloodwright.page_test("recorded", bloodwright.TestOptions { context }) { page => try { page.goto("data:text/html,<p>x")? } }?
         assert std.sys.Fs.read_text(path)?.contains("\"log\"")
+        // Below a file there can be no other, so this one cannot be written.
+        let lost = bloodwright.ContextOptions { record_har: .Some(bloodwright.HarRecording { path: "$path/calls.har" }) }
+        let result = bloodwright.attempt_page_test("lost", bloodwright.TestOptions { context: lost }) { page => try { page.goto("data:text/html,<p>x")? } }
+        assert result.status == .Failed && result.error.starts_with("the context could not be closed: ")
     }
 }
 
