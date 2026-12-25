@@ -29,11 +29,9 @@ priv fn with_a_window(options: LaunchOptions) -> LaunchOptions needs { std.sys.P
     if options.headless { return options.clone() }
     if options.channel == "chromium-headless-shell" { fail .Launch { detail: "the channel \"chromium-headless-shell\" has no window; name another, such as \"chrome\"" } }
     if !options.channel.is_empty() || !is_headless_shell(std.sys.Env.var_non_empty("BLOODWRIGHT_CHROME") ?? "") { return options.clone() }
-    let without = std.sys.EnvPatch.new().set("BLOODWRIGHT_CHROME", "") ?? return options.clone()
-    provide { std.sys.Env.Overlay(without) } {
-        let executable = find_chrome(options) ?? fail .Launch { detail: "BLOODWRIGHT_CHROME is a headless shell, which has no window, and no other Chrome was found; install Chrome, or set channel" }
-        LaunchOptions { executable, ..options.clone() }
-    }
+    // A library that is fetched may not put another environment in the place of its caller's, so the name is left out by hand.
+    let executable = find_chrome_from(options, .None) ?? fail .Launch { detail: "BLOODWRIGHT_CHROME is a headless shell, which has no window, and no other Chrome was found; install Chrome, or set channel" }
+    LaunchOptions { executable, ..options.clone() }
 }
 
 /// The settings of a test that somebody watches: nothing has a limit but the checks, as in Playwright.

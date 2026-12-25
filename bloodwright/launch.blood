@@ -161,8 +161,13 @@ priv fn stop_child(move child: std.sys.IoChild) needs { std.sys.Process } {
 /// installed one of `chrome_candidates`. Only the last step looks at the disk, through a shell,
 /// so that no caller of Bloodwright needs `std.sys.Fs`.
 priv fn find_chrome(options: LaunchOptions) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    find_chrome_from(options, std.sys.Env.var_non_empty("BLOODWRIGHT_CHROME"))?
+}
+
+/// `named`: what `BLOODWRIGHT_CHROME` says, where it counts.
+priv fn find_chrome_from(options: LaunchOptions, named: Option<str>) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
     if !options.executable.is_empty() { return options.executable.clone() }
-    if options.channel.is_empty() && std.sys.Env.var_non_empty("BLOODWRIGHT_CHROME") is .Some(path) { return path }
+    if options.channel.is_empty() && named is .Some(path) { return path.clone() }
     let home = std.sys.Env.var("HOME") ?? ""
     let names = if options.channel.is_empty() { chrome_candidates(home, options.headless) } else { channel_candidates(home, options.channel)? }
     let cmd = std.sys.command("/bin/sh")
