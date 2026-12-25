@@ -66,9 +66,9 @@ pub enum PageChange {
 priv enum News {
     DialogOpened { kind: str, message: str },
     RequestSent(Sent),
-    RequestAnswered { id: str, status: u64 },
-    /// It is over, whether it came to a good end or not.
-    RequestEnded { id: str },
+    RequestAnswered(Answered),
+    /// It is over. `failure` says why, when it came to a bad end.
+    RequestEnded { id: str, failure: Option<str>, raw: str },
     RequestPaused(Paused),
     /// `frame` shows a new document. `top`: it is the page itself.
     DocumentShown { frame: str, loader: str, top: bool },
@@ -76,6 +76,8 @@ priv enum News {
     /// `path` is `None` when it failed. The browser says this, not the page.
     DownloadEnded { id: str, path: Option<str> },
     Nothing,
+    /// The headers of a request (`sent`) or of its answer, as they went over the network.
+    HeadersTold { id: str, sent: bool, raw: str },
 }
 
 /// A request that goes out, as its event tells it.
@@ -89,7 +91,15 @@ priv struct Sent {
     redirect_status: Option<u64>,
     /// Whether the network is busy while it runs.
     counts: bool,
+    /// The whole event, for what is asked about the request later.
+    raw: str = "",
+    /// Whether Chrome tells the network headers of the redirect that led to it.
+    redirect_told: bool = true,
 }
+
+/// The answer to a request, as its event tells it.
+@derive(Eq, Show)
+priv struct Answered { id: str, status: u64, raw: str = "", headers_told: bool = true }
 
 /// What must be answered at once, because the page stands still until then.
 @derive(Eq, Show)
@@ -121,8 +131,9 @@ priv fn hear(mut s: PageState, move news: News, now_ms: u64) -> Option<Answer> {
     match move news {
         .Nothing => {},
         .RequestSent(sent) => request_sent(mut s.traffic, move sent, now_ms),
-        .RequestAnswered { id, status } => request_answered(mut s.traffic, id, status),
-        .RequestEnded { id } => request_ended(mut s.traffic, id, now_ms),
+        .RequestAnswered(answer) => request_answered(mut s.traffic, move answer),
+        .RequestEnded { id, failure, raw } => request_over(mut s.traffic, id, move failure, move raw, now_ms),
+        .HeadersTold { id, sent, raw } => headers_told(mut s.traffic, id, sent, move raw),
         .DocumentShown { frame, loader, top } => document_shown(mut s.traffic, frame, loader, top, now_ms),
         .DownloadBegun { id, name } => s.downloads.push(Loading { id, name }),
         .DownloadEnded { id, path } => {

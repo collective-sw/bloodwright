@@ -1,0 +1,531 @@
+// What can be asked about one request of a page and its answer: headers, timing, sizes, body.
+//
+// The events of the network are kept as text and read here, when somebody asks. A log that nobody
+// looks at costs almost nothing. Bodies are never kept: they are fetched from Chrome.
+
+namespace bloodwright
+
+/// Where the browser connection has more about a `Request` or a `Response`. Only the library can look
+/// inside.
+pub struct Record {
+    priv session: str = "",
+    /// Chrome's id. The steps of a redirect share it.
+    priv id: str = "",
+    /// Its place in the log of the page, from 1. 0: a request that was not read from there.
+    priv number: u64 = 0,
+    priv timeout_ms: u64 = 0,
+    /// The event that told the request.
+    priv sent: str = "",
+    /// The event that told the answer, in a `Response`.
+    priv answer: str = "",
+}
+
+impl std.Eq for Request {
+    fn eq(a: Self, b: Self) -> bool { a.url == b.url && a.method == b.method && a.post_data == b.post_data }
+}
+
+impl std.Show for Request {
+    fn show(r: Self, mut out: str) { out.push("Request { url: ${r.url}, method: ${r.method}, post_data: ${r.post_data} }") }
+}
+
+impl std.Eq for Response {
+    fn eq(a: Self, b: Self) -> bool { a.url == b.url && a.status == b.status }
+}
+
+impl std.Show for Response {
+    fn show(r: Self, mut out: str) { out.push("Response { url: ${r.url}, status: ${r.status} }") }
+}
+
+/// The request of a remembered exchange, as page `p` gives it away.
+priv fn request_of(p: Page, one: Exchange) -> Request { request_in(p.session, p.timeout_ms, one) }
+
+priv fn request_in(session: str, timeout_ms: u64, one: Exchange) -> Request {
+    let request = one.request.clone()
+    request.record.session = session.clone()
+    request.record.timeout_ms = timeout_ms
+    request
+}
+
+priv fn response_of(p: Page, one: Exchange) -> Response { response_in(p.session, p.timeout_ms, one) }
+
+priv fn response_in(session: str, timeout_ms: u64, one: Exchange) -> Response {
+    let record = request_in(session, timeout_ms, one).record
+    record.answer = one.answer.clone()
+    Response { url: one.request.url.clone(), status: one.status ?? 0, record }
+}
+
+// ---- Reading the kept events ---------------------------------------------------------------------
+
+/// What a kept event says. An event that is missing is `Bad`, as is one that cannot be read.
+priv fn kept(raw: str) -> std.json.Cursor fails { std.json.Bad } { std.json.Cursor.new(raw).field("params")? }
+
+/// A text member of a kept event.
+priv fn kept_text(raw: str, member: str) -> str fails { std.json.Bad } { kept(raw)?.field(member)?.as_str()? }
+
+priv fn kept_method(raw: str) -> str fails { std.json.Bad } { kept(raw)?.field("request")?.field("method")?.as_str()? }
+
+priv fn status_words(raw: str) -> str fails { std.json.Bad } { answer_in(kept(raw)?)?.field("statusText")?.as_str()? }
+
+/// The `response` of an event that told an answer. A redirect is told by the request that follows it.
+priv fn answer_in(params: std.json.Cursor) -> std.json.Cursor fails { std.json.Bad } {
+    if params.opt_field("redirectResponse")? is .Some(redirect) { redirect } else { params.field("response")? }
+}
+
+/// A `headers` object of Chrome, one pair for each header. Chrome joins those of the same name with
+/// line feeds.
+priv fn header_rows(headers: std.json.Cursor) -> Vec<(str, str)> fails { std.json.Bad } {
+    let rows: Vec<(str, str)> = []
+    let all = headers
+    while all.next_field()? is .Some(member) {
+        let name = std.text.from_utf8_slice(member.key_raw) ?? continue
+        for value in member.value.as_str()?.split("\n") { rows.push((name.clone(), value.clone())) }
+    }
+    rows
+}
+
+/// The same headers with names in small letters, each name once. Several values are joined with
+/// commas, those of `set-cookie` with line feeds.
+priv fn joined_headers(rows: Vec<(str, str)>) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    for (name, _) in rows {
+        let small = std.text.ascii_lower_str(name)
+        let known = false
+        for (seen, _) in all { if seen == small { known = true } }
+        if known { continue }
+        let value = value_of(rows, small) ?? ""
+        all.push((small, value))
+    }
+    all
+}
+
+priv fn values_of(rows: Vec<(str, str)>, name: str) -> Vec<str> {
+    let wanted = std.text.ascii_lower_str(name)
+    let values: Vec<str> = []
+    for (key, value) in rows { if std.text.ascii_lower_str(key) == wanted { values.push(value.clone()) } }
+    values
+}
+
+/// The value of the header `name`, in any mix of small letters and capitals.
+priv fn value_of(rows: Vec<(str, str)>, name: str) -> Option<str> {
+    let values = values_of(rows, name)
+    if values.is_empty() { return .None }
+    let between = if std.text.ascii_lower_str(name) == "set-cookie" { "\n" } else { ", " }
+    .Some(std.text.join(values, between))
+}
+
+/// What the log says now about the exchange of `record`. `None` when it was forgotten.
+priv fn exchange_now(record: Record) -> Option<Exchange> needs { Browser } {
+    if record.number == 0 { return .None }
+    first_of(Browser.exchanges(record.session, .Numbered(record.number)))
+}
+
+/// Reads all events that the page behind `session` has sent up to now.
+priv fn settle_session(session: str) needs { Browser } fails { Error } {
+    let r = try cdp_evaluate(session, "0", COMMAND_TIMEOUT_MS)
+    match move r {
+        .Ok(_) => {},
+        .Err(e) => if !is_context_lost(e) { fail e },
+    }
+}
+
+/// The exchange once `ready` says so of it, or `None` when it was forgotten. Fails after the time of
+/// the page.
+@inline
+priv fn exchange_when(record: Record, action: str, last: str, ready: Exchange -> bool) -> Option<Exchange> needs { Browser } fails { Error } {
+    let deadline = Browser.now_ms().saturating_add(record.timeout_ms)
+    loop {
+        let .Some(one) = exchange_now(record) else { return .None }
+        if ready(one) { return .Some(one) }
+        if Browser.now_ms() >= deadline {
+            fail .Timeout { action: action.clone(), target: "${one.request.method} ${quoted(one.request.url)}", waited_ms: record.timeout_ms, last: last.clone() }
+        }
+        Browser.pause(EVENT_WAIT_MS)?
+    }
+}
+
+// ---- Requests --------------------------------------------------------------------------------------
+
+/// The headers that the page has set or that Chrome says at once, with names in small letters.
+///
+/// Those that the network adds, `cookie` among them, are in `all_headers`.
+pub fn Request.headers(r: Request) -> Vec<(str, str)> { joined_headers(provisional(r)) }
+
+priv fn provisional(r: Request) -> Vec<(str, str)> {
+    try { let params = kept(r.record.sent)?; header_rows(params.field("request")?.field("headers")?)? } catch { std.json.Bad { .. } => [] }
+}
+
+/// Every header as it went over the network, with names in small letters.
+///
+/// For a request that did not reach the network, such as one that a route answered, the same as
+/// `headers`.
+pub fn Request.all_headers(r: Request) -> Vec<(str, str)> needs { Browser } fails { Error } { joined_headers(r.headers_array()?) }
+
+/// Every header as it went over the network, spelled as it was sent. A name can be there several times.
+pub fn Request.headers_array(r: Request) -> Vec<(str, str)> needs { Browser } fails { Error } {
+    settle_known(r.record)?
+    // Chrome tells them a moment after the request. One that has an answer or an end, or that a route
+    // holds, gets none any more.
+    let one = exchange_when(r.record, "request.all_headers", "the network headers were not told") { one =>
+        !(one.sent_headers is .Awaited) || one.status.is_some() || !(one.end is .Running) || one.held
+    }?
+    if one is .Some(Exchange { sent_headers: .Got(raw), .. }) { return try { let params = kept(raw)?; header_rows(params.field("headers")?)? } catch { std.json.Bad { .. } => [] } }
+    provisional(r)
+}
+
+/// The value of one header, as `all_headers` has it. The name can have capitals.
+pub fn Request.header_value(r: Request, name: str) -> Option<str> needs { Browser } fails { Error } { value_of(r.headers_array()?, name) }
+
+/// The body in full: also one that is not text, or larger than the 1 MiB that `post_data` stops at.
+///
+/// `None` when there is none. A body of files or blobs is `None` too when Chrome does not have it.
+pub fn Request.post_data_bytes(r: Request) -> Option<Vec<u8>> needs { Browser } fails { Error } {
+    let coded = try { posted_parts(kept(r.record.sent)?)? } catch { std.json.Bad { .. } => .None }
+    if coded is .Some(parts) {
+        let all: Vec<u8> = []
+        for part in parts { for byte in decode_base64("request.post_data_bytes", part)? { all.push(byte) } }
+        return .Some(all)
+    }
+    let has = try { let params = kept(r.record.sent)?; params.field("request")?.bool_or("hasPostData", false)? } catch { std.json.Bad { .. } => false }
+    if has { return cdp_request_body(r.record.session, r.record.id)? }
+    if r.post_data is .Some(text) { .Some(std.bytes.of_str(text)) } else { .None }
+}
+
+/// The parts of a posted body, in base64. `None` when there is no body, or when Chrome does not tell it.
+priv fn posted_parts(params: std.json.Cursor) -> Option<Vec<str>> fails { std.json.Bad } {
+    let .Some(entries) = params.field("request")?.opt_field("postDataEntries")? else { return .None }
+    let parts: Vec<str> = []
+    while entries.next_elem()? is .Some(entry) {
+        let .Some(bytes) = entry.opt_str("bytes")? else { return .None }
+        parts.push(bytes)
+    }
+    .Some(parts)
+}
+
+/// The fields of a body that a form has sent, in their order. Empty for any other kind of body.
+///
+/// `json` reads a JSON body.
+pub fn Request.form(r: Request) -> Vec<(str, str)> {
+    let kind = value_of(provisional(r), "content-type") ?? ""
+    if !std.text.ascii_lower_str(kind).starts_with("application/x-www-form-urlencoded") { return [] }
+    if r.post_data is .Some(body) { http.Form.parse(body) } else { [] }
+}
+
+/// What the page wants it for: "document", "stylesheet", "image", "media", "font", "script",
+/// "texttrack", "xhr", "fetch", "eventsource", "websocket", "manifest" or "other".
+pub fn Request.resource_type(r: Request) -> str {
+    let kind = std.text.ascii_lower_str(kept_text(r.record.sent, "type") ?? "")
+    let known: Vec<str> = ["document", "stylesheet", "image", "media", "font", "script", "texttrack", "xhr", "fetch", "eventsource", "websocket", "manifest"]
+    if known.contains(kind) { kind } else { "other" }
+}
+
+/// Whether it asks for a new document, of the page or of a frame in it.
+pub fn Request.is_navigation(r: Request) -> bool {
+    try { let params = kept(r.record.sent)?; params.str_or("type", "")? == "Document" && params.str_or("loaderId", "")? == params.str_or("requestId", "-")? } catch { std.json.Bad { .. } => false }
+}
+
+/// Chrome's id of the frame that sent it. Empty when it has none.
+pub fn Request.frame_id(r: Request) -> str { kept_text(r.record.sent, "frameId") ?? "" }
+
+/// The request that the server answered with a redirect to this one.
+pub fn Request.redirected_from(r: Request) -> Option<Request> needs { Browser } fails { Error } { step_beside(r, false)? }
+
+/// The request that followed when the server answered this one with a redirect.
+pub fn Request.redirected_to(r: Request) -> Option<Request> needs { Browser } fails { Error } { step_beside(r, true)? }
+
+priv fn step_beside(r: Request, after: bool) -> Option<Request> needs { Browser } fails { Error } {
+    if r.record.number == 0 { return .None }
+    settle_known(r.record)?
+    let before: Option<Exchange> = .None
+    let past = false
+    for step in Browser.exchanges(r.record.session, .Steps(r.record.id.clone())) {
+        if past { return if after { .Some(request_in(r.record.session, r.record.timeout_ms, step)) } else { .None } }
+        if step.request.record.number == r.record.number {
+            if !after { return if before is .Some(one) { .Some(request_in(r.record.session, r.record.timeout_ms, one)) } else { .None } }
+            past = true
+        }
+        before = .Some(step.clone())
+    }
+    .None
+}
+
+/// Reads what has come up to now, for a request that is in the log of a page.
+priv fn settle_known(record: Record) needs { Browser } fails { Error } { if record.number > 0 { settle_session(record.session)? } }
+
+/// Why the request has failed, in Chrome's words: "net::ERR_CONNECTION_REFUSED". `None` when it has
+/// not, or not yet.
+pub fn Request.failure(r: Request) -> Option<str> needs { Browser } fails { Error } {
+    settle_known(r.record)?
+    if exchange_now(r.record) is .Some(Exchange { end: .Failed { why }, .. }) { .Some(why.clone()) } else { .None }
+}
+
+/// The answer to this request. Waits for it. `None` when the request failed without one.
+pub fn Request.response(r: Request) -> Option<Response> needs { Browser } fails { Error } {
+    let one = exchange_when(r.record, "request.response", "there was no answer yet") { one => one.status.is_some() || !(one.end is .Running) }?
+    let .Some(done) = one else { fail forgotten("request.response", "${r.method} ${r.url}") }
+    if done.status.is_some() { .Some(response_in(r.record.session, r.record.timeout_ms, done)) } else { .None }
+}
+
+priv fn forgotten(call: str, what: str) -> Error {
+    .Protocol { method: call.clone(), detail: "$what is no longer in the log of the page; ask before forget_requests, and before $MAX_EXCHANGES more requests" }
+}
+
+/// When the parts of a request happened. `start_ms` is in milliseconds since 1970. The others are
+/// in milliseconds after it, and -1 where there was no such part or Chrome does not say.
+@derive(Eq, Show)
+pub struct Timing {
+    pub start_ms: f64 = -1.0,
+    pub domain_lookup_start: f64 = -1.0,
+    pub domain_lookup_end: f64 = -1.0,
+    pub connect_start: f64 = -1.0,
+    pub secure_connection_start: f64 = -1.0,
+    pub connect_end: f64 = -1.0,
+    pub request_start: f64 = -1.0,
+    pub response_start: f64 = -1.0,
+    /// Known once the request is over.
+    pub response_end: f64 = -1.0,
+}
+
+/// How long the parts of the request took, as far as is known now. Ask after
+/// `wait_for_request_finished` to have them all.
+pub fn Request.timing(r: Request) -> Timing needs { Browser } fails { Error } {
+    settle_known(r.record)?
+    let (wall, sent_at): (f64, f64) = try { let params = kept(r.record.sent)?; (params.f64_or("wallTime", 0.0)?, params.f64_or("timestamp", 0.0)?) } catch { std.json.Bad { .. } => (0.0, 0.0) }
+    if wall == 0.0 { return Timing {} }
+    let .Some(one) = exchange_now(r.record) else { return Timing { start_ms: wall * 1000.0 } }
+    let ended = if one.end is .Finished { raw } { try { let params = kept(raw)?; params.f64_or("timestamp", 0.0)? } catch { std.json.Bad { .. } => 0.0 } } else { 0.0 }
+    let since = try { answer_in(kept(one.answer)?)?.field("timing")?.f64_or("requestTime", sent_at)? } catch { std.json.Bad { .. } => sent_at }
+    let parts = try { read_timing(answer_in(kept(one.answer)?)?.field("timing")?)? } catch { std.json.Bad { .. } => Timing {} }
+    let end = if ended > 0.0 { (ended - since) * 1000.0 } else { -1.0 }
+    // Chrome takes this time in another process, so it can seem to be before the first byte.
+    if ended > 0.0 && end < parts.response_start { end = parts.response_start }
+    Timing { start_ms: (wall + since - sent_at) * 1000.0, response_end: end, ..parts }
+}
+
+priv fn read_timing(t: std.json.Cursor) -> Timing fails { std.json.Bad } {
+    Timing {
+        domain_lookup_start: t.f64_or("dnsStart", -1.0)?,
+        domain_lookup_end: t.f64_or("dnsEnd", -1.0)?,
+        connect_start: t.f64_or("connectStart", -1.0)?,
+        secure_connection_start: t.f64_or("sslStart", -1.0)?,
+        connect_end: t.f64_or("connectEnd", -1.0)?,
+        request_start: t.f64_or("sendStart", -1.0)?,
+        response_start: t.f64_or("receiveHeadersStart", -1.0)?,
+    }
+}
+
+/// How many bytes went over the network.
+@derive(Copy, Eq, Show)
+pub struct Sizes { pub request_body: u64, pub request_headers: u64, pub response_body: u64, pub response_headers: u64 }
+
+/// The sizes of the request and its answer. Waits until the request is over.
+///
+/// The body of the answer counts as it was sent, which for a compressed one is less than `body` gives.
+pub fn Request.sizes(r: Request) -> Sizes needs { Browser } fails { Error } {
+    let .Some(one) = exchange_when(r.record, "request.sizes", STILL_RUNNING) { one => !(one.end is .Running) }? else {
+        fail forgotten("request.sizes", "${r.method} ${r.url}")
+    }
+    if one.end is .Failed { why } { fail .Protocol { method: "request.sizes", detail: "${r.method} ${r.url} has failed: $why" } }
+    let request_body = if r.post_data_bytes()? is .Some(bytes) { bytes.len() } else { 0 }
+    let path = path_of(r.url)
+    let answer = response_in(r.record.session, r.record.timeout_ms, one)
+    let head = if one.answer_headers is .Got(raw) { kept_text(raw, "headersText") ?? "" } else { "" }
+    let response_headers = if head.is_empty() { head_size("HTTP/1.1 ${answer.status} ${answer.status_text()}", answer.headers_array()?) } else { head.len() }
+    let (all, coded): (u64, i64) = if one.end is .Finished { raw } {
+        try { let params = kept(raw)?; (params.f64_or("encodedDataLength", 0.0)?.to_u64(), params.i64_or("encodedBodyLength", -1)?) } catch { std.json.Bad { .. } => (0, 0) }
+    } else { (0, 0) }
+    Sizes {
+        request_body,
+        request_headers: head_size("${r.method} $path HTTP/1.1", r.headers_array()?),
+        response_body: if coded >= 0 { coded.to_u64() } else { all.saturating_sub(response_headers) },
+        response_headers,
+    }
+}
+
+priv const STILL_RUNNING: str = "the request was still running"
+
+/// What a server is asked for: the URL without the site.
+priv fn path_of(url: str) -> str {
+    let .Some(scheme) = index_of(url, "://") else { return url.clone() }
+    let rest = url[scheme + 3..url.len()].clone()
+    if index_of(rest, "/") is .Some(at) { rest[at..rest.len()].clone() } else { "/" }
+}
+
+/// The bytes of a first line and headers, with the empty line below them.
+priv fn head_size(line: str, headers: Vec<(str, str)>) -> u64 {
+    let size = line.len() + 4
+    for (name, value) in headers { size += name.len() + value.len() + 4 }
+    size
+}
+
+// ---- Responses --------------------------------------------------------------------------------------
+
+/// The words after the status, such as "OK". Empty when the server sent none, as with HTTP/2.
+pub fn Response.status_text(r: Response) -> str { status_words(r.record.answer) ?? "" }
+
+/// Whether the status is from 200 to 299.
+pub fn Response.ok(r: Response) -> bool { r.status >= 200 && r.status <= 299 }
+
+/// The headers of the answer without those about cookies, with names in small letters.
+pub fn Response.headers(r: Response) -> Vec<(str, str)> { joined_headers(shown_headers(r)) }
+
+priv fn shown_headers(r: Response) -> Vec<(str, str)> {
+    try { let params = kept(r.record.answer)?; header_rows(answer_in(params)?.field("headers")?)? } catch { std.json.Bad { .. } => [] }
+}
+
+/// Every header of the answer, `set-cookie` too, with names in small letters.
+pub fn Response.all_headers(r: Response) -> Vec<(str, str)> needs { Browser } fails { Error } { joined_headers(r.headers_array()?) }
+
+/// Every header of the answer, spelled as the server did. A name can be there several times.
+pub fn Response.headers_array(r: Response) -> Vec<(str, str)> needs { Browser } fails { Error } {
+    let one = exchange_when(r.record, "response.all_headers", "the network headers were not told") { one => !(one.answer_headers is .Awaited) }?
+    if one is .Some(Exchange { answer_headers: .Got(raw), .. }) { return try { let params = kept(raw)?; header_rows(params.field("headers")?)? } catch { std.json.Bad { .. } => [] } }
+    shown_headers(r)
+}
+
+/// The value of one header, as `all_headers` has it. The name can have capitals.
+pub fn Response.header_value(r: Response, name: str) -> Option<str> needs { Browser } fails { Error } { value_of(r.headers_array()?, name) }
+
+/// Every value of one header, for one that is there several times, such as `set-cookie`.
+pub fn Response.header_values(r: Response, name: str) -> Vec<str> needs { Browser } fails { Error } { values_of(r.headers_array()?, name) }
+
+/// Waits until all of the answer is there. `None`, or the reason why it broke off.
+pub fn Response.finished(r: Response) -> Option<str> needs { Browser } fails { Error } {
+    let .Some(one) = exchange_when(r.record, "response.finished", STILL_RUNNING) { one => !(one.end is .Running) }? else {
+        fail forgotten("response.finished", "the answer from ${r.url}")
+    }
+    if one.end is .Failed { why } { .Some(why.clone()) } else { .None }
+}
+
+/// The body, unpacked if it was sent compressed. Waits until all of it is there.
+///
+/// It is fetched from Chrome with every call. Chrome keeps it only while the page shows the document
+/// that asked for it, and a redirect has none. Text whose `Content-Type` names no charset comes as
+/// Chrome has read it, which for letters beyond ASCII may not be what the server sent.
+pub fn Response.body(r: Response) -> Vec<u8> needs { Browser } fails { Error } {
+    if try { let params = kept(r.record.answer)?; params.opt_field("redirectResponse")?.is_some() } catch { std.json.Bad { .. } => false } {
+        fail .Protocol { method: "response.body", detail: "${r.url} answered ${r.status}, a redirect, and Chrome keeps no body of those" }
+    }
+    if r.finished()? is .Some(why) { fail .Protocol { method: "response.body", detail: "the answer from ${r.url} broke off: $why" } }
+    cdp_response_body(r.record.session, r.record.id, r.url)?
+}
+
+/// The body as text. Bytes that are not UTF-8 are `Error.Decode`; `body` gives those.
+pub fn Response.text(r: Response) -> str needs { Browser } fails { Error } { body_text(r.body()?, r.url)? }
+
+priv fn body_text(bytes: Vec<u8>, url: str) -> str fails { Error } {
+    std.text.from_utf8_slice(bytes) ?? fail .Decode { detail: "the body of $url is not UTF-8 text" }
+}
+
+/// The JSON body. Fails with `Error.Decode` when it does not fit `T`.
+pub fn Response.json<T: std.Json>(r: Response) -> T needs { Browser } fails { Error } {
+    let body = r.text()?
+    try { std.json.decode<T>(body)? } catch { bad => fail .Decode { detail: "the body of ${r.url}: ${bad.format()}" } }
+}
+
+/// The request that this answers.
+pub fn Response.request(r: Response) -> Request {
+    let sent = r.record.sent.clone()
+    let method = kept_method(sent) ?? ""
+    let post_data = try { let params = kept(sent)?; params.field("request")?.opt_str("postData")? } catch { std.json.Bad { .. } => .None }
+    Request { url: r.url.clone(), method, post_data, record: Record { answer: "", ..r.record.clone() } }
+}
+
+/// Whether the service worker of the page gave the answer.
+pub fn Response.from_service_worker(r: Response) -> bool { try { let params = kept(r.record.answer)?; answer_in(params)?.bool_or("fromServiceWorker", false)? } catch { std.json.Bad { .. } => false } }
+
+/// Chrome's id of the frame that asked for it. Empty when it has none.
+pub fn Response.frame_id(r: Response) -> str { kept_text(r.record.sent, "frameId") ?? "" }
+
+/// The certificate of an https answer, and the protocol. Times are in seconds since 1970.
+@derive(Eq, Show)
+pub struct SecurityDetails { pub protocol: str, pub subject_name: str, pub issuer: str, pub valid_from: u64, pub valid_to: u64 }
+
+/// `None` for an answer that did not come over https.
+pub fn Response.security_details(r: Response) -> Option<SecurityDetails> {
+    try {
+        let params = kept(r.record.answer)?
+        let .Some(details) = answer_in(params)?.opt_field("securityDetails")? else { return .None }
+        .Some(SecurityDetails {
+            protocol: details.str_or("protocol", "")?,
+            subject_name: details.str_or("subjectName", "")?,
+            issuer: details.str_or("issuer", "")?,
+            valid_from: details.f64_or("validFrom", 0.0)?.to_u64(),
+            valid_to: details.f64_or("validTo", 0.0)?.to_u64(),
+        })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Where an answer came from.
+@derive(Eq, Show)
+pub struct ServerAddr { pub ip: str, pub port: u64 }
+
+/// The address of the server. `None` when none was asked, as when a route gave the answer.
+pub fn Response.server_addr(r: Response) -> Option<ServerAddr> {
+    try {
+        let params = kept(r.record.answer)?
+        let answer = answer_in(params)?
+        let .Some(ip) = answer.opt_str("remoteIPAddress")? else { return .None }
+        if ip.is_empty() { .None } else { .Some(ServerAddr { ip, port: answer.u64_or("remotePort", 0)? }) }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+// ---- The log, for the ends of requests --------------------------------------------------------------
+
+/// Every answer that the page has had so far to a request that fits `pattern`, oldest request first.
+/// Does not wait for more.
+pub fn Page.responses(p: Page, pattern: str) -> Vec<Response> needs { Browser } fails { Error } {
+    let wanted = read_pattern("responses", pattern)?
+    settle(p)?
+    [response_of(p, one) for one in Browser.exchanges(p.session, .Every(wanted.clone())) if one.status.is_some()]
+}
+
+/// Every request so far that fits `pattern` and has failed. `failure` says why. Does not wait for more.
+pub fn Page.failed_requests(p: Page, pattern: str) -> Vec<Request> needs { Browser } fails { Error } {
+    let wanted = read_pattern("failed_requests", pattern)?
+    settle(p)?
+    [request_of(p, one) for one in Browser.exchanges(p.session, .Every(wanted.clone())) if one.end is .Failed { .. }]
+}
+
+/// The next request that fits `pattern` and is over, with all of its answer there. Waits for it.
+///
+/// As `wait_for_request`: call it after the action, and each call gives another. An answer with a status
+/// such as 404 is a good end. A redirect is one too.
+pub fn Page.wait_for_request_finished(p: Page, pattern: str) -> Request needs { Browser } fails { Error } { wait_for_end(p, "wait_for_request_finished", pattern, true)? }
+
+/// The next request that fits `pattern` and has failed: no answer came, or it broke off. Waits for it.
+///
+/// `failure` says why. Each call gives another.
+pub fn Page.wait_for_request_failed(p: Page, pattern: str) -> Request needs { Browser } fails { Error } { wait_for_end(p, "wait_for_request_failed", pattern, false)? }
+
+priv fn wait_for_end(p: Page, action: str, pattern: str, good: bool) -> Request needs { Browser } fails { Error } {
+    let wanted = read_pattern(action, pattern)?
+    let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
+    loop {
+        if first_of(Browser.exchanges(p.session, .NextEnded(wanted.clone(), good))) is .Some(one) { return request_of(p, one) }
+        if Browser.now_ms() >= deadline { fail .Timeout { action: action.clone(), target: json_string(pattern), waited_ms: p.timeout_ms, last: seen_ends(p, wanted) } }
+        Browser.pause(EVENT_WAIT_MS)?
+    }
+}
+
+/// What became of the requests that fit, for a wait that did not get what it waited for.
+priv fn seen_ends(p: Page, wanted: RequestPattern) -> str needs { Browser } {
+    let fitting = Browser.exchanges(p.session, .Every(wanted.clone()))
+    if fitting.is_empty() { return seen_requests(p, wanted) }
+    let running: u64 = 0
+    let failed: u64 = 0
+    for one in fitting {
+        if one.end is .Running { running += 1 }
+        if one.end is .Failed { .. } { failed += 1 }
+    }
+    "of ${fitting.len()} fitting requests, $running were still running, $failed had failed and ${fitting.len() - running - failed} had finished"
+}
+
+/// Navigates as `goto` does, and returns the answer that brought the page, after all redirects.
+///
+/// `None` when no server was asked: for `data:` and `about:` URLs, and when only the `#fragment`
+/// changes.
+pub fn Page.goto_response(p: Page, url: str) -> Option<Response> needs { Browser } fails { Error } {
+    let .Some(loader) = navigate(p, url)? else { return .None }
+    let .Some(document) = first_of(Browser.exchanges(p.session, .Document(loader))) else { return .None }
+    if document.status.is_some() { .Some(response_of(p, document)) } else { .None }
+}

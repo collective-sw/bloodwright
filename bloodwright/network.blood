@@ -138,13 +138,17 @@ priv fn judge(routes: Vec<Route>, request: Paused) -> Verdict {
 // ---- What the page has sent ----------------------------------------------------------------------
 
 /// A request that the page has sent.
-@derive(Eq, Show)
+///
+/// The rest of what is known of it is in its methods, such as `headers` and `timing`. Two requests are
+/// equal when these three fields are.
 pub struct Request {
     pub url: str,
     pub method: str,
     /// The body as text. `None` when there is none, and also when it is larger than 1 MiB or was
     /// sent as a file or blob, which Chrome does not tell.
     pub post_data: Option<str>,
+    /// Where the browser connection has the rest. Leave it out of a `Request` of your own.
+    pub record: Record = Record {},
 }
 
 /// The JSON body of the request. Fails with `Error.Decode` when it has none or does not fit `T`.
@@ -154,8 +158,15 @@ pub fn Request.json<T: std.Json>(r: Request) -> T fails { Error } {
 }
 
 /// The answer to a request, from the server or from a `route`.
-@derive(Eq, Show)
-pub struct Response { pub url: str, pub status: u64 }
+///
+/// The rest of what is known of it is in its methods, such as `headers` and `text`. Two responses are
+/// equal when these two fields are.
+pub struct Response {
+    pub url: str,
+    pub status: u64,
+    /// Where the browser connection has the rest. Leave it out of a `Response` of your own.
+    pub record: Record = Record {},
+}
 
 /// How many requests of one page are remembered. When one more is sent, the oldest is forgotten.
 priv const MAX_EXCHANGES: u64 = 1_000
@@ -171,14 +182,48 @@ pub struct Exchange {
     /// Whether `wait_for_request` and `wait_for_response` have returned it.
     priv request_told: bool = false,
     priv response_told: bool = false,
+    priv end_told: bool = false,
+    /// How many redirects led to it. All steps have the same `id`.
+    priv hop: u64 = 0,
+    /// The event that told the answer. For a redirect it is that of the next request.
+    priv answer: str = "",
+    priv sent_headers: Told = .Awaited,
+    priv answer_headers: Told = .Awaited,
+    priv end: End = .Running,
+    /// A route holds it, for `next_route`.
+    priv held: bool = false,
 }
+
+/// An event that comes beside those that tell a request and its answer, before or after them.
+@derive(Eq, Show)
+priv enum Told {
+    Awaited,
+    /// There is none, as for an answer from the cache.
+    Never,
+    Got(str),
+}
+
+/// What became of a request in the end.
+@derive(Eq, Show)
+priv enum End {
+    Running,
+    /// All of the answer is there. `raw` is the event that said so, or empty for a redirect.
+    Finished { raw: str },
+    Failed { why: str },
+}
+
+/// The network headers of a request that has not been told itself yet.
+priv struct Early { id: str, sent: bool, raw: str }
+
+/// How many of those are kept. They wait for a moment only.
+priv const MAX_EARLY: u64 = 100
 
 /// A request that is still running.
 @derive(Eq, Show)
 priv struct Flight { id: str, frame: str, loader: str, what: str }
 
 /// What the browser connection remembers of the requests of one page.
-priv struct Traffic { exchanges: Vec<Exchange> = [], flights: Vec<Flight> = [], changed_ms: u64 = 0 }
+priv struct Traffic { exchanges: Vec<Exchange> = [], flights: Vec<Flight> = [], changed_ms: u64 = 0, last_number: u64 = 0, early: Vec<Early> = [] }
 
 /// A question about the remembered requests of a page.
 pub enum TrafficQuery {
@@ -190,6 +235,12 @@ pub enum TrafficQuery {
     NextResponse(RequestPattern),
     /// The one that brought this document.
     Document(str),
+    /// The one with this number.
+    Numbered(u64),
+    /// Every step of the request with this id, redirects first.
+    Steps(str),
+    /// As `NextRequest`, among those that came to a good end (`true`) or to a bad one.
+    NextEnded(RequestPattern, bool),
 }
 
 priv fn find_exchanges(mut t: Traffic, query: TrafficQuery) -> Vec<Exchange> {
@@ -216,14 +267,33 @@ priv fn find_exchanges(mut t: Traffic, query: TrafficQuery) -> Vec<Exchange> {
         .Document(id) => {
             for one in t.exchanges { if one.id == id { found = [one.clone()] } }
         },
+        .Numbered(number) => {
+            for one in t.exchanges { if one.request.record.number == number { found = [one.clone()] } }
+        },
+        .Steps(id) => {
+            for one in t.exchanges { if one.id == id { found.push(one.clone()) } }
+        },
+        .NextEnded(pattern, good) => {
+            for i in 0..t.exchanges.len() {
+                let fits_end = match t.exchanges[i].end { .Running => false, .Finished { .. } => good, .Failed { .. } => !good }
+                if t.exchanges[i].end_told || !fits_end || !pattern_fits(pattern, t.exchanges[i].request.method, t.exchanges[i].request.url) { continue }
+                t.exchanges[i].end_told = true
+                return [t.exchanges[i].clone()]
+            }
+        },
     }
     found
 }
 
 /// Notes a request.
 priv fn request_sent(mut t: Traffic, move sent: Sent, now_ms: u64) {
+    let hop: u64 = 0
     // The same id again: the server answered with a redirect.
-    if sent.redirect_status is .Some(status) { request_answered(mut t, sent.id, status) }
+    if sent.redirect_status is .Some(status) {
+        if last_step(t, sent.id) is .Some(i) { hop = t.exchanges[i].hop + 1 }
+        request_answered(mut t, Answered { id: sent.id.clone(), status, raw: sent.raw.clone(), headers_told: sent.redirect_told })
+        request_over(mut t, sent.id, .None, "", now_ms)
+    }
     request_ended(mut t, sent.id, now_ms)
     let what = "${sent.request.method} ${sent.request.url}"
     if sent.counts { t.flights.push(Flight { id: sent.id.clone(), frame: sent.frame.clone(), loader: sent.loader.clone(), what }) }
@@ -233,15 +303,61 @@ priv fn request_sent(mut t: Traffic, move sent: Sent, now_ms: u64) {
         for i in 0..t.exchanges.len() { if !t.exchanges[i].navigation { oldest = i; break } }
         let _ = t.exchanges.remove(oldest) ?? return
     }
-    t.exchanges.push(Exchange { id: sent.id.clone(), request: sent.request.clone(), navigation: sent.id == sent.loader })
+    t.last_number += 1
+    let request = sent.request.clone()
+    request.record = Record { id: sent.id.clone(), number: t.last_number, sent: sent.raw.clone() }
+    t.exchanges.push(Exchange { id: sent.id.clone(), request, navigation: sent.id == sent.loader, hop })
+    if t.early.is_empty() { return }
+    for one in move std.mem.take(mut t.early) {
+        if one.id == sent.id { headers_told(mut t, one.id, one.sent, one.raw.clone()) } else { t.early.push(one) }
+    }
 }
 
-priv fn request_answered(mut t: Traffic, id: str, status: u64) {
-    let last: Option<u64> = .None
-    for i in 0..t.exchanges.len() { if t.exchanges[i].id == id { last = .Some(i) } }
-    if last is .Some(i) { t.exchanges[i].status = .Some(status) }
+/// Where the newest request with this id is. The later ones are asked for most.
+priv fn last_step(t: Traffic, id: str) -> Option<u64> {
+    let i = t.exchanges.len()
+    while i > 0 {
+        i -= 1
+        if t.exchanges[i].id == id { return .Some(i) }
+    }
+    .None
 }
 
+priv fn request_answered(mut t: Traffic, move answer: Answered) {
+    let .Some(i) = last_step(t, answer.id) else { return }
+    t.exchanges[i].status = .Some(answer.status)
+    if !answer.headers_told {
+        if t.exchanges[i].sent_headers is .Awaited { t.exchanges[i].sent_headers = .Never }
+        if t.exchanges[i].answer_headers is .Awaited { t.exchanges[i].answer_headers = .Never }
+    }
+    t.exchanges[i].answer = answer.raw
+}
+
+/// Notes the network headers of a request, or of its answer. They come in the order of the redirects,
+/// so they are for the first step that has none.
+priv fn headers_told(mut t: Traffic, id: str, sent: bool, move raw: str) {
+    let first: Option<u64> = .None
+    let i = t.exchanges.len()
+    while i > 0 {
+        i -= 1
+        if t.exchanges[i].id != id { continue }
+        let open = if sent { t.exchanges[i].sent_headers is .Awaited } else { t.exchanges[i].answer_headers is .Awaited }
+        if open { first = .Some(i) }
+        if t.exchanges[i].hop == 0 { break }
+    }
+    if first is .Some(at) {
+        if sent { t.exchanges[at].sent_headers = .Got(raw) } else { t.exchanges[at].answer_headers = .Got(raw) }
+    } else if t.early.len() < MAX_EARLY { t.early.push(Early { id: id.clone(), sent, raw }) }
+}
+
+/// Notes that a request is over, and how.
+priv fn request_over(mut t: Traffic, id: str, move failure: Option<str>, move raw: str, now_ms: u64) {
+    request_ended(mut t, id, now_ms)
+    let .Some(i) = last_step(t, id) else { return }
+    t.exchanges[i].end = if move failure is .Some(why) { .Failed { why } } else { .Finished { raw } }
+}
+
+/// The network no longer works on it.
 priv fn request_ended(mut t: Traffic, id: str, now_ms: u64) {
     t.flights.retain({ flight => flight.id != id })
     t.changed_ms = now_ms
@@ -261,7 +377,7 @@ priv fn document_shown(mut t: Traffic, frame: str, loader: str, top: bool, now_m
 pub fn Page.requests(p: Page, pattern: str) -> Vec<Request> needs { Browser } fails { Error } {
     let wanted = read_pattern("requests", pattern)?
     settle(p)?
-    [one.request.clone() for one in Browser.exchanges(p.session, .Every(wanted.clone()))]
+    [request_of(p, one) for one in Browser.exchanges(p.session, .Every(wanted.clone()))]
 }
 
 /// Forgets all requests so far, so that `requests` and the waits see only those to come.
@@ -280,7 +396,7 @@ pub fn Page.wait_for_request(p: Page, pattern: str) -> Request needs { Browser }
     let wanted = read_pattern("wait_for_request", pattern)?
     let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
     loop {
-        if first_of(Browser.exchanges(p.session, .NextRequest(wanted.clone()))) is .Some(one) { return one.request.clone() }
+        if first_of(Browser.exchanges(p.session, .NextRequest(wanted.clone()))) is .Some(one) { return request_of(p, one) }
         if Browser.now_ms() >= deadline { fail .Timeout { action: "wait_for_request", target: json_string(pattern), waited_ms: p.timeout_ms, last: seen_requests(p, wanted) } }
         Browser.pause(EVENT_WAIT_MS)?
     }
@@ -294,7 +410,7 @@ pub fn Page.wait_for_response(p: Page, pattern: str) -> Response needs { Browser
     let wanted = read_pattern("wait_for_response", pattern)?
     let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
     loop {
-        if first_of(Browser.exchanges(p.session, .NextResponse(wanted.clone()))) is .Some(one) { return Response { url: one.request.url.clone(), status: one.status ?? 0 } }
+        if first_of(Browser.exchanges(p.session, .NextResponse(wanted.clone()))) is .Some(one) { return response_of(p, one) }
         if Browser.now_ms() >= deadline { fail .Timeout { action: "wait_for_response", target: json_string(pattern), waited_ms: p.timeout_ms, last: seen_requests(p, wanted) } }
         Browser.pause(EVENT_WAIT_MS)?
     }
