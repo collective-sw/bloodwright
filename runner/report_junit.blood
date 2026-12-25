@@ -43,10 +43,15 @@ priv struct JunitOptions {
     id: str = "",
     /// Empty: the title of the run.
     title: str = "",
+    /// The folder that paths of attachments start from. Empty: that of the tests.
+    folder: str = "",
 }
 
-priv fn junit_options(r: ReporterSpec) -> JunitOptions needs { std.sys.Env } {
+priv fn junit_options(r: ReporterSpec, root: str) -> JunitOptions needs { std.sys.Env } {
+    let file = report_target(r, "outputFile", "BLOODWRIGHT_JUNIT_OUTPUT_FILE")
+    let path = if file.is_empty() { "$root/" } else { below(root, file) }
     JunitOptions {
+        folder: path[0..std.num.max(path_start(path), 1) - 1].clone(),
         strip: wants(r, "stripANSIControlSequences", "BLOODWRIGHT_JUNIT_STRIP_ANSI"),
         named: wants(r, "includeProjectInTestName", "BLOODWRIGHT_JUNIT_INCLUDE_PROJECT_IN_TEST_NAME"),
         id: env_text("BLOODWRIGHT_JUNIT_SUITE_ID"),
@@ -92,7 +97,7 @@ priv fn junit_report(given: Report, options: JunitOptions = JunitOptions {}) -> 
                 .Skipped | .NotRun => left_out += 1,
                 .Expected | .Flaky => {},
             }
-            body.push(junit_case(report, c, options.named))
+            body.push(junit_case(report, c, options))
         }
         failures += bad
         skipped += left_out
@@ -114,8 +119,8 @@ priv fn stripped(report: Report) -> Report {
     out
 }
 
-priv fn junit_case(report: Report, c: Case, named: bool) -> str {
-    let name = if named && !c.project.is_empty() { "[${c.project}] ${c.name}" } else { c.name.clone() }
+priv fn junit_case(report: Report, c: Case, options: JunitOptions) -> str {
+    let name = if options.named && !c.project.is_empty() { "[${c.project}] ${c.name}" } else { c.name.clone() }
     let out = "<testcase name=\"${xml_attr(name)}\" classname=\"${xml_attr(c.file)}\" time=\"${seconds_text(c.duration_ms())}\">\n"
     let notes: Vec<Annotation> = if c.attempts.is_empty() { [] } else { c.attempts[c.attempts.len() - 1].annotations.clone() }
     if !notes.is_empty() {
@@ -133,7 +138,7 @@ priv fn junit_case(report: Report, c: Case, named: bool) -> str {
         printed_out.push(a.stdout)
         printed_err.push(a.stderr)
         // The form that Jenkins and GitLab read attachments from.
-        for x in a.attachments { printed_out.push("\n[[ATTACHMENT|${std.path.relative(report.root, x.path)}]]\n") }
+        for x in a.attachments { printed_out.push("\n[[ATTACHMENT|${std.path.relative(or_else(options.folder, report.root), x.path)}]]\n") }
     }
     if !printed_out.is_empty() { out.push("<system-out>${xml_text(printed_out)}</system-out>\n") }
     if !printed_err.is_empty() { out.push("<system-err>${xml_text(printed_err)}</system-err>\n") }

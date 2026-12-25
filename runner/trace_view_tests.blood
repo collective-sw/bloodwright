@@ -42,6 +42,28 @@ test "the page of the report compares pictures and names the commit" {
     assert page.contains("<pre>&lt;x&gt;</pre>")
 }
 
+test "attachments can be on another server, and junit names them from its own file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        std.sys.Fs.write("$root/trace.zip", std.bytes.Bytes.into_vec(zipped([("trace.trace", "{\"type\":\"before\"}")])?))?
+        std.sys.write_text("$root/broken.zip", "no")?
+        let r = a_report()
+        let list: Vec<Attachment> = [Attachment { name: "trace", path: "$root/$name.zip", content_type: "application/zip" } for name in ["trace", "broken"]]
+        r.cases[1].attempts[0].attachments = list
+        write_html(r, "$root/out", "", "https://files.test/run")?
+        let page = std.sys.Fs.read_text("$root/out/index.html")?
+        assert page.contains("data-src=\"https://files.test/run/") && page.contains("-trace.zip.js\"") && page.contains("href=\"https://files.test/run/")
+        // What is not a trace is a file to download, as before.
+        assert !page.contains("-broken.zip.js")
+        let names = std.sys.Fs.list("$root/out/data")?
+        assert names.len() == 3
+        let spec = ReporterSpec { name: "junit", options: json_of(r#"{"outputFile": "reports/j.xml"}"#) }
+        provide { std.sys.Env.Empty } { assert junit_report(r, junit_options(spec, root)).contains("[[ATTACHMENT|../trace.zip]]") }
+    }
+}
+
 test "the texts of the pages have no dashes as pauses" {
     for text in [PARTS_SCRIPT, PARTS_STYLE, HTML_SCRIPT] { assert !text.contains("—") && !text.contains("–") }
 }
