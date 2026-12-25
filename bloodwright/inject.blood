@@ -77,6 +77,17 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
     for (let at = inner; at; at = around(at)) if (at === outer) return true;
     return false;
   };
+  // Whether a shadow root is on `el` or anywhere in it.
+  const holders = new Map();
+  const holdsRoot = el => {
+    const doc = el.ownerDocument;
+    if (!holders.has(doc)) {
+      const all = new Set();
+      for (const { host } of rootsOf(doc)) for (let at = host; at && !all.has(at); at = above(at)) all.add(at);
+      holders.set(doc, all);
+    }
+    return holders.get(doc).has(el);
+  };
   const nearest = (el, css) => {
     for (let at = el; at; at = at.getRootNode().host) { const found = at.closest(css); if (found) return found; }
     return null;
@@ -98,7 +109,7 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
   // `innerText` leaves out what is in shadow roots, so there the text is put together by hand.
   const drawnText = el => {
     if (el.localName === "br") return "\n";
-    if (el.localName !== "slot" && rootsOf(el).length === 1) return el.innerText ?? el.textContent;
+    if (el.localName !== "slot" && !holdsRoot(el)) return el.innerText ?? el.textContent;
     const nodes = el.shadowRoot ? el.shadowRoot.childNodes : el.localName === "slot" && el.assignedNodes().length ? el.assignedNodes() : el.childNodes;
     let text = "";
     for (const node of nodes) {
@@ -110,7 +121,7 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
     return text;
   };
   const textOf = el => {
-    if (rootsOf(el).length > 1 || el.localName === "slot") return drawnText(el).replace(/[ \t]*\n\s*/g, "\n").replace(/ +/g, " ").trim();
+    if (holdsRoot(el) || el.localName === "slot") return drawnText(el).replace(/[ \t]*\n\s*/g, "\n").replace(/ +/g, " ").trim();
     if (el.innerText !== undefined) return el.innerText.trim();
     const copy = el.cloneNode(true);
     for (const unseen of copy.querySelectorAll("script, style, title, desc, metadata")) unseen.remove();
@@ -229,14 +240,15 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
     }
     return false;
   };
-  const byCss = (scopes, css) => {
+  // Those that pass `keep`, which comes before putting them in order, because that is slow for many.
+  const byCss = (scopes, css, keep = () => true) => {
     try {
-      const found = scopes.flatMap(scope => rootsOf(scope).flatMap(root => [...root.querySelectorAll(css)]));
+      const found = scopes.flatMap(scope => rootsOf(scope).flatMap(root => [...root.querySelectorAll(css)])).filter(keep);
       if (!scopes.some(scope => rootsOf(scope).length > 1 || scope.getRootNode().host)) return found;
       // One root at a time finds nothing for `article .name` when only `.name` is in a shadow root.
       const wide = partsOf(css).filter(parts => parts.length > 1);
       const all = wide.length ? scopes.flatMap(scope => rootsOf(scope).flatMap(root => [...root.querySelectorAll("*")])) : [];
-      return sorted([...found, ...all.filter(el => wide.some(parts => fits(el, parts)))]);
+      return sorted([...found, ...all.filter(el => wide.some(parts => fits(el, parts)) && keep(el))]);
     } catch (e) {
       if (e instanceof Stop) throw e;
       const own = /^\w+=|>>|:has-text\(|:text(-\w+)?\(|:visible\b|:nth-match\(/.test(css);
@@ -278,7 +290,7 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
   const byRole = (scopes, name, hidden) => {
     const role = about.known(name);
     if (!role) stop({ state: "invalid", detail: `${JSON.stringify(name)} is not an ARIA role` });
-    return byCss(scopes, "*").filter(el => about.roleOf(el) === role && (hidden || about.inTree(el)));
+    return byCss(scopes, "*", el => about.roleOf(el) === role && (hidden || about.inTree(el)));
   };
   const FIND = {
     "css": bySelector,
@@ -287,9 +299,9 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
     "words": byWords,
     "label": (scopes, words) => {
       const test = matcher(words);
-      return byCss(scopes, `[aria-label], [aria-labelledby], ${about.LABELABLE}`).filter(el => about.labelsOf(el).some(test));
+      return byCss(scopes, `[aria-label], [aria-labelledby], ${about.LABELABLE}`, el => about.labelsOf(el).some(test));
     },
-    "attribute": (scopes, [name, words]) => { const test = matcher(words); return byCss(scopes, `[${name}]`).filter(el => test(el.getAttribute(name))); },
+    "attribute": (scopes, [name, words]) => { const test = matcher(words); return byCss(scopes, `[${name}]`, el => test(el.getAttribute(name))); },
     "role": (scopes, name) => byRole(scopes, name, false),
     "any role": (scopes, name) => byRole(scopes, name, true),
     "frame": bySelector,
