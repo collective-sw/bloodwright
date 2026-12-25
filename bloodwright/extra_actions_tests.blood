@@ -84,3 +84,20 @@ test "a drag that Chrome hands over is read from its event" {
     assert cdp_drag_data(r#"{"method":"Input.other","params":{"data":{}}}"#) == .None
     assert cdp_drag_data("nonsense") == .None
 }
+
+@tag("unit")
+test "a drag catches HTML drags only while it lasts" {
+    let probes = values([CLICKABLE, r#"{"count":1,"state":"ready"}"#])
+    for answer in move plain_answers(["Input.setInterceptDrags", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent"]) { probes.push(answer) }
+    for answer in move values([r#"{"count":1,"state":"ready","x":50,"y":60}"#]) { probes.push(answer) }
+    for answer in move plain_answers(["Input.dispatchMouseEvent"]) { probes.push(answer) }
+    for answer in move values(["false"]) { probes.push(answer) }
+    for answer in move plain_answers(["Input.dispatchMouseEvent", "Input.setInterceptDrags"]) { probes.push(answer) }
+    provide { std.sys.Clock.Test, Wire.Fake(move probes), Browser.Live } {
+        test_page().locator("#a").drag_to(test_page().locator("#b"), DragOptions { steps: 1 })?
+        let sent = input_params()?
+        assert sent.len() == 6
+        assert sent[0] == r#"{"enabled":true}"# && sent[5] == r#"{"enabled":false}"#
+        assert sent[4] == r#"{"type":"mouseReleased","x":50.0,"y":60.0,"button":"left","buttons":0,"clickCount":1}"#
+    }
+}

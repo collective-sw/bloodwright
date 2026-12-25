@@ -87,6 +87,10 @@ test "force acts at once on what is not ready, and trial does not act at all" {
         quick.locator("#pad").dblclick(trial)?
         quick.locator("#pad").hover(bloodwright.HoverOptions { trial: true })?
         assert quick.eval<u64>("log.length + moves.length")? == 0
+        // Nor does it keep the next click from the page, wherever that goes.
+        quick.locator("#pad").click(trial)?
+        quick.mouse_click(130.0, 280.0)?
+        assert quick.eval<str>("said(0, 1)")? == "mousedown over, mouseup over, click over"
         assert before_count(message(try quick.locator("#under").click(trial))) == "click locator(\"#under\"): timed out after 60ms; element was covered by <div#over>"
         context.close()?
     }
@@ -138,6 +142,11 @@ test "fill, clear, check and select_option take force" {
         assert page.locator("#a").value()?.is_empty()
         page.locator("#a").fill("new", force)?
         assert page.locator("#a").value()? == "new"
+        // One without a size counts as hidden, but takes text.
+        page.set_content(page.eval<str>("document.body.innerHTML + '<input id=z style=\"width: 0; height: 0; padding: 0; border: 0\">'")?)?
+        assert (try page.locator("#z").fill("x")).is_err()
+        page.locator("#z").fill("x", force)?
+        assert page.locator("#z").value()? == "x"
         page.locator("#s").select_option("b", force)?
         assert page.locator("#s").value()? == "b"
         // Only the corner away from the lid can be clicked.
@@ -176,6 +185,11 @@ test "press takes modifiers and a pause" {
         assert b.value()? == "X!y"
         b.press("Delete")?
         assert b.value()?.is_empty()
+        // The keys of the menus work, though headless Chrome has none.
+        b.fill("cut me")?
+        b.press("ControlOrMeta+a")?
+        b.press("ControlOrMeta+x")?
+        assert b.value()?.is_empty()
         // The same by name.
         b.fill("one two")?
         b.press("ControlOrMeta+a")?
@@ -189,8 +203,9 @@ test "press takes modifiers and a pause" {
         page.run("keys.length = 0")?
         page.key_down("Shift")?
         b.press("q")?
+        b.press("Shift+Alt+F2")?
         assert b.value()? == "Q"
-        assert page.eval<str>("keys.map(k => k[0] + ' ' + k[1]).join(', ')")? == "keydown Shift, keydown Q, keyup Q"
+        assert page.eval<str>("keys.map(k => k[0] + ' ' + k[1]).join(', ')")? == "keydown Shift, keydown Q, keyup Q, keydown Alt, keydown F2, keyup F2, keyup Alt"
         page.run("window.click_shift = false; addEventListener('click', e => { click_shift = e.shiftKey })")?
         b.click()?
         assert page.eval<bool>("click_shift")?
