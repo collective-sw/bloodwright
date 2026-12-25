@@ -72,6 +72,8 @@ pub struct PageState {
     priv again: Vec<Case> = [],
     /// The ids and URLs of those that were held for too long.
     priv expired: Vec<str> = [],
+    /// Held requests that `unroute_all_with(.IgnoreErrors)` let go. Their answers say nothing.
+    priv hushed: Vec<str> = [],
     /// What `HeldTold` has found.
     priv next_held: Option<Request> = .None,
     priv next_held_id: str = "",
@@ -154,6 +156,8 @@ pub enum PageChange {
     Recorder(RecorderChange),
     /// `wait_for_download_where` has returned the download with this id.
     DownloadPicked(str),
+    /// These held requests may be answered too late, and nobody is told.
+    Hushed(Vec<str>),
 }
 
 /// What an event says that changes the state of its page.
@@ -239,6 +243,7 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         // `mux_change_page` takes care of these.
         .ContextClosed | .RawSession(_) | .RawBack(_) => {},
         .UnrouteAll => { s.routes = [] },
+        .Hushed(ids) => { for id in ids { s.hushed.push(id.clone()) } },
         .HoldNone => { for held in s.paused.clone() { let_go(mut s, held.case.paused.id) } },
         .HeldTold => tell_held(mut s),
         .LetGo(id) => let_go(mut s, id),

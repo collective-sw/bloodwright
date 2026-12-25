@@ -11,6 +11,16 @@ pub struct CdpSession { priv id: str, priv timeout_ms: u64 }
 /// Opens a session with the page. The browser closes it with the page.
 pub fn Page.new_cdp_session(p: Page) -> CdpSession needs { Browser } fails { Error } { raw_session(cdp_attach(p.target)?, page_time(p)) }
 
+/// Opens a session with a frame that has a process of its own, which a frame of another site has. The
+/// other frames belong to the session of the page, and for those this fails.
+pub fn Frame.new_cdp_session(f: Frame) -> CdpSession needs { Browser } fails { Error } {
+    let session = try { cdp_attach(f.id)? } catch {
+        Error.Protocol { detail, .. } if f.id != f.page.target && detail == PAGE_CLOSED => fail .Protocol { method: "new_cdp_session", detail: "the frame has no session of its own; it belongs to the session of its page" },
+        e => fail e,
+    }
+    raw_session(session, page_time(f.page))
+}
+
 /// Opens a session with the browser itself.
 pub fn new_browser_cdp_session() -> CdpSession needs { Browser } fails { Error } { raw_session(cdp_attach_browser()?, DEFAULT_TIMEOUT_MS) }
 

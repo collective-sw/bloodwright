@@ -153,6 +153,13 @@ pub fn ConsoleMessage.args(m: ConsoleMessage) -> Vec<str> needs { Browser } fail
     found
 }
 
+/// The arguments of the call as they are in the page, for JavaScript that wants to look at them.
+///
+/// They stay in the page until it goes to another document. `JsHandle.as_element` gives an element.
+pub fn ConsoleMessage.arg_handles(m: ConsoleMessage) -> Vec<JsHandle> {
+    [JsHandle { session: m.session.clone(), value: value.clone(), page: m.page.clone() } for value in m.values]
+}
+
 priv fn remote_json(session: str, value: RemoteValue) -> str needs { Browser } fails { Error } {
     if value.json is .Some(json) { return json.clone() }
     if value.object.is_empty() || value.kind == "function" { return "null" }

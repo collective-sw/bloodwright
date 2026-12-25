@@ -1,0 +1,28 @@
+// A browser that this process starts and that others can connect to.
+
+namespace bloodwright
+
+/// A Chrome that runs until `close`. The compiler sees to it that it is closed. When this process ends
+/// in any other way, the browser ends too.
+pub struct BrowserServer { priv chrome: Chrome }
+
+/// Starts a Chrome as `Wire.Launch` does, for more than one `provide` block or for other programs on this
+/// machine. Each of them connects with `Wire.Connect(server.ws_endpoint())`.
+///
+/// Its address is one of 127.0.0.1, with a port that the system picks. It speaks the DevTools protocol of
+/// Chrome, and not that of Playwright's own server. Whoever knows the address controls the browser.
+pub fn launch_server(options: LaunchOptions = LaunchOptions {}) -> BrowserServer
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    BrowserServer { chrome: start_chrome(options)? }
+}
+
+/// Where it listens, such as "ws://127.0.0.1:51664/devtools/browser/dce52d31".
+pub fn BrowserServer.ws_endpoint(s: BrowserServer) -> str { s.chrome.endpoint.clone() }
+
+/// Stops the browser, after 3 seconds by force, and deletes its temporary profile. Those that are still
+/// connected get `Error.Closed`.
+pub fn BrowserServer.close(move s: BrowserServer) needs { std.sys.Process } {
+    let BrowserServer { chrome } = move s
+    stop_chrome(move chrome)
+}

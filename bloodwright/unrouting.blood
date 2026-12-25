@@ -1,0 +1,101 @@
+// What goes on with requests that a route holds: asking their server from here, and taking routes away
+// while some still wait.
+
+namespace bloodwright
+
+/// How `PausedRoute.fetch_with` asks.
+@derive(Copy, Eq, Show)
+pub struct FetchOptions {
+    /// How many redirects to follow. With 0, a redirect is the answer.
+    pub max_redirects: u64 = 20,
+    /// How often to ask again when the connection breaks. Not for an answer of any status.
+    pub max_retries: u64 = 0,
+    /// For all of it, with its redirects. 0 is no limit. `None` is the time of the route.
+    pub timeout_ms: Option<u64> = .None,
+}
+
+/// Asks the server as `fetch` does, but from this process and not from the browser, so it follows
+/// redirects and can try again. Returns the last answer, for `fulfill`.
+///
+/// It sends the cookies of the context, and cookies that come back are kept there, as with
+/// `Context.request`. The page still waits, and for as long as this asks it gets nothing else done
+/// either.
+pub fn PausedRoute.fetch_with(r: PausedRoute, options: FetchOptions = FetchOptions {}, changes: Overrides = Overrides {}) -> Fulfillment needs { Browser, Http } fails { Error } {
+    let held = still_held(r, "route.fetch_with")?
+    check_changes("route.fetch_with", held, changes)?
+    if !held.answer.is_empty() { fail .Protocol { method: "route.fetch_with", detail: "the server has answered already; use fulfill or continue_with" } }
+    held.case.changes = merged(held.case.changes, changes)
+    let all = changed_headers(held.case) ?? paused_headers(held.case.paused.raw)
+    let headers: Vec<(str, str)> = []
+    // What this end can unpack is its own matter.
+    for (name, value) in all { if std.text.ascii_lower_str(name) != "accept-encoding" { headers.push((name.clone(), value.clone())) } }
+    let body: Vec<u8> = if held.case.changes.post_data is .Some(own) { own.clone() } else { std.bytes.of_str(paused_body(held.case.paused.raw) ?? "") }
+    let key = Browser.page_state(r.session).joined
+    let client = ContextRequest { context: if key.is_empty() { "" } else { key[CONTEXT_KEY.len()..key.len()].clone() }, options: ApiOptions {} }
+    let answer = ask_shared(client, "route.fetch_with", case_method(held.case), case_url(held.case), ApiCall {
+        headers,
+        body: if body.is_empty() { .Empty } else { .Bytes(body) },
+        timeout_ms: .Some(time_or(options.timeout_ms, r.timeout_ms)),
+        max_redirects: .Some(options.max_redirects),
+        max_retries: options.max_retries,
+    })?
+    let given = Fulfillment { status: answer.status, body: answer.body.clone() }
+    for (name, value) in answer.headers {
+        let small = std.text.ascii_lower_str(name)
+        if small == "content-type" { given.content_type = value.clone() }
+        // The body is here, unpacked and in one piece.
+        else if small != "content-encoding" && small != "content-length" && small != "transfer-encoding" { given.headers.push((name.clone(), value.clone())) }
+    }
+    given
+}
+
+/// What `unroute_all_with` does about the requests that `next_route` has returned and nobody has answered
+/// yet.
+@derive(Copy, Eq, Show)
+pub enum UnrouteBehavior {
+    /// They go to the server with their route, when no other route is left. Whoever answers one after that
+    /// gets an error. As `unroute_all`.
+    Default,
+    /// Waits until each has its answer, from another task or because its time is over, and then takes the
+    /// routes away.
+    Wait,
+    /// As `Default`, and an answer that comes too late does nothing and is no error.
+    IgnoreErrors,
+}
+
+/// Takes back every route of the page, as `unroute_all`, and says what becomes of held requests. A
+/// `RouteHandler` always comes to its end before that.
+pub fn Page.unroute_all_with(p: Page, behavior: UnrouteBehavior) needs { Browser } fails { Error } {
+    let session = split_session(p.session).0
+    before_unroute([session], behavior, false)?
+    p.unroute_all()?
+}
+
+/// As `Page.unroute_all_with`, for every route of the context. Its pages keep their own.
+pub fn Context.unroute_all_with(c: Context, behavior: UnrouteBehavior) needs { Browser } fails { Error } {
+    before_unroute(Browser.page_state(settings_key(c)).members, behavior, true)?
+    c.unroute_all()?
+}
+
+/// `of_context`: the requests that routes of the context hold, and not those of the page.
+priv fn before_unroute(sessions: Vec<str>, behavior: UnrouteBehavior, of_context: bool) needs { Browser } fails { Error } {
+    for session in sessions {
+        loop {
+            let open: Vec<str> = [held.case.paused.id.clone() for held in Browser.page_state(session).paused if held.told && held.case.past_page == of_context]
+            if open.is_empty() || behavior == .Default { break }
+            if behavior == .IgnoreErrors {
+                Browser.change_page(session, .Hushed(open))
+                break
+            }
+            Browser.pause(EVENT_WAIT_MS)?
+        }
+    }
+}
+
+/// Whether the request went on without its answer, and nobody wants to hear of that.
+priv fn was_hushed(r: PausedRoute) -> bool needs { Browser } {
+    let state = Browser.page_state(r.session)
+    if !state.hushed.contains(r.id) { return false }
+    for held in state.paused { if held.case.paused.id == r.id { return false } }
+    true
+}

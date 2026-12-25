@@ -609,6 +609,7 @@ priv fn still_held(r: PausedRoute, call: str) -> Held needs { Browser } fails { 
 
 /// Answers it. The server is not asked.
 pub fn PausedRoute.fulfill(r: PausedRoute, answer: Fulfillment) needs { Browser } fails { Error } {
+    if was_hushed(r) { return }
     let held = still_held(r, "route.fulfill")?
     if reply_fault(.Respond(answer.clone())) is .Some(why) { fail .Protocol { method: "route.fulfill", detail: why.clone() } }
     settle_paused(r, give(held.case.paused, answer))?
@@ -617,6 +618,7 @@ pub fn PausedRoute.fulfill(r: PausedRoute, answer: Fulfillment) needs { Browser 
 /// Sends it on to the server, with these changes. After `fetch`, gives the page the answer that has
 /// come, and changes can no longer be made.
 pub fn PausedRoute.continue_with(r: PausedRoute, changes: Overrides = Overrides {}) needs { Browser } fails { Error } {
+    if was_hushed(r) { return }
     let held = still_held(r, "route.continue_with")?
     check_changes("route.continue_with", held, changes)?
     held.case.changes = merged(held.case.changes, changes)
@@ -633,12 +635,14 @@ priv fn check_changes(call: str, held: Held, changes: Overrides) fails { Error }
 
 /// Lets it fail.
 pub fn PausedRoute.abort(r: PausedRoute, reason: AbortReason = AbortReason.Failed) needs { Browser } fails { Error } {
+    if was_hushed(r) { return }
     let _ = still_held(r, "route.abort")?
     settle_paused(r, .Refuse(reason))?
 }
 
 /// Leaves it to the routes that were set before the one that held it, and to the server in the end.
 pub fn PausedRoute.fallback(r: PausedRoute, changes: Overrides = Overrides {}) needs { Browser } fails { Error } {
+    if was_hushed(r) { return }
     let held = still_held(r, "route.fallback")?
     if !held.answer.is_empty() { fail .Protocol { method: "route.fallback", detail: "the server has answered already; use fulfill or continue_with" } }
     check_changes("route.fallback", held, changes)?
