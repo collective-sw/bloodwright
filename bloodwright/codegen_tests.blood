@@ -1,0 +1,103 @@
+namespace bloodwright
+
+fn did(move kind: RecordedKind, target: str = "") -> RecordedAction { RecordedAction { page: 0, kind, target: target.clone() } }
+
+test "a recorded test is a whole file" {
+    let actions: Vec<RecordedAction> = [did(.Open), did(.Goto("http://127.0.0.1/")), did(.Fill("Ann"), r#"by_label("Name")"#), did(.ExpectValue("Ann"), r#"by_label("Name")"#)]
+    assert recorded_test(actions, CodeOptions { name: "signs in", package: "shop" }) == r#"// Recorded with bloodwright-codegen.
+
+namespace shop
+
+@tag("chrome")
+test "signs in" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.goto("http://127.0.0.1/")?
+        page.by_label("Name").fill("Ann")?
+        page.by_label("Name").expect(.Value("Ann"))?
+        context.close()?
+    }
+}
+"#
+}
+
+test "text cannot end its literal or put a value into it" {
+    let escaped = blood_string("\"); fail(\"\\ $$page $${1}\n\r\t\u{1b}\u{7f} é")
+    assert escaped == r#""\"); fail(\"\\ $$page $${1}\n\r\t\u{1b}\u{7f} é""#
+    // A message with lines stays in its comment.
+    let lines = recorded_steps([did(.Dialog { kind: "alert", message: "one\nfail" })])
+    assert lines.len() == 2
+    assert !lines[0].contains("\n")
+}
+
+test "clicks are written with what is not usual about them" {
+    let plain = RecordedClick {}
+    assert click_code(plain) == "click()"
+    assert click_code(RecordedClick { count: 2 }) == "dblclick()"
+    assert click_code(RecordedClick { count: 3 }) == "click(bloodwright.ClickOptions { click_count: 3 })"
+    assert click_code(RecordedClick { button: .Right, modifiers: [.Alt, .Meta] }) == "click(bloodwright.ClickOptions { button: .Right, modifiers: [.Alt, .Meta] })"
+}
+
+test "every kind of action has its call" {
+    let field = "locator(\"i\")"
+    let steps = recorded_steps([
+        did(.Reload), did(.Back), did(.Forward), did(.SetValue("2026-01-02"), field), did(.Press("Control+K")), did(.Press("Blorp"), field),
+        did(.Select([.Value("a")], false), field), did(.Select([.Value("a"), .Index(2)], true), field), did(.Select([], true), field),
+        did(.Check, field), did(.Uncheck, field), did(.Files(["a.txt", "b.txt"]), field), did(.Files([]), field), did(.Download),
+        did(.ExpectVisible, field), did(.ExpectText("a $"), field), did(.ExpectChecked(true), field), did(.ExpectChecked(false), field),
+    ])
+    let wanted: str = r#"page.reload()?
+page.go_back()?
+page.go_forward()?
+page.locator("i").set_value("2026-01-02")?
+page.press("Control+K")?
+// Not repeated: press knows no key "Blorp".
+page.locator("i").select_option("a")?
+page.locator("i").select_options([.Value("a"), .Index(2)])?
+page.locator("i").select_options([])?
+page.locator("i").check()?
+page.locator("i").uncheck()?
+// A page is not told where files are: put them in the folder that the test runs in.
+page.locator("i").set_input_files(["a.txt", "b.txt"])?
+// A page is not told where files are: put them in the folder that the test runs in.
+page.locator("i").set_input_files([])?
+let _ = page.wait_for_download()?
+page.locator("i").expect(.Visible)?
+page.locator("i").expect(.Text("a $$"))?
+page.locator("i").expect(.Checked)?
+page.locator("i").expect(.Unchecked)?"#
+    assert std.text.join(steps, "\n") == wanted
+}
+
+test "pages after the first are named when they are used" {
+    let steps = recorded_steps([
+        did(.Open), did(.Popup(1)), RecordedAction { page: 2, kind: .Open }, RecordedAction { page: 1, kind: .Goto("a:b") }, RecordedAction { page: 1, kind: .Close },
+    ])
+    assert std.text.join(steps, "\n") == "let page1 = page.wait_for_popup()?\nlet _ = context.new_page()?\npage1.goto(\"a:b\")?\npage1.close()?"
+}
+
+test "the context has the options of the session, and only those" {
+    let none: Vec<RecordedAction> = []
+    assert context_code(none, CodeOptions {}) == "bloodwright.new_context()"
+    assert context_code([did(.Download)], CodeOptions {}) == "bloodwright.new_context_with(bloodwright.ContextOptions { accept_downloads: true })"
+    let phone = device_named("iPhone 13 landscape") ?? ContextOptions {}
+    assert context_code(none, CodeOptions { device: "iPhone 13 landscape", context: phone }) == "bloodwright.new_context_with(bloodwright.devices.landscape(bloodwright.devices.iphone_13()))"
+    let full = ContextOptions {
+        viewport: .Some(Viewport { width: 800, height: 600 }), user_agent: "Me \"1\"", locale: "de-DE", timezone: "Europe/Berlin",
+        geolocation: .Some(Geolocation { latitude: 52.5, longitude: -13.25 }), permissions: [.Geolocation],
+        media: Media { color_scheme: .Some(.Dark) }, test_id_attribute: "data-pw",
+    }
+    assert context_code(none, CodeOptions { context: full, storage_path: "auth.json" }) == r#"bloodwright.new_context_with(bloodwright.ContextOptions { viewport: .Some(bloodwright.Viewport { width: 800, height: 600 }), user_agent: "Me \"1\"", locale: "de-DE", timezone: "Europe/Berlin", geolocation: .Some(bloodwright.Geolocation { latitude: 52.5, longitude: -13.25 }), permissions: [.Geolocation], media: bloodwright.Media { color_scheme: .Some(.Dark) }, storage_state: .Some(bloodwright.load_storage_state("auth.json")?), test_id_attribute: "data-pw" })"#
+    assert launch_code(CodeOptions { channel: "msedge" }) == "bloodwright.LaunchOptions { channel: \"msedge\" }"
+}
+
+test "every device that has a name is known by it" {
+    for name in device_names() {
+        assert device_named(name).is_some()
+        assert device_named("$name landscape").is_some()
+        assert !device_code(name).is_empty()
+    }
+    assert device_named("iPhone 99").is_none()
+    assert device_code("iPhone 99") == ""
+}
