@@ -1,0 +1,76 @@
+// What `blood test` makes of each of these is checked in tools/check-test-helpers.sh.
+
+namespace failing
+
+const PAGE: str = "data:text/html,<title>Shop</title><h1>Menu</h1>"
+
+test "passes" {
+    provide { bloodwright.ChromeTest } {
+        bloodwright.page_test("passes") { page => try {
+            page.goto(PAGE)?
+            page.locator("h1").expect(.Text("Menu"))?
+        } }?
+    }
+}
+
+test "checks" {
+    provide { bloodwright.ChromeTest } {
+        bloodwright.page_test("checks") { page => try {
+            page.goto(PAGE)?
+            bloodwright.step("order") { page.locator("#soup").with_timeout(50).click()? }?
+        } }?
+    }
+}
+
+test "soft checks" {
+    provide { bloodwright.ChromeTest } {
+        bloodwright.page_test("soft checks") { page => try {
+            page.goto(PAGE)?
+            bloodwright.soft(try page.clone().with_timeout(50).expect(.Title("Bill")))
+            bloodwright.soft(try bloodwright.expect_equal("seats", 2u64, 3))
+        } }?
+    }
+}
+
+test "asserts" {
+    provide { bloodwright.ChromeTest } {
+        bloodwright.page_test("asserts") { page => try {
+            page.goto(PAGE)?
+            assert page.title()? == "Bill"
+        } }?
+    }
+}
+
+test "should fail" {
+    provide { bloodwright.ChromeTest } {
+        bloodwright.page_test("should fail") { page => try {
+            bloodwright.expect_failure("a known fault")
+            page.goto(PAGE)?
+        } }?
+    }
+}
+
+test "skips" {
+    provide { bloodwright.ChromeTest } {
+        bloodwright.page_test("skips") { _ => try { bloodwright.skip("not on a phone")? } }?
+    }
+}
+
+test "waits too long" {
+    provide { bloodwright.ChromeTest } {
+        bloodwright.page_test("waits too long") { page => try {
+            page.goto(PAGE)?
+            page.locator("#soup").with_timeout(60_000).click()?
+        } }?
+    }
+}
+
+test "hangs" {
+    provide { bloodwright.ChromeTest } {
+        bloodwright.page_test("hangs") { page => try {
+            page.goto(PAGE)?
+            // The browser is not asked, so only `blood test` can end this.
+            std.sys.Clock.sleep(std.time.seconds(60))
+        } }?
+    }
+}

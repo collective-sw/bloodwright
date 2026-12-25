@@ -414,7 +414,7 @@ pub struct TestOptions {
     /// field that is as in `ContextOptions {}` counts as not set.
     pub context: ContextOptions = ContextOptions {},
     /// How long the test may take, without the start of the browser. 0: as long as it likes. `None`: five
-    /// sixths of the time that `blood test` gives a test, so 25 seconds. When `blood test` itself ends a
+    /// sixths of `BLOOD_TEST_TIMEOUT_MS`, so 25 seconds. A test cannot see `blood test --timeout`. When `blood test` itself ends a
     /// test, there is no time left to say what the page looked like.
     pub timeout_ms: Option<u64> = .None,
     /// How long each action and wait of the page may take. `None`: 5 seconds.
@@ -669,7 +669,7 @@ pub fn expect_failure(reason: str = "") needs { Test } {
     Test.change(.ExpectFailure)
 }
 
-/// Gives the test three times its time. `blood test --timeout` must allow that too.
+/// Gives the test three times its time. `blood test` must allow that too: set `BLOOD_TEST_TIMEOUT_MS`.
 pub fn slow(reason: str = "") needs { Test } {
     Test.change(.Annotate(Annotation { kind: "slow", description: reason.clone() }))
     Test.change(.Allow(Test.state().allowed_ms.saturating_mul(3)))
