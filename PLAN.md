@@ -506,7 +506,7 @@ Library `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]`, `test_
 | `.Env` | `BLOODWRIGHT_CHROME`, `BLOODWRIGHT_ENDPOINT`, `HOME`, `TMPDIR` |
 | `.Fs`, `.Scheduler` | Unused by us; demanded by `pkg/http` and its TLS packages [T] |
 
-No public function needs `std.sys.Fs`: `screenshot` returns bytes. A user's package needs `test_caps: [.Clock, .Env, .Net, .Process, .Random]` and the grants in Appendix B [T].
+In 0.1 no public function needed `std.sys.Fs`: `screenshot` returns bytes. Later versions add calls that do and say so in their `needs` (snapshot baselines, saved login state, downloads, file inputs). A user's package needs the `caps` and the grants in Appendix B; it needs no `test_caps` of its own (the README is right where this plan differs).
 
 ## 8. Testing
 

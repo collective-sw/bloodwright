@@ -67,8 +67,9 @@ Blood gives a package only the capabilities that you name. Your package must hav
 | `.Net` | The WebSocket to Chrome, on this machine only |
 | `.Clock` | Timeouts and pauses |
 | `.Random` | WebSocket keys and the name of the temporary profile |
-| `.Env` | Reads `BLOODWRIGHT_CHROME`, `BLOODWRIGHT_ENDPOINT`, `HOME` and `TMPDIR` |
-| `.Fs`, `.Scheduler` | Bloodwright does not use them. The `http` package and its TLS packages ask for them |
+| `.Env` | Reads `BLOODWRIGHT_CHROME`, `BLOODWRIGHT_ENDPOINT`, `HOME` and `TMPDIR`, and for snapshots `BLOODWRIGHT_SNAPSHOT_DIR` and `BLOODWRIGHT_UPDATE_SNAPSHOTS` |
+| `.Fs` | Only the calls that say so in their `needs`: snapshot baselines, saved login state, reading and copying downloads, and files for a file input. The `http` package and its TLS packages also ask for it |
+| `.Scheduler` | Bloodwright does not use it. The `http` package asks for it |
 
 - **The `grants` in `workspace.blood`** give access to the packages that `http` brings along: `schedule` needs the clock, `tls` reads files, and `tls.io` reads files and uses the network. Bloodwright never opens a TLS connection.
 - **`.Stdio`** is not needed by Bloodwright. Add it to `caps` if your own code prints something.
