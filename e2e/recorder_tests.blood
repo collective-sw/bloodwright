@@ -442,6 +442,10 @@ fn follow_person() -> str needs { bloodwright.Browser } fails { bloodwright.Erro
     page.by_role("button").click()?
     let recorder = context.record(bloodwright.RecorderOptions { follow_tabs: true })?
     assert recorder.actions().is_empty()
+    recorder.use_tool(.Pick)?
+    tap(page, page.by_role("button"))?
+    until_done(mut recorder)?
+    assert recorder.picked() == r#"by_role("button").named("One")"#
     page.by_role("button").dblclick()?
     until(mut recorder, "dblclick")?
     page.goto("data:text/html,<button>Two</button>")?

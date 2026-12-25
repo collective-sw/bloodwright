@@ -32,3 +32,16 @@ test "an action is told as in the errors" {
     assert waiting_text("click", "by_text(\"Go\")") == "click by_text(\"Go\")"
     assert waiting_text("reload", "") == "reload"
 }
+
+test "after the end new pages of the context get no recorder, and tabs are not followed" {
+    provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        let context = Context { id: "C1", timeout_ms: 1_000 }
+        Browser.change_life(.ContextOpened(context.clone()))
+        let r = context.record(RecorderOptions { follow_tabs: true })?
+        let during = Browser.contexts()[0].clone()
+        assert during.recorder.len() == 2 && during.tabs
+        r.stop()?
+        let after = Browser.contexts()[0].clone()
+        assert after.recorder.is_empty() && !after.tabs
+    }
+}

@@ -77,6 +77,8 @@ fn suggest_hard(url: str) needs { bloodwright.Browser } fails { bloodwright.Erro
     page.run(COLLECT_JS)?
     let found = suggest_all(page, page.locator("*"))?
     for code in HARD.split("\n") { if !found.contains(code) { fail .Protocol { method: "suggest_hard", detail: "no element got $code" } } }
+    // An id that a program has made is another one next time.
+    assert page.locator("[id=a1b2c3d4e5]").suggest()?.starts_with("by_role(\"textbox\").nth(")
 
     // Frames of the same site, one with a name, two with nothing but their places, and one in another.
     assert suggest_all(page, page.frame_locator("[name=inner]").locator("body *"))? == [r#"frame_locator("iframe[name=\"inner\"]").by_role("button").named("Save")"#, r#"frame_locator("iframe[name=\"inner\"]").locator("iframe")"#]
