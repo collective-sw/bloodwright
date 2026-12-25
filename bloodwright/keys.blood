@@ -1,0 +1,76 @@
+// The keys that `press` knows, as a US keyboard has them.
+
+namespace bloodwright
+
+/// One key as Chrome wants it. `text` is what it types, empty for a key that types nothing.
+@derive(Eq, Show)
+priv struct Key { key: str, code: str, windows_code: u64, text: str, shift: bool }
+
+/// The keys with a name, except F1 to F12: name, `key`, Windows key code and text. For all of them
+/// the name is also the `code`.
+priv fn named_keys() -> Vec<(str, str, u64, str)> {
+    [
+        ("Enter", "Enter", 13, "\r"),
+        ("Tab", "Tab", 9, ""),
+        ("Escape", "Escape", 27, ""),
+        ("Backspace", "Backspace", 8, ""),
+        ("Delete", "Delete", 46, ""),
+        ("Space", " ", 32, " "),
+        ("ArrowLeft", "ArrowLeft", 37, ""),
+        ("ArrowUp", "ArrowUp", 38, ""),
+        ("ArrowRight", "ArrowRight", 39, ""),
+        ("ArrowDown", "ArrowDown", 40, ""),
+        ("Home", "Home", 36, ""),
+        ("End", "End", 35, ""),
+        ("PageUp", "PageUp", 33, ""),
+        ("PageDown", "PageDown", 34, ""),
+    ]
+}
+
+/// The keys that type a character, but for the letters: alone, with Shift, `code` and Windows key
+/// code.
+priv fn symbol_keys() -> Vec<(str, str, str, u64)> {
+    [
+        ("0", ")", "Digit0", 48),
+        ("1", "!", "Digit1", 49),
+        ("2", "@", "Digit2", 50),
+        ("3", "#", "Digit3", 51),
+        ("4", "$", "Digit4", 52),
+        ("5", "%", "Digit5", 53),
+        ("6", "^", "Digit6", 54),
+        ("7", "&", "Digit7", 55),
+        ("8", "*", "Digit8", 56),
+        ("9", "(", "Digit9", 57),
+        (";", ":", "Semicolon", 186),
+        ("=", "+", "Equal", 187),
+        (",", "<", "Comma", 188),
+        ("-", "_", "Minus", 189),
+        (".", ">", "Period", 190),
+        ("/", "?", "Slash", 191),
+        ("`", "~", "Backquote", 192),
+        ("[", "{", "BracketLeft", 219),
+        ("\\", "|", "Backslash", 220),
+        ("]", "}", "BracketRight", 221),
+        ("'", "\"", "Quote", 222),
+    ]
+}
+
+/// The key that `press` calls `name`. Any other name fails, and nothing is sent to Chrome.
+priv fn find_key(name: str) -> Key fails { Error } {
+    if name == " " { return find_key("Space")? }
+    for (known, key, windows_code, text) in move named_keys() {
+        if known == name { return Key { key, code: known, windows_code, text, shift: false } }
+    }
+    for n in 1..=12u64 {
+        if name == "F$n" { return Key { key: name.clone(), code: name.clone(), windows_code: 111 + n, text: "", shift: false } }
+    }
+    for (plain, shifted, code, windows_code) in move symbol_keys() {
+        if name == plain || name == shifted { return Key { key: name.clone(), code, windows_code, text: name.clone(), shift: name == shifted } }
+    }
+    let upper = std.text.ascii_upper_str(name)
+    if name.len() == 1 && "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(upper) {
+        return Key { key: name.clone(), code: "Key$upper", windows_code: upper.byte(0).to_u64(), text: name.clone(), shift: name == upper }
+    }
+    let names = std.text.join([known.clone() for (known, _, _, _) in named_keys()], ", ")
+    fail .Selector { target: "press(${json_string(name)})", detail: "not a key; use one character of a US keyboard, F1 to F12, or $names" }
+}

@@ -1,0 +1,12 @@
+<!doctype html>
+<title>Slow</title>
+<iframe id="part"></iframe>
+<script>
+  // A page has loaded only when its frames have, and this frame stays open for 300 ms. That is a
+  // slow resource without a server.
+  addEventListener("load", () => { document.title = "Loaded" })
+  const part = document.getElementById("part").contentDocument
+  part.open()
+  part.write("still coming")
+  setTimeout(() => part.close(), 300)
+</script>

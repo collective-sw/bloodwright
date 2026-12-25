@@ -1,0 +1,47 @@
+// Reads the front page of a news site into typed rows and takes a picture of it. The site is a
+// local copy, so this needs no network:
+//
+//   blood build e2e.scraper.main -o scraper && ./scraper front-page.png
+
+namespace e2e.scraper
+
+@derive(std.Json)
+struct Story { title: str, url: str, points: u64 }
+
+/// Reads the front page with one JavaScript call that returns typed rows.
+fn stories(page: bloodwright.Page, url: str) -> Vec<Story> needs { bloodwright.Browser } fails { bloodwright.Error } {
+    page.goto(url)?
+    page.locator(".athing").nth(0).wait_for()?
+    page.eval<Vec<Story>>(r#"[...document.querySelectorAll(".athing")].map(row => ({
+        title: row.querySelector(".titleline > a").innerText,
+        url: row.querySelector(".titleline > a").href,
+        points: parseInt(row.nextElementSibling.querySelector(".score")?.innerText ?? "0"),
+    }))"#)?
+}
+
+fn scrape(url: str, picture: str) needs { bloodwright.Browser, std.sys.Stdio, std.sys.Fs } fails { bloodwright.Error, std.sys.IoError } {
+    let page = bloodwright.new_context()?.new_page()?
+    for s in stories(page, url)? {
+        if s.points >= 100 { std.sys.Stdio.write_out("${s.points}\t${s.title}\t${s.url}\n")? }
+    }
+    let first = page.locator(".titleline > a").nth(0)
+    std.sys.Stdio.write_out("top story links to ${first.attr("href")? ?? "nothing"}\n")?
+    std.sys.Fs.write(picture, page.screenshot()?.bytes)?
+    std.sys.Stdio.write_out("saved a picture of \"${page.title()?}\" to $picture\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let picture = std.sys.Env.arg(0) ?? "front-page.png"
+            let url = e2e.page_file("news.html")?
+            provide { bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+                scrape(url, picture)?
+                0
+            }
+        } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("scraper: ${kind.message()} $path"); 1 },
+            e => { std.sys.Stdio.eprintln("scraper: ${e.message()}"); 1 },
+        }
+    }
+}

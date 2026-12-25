@@ -1,0 +1,52 @@
+namespace bloodwright
+
+@tag("unit")
+test "a canned answer gives its events, then the reply with the sent id" {
+    let script: Vec<Canned> = [Canned { method: "Page.enable", events: ["e1", "e2"], result: r#"{"ok":true}"# }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script) } {
+        Wire.send(r#"{"id":41,"method":"Page.enable","params":{}}"#)?
+        assert Wire.recv(0)? == .Some("e1")
+        assert Wire.recv(0)? == .Some("e2")
+        assert Wire.recv(0)? == .Some(r#"{"id":41,"result":{"ok":true}}"#)
+        assert Wire.recv(0)? == .None
+    }
+}
+
+@tag("unit")
+test "each canned answer is used once, in order, by the first command with its method" {
+    let script: Vec<Canned> = [
+        Canned { method: "A", events: [], result: "1" },
+        Canned { method: "B", events: [], result: "2" },
+        Canned { method: "A", events: [], result: "3" },
+    ]
+    provide { std.sys.Clock.Test, Wire.Fake(move script) } {
+        for frame in [r#"{"id":1,"method":"B"}"#, r#"{"id":2,"method":"A"}"#, r#"{"id":3,"method":"A"}"#, r#"{"id":4,"method":"A"}"#] {
+            Wire.send(frame)?
+        }
+        assert Wire.recv(0)? == .Some(r#"{"id":1,"result":2}"#)
+        assert Wire.recv(0)? == .Some(r#"{"id":2,"result":1}"#)
+        assert Wire.recv(0)? == .Some(r#"{"id":3,"result":3}"#)
+        assert Wire.recv(0)? == .None
+        assert Wire.FakeControl.sent().len() == 4
+    }
+}
+
+@tag("unit")
+test "an empty result means the events are all there is" {
+    let script: Vec<Canned> = [Canned { method: "A", events: ["only"], result: "" }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script) } {
+        Wire.send(r#"{"id":1,"method":"A"}"#)?
+        assert Wire.recv(0)? == .Some("only")
+        assert Wire.recv(0)? == .None
+    }
+}
+
+@tag("unit")
+test "waiting on a silent fake moves the clock to the deadline and no further" {
+    provide { std.sys.Clock.Test, Wire.Fake([]) } {
+        assert Wire.recv(7_000)? == .None
+        assert std.sys.Clock.now() == 7_000
+        assert Wire.recv(5_000)? == .None
+        assert std.sys.Clock.now() == 7_000
+    }
+}

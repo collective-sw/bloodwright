@@ -1,0 +1,330 @@
+namespace e2e
+
+// The waiting rules for actions, one test for each: what `click` waits for, and what happens when
+// the page changes in between. The pages change by their own timers, and the tests never sleep.
+
+/// Ends the document of a test. Every click on an element adds the element's id to `clicks`.
+const COUNT_CLICKS: str = r#"<script>window.clicks = []; document.onclick = event => clicks.push(event.target.id)</script>"#
+
+@tag("chrome")
+test "click waits for a button that comes late and is enabled later, and clicks it once" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(r#"<div id="slot"></div><script>
+            window.clicks = []
+            setTimeout(() => { slot.innerHTML = '<button id="go" disabled onclick="clicks.push(event.detail)">Go</button>' }, 300)
+            setTimeout(() => { go.disabled = false }, 700)
+        </script>"#)?
+        page.locator("#go").click()?
+        assert page.eval<f64>("performance.now()")? >= 690.0
+        // One event, and it is the first click and not the second of a double click.
+        assert page.eval<Vec<u64>>("clicks")? == [1]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "click waits until the element is enabled, itself and what it is in" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        for (body, enable) in [
+            ("<button id=go disabled>Go</button>", "go.disabled = false"),
+            ("<fieldset id=set disabled><button id=go>Go</button></fieldset>", "set.disabled = false"),
+            ("<button id=all disabled><b id=go>Go</b></button>", "all.disabled = false"),
+            ("<div id=all aria-disabled=true><p id=go>Go</p></div>", "all.ariaDisabled = 'false'"),
+        ] {
+            page.set_content("$body$COUNT_CLICKS")?
+            let said = message(try page.locator("#go").with_timeout(60).click())
+            assert said.starts_with("click locator(\"#go\"): timed out after 60ms; element was disabled (checked ")
+            page.run("setTimeout(() => { window.enabled = true; $enable }, 150)")?
+            page.locator("#go").click()?
+            assert page.eval<bool>("window.enabled")?
+            assert page.eval<Vec<str>>("clicks")? == ["go"]
+        }
+        // A disabled fieldset disables its controls and not its links.
+        page.set_content("<fieldset disabled><a id=go>Go</a></fieldset>$COUNT_CLICKS")?
+        page.locator("#go").click()?
+        assert page.eval<Vec<str>>("clicks")? == ["go"]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "click waits until the element is visible" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<button id=go hidden>Go</button>$COUNT_CLICKS")?
+        let said = message(try page.locator("#go").with_timeout(60).click())
+        assert said.starts_with("click locator(\"#go\"): timed out after 60ms; element was hidden: <button#go> is not displayed (checked ")
+        page.run("setTimeout(() => { go.hidden = false }, 150)")?
+        page.locator("#go").click()?
+        assert page.eval<Vec<str>>("clicks")? == ["go"]
+        context.close()?
+    }
+}
+
+const COVERED: str = r#"<button id="go">Go</button>
+<div id="modal" style="position: fixed; inset: 0; background: #ddd"><p>Wait</p></div>"#
+
+@tag("chrome")
+test "click waits until nothing covers the element, and names what does" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("$COVERED$COUNT_CLICKS")?
+        let started = bloodwright.Browser.now_ms()
+        let said = message(try page.locator("#go").with_timeout(200).click())
+        assert said.starts_with("click locator(\"#go\"): timed out after 200ms; element was covered by <div#modal> (checked ")
+        let waited = bloodwright.Browser.now_ms() - started
+        assert waited >= 200 && waited < 2_000
+        assert page.eval<Vec<str>>("clicks")?.is_empty()
+        page.run("setTimeout(() => modal.remove(), 150)")?
+        page.locator("#go").click()?
+        assert page.eval<Vec<str>>("clicks")? == ["go"]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "click waits until the element is at rest" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        // An animation that has only just begun, one that stands at its start for some frames, as on a
+        // busy machine, and one that a script makes frame by frame.
+        for how in [
+            "<style>#go { position: relative; animation: slide 400ms linear forwards } @keyframes slide { from { left: 0 } to { left: 300px } }</style><button id=go>Go</button>",
+            "<button id=go style='position: relative'>Go</button><script>{ const slide = go.animate({ left: ['0px', '300px'] }, { duration: 200, fill: 'forwards' }); let n = 0; const hold = () => { slide.currentTime = 0.002; if (++n < 30) requestAnimationFrame(hold) }; hold() }</script>",
+            "<button id=go style='position: relative'>Go</button><script>{ let x = 0; const step = () => { go.style.left = ++x * 12 + 'px'; if (x < 25) requestAnimationFrame(step) }; step() }</script>",
+        ] {
+            page.set_content("$how$COUNT_CLICKS<script>go.addEventListener('mousedown', () => { window.left = getComputedStyle(go).left })</script>")?
+            page.locator("#go").click()?
+            assert page.eval<str>("window.left")? == "300px"
+            assert page.eval<Vec<str>>("clicks")? == ["go"]
+        }
+        page.set_content("<style>#go { position: relative; animation: slide 400ms linear infinite } @keyframes slide { from { left: 0 } to { left: 300px } }</style><button id=go>Go</button>")?
+        let said = message(try page.locator("#go").with_timeout(200).click())
+        assert said.starts_with("click locator(\"#go\"): timed out after 200ms; element was moving (checked ")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "click scrolls to an element outside the window, and out from under a fixed header" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<div style='height: 3000px'></div><button id=go>Go</button><div style='height: 3000px'></div>$COUNT_CLICKS")?
+        page.locator("#go").click()?
+        assert page.eval<f64>("scrollY")? > 1000.0
+        assert page.eval<Vec<str>>("clicks")? == ["go"]
+        // In a box that scrolls, on a page that would rather scroll slowly.
+        page.set_content("<style>* { scroll-behavior: smooth }</style><div style='height: 100px; overflow: auto'><div style='height: 900px'></div><button id=go>Go</button></div>$COUNT_CLICKS")?
+        page.locator("#go").click()?
+        assert page.eval<Vec<str>>("clicks")? == ["go"]
+        page.set_content("<header id=top style='position: fixed; top: 0; left: 0; right: 0; height: 60px; background: #ddd'></header><div style='height: 3000px'></div><button id=go>Go</button><div style='height: 3000px'></div>$COUNT_CLICKS")?
+        page.run("scrollTo(0, go.offsetTop - 20)")?
+        page.locator("#go").click()?
+        assert page.eval<Vec<str>>("clicks")? == ["go"]
+        // No scrolling gets there.
+        page.set_content("<button id=go style='position: absolute; left: -500px'>Go</button>")?
+        assert message(try page.locator("#go").with_timeout(60).click()).contains("; element was outside the window (checked ")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "an element in sight is clicked without scrolling the page" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<div style='height: 300px'></div><button id=go>Go</button><div style='height: 3000px'></div>$COUNT_CLICKS<script>addEventListener('scroll', () => clicks.push('scrolled'))</script>")?
+        page.locator("#go").click()?
+        assert page.eval<Vec<str>>("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(clicks))))")? == ["go"]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "an element that is replaced while click waits is looked up again" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<div id=slot><button id=go disabled>Old</button></div><script>window.clicks = []; document.onclick = event => clicks.push(event.target.innerText)</script>")?
+        page.run("setTimeout(() => go.remove(), 60); setTimeout(() => { slot.innerHTML = '<button id=go>New</button>' }, 200)")?
+        page.locator("#go").click()?
+        assert page.eval<Vec<str>>("clicks")? == ["New"]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a page that navigates while click waits is no failure" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        for leave in ["setTimeout(() => { location.href = 'arrived.html' }, 100)", "Object.prototype.then = () => { location.href = 'arrived.html' }; 0"] {
+            for _ in 0..3 {
+                page.goto(page_file("link.html")?)?
+                page.run(leave)?
+                page.locator("#news").click()?
+                assert page.title()? == "Arrived"
+            }
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a click that navigates returns, and the next read is of the new page" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        for _ in 0..10 {
+            page.goto(page_file("link.html")?)?
+            page.by_text("Go on").click()?
+            assert page.locator("#news").text()? == "Only here"
+            assert page.url()?.ends_with("arrived.html?from=link")
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "what gets in the way at the last moment does not get the click" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        // The cover comes when the mouse moves, which is after the last look, and goes by itself.
+        page.set_content(r#"<button id="go">Go</button><input id="other">
+            <div id="cover" hidden style="position: fixed; inset: 0"><button id="wrong" style="width: 100%; height: 100%">Wrong</button></div>
+            <script>
+                window.log = []
+                for (const kind of ["mousedown", "mouseup", "click", "focus"]) document.addEventListener(kind, event => log.push(`${kind} ${event.target.id}`), true)
+                addEventListener("mousemove", () => { cover.hidden = false; setTimeout(() => cover.remove(), 100) }, { once: true })
+            </script>"#)?
+        page.locator("#other").press("a")?
+        page.run("window.log = []")?
+        page.locator("#go").click()?
+        assert page.eval<Vec<str>>("log")? == ["mousedown go", "focus go", "mouseup go", "click go"]
+        // Always in the way: the error says so, and still nothing else is clicked.
+        page.set_content(r#"<button id="go">Go</button><div id="cover" hidden style="position: fixed; inset: 0"></div>
+            <script>
+                window.log = []
+                for (const kind of ["mousedown", "mouseup", "click"]) document.addEventListener(kind, event => log.push(`${kind} ${event.target.id}`), true)
+                addEventListener("mousemove", () => { cover.hidden = false; setTimeout(() => { cover.hidden = true }, 15) })
+            </script>"#)?
+        let said = message(try page.locator("#go").with_timeout(300).click())
+        assert said.starts_with("click locator(\"#go\"): timed out after 300ms; ")
+        assert said.contains("<div#cover>")
+        assert page.eval<Vec<str>>("log")?.is_empty()
+        // The guard is gone, so a click by anyone else works.
+        page.run("cover.remove()")?
+        page.locator("#go").click()?
+        assert page.eval<u64>("log.length")? == 3
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a page that covers the element in answer to the press is not clicked again" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        // A menu that opens when the mouse goes down, over the button that opens it.
+        page.set_content("<button id=go>Menu</button><div id=menu hidden style='position: fixed; inset: 0'>Items</div><script>window.presses = 0; go.onmousedown = () => { presses++; menu.hidden = false }</script>")?
+        for _ in 0..5 {
+            page.run("menu.hidden = true; presses = 0")?
+            page.locator("#go").click()?
+            assert page.locator("#menu").is_visible()?
+            assert page.eval<u64>("presses")? == 1
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "clicks on a page that never keeps still all arrive, and only where they should" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        // A cover that comes and goes, and then a button that jumps between two places.
+        for unrest in ["{ const up = cover.hidden; cover.hidden = !up; setTimeout(change, up ? 20 : 60) }", "{ go.style.left = go.style.left ? '' : '200px'; setTimeout(change, 70) }"] {
+            page.set_content("<button id=go style='position: relative'>Go</button><div id=cover hidden style='position: fixed; inset: 0'></div>$COUNT_CLICKS<script>{ const change = () => $unrest; change() }</script>")?
+            for _ in 0..20 { page.locator("#go").click()? }
+            let clicks = page.eval<Vec<str>>("clicks")?
+            assert clicks == ["go" for _ in 0..20]
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a page that asks before it is left is left all the same, by goto and by a link" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        for _ in 0..3 {
+            page.goto(page_file("unsaved.html")?)?
+            // Without a real click Chrome does not let the page ask.
+            page.by_text("Edit").click()?
+            assert page.eval<bool>("navigator.userActivation.hasBeenActive")?
+            page.goto(page_file("plain.html")?)?
+            assert page.title()? == "Plain"
+            // The page asked, and did not just go.
+            assert page.eval<Option<str>>("localStorage.getItem('asked')")? == .Some("yes")
+            page.run("localStorage.clear()")?
+
+            page.goto(page_file("unsaved.html")?)?
+            page.by_text("Edit").click()?
+            page.by_text("Leave").click()?
+            assert page.locator("#news").text()? == "Only here"
+            assert page.eval<Option<str>>("localStorage.getItem('asked')")? == .Some("yes")
+            page.run("localStorage.clear()")?
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "after a crash every call fails at once, and the page can still be closed" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let other = context.new_page()?
+        let started = bloodwright.Browser.now_ms()
+        assert (try page.goto("chrome://crash")).is_err()
+        assert message(try page.run("new Promise(() => {})")).ends_with("the page crashed")
+        for said in [
+            message(try page.title()),
+            message(try page.run("1")),
+            message(try page.locator("a").click()),
+            message(try page.locator("a").fill("x")),
+            message(try page.press("Enter")),
+            message(try page.goto("about:blank")),
+            message(try page.set_content("")),
+            message(try page.screenshot()),
+        ] { assert said.ends_with(" failed: the page crashed") }
+        assert bloodwright.Browser.now_ms() - started < 5_000
+        assert other.eval<u64>("1")? == 1
+        page.close()?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a page that closes itself while it loads ends the wait for it at once" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        // Longer than the test, and `goto` waits in the same way. The open frame keeps the page from
+        // being loaded, as in slow.html. Chrome lets only a page without a history close itself.
+        let page = context.new_page()?.with_timeout(60_000)
+        let r = try page.set_content("<iframe id=part></iframe><script>part.contentDocument.open(); setTimeout(() => window.close(), 100)</script>")
+        assert r.err() == .Some(page_closed("load"))
+        assert (try page.title()) == .Err(page_closed("Runtime.evaluate"))
+        context.close()?
+    }
+}

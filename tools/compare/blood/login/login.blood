@@ -1,0 +1,27 @@
+namespace login
+
+/// The address of the page, which `run.mjs` puts next to the workspace.
+fn login_url() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    "file://${std.sys.Process.run_status(std.sys.command("/bin/pwd"))?.stdout.trim()}/login.html"
+}
+
+/// One login, from a new context to the last assertion. Prints how long that took.
+pub fn log_in() -> bool
+    needs { bloodwright.Browser, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { bloodwright.Error, std.sys.IoError }
+{
+    let url = login_url()?
+    let start = std.sys.Clock.now()
+    let context = bloodwright.new_context()?
+    let page = context.new_page()?
+    page.goto(url)?
+    page.by_test_id("username").fill("ada")?
+    page.by_test_id("password").fill("correct horse")?
+    page.by_text("Sign in").click()?
+    page.wait_for_url("#dashboard")?
+    page.locator("h1").wait_for_text("Welcome, Ada")?
+    let ok = page.title()? == "Dashboard"
+    std.sys.Stdio.write_out("body_us ${(std.sys.Clock.now() - start) / 1000}\n")?
+    context.close()?
+    ok
+}

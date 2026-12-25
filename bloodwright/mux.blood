@@ -1,0 +1,117 @@
+// The command and event bookkeeping of one browser connection. Pure state: nothing here does
+// I/O or needs a service. `Mux` is the part that must be locked; `encode_command` and `classify`
+// take plain values, so a caller can run them (and all I/O) outside the lock.
+
+namespace bloodwright
+
+/// How many unread events are kept. When one more arrives, the oldest is dropped.
+priv const MAX_EVENTS: u64 = 1_000
+
+priv struct BufferedEvent { session: str, frame: str }
+
+/// The changing state of one connection: the last command id, the events nobody has read yet and
+/// the sessions of open pages that have crashed.
+priv struct Mux { last_id: u64, events: Vec<BufferedEvent>, crashed: Vec<str> }
+
+/// What an incoming frame means to the caller that waits for the reply to one command.
+@derive(Eq, Show)
+priv enum Incoming {
+    /// The awaited reply. `result` is the raw JSON text of its `result` member.
+    Reply { result: str },
+    /// The awaited reply, and Chrome refused the command. `detail` is a readable reason.
+    Refused { code: i64, detail: str },
+    /// The reply to another command, `id`, that has already given up. Drop it.
+    LateReply { id: u64 },
+    /// An event. An empty `session` means the browser itself. Keep it with `mux_keep_event`.
+    Event { session: str, method: str },
+    /// Not a CDP message.
+    Malformed { detail: str },
+}
+
+priv fn mux_new() -> Mux { Mux { last_id: 0, events: [], crashed: [] } }
+
+/// A fresh command id: 1, 2, 3 and so on.
+priv fn mux_next_id(mut m: Mux) -> u64 {
+    m.last_id += 1
+    m.last_id
+}
+
+/// Stores an event frame until its session asks for it.
+priv fn mux_keep_event(mut m: Mux, move session: str, move frame: str) {
+    if m.events.len() >= MAX_EVENTS { let _ = m.events.remove(0) ?? return }
+    m.events.push(BufferedEvent { session: move session, frame: move frame })
+}
+
+/// Removes and returns the events of `session`, oldest first. Other sessions keep theirs.
+priv fn mux_take_events(mut m: Mux, session: str) -> Vec<str> {
+    let taken: Vec<str> = []
+    let kept: Vec<BufferedEvent> = []
+    for event in move std.mem.take(mut m.events) {
+        if event.session == session { taken.push(event.frame) } else { kept.push(event) }
+    }
+    m.events = kept
+    taken
+}
+
+/// Notes that a session is over. A closed page needs no memory, because Chrome refuses commands to
+/// it. To a crashed one it never replies.
+priv fn mux_end_session(mut m: Mux, end: SessionEnd) {
+    m.crashed = [session.clone() for session in m.crashed if session != end.session]
+    if end.why == PAGE_CRASHED { m.crashed.push(end.session.clone()) }
+}
+
+/// The JSON frame of one command. `params` must already be a JSON object: it is copied as is.
+/// An empty `session` addresses the browser itself.
+priv fn encode_command(id: u64, session: str, method: str, params: str) -> str {
+    let on_session = if session.is_empty() { "" } else { ",\"sessionId\":${json_string(session)}" }
+    "{\"id\":$id,\"method\":${json_string(method)}$on_session,\"params\":$params}"
+}
+
+/// `s` as a quoted, escaped JSON string.
+priv fn json_string(s: str) -> str { std.json.encode(s) }
+
+/// Reads `frame` on behalf of the caller that waits for the reply to command `id`.
+priv fn classify(frame: str, id: u64) -> Incoming {
+    try { read_frame(frame, id)? } catch {
+        bad => .Malformed { detail: bad.format() },
+    }
+}
+
+/// One pass over the members, because a screenshot reply can be many megabytes long.
+priv fn read_frame(frame: str, id: u64) -> Incoming fails { std.json.Bad } {
+    let got_id: Option<u64> = .None
+    let method: Option<str> = .None
+    let session = ""
+    let result: Option<str> = .None
+    let refused: Option<Incoming> = .None
+    let cur = std.json.Cursor.new(frame)
+    while cur.next_field()? is .Some(member) {
+        if member.key_eq("id") { got_id = .Some(member.value.as_u64()?) }
+        else if member.key_eq("method") { method = .Some(member.value.as_str()?) }
+        else if member.key_eq("sessionId") { session = member.value.as_str()? }
+        else if member.key_eq("result") {
+            result = .Some(std.text.from_utf8_slice(member.value.raw()?) ?? return .Malformed { detail: "result is not UTF-8" })
+        }
+        else if member.key_eq("error") { refused = .Some(refusal(member.value)?) }
+    }
+    if !cur.at_end() { return .Malformed { detail: "unexpected text after the message" } }
+
+    if got_id is .Some(n) {
+        if n != id { return .LateReply { id: n } }
+        if move refused is .Some(why) { return why }
+        if move result is .Some(json) { return .Reply { result: json } }
+        return .Malformed { detail: "reply $n has no result and no error" }
+    }
+    if move method is .Some(name) { return .Event { session, method: name } }
+    // Chrome answers a command it cannot parse with an error that has no id.
+    if refused is .Some(.Refused { detail, .. }) { return .Malformed { detail: detail.clone() } }
+    .Malformed { detail: "message has no id and no method" }
+}
+
+/// Chrome's `error` member, with the extra `data` text it sends for bad parameters.
+priv fn refusal(error: std.json.Cursor) -> Incoming fails { std.json.Bad } {
+    let message = error.str_or("message", "unknown CDP error")?
+    let data = error.str_or("data", "")?
+    let detail = if data.is_empty() { message } else { "$message ($data)" }
+    .Refused { code: error.i64_or("code", 0)?, detail }
+}

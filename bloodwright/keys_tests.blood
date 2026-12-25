@@ -1,0 +1,60 @@
+namespace bloodwright
+
+@tag("unit")
+test "every named key has its key, code, Windows code and text" {
+    let cases: Vec<(str, str, u64, str)> = [
+        ("Enter", "Enter", 13, "\r"),
+        ("Tab", "Tab", 9, ""),
+        ("Escape", "Escape", 27, ""),
+        ("Backspace", "Backspace", 8, ""),
+        ("Delete", "Delete", 46, ""),
+        ("Space", " ", 32, " "),
+        ("ArrowLeft", "ArrowLeft", 37, ""),
+        ("ArrowUp", "ArrowUp", 38, ""),
+        ("ArrowRight", "ArrowRight", 39, ""),
+        ("ArrowDown", "ArrowDown", 40, ""),
+        ("Home", "Home", 36, ""),
+        ("End", "End", 35, ""),
+        ("PageUp", "PageUp", 33, ""),
+        ("PageDown", "PageDown", 34, ""),
+        ("F1", "F1", 112, ""),
+        ("F5", "F5", 116, ""),
+        ("F12", "F12", 123, ""),
+    ]
+    for (name, key, windows_code, text) in move cases {
+        assert find_key(name)? == Key { key, code: name, windows_code, text, shift: false }
+    }
+    assert find_key(" ")? == find_key("Space")?
+}
+
+@tag("unit")
+test "every printable ASCII character is a key that types itself" {
+    let characters = r##" !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~"##
+    assert characters.len() == 95
+    let shifted = r##"!"#$%&()*+:<>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ^_{|}~"##
+    for i in 0..characters.len() {
+        let one = characters[i..i + 1].clone()
+        let key = find_key(one)?
+        assert key.key == one && key.text == one
+        assert key.shift == shifted.contains(one)
+    }
+    assert find_key("a")? == Key { key: "a", code: "KeyA", windows_code: 65, text: "a", shift: false }
+    assert find_key("Z")? == Key { key: "Z", code: "KeyZ", windows_code: 90, text: "Z", shift: true }
+    assert find_key("7")? == Key { key: "7", code: "Digit7", windows_code: 55, text: "7", shift: false }
+    assert find_key("&")? == Key { key: "&", code: "Digit7", windows_code: 55, text: "&", shift: true }
+    assert find_key("?")? == Key { key: "?", code: "Slash", windows_code: 191, text: "?", shift: true }
+}
+
+@tag("unit")
+test "any other name fails at once, lists the keys and sends nothing" {
+    let known = "one character of a US keyboard, F1 to F12, or Enter, Tab, Escape, Backspace, Delete, Space, ArrowLeft, ArrowUp, ArrowRight, ArrowDown, Home, End, PageUp, PageDown"
+    provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        for name in ["", "enter", "Return", "Control+a", "Shift+Tab", "ab", "é", "F0", "F13", "\n"] {
+            let want = "press(${json_string(name)}): not a key; use $known"
+            assert message(try test_page().press(name)) == want
+            assert message(try test_page().locator("#q").press(name)) == want
+        }
+        assert Wire.FakeControl.sent().is_empty()
+        assert Browser.now_ms() == 0
+    }
+}

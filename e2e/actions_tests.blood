@@ -1,0 +1,337 @@
+namespace e2e
+
+// What click, fill and press do to a page, and what the page sees of it.
+
+@tag("chrome")
+test "click is a real click: hover, press and release, focus, and one click event" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(r#"<button id="go">Go</button><script>
+            window.log = []
+            for (const kind of ["mouseover", "pointerdown", "mousedown", "focus", "pointerup", "mouseup", "click", "dblclick"])
+              go.addEventListener(kind, event => log.push(`${kind} ${event.isTrusted} ${event.detail}`))
+        </script>"#)?
+        page.locator("#go").click()?
+        assert page.eval<Vec<str>>("log")? == ["mouseover true 0", "pointerdown true 0", "mousedown true 1", "focus true 0", "pointerup true 0", "mouseup true 1", "click true 1"]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "click works on links over two lines, on what is inside, on labels and on frames" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        // The middle of the box around this link is not on the link.
+        page.set_content("<p style='width: 300px; font: 16px monospace'>aaaaaaaaaaaaaaaaaaaaaaaa <a id=go>bbbb cccc</a> dddddddddddddd</p>$COUNT_CLICKS")?
+        assert page.eval<u64>("go.getClientRects().length")? == 2
+        page.locator("#go").click()?
+        page.set_content("<a id=go><div style='height: 40px'><img id=in width=30 height=30></div></a><label id=label><input id=box type=checkbox> I agree</label>$COUNT_CLICKS")?
+        page.locator("#go").click()?
+        page.locator("#box").click()?
+        assert page.eval<bool>("box.checked")?
+        page.by_text("I agree").click()?
+        assert !page.eval<bool>("box.checked")?
+        page.set_content("<iframe id=frame srcdoc='<script>onclick = () => { parent.inside = 1 }</script>'></iframe>")?
+        page.locator("#frame").click()?
+        assert page.eval<u64>("window.inside")? == 1
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "click needs one element: several fail at once, and nth picks one" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<button id=a class=b>1</button><button id=b class=b>2</button><button id=c class=b>3</button><input class=q><input class=q>$COUNT_CLICKS")?
+        let started = bloodwright.Browser.now_ms()
+        assert message(try page.locator(".b").click()) == "locator(\".b\"): matched 3 elements; add .nth(i) or a narrower selector"
+        assert message(try page.locator(".b").press("Enter")) == "locator(\".b\"): matched 3 elements; add .nth(i) or a narrower selector"
+        assert message(try page.locator(".q").fill("x")) == "locator(\".q\"): matched 2 elements; add .nth(i) or a narrower selector"
+        assert bloodwright.Browser.now_ms() - started < 3_000
+        page.locator(".b").nth(1).click()?
+        page.locator(".b").nth(2).click()?
+        page.locator(".q").nth(1).fill("x")?
+        assert page.eval<Vec<str>>("clicks")? == ["b", "c"]
+        assert page.locator(".q").nth(1).value()? == "x"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a click that closes its page returns, and the page says that it is closed" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<button onclick='window.close()'>Close</button>")?
+        page.by_text("Close").click()?
+        assert message(try page.locator("button").wait_for_text("Open")).ends_with(" failed: the page is closed")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a click whose handler opens a dialog does not hang" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<button onclick=\"this.innerText = confirm('Sure?')\" onmousedown=\"alert('down')\">Ask</button>")?
+        page.locator("button").click()?
+        assert page.locator("button").text()? == "false"
+        context.close()?
+    }
+}
+
+/// Notes every event of an edit that is a real one, and what a framework that keeps its own copy
+/// of the value, as React does, makes of an `input` event.
+const WATCH: str = r#"<button id="next">Next</button><script>
+    window.log = []
+    for (const kind of ["beforeinput", "input", "change"]) q.addEventListener(kind, event => { if (event.isTrusted) log.push(kind) })
+    if ("value" in q) {
+      const plain = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(q), "value")
+      let copy = q.value
+      Object.defineProperty(q, "value", { get() { return plain.get.call(q) }, set(value) { copy = value; plain.set.call(q, value) } })
+      q.addEventListener("input", () => { if (plain.get.call(q) !== copy) log.push("noticed"); copy = plain.get.call(q) })
+    }
+</script>"#
+
+@tag("chrome")
+test "fill replaces the value of every kind of text field as an edit by a person does" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        for (field, text) in [
+            ("<input id=q value=old>", "it's \"new\" 🧪"),
+            ("<input id=q type=text value=old>", "new"),
+            ("<input id=q type=email value=old@example.test>", "ada@example.test"),
+            ("<input id=q type=password value=old>", "correct horse"),
+            ("<input id=q type=search value=old>", "blood"),
+            ("<input id=q type=number value=7>", "-4.5"),
+            ("<input id=q type=tel value=112>", "+31 20 555"),
+            ("<input id=q type=url value=http://old.test/>", "http://new.test/"),
+            ("<input id=q type=nonsense value=old>", "new"),
+            ("<textarea id=q>old</textarea>", "new"),
+        ] {
+            page.set_content("$field$WATCH")?
+            let q = page.locator("#q")
+            q.fill(text)?
+            assert q.value()? == text
+            assert page.eval<Vec<str>>("log")? == ["beforeinput", "input", "noticed"]
+            assert page.eval<str>("document.activeElement.id")? == "q"
+            // `change` comes when the field is left, as for a person.
+            page.locator("#next").click()?
+            assert page.eval<str>("log.join(' ')")? == "beforeinput input noticed change"
+            page.run("log = []")?
+            q.fill("")?
+            assert q.value()? == ""
+            page.locator("#next").click()?
+            assert page.eval<str>("log.join(' ')")? == "beforeinput input noticed change"
+        }
+        let note = "one\ntwo\n\nfour"
+        page.set_content("<textarea id=q>old</textarea>$WATCH")?
+        page.locator("#q").fill(note)?
+        assert page.locator("#q").value()? == note
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "fill replaces the text of an editable element" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<div id=q contenteditable>old <i>text</i><p>more</p></div>$WATCH")?
+        let q = page.locator("#q")
+        q.fill("new")?
+        assert q.text()? == "new"
+        assert page.eval<str>("log.join(' ')")? == "beforeinput input"
+        q.fill("")?
+        assert q.text()? == ""
+        // One paragraph in an editor, and not what is beside it.
+        page.set_content("<div contenteditable><p id=q>first</p><p id=r>second</p></div>")?
+        page.locator("#q").fill("changed")?
+        assert page.locator("#q").text()? == "changed"
+        assert page.locator("#r").text()? == "second"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "fill waits until the field can be changed" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        for (attributes, why, mend) in [
+            ("readonly", "readonly", "q.readOnly = false"),
+            ("disabled", "disabled", "q.disabled = false"),
+            ("hidden", "hidden: <input#q> is not displayed", "q.hidden = false"),
+        ] {
+            page.set_content("<input id=q value=old $attributes>")?
+            let q = page.locator("#q")
+            let said = message(try q.clone().with_timeout(60).fill("new"))
+            assert said.starts_with("fill locator(\"#q\"): timed out after 60ms; element was $why (checked ")
+            assert q.value()? == "old"
+            page.run("setTimeout(() => { $mend }, 150)")?
+            q.fill("new")?
+            assert q.value()? == "new"
+        }
+        // A covered field can be filled, and so can one far down the page.
+        page.set_content("<div style='height: 3000px'></div><input id=q><div style='position: fixed; inset: 0'></div>")?
+        page.locator("#q").fill("new")?
+        assert page.locator("#q").value()? == "new"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "what is not made for text cannot be filled, and says so at once" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let started = bloodwright.Browser.now_ms()
+        for (element, why) in [
+            ("<div id=q>x</div>", "<div#q> cannot be filled"),
+            ("<select id=q><option>x</select>", "<select#q> cannot be filled"),
+            ("<input id=q type=checkbox>", "<input#q> of type checkbox cannot be filled"),
+            ("<input id=q type=date>", "<input#q> of type date cannot be filled"),
+            ("<input id=q type=number value=3>", "<input#q> takes only a number"),
+        ] {
+            page.set_content(element)?
+            assert (try page.locator("#q").fill("abc")).err() == .Some(.Selector { target: "locator(\"#q\")", detail: why.clone() })
+        }
+        assert bloodwright.Browser.now_ms() - started < 5_000
+        assert page.locator("#q").value()? == "3"
+        context.close()?
+    }
+}
+
+const FORM: str = r#"<title>Form</title>
+<form onsubmit="document.title = 'sent ' + user.value; return false"><input id="user"><input id="word"><button id="send">Send</button></form>"#
+
+@tag("chrome")
+test "Enter submits a form, Tab moves the focus and a character is typed" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(FORM)?
+        let user = page.locator("#user")
+        user.fill("ad")?
+        user.press("a")?
+        assert user.value()? == "ada"
+        page.press("Tab")?
+        assert page.eval<str>("document.activeElement.id")? == "word"
+        for key in ["B", "Space", "7", "?", "\"", "-", "Backspace"] { page.press(key)? }
+        assert page.locator("#word").value()? == "B 7?\""
+        // `change` comes with Enter too, before the form is sent.
+        page.run("word.onchange = () => { window.changed = document.title }")?
+        page.locator("#word").press("Enter")?
+        assert page.title()? == "sent ada"
+        assert page.eval<str>("window.changed")? == "Form"
+        page.run("document.title = ''")?
+        page.locator("#send").press("Space")?
+        assert page.title()? == "sent ada"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "Enter that leads to another page returns, and the next read is of the new page" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        for _ in 0..10 {
+            page.goto(page_file("link.html")?)?
+            page.locator("a").press("Enter")?
+            assert page.locator("#news").text()? == "Only here"
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "every key reaches the page with its name, its code and what it types" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<textarea id=q></textarea><script>window.log = []; for (const kind of ['keydown', 'keyup']) q.addEventListener(kind, event => log.push([kind, event.key, event.code, event.keyCode, event.shiftKey].join(' ')))</script>")?
+        let typed = r##" !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~"##
+        page.locator("#q").press("Enter")?
+        for i in 0..typed.len() { page.press(typed[i..i + 1].clone())? }
+        assert page.locator("#q").value()? == "\n$typed"
+        page.run("log = []")?
+        let named: Vec<(str, u64)> = [("Escape", 27), ("Home", 36), ("End", 35), ("PageUp", 33), ("PageDown", 34), ("ArrowLeft", 37), ("ArrowUp", 38), ("ArrowRight", 39), ("ArrowDown", 40), ("F1", 112), ("F12", 123)]
+        for (key, number) in named {
+            page.press(key)?
+            assert page.eval<Vec<str>>("log.splice(0)")? == ["keydown $key $key $number false", "keyup $key $key $number false"]
+        }
+        page.press("?")?
+        assert page.eval<Vec<str>>("log.splice(0)")? == ["keydown ? Slash 191 true", "keyup ? Slash 191 true"]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "the keys that edit and move do so" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<textarea id=q></textarea>")?
+        let q = page.locator("#q")
+        q.fill("one\ntwo")?
+        // Each letter marks the place that the key before it led to.
+        for key in ["Home", "a", "ArrowUp", "b", "End", "c", "ArrowLeft", "Backspace", "ArrowRight", "d", "ArrowDown", "Home", "Delete", "e"] { page.press(key)? }
+        assert q.value()? == "obncd\netwo"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a key with nothing focused goes to the page" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.press("Escape")?
+        page.set_content("<div style='height: 5000px'></div><script>window.keys = []; document.onkeydown = event => keys.push(event.key)</script>")?
+        page.press("a")?
+        page.press("Enter")?
+        page.locator("body").press("Escape")?
+        assert page.eval<Vec<str>>("keys")? == ["a", "Enter", "Escape"]
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "press waits as click does, and needs an element that can have the focus" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<input id=q disabled><p id=text>x</p><div id=modal style='position: fixed; inset: 0'></div>")?
+        let q = page.locator("#q")
+        assert message(try q.clone().with_timeout(60).press("a")).starts_with("press locator(\"#q\"): timed out after 60ms; element was disabled (checked ")
+        page.run("q.disabled = false")?
+        assert message(try q.clone().with_timeout(60).press("a")).contains("; element was covered by <div#modal> (checked ")
+        page.run("setTimeout(() => modal.remove(), 100)")?
+        q.press("a")?
+        assert q.value()? == "a"
+        assert message(try page.locator("#text").press("b")) == "locator(\"#text\"): <p#text> cannot take the focus"
+        assert q.value()? == "a"
+        assert message(try q.press("Return")).starts_with("press(\"Return\"): not a key; use ")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a field in each of several pages has the focus of its own" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let pages: Vec<bloodwright.Page> = []
+        for _ in 0..3 { pages.push(context.new_page()?) }
+        for page in pages { page.set_content(FORM)? }
+        for page in pages { page.locator("#user").fill("a")? }
+        for page in pages { page.press("b")? }
+        for page in pages { assert page.locator("#user").value()? == "ab" }
+        context.close()?
+    }
+}

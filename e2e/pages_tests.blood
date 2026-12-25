@@ -1,0 +1,418 @@
+namespace e2e
+
+// Every test takes a context of its own, so all of them can share one browser and run at once.
+
+@derive(std.Json, std.Eq, std.Show)
+struct Product { name: str, price: f64, tags: Vec<str> }
+
+/// A port on this machine that takes connections and never answers.
+fn silent_port() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+/// A port on this machine that was free a moment ago, so that nobody listens there.
+fn closed_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = silent_port()?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.local_port(socket)?
+}
+
+@tag("chrome")
+test "a new page is empty and ready" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        assert page.url()? == "about:blank"
+        assert page.title()? == ""
+        context.close()?
+        // The same in the default context, which nobody closes for us.
+        let other = bloodwright.new_page()?
+        assert other.url()? == "about:blank"
+        other.close()?
+    }
+}
+
+@tag("chrome")
+test "goto opens data and file pages, one after the other" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.goto("data:text/html,<title>From data</title>")?
+        assert page.title()? == "From data"
+        assert page.url()? == "data:text/html,<title>From data</title>"
+        let plain = page_file("plain.html")?
+        for _ in 0..3 {
+            page.goto(plain)?
+            assert page.title()? == "Plain"
+            assert page.url()? == plain
+            page.goto(page_file("news.html")?)?
+            assert page.title()? == "Local News"
+        }
+        page.goto("about:blank")?
+        assert page.url()? == "about:blank"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "goto returns only after the load event" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        // The page changes its title in its own load event, 300 ms after it was parsed.
+        page.goto(page_file("slow.html")?)?
+        assert page.title()? == "Loaded"
+        // Again from the same document, whose own load is long over.
+        page.goto(page_file("slow.html")?)?
+        assert page.title()? == "Loaded"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "goto follows a redirect made by the page" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.goto(page_file("redirect.html")?)?
+        assert page.title()? == "Plain"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "goto to a fragment stays in the document and returns" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let plain = page_file("plain.html")?
+        page.goto(plain)?
+        page.run("window.kept = true")?
+        for _ in 0..2 {
+            page.goto("$plain#part")?
+            assert page.url()? == "$plain#part"
+            assert page.eval<bool>("window.kept")?
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a failed navigation is Error.Navigation, and the page can go elsewhere" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let dead = "http://127.0.0.1:${closed_port()?}/"
+        for (url, why) in [(dead, "net::ERR_CONNECTION_REFUSED"), (page_file("no-such-page.html")?, "net::ERR_FILE_NOT_FOUND"), ("not a url", "not a valid URL")] {
+            let r = try page.goto(url)
+            assert r.err() == .Some(.Navigation { url: url.clone(), detail: why.clone() })
+            page.goto(page_file("plain.html")?)?
+            assert page.title()? == "Plain"
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "set_content replaces the document, runs its scripts and waits for load" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        for i in 0..5u64 {
+            page.set_content("<title>Page $i</title><p>\"é\" &amp; co</p><script>addEventListener('load', () => { window.loads = (window.loads ?? 0) + 1 })</script>")?
+            assert page.title()? == "Page $i"
+            assert page.eval<str>("document.querySelector('p').innerText")? == "\"é\" & co"
+            assert page.eval<str>("document.readyState")? == "complete"
+        }
+        assert page.eval<u64>("window.loads")? == 5
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "content that never finishes loading times out after with_timeout, and the page still works" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let socket = silent_port()?
+        defer std.sys.Net.close_quiet(move socket)
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?.with_timeout(300)
+        for i in 0..3 {
+            let started = bloodwright.Browser.now_ms()
+            let r = try page.set_content("<p>text $i</p><img src='http://127.0.0.1:${std.sys.Net.local_port(socket)?}/$i.png'>")
+            assert r.err().map { move e => e.message() } == .Some("set_content: timed out after 300ms; the page was still loading")
+            let waited = bloodwright.Browser.now_ms() - started
+            assert waited >= 300 && waited < 2_000
+            assert page.eval<str>("document.querySelector('p').innerText")? == "text $i"
+            // The new content must not inherit the hanging load, whichever way it comes.
+            if i < 2 { page.set_content("<title>Better</title>")? } else { page.goto("data:text/html,<title>Better</title>")? }
+            assert page.title()? == "Better"
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "eval decodes numbers, text, structs, lists, options and promises" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        assert page.eval<u64>("6 * 7")? == 42
+        assert page.eval<i64>("-3")? == -3
+        assert page.eval<u64>("-0")? == 0
+        assert page.eval<f64>("1 / 4")? == 0.25
+        assert page.eval<str>("'tab\\t \"é\" ' + String.fromCodePoint(0x1F9EA)")? == "tab\t \"é\" 🧪"
+        assert page.eval<bool>("1 < 2")?
+        let lamp = Product { name: "Lamp", price: 19.5, tags: ["home", "light"] }
+        assert page.eval<Product>("({ name: 'Lamp', price: 19.5, tags: ['home', 'light'], extra: 1 })")? == lamp
+        assert page.eval<Vec<Product>>("[1, 2].map(n => ({ name: 'P' + n, price: n, tags: [] }))")?.len() == 2
+        assert page.eval<Option<str>>("document.querySelector('#none')?.id ?? null")? == .None
+        assert page.eval<Option<str>>("undefined")? == .None
+        assert page.eval<Option<str>>("'some'")? == .Some("some")
+        assert page.eval<u64>("new Promise(done => setTimeout(() => done(9), 20))")? == 9
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "eval says what went wrong: a throw, a rejection, a syntax error, the wrong shape" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        for (script, message) in [
+            ("nope", "JavaScript threw: ReferenceError: nope is not defined"),
+            ("throw 'plain text'", "JavaScript threw: plain text"),
+            ("Promise.reject(new Error('later'))", "JavaScript threw: Error: later"),
+            ("undefined", "JavaScript result has the wrong shape: expected u64, found undefined"),
+            ("0 / 0", "JavaScript result has the wrong shape: NaN has no JSON form"),
+            ("Symbol('s')", "JavaScript result has the wrong shape: this kind of value has no JSON form"),
+            ("window", "JavaScript result has the wrong shape: a value that is nested without end has no JSON form"),
+        ] {
+            assert (try page.eval<u64>(script)).err().map { move e => e.message() } == .Some(message.clone())
+        }
+        let .Err(.Script { detail }) = try page.eval<u64>("1 +") else { fail bloodwright.Error.Closed { during: "a syntax error" } }
+        assert detail.starts_with("SyntaxError: ")
+        let .Err(.Decode { detail: shape }) = try page.eval<Product>("5") else { fail bloodwright.Error.Closed { during: "the wrong shape" } }
+        assert shape.contains("Product")
+        // None of it hurt the page.
+        assert page.eval<u64>("1")? == 1
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "run takes statements, awaits a promise, ignores any value and reports a throw" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.run("window.a = 1; window.a += 1; window")?
+        assert page.eval<u64>("window.a")? == 2
+        page.run("new Promise(done => setTimeout(() => { window.a = 3; done(document) }, 20))")?
+        assert page.eval<u64>("window.a")? == 3
+        assert (try page.run("throw new TypeError('bad')")).err() == .Some(.Script { detail: "TypeError: bad" })
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a navigation during eval ends it at once, and the next eval sees the new document" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.goto(page_file("plain.html")?)?
+        for _ in 0..3 {
+            let r = try page.eval<u64>("location.reload(); new Promise(() => {})")
+            // `is_context_lost` in the library must know these words.
+            assert r == .Err(.Protocol { method: "Runtime.evaluate", detail: "Inspected target navigated or closed" })
+        }
+        assert page.eval<u64>("1")? == 1
+        assert page.url()? == page_file("plain.html")?
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a text of 6 MiB arrives whole" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let text = page.eval<str>("'<' + '0123456789abcdef'.repeat(6 * 65536) + '>'")?
+        assert text.len() == 6 * 1024 * 1024 + 2
+        assert text.starts_with("<0123456789abcdef0123")
+        assert text.ends_with("cdef0123456789abcdef>")
+        assert page.eval<u64>("1")? == 1
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a screenshot is a PNG of the visible page" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let blank = page.screenshot()?.bytes
+        page.goto(page_file("news.html")?)?
+        let png = page.screenshot()?.bytes
+        for image in [blank.clone(), png.clone()] { assert image.slice(0, 8) == [0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'] }
+        assert png.len() > 5_000
+        assert png.len() > blank.len()
+        // Width and height are the two numbers after the chunk name.
+        assert png.slice(12, 16) == ['I', 'H', 'D', 'R']
+        let width = png[18].to_u64() * 256 + png[19].to_u64()
+        assert width == page.eval<u64>("innerWidth * devicePixelRatio")?
+        context.close()?
+    }
+}
+
+fn page_closed(method: str) -> bloodwright.Error { .Protocol { method: method.clone(), detail: "the page is closed" } }
+
+@tag("chrome")
+test "a closed page says so" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let other = context.new_page()?
+        let handle = page.clone()
+        page.close()?
+        assert (try handle.eval<u64>("1")) == .Err(page_closed("Runtime.evaluate"))
+        assert (try handle.goto("about:blank")).err() == .Some(page_closed("Page.navigate"))
+        assert (try handle.set_content("")).err() == .Some(page_closed("Page.stopLoading"))
+        assert (try handle.screenshot()).err() == .Some(page_closed("Page.captureScreenshot"))
+        assert (try handle.close()).err() == .Some(page_closed("Target.closeTarget"))
+        assert other.eval<u64>("1")? == 1
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a page that closes itself ends the running call at once" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let started = bloodwright.Browser.now_ms()
+        assert (try page.run("window.close(); new Promise(() => {})")).err() == .Some(page_closed("Runtime.evaluate"))
+        assert bloodwright.Browser.now_ms() - started < 5_000
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "two contexts share no storage" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let ada = bloodwright.new_context()?
+        let bob = bloodwright.new_context()?
+        let first = ada.new_page()?
+        let second = ada.new_page()?
+        let other = bob.new_page()?
+        let plain = page_file("plain.html")?
+        for page in [first.clone(), second.clone(), other.clone()] { page.goto(plain)? }
+        first.run("localStorage.setItem('user', 'ada')")?
+        assert second.eval<Option<str>>("localStorage.getItem('user')")? == .Some("ada")
+        assert other.eval<Option<str>>("localStorage.getItem('user')")? == .None
+        ada.close()?
+        bob.close()?
+    }
+}
+
+@tag("chrome")
+test "every page of a context is visible and keeps painting, not just the newest" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let pages: Vec<bloodwright.Page> = []
+        for _ in 0..3 { pages.push(context.new_page()?) }
+        for page in pages {
+            assert page.eval<str>("document.visibilityState")? == "visible"
+            let painted = "Promise.race([new Promise(done => requestAnimationFrame(() => done(true))), new Promise(done => setTimeout(() => done(false), 3000))])"
+            assert page.eval<bool>(painted)?
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "closing a context closes its pages and no others" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let ada = bloodwright.new_context()?
+        let bob = bloodwright.new_context()?
+        let one = ada.new_page()?
+        let two = ada.new_page()?
+        let other = bob.new_page()?
+        let gone = ada.clone()
+        ada.close()?
+        for page in [one, two] { assert (try page.title()) == .Err(page_closed("Runtime.evaluate")) }
+        let r = try gone.new_page()
+        assert r.err() == .Some(.Protocol { method: "Target.createTarget", detail: "the context is closed" })
+        assert other.eval<u64>("1")? == 1
+        bob.close()?
+    }
+}
+
+@tag("chrome")
+test "dialogs are dismissed and never hang a page" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.run("alert('hi')")?
+        assert !page.eval<bool>("confirm('sure?')")?
+        assert page.eval<Option<str>>("prompt('name?', 'ada')")? == .None
+        // While a page loads.
+        page.set_content("<title>Talks</title><script>alert('one'); alert('two')</script>")?
+        assert page.title()? == "Talks"
+        // Behind the back of a pause.
+        page.run("window.passed = 0; setTimeout(() => { alert('late'); window.passed = 1 }, 20)")?
+        bloodwright.Browser.pause(500)?
+        assert page.eval<u64>("window.passed")? == 1
+        // During a call to another page.
+        let other = context.new_page()?
+        page.run("setTimeout(() => { alert('later'); window.passed = 2 }, 20)")?
+        assert other.eval<u64>("new Promise(done => setTimeout(() => done(5), 500))")? == 5
+        assert page.eval<u64>("window.passed")? == 2
+        context.close()?
+    }
+}
+
+@derive(std.Json)
+struct TargetInfo { title: str, browserContextId: str }
+
+@derive(std.Json)
+struct TargetsReply { targetInfos: Vec<TargetInfo> }
+
+/// The browser's own id of the context that has a page with this title.
+fn context_id(title: str) -> str needs { bloodwright.Browser } fails { bloodwright.Error, std.json.Bad, std.NotFound } {
+    let reply = bloodwright.Browser.call("", "Target.getTargets", "{}", 5000)?
+    for target in std.json.decode<TargetsReply>(reply)?.targetInfos {
+        if target.title == title { return target.browserContextId.clone() }
+    }
+    fail std.NotFound {}
+}
+
+@derive(std.Json)
+struct Cookie { name: str, value: str }
+
+@derive(std.Json)
+struct CookiesReply { cookies: Vec<Cookie> }
+
+/// "name=value" for every cookie of a context.
+fn cookies_of(id: str) -> Vec<str> needs { bloodwright.Browser } fails { bloodwright.Error, std.json.Bad } {
+    let reply = bloodwright.Browser.call("", "Storage.getCookies", "{\"browserContextId\":\"$id\"}", 5000)?
+    ["${cookie.name}=${cookie.value}" for cookie in std.json.decode<CookiesReply>(reply)?.cookies]
+}
+
+@tag("chrome")
+test "a cookie of one context does not exist in another" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let ada = bloodwright.new_context()?
+        let bob = bloodwright.new_context()?
+        // Pages from files have no cookies, so these are set and read through Chrome itself. The
+        // titles are unique, because tests can share the browser.
+        ada.new_page()?.set_content("<title>Cookies of Ada</title>")?
+        bob.new_page()?.set_content("<title>Cookies of Bob</title>")?
+        let first = context_id("Cookies of Ada")?
+        let second = context_id("Cookies of Bob")?
+        assert first != second
+        let _ = bloodwright.Browser.call("", "Storage.setCookies", "{\"browserContextId\":\"$first\",\"cookies\":[{\"name\":\"user\",\"value\":\"ada\",\"url\":\"http://127.0.0.1/\"}]}", 5000)?
+        assert cookies_of(first)? == ["user=ada"]
+        assert cookies_of(second)?.is_empty()
+        ada.close()?
+        bob.close()?
+    }
+}

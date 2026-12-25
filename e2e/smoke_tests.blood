@@ -1,0 +1,180 @@
+namespace e2e
+
+/// What `program` prints. Fails unless it exits with 0.
+fn run(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    std.sys.Process.run(cmd)?.stdout
+}
+
+fn remove_folder(path: str) needs { std.sys.Process } { let _ = run("/bin/rm", ["-rf", path.clone()]) ?? return }
+
+/// A folder that does not exist yet, for a test that must know its browser's profile.
+fn new_profile_path() -> str needs { std.sys.Env, std.sys.Random } fails { std.os.Errno } {
+    std.path.join(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", "bloodwright-named-${std.enc.hex_str(std.sys.Random.bytes(16)?)}")
+}
+
+/// The address of the browser that uses `profile`. Chrome writes its port and path there.
+fn endpoint_of(profile: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let lines = run("/bin/cat", ["$profile/DevToolsActivePort"])?.lines()
+    "ws://127.0.0.1:${lines[0]}${lines[1]}"
+}
+
+/// `BLOODWRIGHT_ENDPOINT` set to `value`, or unset.
+fn endpoint_patch(value: Option<str>) -> std.sys.EnvPatch fails { std.Malformed } {
+    if value is .Some(endpoint) { std.sys.EnvPatch.new().set("BLOODWRIGHT_ENDPOINT", endpoint)? }
+    else { std.sys.EnvPatch.new().unset("BLOODWRIGHT_ENDPOINT") }
+}
+
+@derive(std.Json)
+struct ProcessInfo { id: u64, r#type: str }
+
+@derive(std.Json)
+struct ProcessInfoReply { processInfo: Vec<ProcessInfo> }
+
+/// The process id of the browser itself, not of its helpers.
+fn browser_pid() -> u64 needs { bloodwright.Browser } fails { bloodwright.Error, std.json.Bad, std.NotFound } {
+    let reply = bloodwright.Browser.call("", "SystemInfo.getProcessInfo", "{}", 5000)?
+    for process in std.json.decode<ProcessInfoReply>(reply)?.processInfo {
+        if process.r#type == "browser" { return process.id }
+    }
+    fail std.NotFound {}
+}
+
+@tag("chrome")
+test "a launched browser reports its version" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        assert bloodwright.version()?.contains("Chrome/")
+    }
+}
+
+@tag("chrome")
+test "two browsers launched at once do not collide" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let first = browser_pid()?
+        provide { bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+            assert browser_pid()? != first
+        }
+        assert browser_pid()? == first
+    }
+}
+
+@tag("chrome")
+test "Wire.Connect uses a running browser and leaves it and its profile alone" {
+    provide { std.sys.Host } {
+        let profile = new_profile_path()?
+        defer remove_folder(profile)
+        provide { bloodwright.Wire.Launch(bloodwright.LaunchOptions { profile_dir: profile.clone() }), bloodwright.Browser.Live } {
+            let pid = browser_pid()?
+            let endpoint = endpoint_of(profile)?
+            provide { bloodwright.Wire.Connect(endpoint.clone()), bloodwright.Browser.Live } {
+                assert browser_pid()? == pid
+            }
+            provide { bloodwright.Wire.Connect(endpoint.replace("127.0.0.1", "localhost")), bloodwright.Browser.Live } {
+                assert browser_pid()? == pid
+            }
+            assert browser_pid()? == pid
+        }
+        // The user named this profile, so stopping the browser must not delete it.
+        let _ = run("/bin/test", ["-d", profile.clone()])?
+    }
+}
+
+@tag("chrome")
+test "connecting to a dead port is Error.Connect" {
+    provide { std.sys.Host } {
+        let endpoint = "ws://127.0.0.1:1/devtools/browser/none"
+        let r: Result<str, bloodwright.Error> = try {
+            provide { bloodwright.Wire.Connect(endpoint.clone()), bloodwright.Browser.Live } { bloodwright.version()? }
+        }
+        assert r == .Err(.Connect { endpoint, detail: "connection refused" })
+    }
+}
+
+@tag("chrome")
+test "Wire.Auto connects to BLOODWRIGHT_ENDPOINT when it is set" {
+    provide { std.sys.Host } {
+        let profile = new_profile_path()?
+        defer remove_folder(profile)
+        provide { bloodwright.Wire.Launch(bloodwright.LaunchOptions { profile_dir: profile.clone() }), bloodwright.Browser.Live } {
+            let pid = browser_pid()?
+            let patch = endpoint_patch(.Some(endpoint_of(profile)?))?
+            // This executable does not exist, so only a connection can succeed.
+            let options = bloodwright.LaunchOptions { executable: "/nonexistent/chrome" }
+            provide { std.sys.Env.Overlay(move patch), bloodwright.Wire.Auto(move options), bloodwright.Browser.Live } {
+                assert browser_pid()? == pid
+            }
+            assert browser_pid()? == pid
+        }
+    }
+}
+
+@tag("chrome")
+test "Wire.Auto launches a browser when BLOODWRIGHT_ENDPOINT is unset or empty" {
+    provide { std.sys.Host } {
+        let patches: Vec<std.sys.EnvPatch> = [endpoint_patch(.None)?, endpoint_patch(.Some(""))?]
+        for patch in move patches {
+            provide { std.sys.Env.Overlay(patch), bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+                assert bloodwright.version()?.contains("Chrome/")
+            }
+        }
+    }
+}
+
+@tag("chrome")
+test "a wrong executable fails at once with Error.Launch and the reason" {
+    provide { std.sys.Host } {
+        let started = std.sys.Clock.now()
+        let r: Result<str, bloodwright.Error> = try {
+            let options = bloodwright.LaunchOptions { executable: "/nonexistent/chrome" }
+            provide { bloodwright.Wire.Launch(move options), bloodwright.Browser.Live } { bloodwright.version()? }
+        }
+        let .Err(.Launch { detail }) = r else { fail bloodwright.Error.Closed { during: "a launch that should have failed" } }
+        assert detail.starts_with("/nonexistent/chrome exited before it was ready; it printed: ")
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}
+
+@tag("chrome")
+test "a program that never reports an address fails after start_timeout_ms" {
+    provide { std.sys.Host } {
+        let options = bloodwright.LaunchOptions { executable: "/usr/bin/yes", start_timeout_ms: 300 }
+        let r: Result<str, bloodwright.Error> = try {
+            provide { bloodwright.Wire.Launch(move options), bloodwright.Browser.Live } { bloodwright.version()? }
+        }
+        assert r == .Err(.Launch { detail: "/usr/bin/yes did not report a DevTools address within 300ms" })
+    }
+}
+
+@tag("chrome")
+test "killing the browser fails the next calls with Error.Closed" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let pid = browser_pid()?
+        std.sys.Process.kill(pid, 9)?
+        for _ in 0..2 {
+            let r = try bloodwright.version()
+            assert r == .Err(.Closed { during: "Browser.getVersion" })
+        }
+        let paused = try bloodwright.Browser.pause(50)
+        assert paused.err() == .Some(.Closed { during: "pause" })
+    }
+}
+
+@tag("chrome")
+test "a pause on a quiet browser takes its time and the connection still works" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let started = bloodwright.Browser.now_ms()
+        bloodwright.Browser.pause(600)?
+        assert bloodwright.Browser.now_ms() - started >= 600
+        assert bloodwright.version()?.contains("Chrome/")
+    }
+}
+
+@tag("chrome")
+test "a browser that logs a lot does not stall" {
+    let options = bloodwright.LaunchOptions { args: ["--enable-logging=stderr", "--v=3"] }
+    provide { std.sys.Host, bloodwright.Wire.Launch(move options), bloodwright.Browser.Live } {
+        // Enough to fill the pipe Chrome logs to several times over.
+        for _ in 0..40 { let _ = bloodwright.Browser.call("", "Target.createTarget", r#"{"url":"about:blank"}"#, 5000)? }
+    }
+}

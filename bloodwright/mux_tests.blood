@@ -1,0 +1,109 @@
+namespace bloodwright
+
+@tag("unit")
+test "command ids count up from 1" {
+    let m = mux_new()
+    assert mux_next_id(mut m) == 1
+    assert mux_next_id(mut m) == 2
+    assert mux_next_id(mut m) == 3
+}
+
+@tag("unit")
+test "a command for a page carries its session" {
+    assert encode_command(1, "S1", "Runtime.evaluate", r#"{"returnByValue":true}"#) == r#"{"id":1,"method":"Runtime.evaluate","sessionId":"S1","params":{"returnByValue":true}}"#
+}
+
+@tag("unit")
+test "a command for the browser has no sessionId" {
+    assert encode_command(7, "", "Browser.getVersion", "{}") == r#"{"id":7,"method":"Browser.getVersion","params":{}}"#
+}
+
+@tag("unit")
+test "method and session are escaped, params are copied as they are" {
+    let frame = encode_command(1, "s\\1", "a\"b\n", r#"{"text":"q\"\n"}"#)
+    assert frame == r#"{"id":1,"method":"a\"b\n","sessionId":"s\\1","params":{"text":"q\"\n"}}"#
+    let cur = std.json.Cursor.new(frame)
+    assert cur.field("method")?.as_str()? == "a\"b\n"
+    assert cur.field("sessionId")?.as_str()? == "s\\1"
+    assert cur.field("params")?.field("text")?.as_str()? == "q\"\n"
+}
+
+@tag("unit")
+test "the reply to our command gives its raw result" {
+    let frame = r#"{"id":4,"result":{"value": "a\"b", "n":[1, 2]},"sessionId":"S1"}"#
+    assert classify(frame, 4) == .Reply { result: r#"{"value": "a\"b", "n":[1, 2]}"# }
+    assert classify(r#"{"result":{},"id":4}"#, 4) == .Reply { result: "{}" }
+}
+
+@tag("unit")
+test "a CDP error is a refusal with its code and reason" {
+    let plain = r#"{"id":4,"error":{"code":-32602,"message":"No target with given id found"}}"#
+    assert classify(plain, 4) == .Refused { code: -32602, detail: "No target with given id found" }
+    let with_data = r#"{"id":4,"error":{"code":-32602,"message":"Invalid parameters","data":"url: string value expected"}}"#
+    assert classify(with_data, 4) == .Refused { code: -32602, detail: "Invalid parameters (url: string value expected)" }
+}
+
+@tag("unit")
+test "a reply to another command is late, whether it succeeded or not" {
+    assert classify(r#"{"id":3,"result":{}}"#, 4) == .LateReply { id: 3 }
+    assert classify(r#"{"id":3,"error":{"code":-1,"message":"no"}}"#, 4) == .LateReply { id: 3 }
+}
+
+@tag("unit")
+test "a frame with a method and no id is an event" {
+    let page = r#"{"method":"Page.loadEventFired","params":{"timestamp":1.5},"sessionId":"S1"}"#
+    assert classify(page, 4) == .Event { session: "S1", method: "Page.loadEventFired" }
+    let browser = r#"{"method":"Target.targetCreated","params":{"id":4,"sessionId":"inner"}}"#
+    assert classify(browser, 4) == .Event { session: "", method: "Target.targetCreated" }
+}
+
+@tag("unit")
+test "anything else is malformed" {
+    for frame in ["", "hello", "[]", "{", "{}", r#"{"id":4,"result":{}"#, r#"{"id":4,"result":{}} x"#, r#"{"id":"4","result":{}}"#, r#"{"id":4}"#, r#"{"method":5}"#] {
+        assert classify(frame, 4) is .Malformed
+    }
+}
+
+@tag("unit")
+test "an error with no id keeps Chrome's reason" {
+    let frame = r#"{"error":{"code":-32700,"message":"JSON: unexpected end"}}"#
+    assert classify(frame, 4) == .Malformed { detail: "JSON: unexpected end" }
+}
+
+@tag("unit")
+test "taking events empties one session, in order, and leaves the others" {
+    let m = mux_new()
+    mux_keep_event(mut m, "A", "a1")
+    mux_keep_event(mut m, "", "browser1")
+    mux_keep_event(mut m, "B", "b1")
+    mux_keep_event(mut m, "A", "a2")
+    assert mux_take_events(mut m, "A") == ["a1", "a2"]
+    assert mux_take_events(mut m, "A").is_empty()
+    assert mux_take_events(mut m, "") == ["browser1"]
+    mux_keep_event(mut m, "B", "b2")
+    assert mux_take_events(mut m, "B") == ["b1", "b2"]
+}
+
+@tag("unit")
+test "a full buffer drops the oldest event" {
+    let m = mux_new()
+    mux_keep_event(mut m, "B", "first")
+    for i in 0..1_000u64 { mux_keep_event(mut m, "A", "a$i") }
+    assert mux_take_events(mut m, "B").is_empty()
+    mux_keep_event(mut m, "A", "a1000")
+    let kept = mux_take_events(mut m, "A")
+    assert kept.len() == 1_000
+    assert kept[0] == "a1"
+    assert kept[999] == "a1000"
+}
+
+@tag("unit")
+test "the state works behind a shared lock" {
+    let cell = std.sync.Shared.new_mutex(mux_new())
+    defer std.sync.Shared.release_mutex(move cell)
+    let id = std.sync.Shared.with_mutex(cell) { mut m => mux_next_id(mut m) }
+    assert id == 1
+    std.sync.Shared.with_mutex(cell) { mut m => mux_keep_event(mut m, "A", "a1") }
+    let taken = std.sync.Shared.with_mutex(cell) { mut m => mux_take_events(mut m, "A") }
+    assert taken == ["a1"]
+}

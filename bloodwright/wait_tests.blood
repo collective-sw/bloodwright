@@ -1,0 +1,141 @@
+namespace bloodwright
+
+/// A page that answers `n` probes in a row with `value`.
+fn always(value: str, n: u64) -> Vec<Canned> {
+    values([value.clone() for _ in 0..n])
+}
+
+/// A page that navigates away under the commands with the ids `ids`, and then answers `value`.
+fn navigating(ids: Vec<u64>, value: str) -> Vec<Canned> {
+    let script: Vec<Canned> = [Canned { method: "Runtime.evaluate", events: [refused(id, "Inspected target navigated or closed")], result: "" } for id in ids]
+    for answer in move values([value.clone()]) { script.push(answer) }
+    script
+}
+
+fn message<T>(move r: Result<T, Error>) -> str {
+    match move r { .Ok(_) => "no error", .Err(e) => e.message() }
+}
+
+const MISSING: str = r#"{"count":0,"state":"missing"}"#
+
+@tag("unit")
+test "a wait looks at once, then after 20, 20 and every 50 ms, and last at the deadline" {
+    // By the clock: 0, 20, 40, 90, 140, 190, 200.
+    let cases: Vec<(u64, u64)> = [(0, 1), (1, 2), (20, 2), (40, 3), (41, 4), (90, 4), (91, 5), (200, 7), (2000, 43)]
+    for (timeout, checks) in cases {
+        provide { std.sys.Clock.Test, Wire.Fake(always(MISSING, checks)), Browser.Live } {
+            let wait = wait_start("click", "it", timeout)
+            let r = try wait_ready(mut wait, "S1", "probe()")
+            let times = if checks == 1 { "time" } else { "times" }
+            assert r.err() == .Some(.Timeout { action: "click", target: "it", waited_ms: timeout, last: "element was missing (checked $checks $times)" })
+            assert std.sys.Clock.now() == timeout * 1_000_000
+            assert Wire.FakeControl.sent().len() == checks
+        }
+    }
+}
+
+@tag("unit")
+test "a wait ends with the first probe that is ready" {
+    let cases: Vec<(u64, u64)> = [(0, 0), (1, 20), (2, 40), (3, 90), (4, 140), (5, 190)]
+    for (misses, at) in cases {
+        let script = always(MISSING, misses)
+        for answer in move values([r#"{"state":"ready","value":"x"}"#]) { script.push(answer) }
+        provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+            let wait = wait_start("text", "it", 5000)
+            assert wait_ready(mut wait, "S1", "probe()")?.value == .Some("x")
+            assert Browser.now_ms() == at
+        }
+    }
+}
+
+@tag("unit")
+test "a navigation during a probe is not ready, and the new document is asked" {
+    provide { std.sys.Clock.Test, Wire.Fake(navigating([1, 2], r#"{"state":"ready"}"#)), Browser.Live } {
+        let wait = wait_start("text", "it", 5000)
+        let _ = wait_ready(mut wait, "S1", "probe()")?
+        assert Browser.now_ms() == 40
+        assert Wire.FakeControl.sent().len() == 3
+    }
+    provide { std.sys.Clock.Test, Wire.Fake(navigating([1, 2, 3], "0")), Browser.Live } {
+        let wait = wait_start("text", "it", 30)
+        assert message(try wait_ready(mut wait, "S1", "probe()")) == "text it: timed out after 30ms; the page was navigating (checked 3 times)"
+        assert Browser.now_ms() == 30
+    }
+}
+
+@tag("unit")
+test "a page that does not answer uses up the timeout and no more" {
+    provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        let wait = wait_start("text", "it", 1500)
+        assert message(try wait_ready(mut wait, "S1", "probe()")) == "text it: timed out after 1500ms; the page did not answer (checked 1 time)"
+        assert Browser.now_ms() == 1500
+    }
+    // The last look gets a second to answer in, even when no time is left.
+    provide { std.sys.Clock.Test, Wire.Fake(always(MISSING, 1)), Browser.Live } {
+        let wait = wait_start("text", "it", 10)
+        assert message(try wait_ready(mut wait, "S1", "probe()")) == "text it: timed out after 10ms; element was missing, and then the page did not answer (checked 2 times)"
+        assert Browser.now_ms() == 1010
+    }
+}
+
+@tag("unit")
+test "a page that is gone or broken ends the wait at once with that error" {
+    let crashed = r#"{"method":"Inspector.targetCrashed","params":{},"sessionId":"S1"}"#
+    let threw = r#"{"id":1,"result":{"result":{"type":"object"},"exceptionDetails":{"text":"Uncaught","exception":{"type":"string","value":"broken"}}}}"#
+    for (frame, want) in [
+        (refused(1, "Session with given id not found."), "Runtime.evaluate failed: the page is closed"),
+        (crashed, "Runtime.evaluate failed: the page crashed"),
+        (threw, "JavaScript threw: broken"),
+    ] {
+        let script: Vec<Canned> = [Canned { method: "Runtime.evaluate", events: [frame.clone()], result: "" }]
+        provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+            let wait = wait_start("text", "it", 5000)
+            assert message(try wait_ready(mut wait, "S1", "probe()")) == want
+            assert Browser.now_ms() == 0
+        }
+    }
+    provide { std.sys.Clock.Test, LostOnRecv, Browser.Live } {
+        let wait = wait_start("click", "locator(\"#go\")", 5000)
+        assert message(try wait_ready(mut wait, "S1", "probe()")) == "the browser closed during click locator(\"#go\")"
+        assert Browser.now_ms() == 0
+    }
+}
+
+@tag("unit")
+test "a wait that goes on after a ready probe keeps its deadline and its count" {
+    provide { std.sys.Clock.Test, Wire.Fake(always(r#"{"state":"ready"}"#, 4)), Browser.Live } {
+        let wait = wait_start("click", "it", 60)
+        for _ in 0..3 {
+            let _ = wait_ready(mut wait, "S1", "probe()")?
+            wait_retry(mut wait, "the click went elsewhere")?
+        }
+        let _ = wait_ready(mut wait, "S1", "probe()")?
+        assert message(try wait_retry(mut wait, "the click went elsewhere")) == "click it: timed out after 60ms; the click went elsewhere (checked 4 times)"
+        assert Browser.now_ms() == 60
+    }
+}
+
+@tag("unit")
+test "every state that is not ready has a sentence" {
+    for (json, want) in [
+        (MISSING, "element was missing"),
+        (r#"{"count":2,"state":"missing"}"#, "element was missing, only 2 matched"),
+        (r#"{"count":1,"state":"hidden","element":"<div#a>","detail":"is not displayed"}"#, "element was hidden: <div#a> is not displayed"),
+        (r#"{"count":1,"state":"other text","detail":"Loading","value":"Done"}"#, r#"element text was "Loading", not "Done""#),
+        (r#"{"state":"elsewhere","detail":"http://a/"}"#, "the URL was http://a/"),
+        (r#"{"state":"loading","detail":"http://a/"}"#, "the page was still loading"),
+        (r#"{"state":"moving"}"#, "element was moving"),
+        (r#"{"state":"covered","detail":"<div#modal>"}"#, "element was covered by <div#modal>"),
+    ] {
+        assert not_yet(std.json.decode<Probe>(json)?) == want
+    }
+}
+
+@tag("unit")
+test "a timeout quotes at most 200 characters of the page" {
+    let long = ""
+    for _ in 0..201u64 { long.push("é") }
+    let cut = long[0..400].clone()
+    assert not_yet(Probe { state: "other text", detail: long.clone(), value: .Some("Done") }) == "element text was \"$cut...\", not \"Done\""
+    assert not_yet(Probe { state: "elsewhere", detail: long, value: .None }) == "the URL was $cut..."
+}

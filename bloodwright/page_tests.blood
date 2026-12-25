@@ -1,0 +1,263 @@
+namespace bloodwright
+
+/// The page that these tests act on, with no commands sent to get it.
+fn test_page() -> Page { Page { session: "S1", target: "T1", timeout_ms: 5000 } }
+
+fn committed(frame: str, loader: str) -> str {
+    "{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"$frame\",\"loaderId\":\"$loader\"}},\"sessionId\":\"S1\"}"
+}
+
+fn loaded(frame: str, loader: str) -> str {
+    "{\"method\":\"Page.lifecycleEvent\",\"params\":{\"frameId\":\"$frame\",\"loaderId\":\"$loader\",\"name\":\"load\"},\"sessionId\":\"S1\"}"
+}
+
+fn reopened(frame: str) -> str {
+    "{\"method\":\"Page.documentOpened\",\"params\":{\"frame\":{\"id\":\"$frame\",\"loaderId\":\"L1\"}},\"sessionId\":\"S1\"}"
+}
+
+const STARTED: str = r#"{"id":1,"result":{"frameId":"F1","loaderId":"L1"}}"#
+/// The reply to a navigation that stays in the document.
+const STARTED_WITHIN: str = r#"{"id":1,"result":{"frameId":"F1"}}"#
+const FRAME_TREE: str = r#"{"frameTree":{"frame":{"id":"F1","loaderId":"L1"}}}"#
+
+/// A browser that answers `goto` with `frames` alone.
+fn navigation(frames: Vec<str>) -> Vec<Canned> { [Canned { method: "Page.navigate", events: frames.clone(), result: "" }] }
+
+/// A browser that answers the last command of `set_content` with `frames` alone.
+fn new_content(frames: Vec<str>) -> Vec<Canned> {
+    [
+        Canned { method: "Page.stopLoading", events: [], result: "{}" },
+        Canned { method: "Page.getFrameTree", events: [], result: FRAME_TREE },
+        Canned { method: "Page.setDocumentContent", events: frames.clone(), result: "" },
+    ]
+}
+
+fn goto_timeout(last: str) -> Option<Error> { .Some(.Timeout { action: "goto", target: "http://a/", waited_ms: 30_000, last: last.clone() }) }
+
+@tag("unit")
+test "new_page opens, attaches and listens, in the default context" {
+    let script = answers([
+        ("Target.createTarget", r#"{"targetId":"T1"}"#),
+        ("Target.attachToTarget", r#"{"sessionId":"S1"}"#),
+        ("Page.enable", "{}"),
+        ("Page.setLifecycleEventsEnabled", "{}"),
+    ])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = new_page()?
+        assert page.session == "S1" && page.target == "T1" && page.timeout_ms == 5000
+        assert Wire.FakeControl.sent().len() == 4
+        assert !Wire.FakeControl.sent()[0].contains("browserContextId")
+    }
+}
+
+@tag("unit")
+test "a context opens pages in itself and closes by its id" {
+    let script = answers([
+        ("Target.createBrowserContext", r#"{"browserContextId":"C1"}"#),
+        ("Target.createTarget", r#"{"targetId":"T1"}"#),
+        ("Target.attachToTarget", r#"{"sessionId":"S1"}"#),
+        ("Page.enable", "{}"),
+        ("Page.setLifecycleEventsEnabled", "{}"),
+        ("Target.disposeBrowserContext", "{}"),
+    ])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let context = new_context()?
+        let _ = context.new_page()?
+        context.close()?
+        let sent = Wire.FakeControl.sent()
+        assert sent[1].contains(r#""browserContextId":"C1""#)
+        assert sent[5].contains(r#""browserContextId":"C1""#)
+    }
+}
+
+@tag("unit")
+test "a page that cannot be set up is closed again, and the first error is kept" {
+    let script: Vec<Canned> = [
+        Canned { method: "Target.createTarget", events: [], result: r#"{"targetId":"T1"}"# },
+        Canned { method: "Target.attachToTarget", events: [refused(2, "Not allowed")], result: "" },
+        Canned { method: "Target.closeTarget", events: [], result: "{}" },
+    ]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let r = try new_page()
+        assert r.err() == .Some(.Protocol { method: "Target.attachToTarget", detail: "Not allowed" })
+        assert Wire.FakeControl.sent()[2] == r#"{"id":3,"method":"Target.closeTarget","params":{"targetId":"T1"}}"#
+    }
+}
+
+@tag("unit")
+test "goto ends with the load of the document it asked for" {
+    let moved = r#"{"method":"Page.navigatedWithinDocument","params":{"frameId":"F1","url":"http://a/#b"},"sessionId":"S1"}"#
+    let cases: Vec<Vec<str>> = [
+        [STARTED, committed("F1", "L1"), loaded("F1", "L1")],
+        // The events may also come before the reply.
+        [committed("F1", "L1"), loaded("F1", "L1"), STARTED],
+        // The page sends itself on before it has loaded.
+        [STARTED, committed("F1", "L1"), committed("F1", "L2"), loaded("F1", "L2")],
+        // Only the fragment differs, so nothing loads.
+        [STARTED_WITHIN, moved],
+    ]
+    for frames in cases {
+        provide { std.sys.Clock.Test, Wire.Fake(navigation(frames)), Browser.Live } {
+            test_page().goto("http://a/")?
+            assert Browser.now_ms() < 5
+        }
+    }
+}
+
+@tag("unit")
+test "goto is not fooled by the load of another document or frame" {
+    let cases: Vec<Vec<str>> = [
+        [
+            loaded("F1", "L0"),
+            STARTED,
+            committed("F1", "L0"),
+            loaded("F1", "L0"),
+            committed("F1", "L1"),
+            committed("F2", "L2"),
+            loaded("F2", "L2"),
+            r#"{"method":"Page.loadEventFired","params":{},"sessionId":"S1"}"#,
+        ],
+        [STARTED_WITHIN, loaded("F1", "L1")],
+    ]
+    for frames in cases {
+        provide { std.sys.Clock.Test, Wire.Fake(navigation(frames)), Browser.Live } {
+            let r = try test_page().goto("http://a/")
+            assert r.err() == goto_timeout("the page was still loading")
+            assert Browser.now_ms() == 30_000
+        }
+    }
+}
+
+@tag("unit")
+test "a navigation that fails says why at once" {
+    let failed = r#"{"id":1,"result":{"frameId":"F1","loaderId":"L1","errorText":"net::ERR_CONNECTION_REFUSED"}}"#
+    let crashed = r#"{"method":"Inspector.targetCrashed","params":{},"sessionId":"S1"}"#
+    let cases: Vec<(Vec<str>, Error)> = [
+        ([failed], .Navigation { url: "http://a/", detail: "net::ERR_CONNECTION_REFUSED" }),
+        ([refused(1, "Cannot navigate to invalid URL")], .Navigation { url: "http://a/", detail: "not a valid URL" }),
+        ([refused(1, "Session with given id not found.")], .Protocol { method: "Page.navigate", detail: "the page is closed" }),
+        ([crashed.clone()], .Protocol { method: "Page.navigate", detail: "the page crashed" }),
+        ([STARTED, crashed], .Protocol { method: "load", detail: "the page crashed" }),
+        ([STARTED, r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"S1","targetId":"T1"}}"#], .Protocol { method: "load", detail: "the page is closed" }),
+    ]
+    for (frames, want) in cases {
+        provide { std.sys.Clock.Test, Wire.Fake(navigation(frames)), Browser.Live } {
+            let r = try test_page().goto("http://a/")
+            assert r.err() == .Some(want.clone())
+            assert Browser.now_ms() < 5
+        }
+    }
+}
+
+@tag("unit")
+test "goto has 30 seconds, whatever with_timeout says" {
+    provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        let r = try test_page().with_timeout(10).goto("http://a/")
+        assert r.err() == goto_timeout("the server did not answer")
+        assert Browser.now_ms() == 30_000
+    }
+}
+
+fn set_content_timeout(waited_ms: u64) -> Option<Error> {
+    .Some(.Timeout { action: "set_content", target: "", waited_ms, last: "the page was still loading" })
+}
+
+@tag("unit")
+test "set_content ends with the load that follows the new document" {
+    let reply = r#"{"id":3,"result":{}}"#
+    let cases: Vec<Vec<str>> = [
+        [reopened("F1"), loaded("F1", "L1"), reply.clone()],
+        [reopened("F1"), reply.clone(), loaded("F1", "L1")],
+    ]
+    for frames in cases {
+        provide { std.sys.Clock.Test, Wire.Fake(new_content(frames)), Browser.Live } {
+            test_page().set_content("<p>")?
+            assert Browser.now_ms() < 5
+        }
+    }
+    // A load from before is about the old document.
+    provide { std.sys.Clock.Test, Wire.Fake(new_content([loaded("F1", "L1"), reopened("F1"), reply])), Browser.Live } {
+        assert (try test_page().with_timeout(100).set_content("<p>")).err() == set_content_timeout(100)
+        assert Browser.now_ms() == 100
+    }
+}
+
+@tag("unit")
+test "set_content uses the timeout of the page, for its commands too" {
+    provide { std.sys.Clock.Test, Wire.Fake(new_content([])), Browser.Live } {
+        assert (try test_page().with_timeout(250).set_content("<p>")).err() == set_content_timeout(250)
+        assert Browser.now_ms() == 250
+    }
+}
+
+@tag("unit")
+test "with_timeout changes only the timeout" {
+    let page = test_page().with_timeout(1)
+    assert page.session == "S1" && page.target == "T1" && page.timeout_ms == 1
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct Product { name: str, price: f64, tags: Vec<str> }
+
+/// A page whose next JavaScript results are `values`.
+fn values(values: Vec<str>) -> Vec<Canned> {
+    [Canned { method: "Runtime.evaluate", events: [], result: "{\"result\":{\"type\":\"object\",\"value\":$value}}" } for value in values]
+}
+
+@tag("unit")
+test "eval decodes into the type that is asked for" {
+    let script = values(["42", "\"Sign in\"", "true", r#"{"name":"Lamp","price":19.5,"tags":["a","b"],"extra":null}"#, "null", "7"])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page()
+        assert page.eval<u64>("x")? == 42
+        assert page.eval<str>("x")? == "Sign in"
+        assert page.eval<bool>("x")?
+        assert page.eval<Product>("x")? == Product { name: "Lamp", price: 19.5, tags: ["a", "b"] }
+        assert page.eval<Option<u64>>("x")? == .None
+        assert page.eval<Option<u64>>("x")? == .Some(7)
+    }
+}
+
+@tag("unit")
+test "eval of the wrong shape is Error.Decode and says what was found" {
+    let undefined = r#"{"result":{"type":"undefined"}}"#
+    let script = answers([("Runtime.evaluate", r#"{"result":{"type":"number","value":5}}"#), ("Runtime.evaluate", undefined.clone()), ("Runtime.evaluate", undefined)])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page()
+        let .Err(.Decode { detail }) = try page.eval<Product>("5") else { fail Error.Closed { during: "the wrong error" } }
+        assert detail.contains("Product") && detail.contains("Number")
+        assert page.eval<Option<str>>("undefined")? == .None
+        assert (try page.eval<str>("undefined")) == .Err(.Decode { detail: "expected str, found undefined" })
+    }
+}
+
+@tag("unit")
+test "JavaScript that never ends times out after the 30 seconds of one command" {
+    provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        let page = test_page().with_timeout(10)
+        assert (try page.eval<u64>("new Promise(() => {})")) == .Err(.Timeout { action: "eval", target: "", waited_ms: 30_000, last: "the JavaScript had not finished" })
+        assert Browser.now_ms() == 30_000
+        assert (try page.run("for (;;);")).err() == .Some(.Timeout { action: "run", target: "", waited_ms: 30_000, last: "the JavaScript had not finished" })
+    }
+}
+
+@tag("unit")
+test "url, title, screenshot and close ask for what they need" {
+    let script = answers([
+        ("Runtime.evaluate", r#"{"result":{"type":"string","value":"http://a/"}}"#),
+        ("Runtime.evaluate", r#"{"result":{"type":"string","value":"A"}}"#),
+        ("Page.captureScreenshot", r#"{"data":"iVBORw=="}"#),
+        ("Target.closeTarget", r#"{"success":true}"#),
+    ])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page()
+        assert page.url()? == "http://a/"
+        assert page.title()? == "A"
+        assert page.screenshot()?.bytes == [0x89, 'P', 'N', 'G']
+        page.close()?
+        let sent = Wire.FakeControl.sent()
+        assert sent[0].contains(r#""expression":"location.href""#)
+        assert sent[1].contains(r#""expression":"document.title""#)
+        assert sent[3].contains(r#""targetId":"T1""#)
+    }
+}

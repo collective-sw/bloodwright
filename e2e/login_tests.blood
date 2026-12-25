@@ -1,0 +1,112 @@
+namespace e2e
+
+// The example of the README: tests of a login page. The page is `e2e/pages/login.html`, which
+// needs no server.
+
+fn sign_in(page: bloodwright.Page, user: str, password: str) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    page.by_test_id("username").fill(user)?
+    page.by_test_id("password").fill(password)?
+    page.by_text("Sign in").click()?
+}
+
+@tag("chrome")
+test "a user with the right password reaches the dashboard" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.goto(page_file("login.html")?)?
+        sign_in(page, "ada", "correct horse")?
+        page.wait_for_url("#dashboard")?
+        page.locator("h1").wait_for_text("Welcome, Ada")?
+        assert page.title()? == "Dashboard"
+    }
+}
+
+@tag("chrome")
+test "a wrong password shows an error and stays on the login page" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.goto(page_file("login.html")?)?
+        sign_in(page, "ada", "wrong")?
+        page.locator(".error").wait_for_text("Wrong user name or password")?
+        assert page.url()?.ends_with("/login.html")
+        assert page.title()? == "Log in"
+    }
+}
+
+@tag("chrome")
+test "Enter in the password field sends the form" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.goto(page_file("login.html")?)?
+        page.by_test_id("username").fill("ada")?
+        page.by_test_id("password").fill("correct horse")?
+        page.by_test_id("password").press("Enter")?
+        page.locator("h1").wait_for_text("Welcome, Ada")?
+    }
+}
+
+@tag("chrome")
+test "the error for an element that is not there names it and what was seen" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.goto(page_file("login.html")?)?
+        let said = message(try page.by_text("Sign up").with_timeout(200).click())
+        assert said.starts_with("click by_text(\"Sign up\"): timed out after 200ms; element was missing (checked ")
+    }
+}
+
+/// The answers of a browser to `new_page`, `goto` and `sign_in`. `looks` is what the page says
+/// each time that the click asks for the button or for what the mouse has met.
+fn login_answers(looks: Vec<str>) -> Vec<bloodwright.Canned> {
+    let loaded = r#"{"method":"Page.lifecycleEvent","params":{"frameId":"F1","loaderId":"L1","name":"load"},"sessionId":"S1"}"#
+    let started = r#"{"id":5,"result":{"frameId":"F1","loaderId":"L1"}}"#
+    let script: Vec<bloodwright.Canned> = [
+        bloodwright.Canned { method: "Target.createTarget", events: [], result: r#"{"targetId":"T1"}"# },
+        bloodwright.Canned { method: "Target.attachToTarget", events: [], result: r#"{"sessionId":"S1"}"# },
+        bloodwright.Canned { method: "Page.enable", events: [], result: "{}" },
+        bloodwright.Canned { method: "Page.setLifecycleEventsEnabled", events: [], result: "{}" },
+        bloodwright.Canned { method: "Page.navigate", events: [started, loaded], result: "" },
+    ]
+    // Both fields are ready at the first look.
+    let values: Vec<str> = [r#"{"count":1,"state":"ready"}"#, r#"{"count":1,"state":"ready"}"#]
+    for look in looks { values.push(look.clone()) }
+    for value in values {
+        script.push(bloodwright.Canned { method: "Runtime.evaluate", events: [], result: "{\"result\":{\"type\":\"object\",\"value\":$value}}" })
+    }
+    for _ in 0..2 { script.push(bloodwright.Canned { method: "Input.insertText", events: [], result: "{}" }) }
+    for _ in 0..3 { script.push(bloodwright.Canned { method: "Input.dispatchMouseEvent", events: [], result: "{}" }) }
+    script
+}
+
+/// The commands sent so far that type or use the mouse.
+fn input_commands() -> Vec<str> needs { bloodwright.Wire.FakeControl } {
+    [frame.clone() for frame in bloodwright.Wire.FakeControl.sent() if frame.contains("\"Input.")]
+}
+
+@tag("unit")
+test "sign_in types the name and the password and clicks the button, with no browser" {
+    let script = login_answers([r#"{"count":1,"state":"ready","element":"<button>","x":40,"y":60}"#, "\"\"", "\"\""])
+    provide { std.sys.Clock.Test, bloodwright.Wire.Fake(move script), bloodwright.Browser.Live } {
+        let page = bloodwright.new_page()?
+        page.goto("http://shop.test/login")?
+        sign_in(page, "ada", "pw")?
+        let sent = input_commands()
+        assert sent.len() == 5
+        assert sent[0].contains(r#""method":"Input.insertText""#) && sent[0].contains(r#""text":"ada""#)
+        assert sent[1].contains(r#""method":"Input.insertText""#) && sent[1].contains(r#""text":"pw""#)
+        assert sent[2].contains(r#""type":"mouseMoved""#)
+        assert sent[3].contains(r#""type":"mousePressed""#)
+        assert sent[4].contains(r#""type":"mouseReleased""#)
+    }
+}
+
+@tag("unit")
+test "sign_in does not click a button that stays disabled, with no browser" {
+    let disabled = r#"{"count":1,"state":"disabled"}"#
+    provide { std.sys.Clock.Test, bloodwright.Wire.Fake(login_answers([disabled.clone(), disabled.clone(), disabled])), bloodwright.Browser.Live } {
+        let page = bloodwright.new_page()?.with_timeout(40)
+        page.goto("http://shop.test/login")?
+        assert message(try sign_in(page, "ada", "pw")) == "click by_text(\"Sign in\"): timed out after 40ms; element was disabled (checked 3 times)"
+        assert input_commands().len() == 2
+    }
+}

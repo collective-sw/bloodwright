@@ -1,0 +1,74 @@
+namespace bloodwright
+
+@tag("unit")
+test "Launch says why Chrome did not start" {
+    let e = Error.Launch { detail: "no executable found; set BLOODWRIGHT_CHROME or LaunchOptions.executable" }
+    assert e.message() == "could not start Chrome: no executable found; set BLOODWRIGHT_CHROME or LaunchOptions.executable"
+}
+
+@tag("unit")
+test "Connect names the endpoint" {
+    let e = Error.Connect { endpoint: "ws://127.0.0.1:9222/devtools/browser/abc", detail: "connection refused" }
+    assert e.message() == "could not connect to ws://127.0.0.1:9222/devtools/browser/abc: connection refused"
+}
+
+@tag("unit")
+test "Closed names what was running" {
+    assert Error.Closed { during: "click button#save" }.message() == "the browser closed during click button#save"
+}
+
+@tag("unit")
+test "Timeout names the action, the target, the wait and the last state" {
+    let e = Error.Timeout {
+        action: "click",
+        target: "#go",
+        waited_ms: 2000,
+        last: "element was covered by <div#modal> (checked 23 times)",
+    }
+    assert e.message() == "click #go: timed out after 2000ms; element was covered by <div#modal> (checked 23 times)"
+}
+
+@tag("unit")
+test "Timeout leaves out an empty target and an empty last state" {
+    let e = Error.Timeout { action: "Browser.getVersion", target: "", waited_ms: 5000, last: "" }
+    assert e.message() == "Browser.getVersion: timed out after 5000ms"
+}
+
+@tag("unit")
+test "Navigation names the URL" {
+    let e = Error.Navigation { url: "http://127.0.0.1:1/", detail: "net::ERR_CONNECTION_REFUSED" }
+    assert e.message() == "goto http://127.0.0.1:1/: net::ERR_CONNECTION_REFUSED"
+}
+
+@tag("unit")
+test "Selector names the locator" {
+    let e = Error.Selector { target: "locator(\".row\")", detail: "matched 3 elements; add .nth(i) or a narrower selector" }
+    assert e.message() == "locator(\".row\"): matched 3 elements; add .nth(i) or a narrower selector"
+}
+
+@tag("unit")
+test "Script carries what the page threw" {
+    let e = Error.Script { detail: "ReferenceError: nope is not defined" }
+    assert e.message() == "JavaScript threw: ReferenceError: nope is not defined"
+}
+
+@tag("unit")
+test "Decode says how the shape was wrong" {
+    let e = Error.Decode { detail: "expected Product, found Token.Number at byte 52" }
+    assert e.message() == "JavaScript result has the wrong shape: expected Product, found Token.Number at byte 52"
+}
+
+@tag("unit")
+test "Protocol names the command" {
+    let e = Error.Protocol { method: "Target.attachToTarget", detail: "No target with given id found" }
+    assert e.message() == "Target.attachToTarget failed: No target with given id found"
+}
+
+@tag("unit")
+test "a message quotes at most 200 characters of page text, and never splits one" {
+    let exact = ""
+    for _ in 0..200u64 { exact.push("é") }
+    assert Error.Script { detail: exact.clone() }.message() == "JavaScript threw: $exact"
+    assert Error.Script { detail: "${exact}é" }.message() == "JavaScript threw: $exact..."
+    assert Error.Decode { detail: "${exact}é" }.message() == "JavaScript result has the wrong shape: $exact..."
+}

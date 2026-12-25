@@ -1,0 +1,188 @@
+// One tab: navigation, JavaScript and screenshots.
+//
+// `goto` and `set_content` read events to learn when a document has loaded. They throw away the
+// page's older events, and those they pass over.
+
+namespace bloodwright
+
+/// How long actions and waits may take, unless `with_timeout` says otherwise.
+priv const DEFAULT_TIMEOUT_MS: u64 = 5_000
+
+/// How long a navigation may take. A slow server is not a slow page, so `with_timeout` does not
+/// change this.
+priv const GOTO_TIMEOUT_MS: u64 = 30_000
+
+/// How long one look at the wire takes while waiting for an event. Events are read as they
+/// arrive, so this only bounds how late we notice one. It is not a poll of the browser.
+priv const EVENT_WAIT_MS: u64 = 1
+
+/// One tab.
+///
+/// A plain value: it can be cloned, and it does not close the tab when it is dropped.
+pub struct Page { priv session: str, priv target: str, priv timeout_ms: u64 }
+
+/// Image bytes of a PNG screenshot.
+pub struct Png { pub bytes: Vec<u8> }
+
+/// Opens an empty tab in `context` (empty: the default one) and gets it ready for commands.
+priv fn open_page(context: str, timeout_ms: u64) -> Page needs { Browser } fails { Error } {
+    let target = cdp_create_target(context)?
+    errdefer close_target_quietly(target)
+    let session = cdp_attach(target)?
+    cdp_enable_page_events(session)?
+    Page { session, target, timeout_ms }
+}
+
+priv fn close_target_quietly(target: str) needs { Browser } { cdp_close_target(target) ?? return }
+
+/// The same page with another default timeout for actions and waits (5000 ms to start).
+///
+/// `goto` has 30 seconds whatever this says, and so has the JavaScript of `eval` and `run`.
+pub fn Page.with_timeout(move p: Page, ms: u64) -> Page { Page { timeout_ms: ms, ..p } }
+
+/// Navigates and waits for the `load` event.
+///
+/// When the page sends itself on to another one before that, waits for that one. A URL that
+/// differs only in its `#fragment` does not load anything, so there is no `load` to wait for.
+pub fn Page.goto(p: Page, url: str) needs { Browser } fails { Error } {
+    let deadline = Browser.now_ms().saturating_add(GOTO_TIMEOUT_MS)
+    let _ = Browser.take_events(p.session)
+    let started = try { cdp_navigate(p.session, url, GOTO_TIMEOUT_MS)? } catch {
+        e => fail timed_out(e, "goto", url, GOTO_TIMEOUT_MS, "the server did not answer"),
+    }
+    if started.errorText is .Some(why) { fail .Navigation { url: url.clone(), detail: why.clone() } }
+    let wait = LoadWait { frame: started.frameId.clone(), loader: started.loaderId.clone(), arrived: false }
+    if !wait_for_load(p.session, mut wait, Browser.take_events(p.session), deadline)? {
+        fail .Timeout { action: "goto", target: url.clone(), waited_ms: GOTO_TIMEOUT_MS, last: STILL_LOADING }
+    }
+}
+
+/// Replaces the document with `html` and waits for `load`.
+///
+/// The page keeps its URL and its global variables, so a second `set_content` cannot declare the
+/// same top level `const` or `let` again. Go to `about:blank` first for a clean start.
+pub fn Page.set_content(p: Page, html: str) needs { Browser } fails { Error } {
+    let deadline = Browser.now_ms().saturating_add(p.timeout_ms)
+    let _ = Browser.take_events(p.session)
+    let frame = try { replace_document(p.session, html, deadline)? } catch { e => fail timed_out(e, "set_content", "", p.timeout_ms, STILL_LOADING) }
+    // Everything up to here can still be about the document before.
+    let events = Browser.take_events(p.session)
+    let first: u64 = 0
+    for i in 0..events.len() {
+        if cdp_page_event(events[i]) is .Reopened { frame: opened } && opened == frame.id { first = i + 1 }
+    }
+    let wait = LoadWait { frame: frame.id, loader: .Some(frame.loaderId), arrived: true }
+    if !wait_for_load(p.session, mut wait, events.slice(first, events.len()), deadline)? {
+        fail .Timeout { action: "set_content", target: "", waited_ms: p.timeout_ms, last: STILL_LOADING }
+    }
+}
+
+priv fn replace_document(session: str, html: str, deadline: u64) -> MainFrame needs { Browser } fails { Error } {
+    // Chrome never fires `load` for a document that is written over one still loading.
+    cdp_stop_loading(session, deadline.saturating_sub(Browser.now_ms()))?
+    let frame = cdp_main_frame(session, deadline.saturating_sub(Browser.now_ms()))?
+    cdp_set_document(session, frame.id, html, deadline.saturating_sub(Browser.now_ms()))?
+    frame
+}
+
+/// The `last` state of a timeout when a document had not arrived in full.
+priv const STILL_LOADING: str = "the page was still loading"
+
+/// A timeout of one command, told as the timeout of the whole action. Other errors pass unchanged.
+priv fn timed_out(e: Error, action: str, target: str, waited_ms: u64, last: str) -> Error {
+    if e is .Timeout { .. } { .Timeout { action: action.clone(), target: target.clone(), waited_ms, last: last.clone() } } else { e.clone() }
+}
+
+/// The document we wait for: `loader` in `frame`. Without a loader, a move inside the current
+/// document. Until the document has `arrived`, commits of others are leftovers of earlier
+/// navigations. After that they are redirects, and we wait for those instead.
+priv struct LoadWait { frame: str, loader: Option<str>, arrived: bool }
+
+/// Whether `event` is the one waited for.
+priv fn LoadWait.ends(mut w: LoadWait, event: PageEvent) -> bool {
+    match event {
+        .Loaded { frame, loader } => w.loader == .Some(loader.clone()) && w.frame == frame,
+        .Moved { frame } => w.loader.is_none() && w.frame == frame,
+        .Committed { frame, loader } => {
+            if w.frame != frame || w.loader.is_none() { return false }
+            if w.loader == .Some(loader.clone()) { w.arrived = true } else if w.arrived { w.loader = .Some(loader.clone()) }
+            false
+        },
+        .Reopened { .. } | .Crashed | .Closed | .Other => false,
+    }
+}
+
+/// Reads `events` and then the page's next ones until `wait` ends. Gives false once `deadline`,
+/// in milliseconds on the driver's clock, has passed.
+priv fn wait_for_load(session: str, mut wait: LoadWait, move events: Vec<str>, deadline: u64) -> bool needs { Browser } fails { Error } {
+    loop {
+        for frame in events {
+            let event = cdp_page_event(frame)
+            if event is .Crashed { fail .Protocol { method: "load", detail: PAGE_CRASHED } }
+            if event is .Closed { fail .Protocol { method: "load", detail: PAGE_CLOSED } }
+            if wait.ends(event) { return true }
+        }
+        if Browser.now_ms() >= deadline { return false }
+        Browser.pause(EVENT_WAIT_MS)?
+        events = Browser.take_events(session)
+    }
+}
+
+pub fn Page.url(p: Page) -> str needs { Browser } fails { Error } { p.eval<str>("location.href")? }
+
+pub fn Page.title(p: Page) -> str needs { Browser } fails { Error } { p.eval<str>("document.title")? }
+
+/// Waits until the page's URL contains `part`.
+///
+/// The document must also be parsed, so that what is read next is all there. Its images and other
+/// late parts may still be loading. A URL that matches already ends the wait at once.
+pub fn Page.wait_for_url(p: Page, part: str) needs { Browser } fails { Error } {
+    let wait = wait_start("wait_for_url", json_string(part), p.timeout_ms)
+    let _ = wait_ready(mut wait, p.session, url_js(part))?
+}
+
+/// Runs a JavaScript expression, awaits it if it is a promise, and decodes its JSON value.
+///
+/// `undefined` and `null` both decode as `None`, so ask for an `Option<T>` where they can occur.
+/// Any other `T` gives `Error.Decode`, as do `NaN` and other values that JSON does not have.
+/// JavaScript reads a leading `{` as a block: write an object as `({ a: 1 })`.
+pub fn Page.eval<T: std.Json>(p: Page, expression: str) -> T needs { Browser } fails { Error } {
+    let value = page_evaluate(p, expression)?
+    try { std.json.decode<T>(value ?? "null")? } catch {
+        bad => fail .Decode { detail: if value.is_none() { "expected ${bad.expected}, found undefined" } else { bad.format() } },
+    }
+}
+
+/// Not generic, so that `eval` stays small for every `T`.
+priv fn page_evaluate(p: Page, expression: str) -> Option<str> needs { Browser } fails { Error } {
+    try { cdp_evaluate(p.session, expression, COMMAND_TIMEOUT_MS)? } catch {
+        e => fail timed_out(e, "eval", "", COMMAND_TIMEOUT_MS, SCRIPT_RUNNING),
+    }
+}
+
+/// Runs JavaScript for its effect and ignores the value.
+///
+/// Takes whole statements, and awaits the last value if it is a promise.
+pub fn Page.run(p: Page, script: str) needs { Browser } fails { Error } {
+    try { cdp_run(p.session, script, COMMAND_TIMEOUT_MS)? } catch {
+        e => fail timed_out(e, "run", "", COMMAND_TIMEOUT_MS, SCRIPT_RUNNING),
+    }
+}
+
+priv const SCRIPT_RUNNING: str = "the JavaScript had not finished"
+
+/// Presses one key in the focused element: "Enter", "Tab", "Escape", "ArrowDown", "a".
+///
+/// Does not wait for anything. With no element focused, the page itself gets the key. A key is a
+/// character of a US keyboard, F1 to F12, or Enter, Tab, Escape, Backspace, Delete, Space,
+/// ArrowLeft, ArrowUp, ArrowRight, ArrowDown, Home, End, PageUp or PageDown. Any other name is
+/// `Error.Selector` at once, as are combinations such as "Control+a".
+pub fn Page.press(p: Page, key: str) needs { Browser } fails { Error } {
+    let known = find_key(key)?
+    press_key(wait_start("press", json_string(key), p.timeout_ms), p.session, known)?
+}
+
+/// A PNG of the visible part of the page.
+pub fn Page.screenshot(p: Page) -> Png needs { Browser } fails { Error } { Png { bytes: cdp_screenshot(p.session)? } }
+
+pub fn Page.close(move p: Page) needs { Browser } fails { Error } { cdp_close_target(p.target)? }

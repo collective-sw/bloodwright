@@ -1,0 +1,165 @@
+namespace bloodwright
+
+/// The arguments that the last command gave to the probe, as JavaScript.
+fn probe_arguments() -> str needs { Wire.FakeControl } fails { std.json.Bad, NotFound } {
+    let sent = Wire.FakeControl.sent()
+    let frame = sent.pop()?
+    let expression = std.json.Cursor.new(frame).field("params")?.field("expression")?.as_str()?
+    assert expression.starts_with(PROBE_JS)
+    expression[PROBE_JS.len()..expression.len()].clone()
+}
+
+@tag("unit")
+test "a locator carries its page's session and timeout, and copies change one thing" {
+    let page = test_page().with_timeout(70)
+    let l = page.locator(".row")
+    assert l.session == "S1" && l.index == .None && l.timeout_ms == 70
+    let third = l.clone().nth(2).with_timeout(9)
+    assert third.session == "S1" && third.index == .Some(2) && third.timeout_ms == 9
+    assert locator_target(third) == r#"locator(".row").nth(2)"#
+    assert l.timeout_ms == 70
+}
+
+@tag("unit")
+test "a target reads like the call that made the locator" {
+    let page = test_page()
+    assert locator_target(page.locator(".row")) == r#"locator(".row")"#
+    assert locator_target(page.by_text("Sign in")) == r#"by_text("Sign in")"#
+    assert locator_target(page.by_test_id("username").nth(0)) == r#"by_test_id("username").nth(0)"#
+    assert locator_target(page.locator("[name=\"q\"]")) == r#"locator("[name=\"q\"]")"#
+}
+
+@tag("unit")
+test "each read decodes its answer" {
+    let script = values([
+        r#"{"count":1,"state":"ready","element":"<p>","value":"Hello \"you\"\n"}"#,
+        r#"{"count":1,"state":"ready","element":"<a>","value":"/x"}"#,
+        r#"{"count":1,"state":"ready","element":"<a>","value":null}"#,
+        r#"{"count":1,"state":"ready","element":"<input>","value":""}"#,
+        r#"{"count":3,"state":"ready"}"#,
+        r#"{"count":2,"state":"ready","texts":["a","b"]}"#,
+        r#"{"count":0,"state":"ready","texts":[]}"#,
+        r#"{"count":1,"state":"ready","element":"<p>"}"#,
+        r#"{"count":1,"state":"hidden","element":"<p>","detail":"is not displayed"}"#,
+        MISSING,
+    ])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let l = test_page().locator("x")
+        assert l.text()? == "Hello \"you\"\n"
+        assert l.attr("href")? == .Some("/x")
+        assert l.attr("href")? == .None
+        assert l.value()? == ""
+        assert l.count()? == 3
+        assert l.all_texts()? == ["a", "b"]
+        assert l.all_texts()?.is_empty()
+        assert l.is_visible()?
+        assert !l.is_visible()?
+        assert !l.is_visible()?
+        assert Browser.now_ms() == 0
+    }
+}
+
+@tag("unit")
+test "count with nth says whether there is such a match" {
+    provide { std.sys.Clock.Test, Wire.Fake(always(r#"{"count":3,"state":"ready"}"#, 2)), Browser.Live } {
+        assert test_page().locator("x").nth(2).count()? == 1
+        assert test_page().locator("x").nth(3).count()? == 0
+    }
+}
+
+@tag("unit")
+test "a wait that never succeeds names the call, the locator, the state and the checks" {
+    provide { std.sys.Clock.Test, Wire.Fake(always(MISSING, 7)), Browser.Live } {
+        assert message(try test_page().locator("#nope").with_timeout(200).text()) == r##"text locator("#nope"): timed out after 200ms; element was missing (checked 7 times)"##
+        assert std.sys.Clock.now() == 200_000_000
+    }
+    let hidden = r#"{"count":1,"state":"hidden","element":"<div#modal>","detail":"has an empty box"}"#
+    provide { std.sys.Clock.Test, Wire.Fake(always(hidden, 3)), Browser.Live } {
+        assert message(try test_page().with_timeout(40).by_text("Sign in").nth(1).wait_for()) == r#"wait_for by_text("Sign in").nth(1): timed out after 40ms; element was hidden: <div#modal> has an empty box (checked 3 times)"#
+    }
+    provide { std.sys.Clock.Test, Wire.Fake(always(r#"{"count":1,"state":"other text","detail":"Loading","value":"Done"}"#, 3)), Browser.Live } {
+        assert message(try test_page().with_timeout(40).by_test_id("s").wait_for_text("Done")) == r#"wait_for_text by_test_id("s"): timed out after 40ms; element text was "Loading", not "Done" (checked 3 times)"#
+    }
+}
+
+@tag("unit")
+test "several matches, a bad selector and an element without a value fail at once" {
+    for (answer, want) in [
+        (r#"{"count":3,"state":"ambiguous"}"#, r#"locator(".row"): matched 3 elements; add .nth(i) or a narrower selector"#),
+        (r#"{"state":"invalid"}"#, r#"locator(".row"): not a valid CSS selector"#),
+        (r#"{"count":1,"state":"unusable","element":"<div.row>","detail":"is not a form control and has no value"}"#, r#"locator(".row"): <div.row> is not a form control and has no value"#),
+    ] {
+        provide { std.sys.Clock.Test, Wire.Fake(always(answer, 3)), Browser.Live } {
+            let l = test_page().locator(".row")
+            let r = try l.value()
+            assert r is .Err(.Selector { .. })
+            assert message(move r) == want
+            assert message(try l.is_visible()) == want
+            assert message(try l.wait_for()) == want
+            assert Browser.now_ms() == 0
+        }
+    }
+}
+
+@tag("unit")
+test "a read that does not wait still asks again after a navigation" {
+    provide { std.sys.Clock.Test, Wire.Fake(navigating([1], r#"{"count":2,"state":"ready"}"#)), Browser.Live } {
+        assert test_page().locator("x").count()? == 2
+        assert Browser.now_ms() == 20
+    }
+}
+
+@tag("unit")
+test "each call sends its own way of looking" {
+    let script = always(r#"{"count":1,"state":"ready","value":"x"}"#, 8)
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page()
+        let _ = page.locator("a").text()?
+        assert probe_arguments()? == "(\"css\", \"a\", null, false, $LOOK_TEXT, \"\")"
+        let _ = page.by_test_id("a").nth(4).attr("href")?
+        assert probe_arguments()? == "(\"test id\", \"a\", 4, false, $LOOK_ATTR, \"href\")"
+        let _ = page.by_text("a").value()?
+        assert probe_arguments()? == "(\"text\", \"a\", null, false, $LOOK_VALUE, \"\")"
+        let _ = page.locator("a").count()?
+        assert probe_arguments()? == "(\"css\", \"a\", null, true, $LOOK_NO_FURTHER, \"\")"
+        let _ = page.locator("a").nth(1).all_texts()?
+        assert probe_arguments()? == "(\"css\", \"a\", 1, true, $LOOK_TEXTS, \"\")"
+        let _ = page.locator("a").is_visible()?
+        assert probe_arguments()? == "(\"css\", \"a\", null, false, $LOOK_VISIBLE, \"\")"
+        page.locator("a").wait_for()?
+        assert probe_arguments()? == "(\"css\", \"a\", null, false, $LOOK_VISIBLE, \"\")"
+        page.locator("a").wait_for_text("b")?
+        assert probe_arguments()? == "(\"css\", \"a\", null, false, $LOOK_FOR_TEXT, \"b\")"
+    }
+}
+
+@tag("unit")
+test "text from a user cannot break out of the JavaScript" {
+    let evil = "\"'`\\\n\r</script>${"$"}{alert(1)}\"); alert(2); (\""
+    // Every quote and backslash is escaped, so the string ends only where we end it.
+    let safe = r#""\"'`\\\n\r</script>${alert(1)}\"); alert(2); (\"""#
+    provide { std.sys.Clock.Test, Wire.Fake(always(r#"{"count":1,"state":"ready"}"#, 4)), Browser.Live } {
+        let page = test_page()
+        let _ = page.locator(evil).attr(evil)?
+        assert probe_arguments()? == "(\"css\", $safe, null, false, $LOOK_ATTR, $safe)"
+        page.by_text(evil).wait_for_text(evil)?
+        assert probe_arguments()? == "(\"text\", $safe, null, false, $LOOK_FOR_TEXT, $safe)"
+        let _ = page.by_test_id(evil).text()?
+        assert probe_arguments()? == "(\"test id\", $safe, null, false, $LOOK_TEXT, \"\")"
+        page.wait_for_url(evil)?
+        assert Wire.FakeControl.sent()[3] == "{\"id\":4,\"method\":\"Runtime.evaluate\",\"sessionId\":\"S1\",\"params\":{\"expression\":${json_string("$URL_JS($safe)")},\"returnByValue\":true,\"awaitPromise\":true}}"
+    }
+}
+
+@tag("unit")
+test "wait_for_url waits for the address and then for the document, with the page's timeout" {
+    let script = values([r#"{"state":"elsewhere","detail":"http://a/"}"#, r#"{"state":"loading","detail":"http://a/b"}"#, r#"{"state":"ready","detail":"http://a/b"}"#])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        test_page().wait_for_url("/b")?
+        assert Browser.now_ms() == 40
+    }
+    provide { std.sys.Clock.Test, Wire.Fake(always(r#"{"state":"elsewhere","detail":"http://a/"}"#, 3)), Browser.Live } {
+        assert message(try test_page().with_timeout(40).wait_for_url("/b")) == r#"wait_for_url "/b": timed out after 40ms; the URL was http://a/ (checked 3 times)"#
+        assert Browser.now_ms() == 40
+    }
+}

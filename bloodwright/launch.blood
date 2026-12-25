@@ -1,0 +1,239 @@
+// Finding Chrome, starting it, reading its address, and stopping it whatever happens to us.
+// This is the only file that runs programs.
+
+namespace bloodwright
+
+/// How to start Chrome.
+pub struct LaunchOptions {
+    /// Path of the Chrome binary. Empty: `$BLOODWRIGHT_CHROME`, then the usual install paths.
+    pub executable: str = "",
+    /// `false` opens a visible window. That needs a full Chrome, not `chrome-headless-shell`.
+    pub headless: bool = true,
+    /// Empty: a fresh temporary profile that is deleted on close.
+    pub profile_dir: str = "",
+    /// Extra command-line flags, added after Bloodwright's own.
+    pub args: Vec<str> = [],
+    pub start_timeout_ms: u64 = 15_000,
+}
+
+/// Runs Chrome (`$0` with the arguments) for as long as our end of its stdin pipe is open. The
+/// pipe closes however our process ends, even on a trap or `kill -9`. Then Chrome is stopped, by
+/// force after 3 seconds, and the profile in `$BLOODWRIGHT_TEMP_PROFILE` is deleted. Users'
+/// values reach the script only as arguments and environment, never as script text.
+///
+/// The second half reads what Chrome logs. It passes the lines up to the DevTools address on to
+/// us and throws the rest away, because Chrome would stall on a full pipe. Our stderr pipe ends
+/// after that address, or without it when Chrome exits first.
+priv const WATCHDOG: str = r#"exec 3<&0
+{
+    "$0" "$@" 3<&- </dev/null 2>&1 >/dev/null & pid=$!
+    exec >/dev/null 2>&1
+    cat <&3
+    kill "$pid"
+    (trap 'kill "$nap"; exit' TERM; sleep 3 & nap=$!; wait "$nap"; kill -9 "$pid") & killer=$!
+    wait "$pid"
+    kill "$killer"
+    [ -n "$BLOODWRIGHT_TEMP_PROFILE" ] || exit 0
+    for try in 1 2 3 4 5; do rm -rf "$BLOODWRIGHT_TEMP_PROFILE" && break; sleep 0.2; done
+} | {
+    while IFS= read -r line || [ -n "$line" ]; do
+        printf '%s\n' "$line" >&2
+        case $line in "DevTools listening on "*) break ;; esac
+    done
+    exec 2>/dev/null
+    cat >/dev/null
+} &
+exec 2>/dev/null
+wait
+"#
+
+/// Names the profile the watchdog deletes. Empty when the profile belongs to the user.
+priv const TEMP_PROFILE_VAR: str = "BLOODWRIGHT_TEMP_PROFILE"
+
+/// Longer than the watchdog needs to stop Chrome by force.
+priv const STOP_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// Prints the first of its arguments that is a program: a path, or a name to look up on `PATH`.
+priv const FIND_PROGRAM: str = r#"for name; do
+    found=$(command -v "$name") && [ -x "$found" ] && [ ! -d "$found" ] && printf %s "$found" && exit
+done"#
+
+/// A running Chrome under its watchdog, and the address it listens on.
+priv struct Chrome { child: std.sys.IoChild, endpoint: str }
+
+/// Starts Chrome and waits until it listens. On failure nothing is left running.
+priv fn start_chrome(options: LaunchOptions) -> Chrome
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let executable = find_chrome(options)?
+    let temp_profile = if options.profile_dir.is_empty() { temp_profile_path()? } else { "" }
+    let profile = if temp_profile.is_empty() { options.profile_dir.clone() } else { temp_profile.clone() }
+
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", WATCHDOG, executable.clone()]
+    for flag in move chrome_flags(options, profile) { cmd.args.push(flag) }
+    cmd.env = .Some(watchdog_env(temp_profile))
+    let streams = std.sys.SpawnOptions.piped()
+    streams.stdout = .Null
+    let child = try { std.sys.spawn_io(cmd, streams)? } catch {
+        std.sys.IoError { kind, path } => fail .Launch { detail: "$path: ${kind.message()}" },
+    }
+    errdefer stop_child(move child)
+    let endpoint = await_endpoint(mut child, executable, options.start_timeout_ms)?
+    Chrome { child: move child, endpoint }
+}
+
+/// Stops Chrome and waits until it is gone and its temporary profile is deleted.
+priv fn stop_chrome(move chrome: Chrome) needs { std.sys.Process } {
+    let Chrome { child, .. } = move chrome
+    stop_child(move child)
+}
+
+priv fn stop_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    child.close_stdin()
+    // Still there after that, or not waitable: `abort` kills the whole process group.
+    let _ = child.wait_within(STOP_TIMEOUT_NS) ?? .None
+    std.sys.IoChild.abort(move child)
+}
+
+/// The program to run: `options.executable`, then `$BLOODWRIGHT_CHROME`, then the first
+/// installed one of `chrome_candidates`. Only the last step looks at the disk, through a shell,
+/// so that no caller of Bloodwright needs `std.sys.Fs`.
+priv fn find_chrome(options: LaunchOptions) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    if !options.executable.is_empty() { return options.executable.clone() }
+    if std.sys.Env.var_non_empty("BLOODWRIGHT_CHROME") is .Some(path) { return path }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", FIND_PROGRAM, "sh"]
+    for name in move chrome_candidates(std.sys.Env.var("HOME") ?? "", options.headless) { cmd.args.push(name) }
+    let found = try { std.sys.Process.run_status(cmd)?.stdout } catch {
+        std.sys.IoError { kind, path } => fail .Launch { detail: "$path: ${kind.message()}" },
+    }
+    if found.is_empty() { fail .Launch { detail: "no executable found; set BLOODWRIGHT_CHROME or LaunchOptions.executable" } }
+    found
+}
+
+/// Where Chrome usually is on Linux and macOS, best first. The headless shell starts several
+/// times faster than the full browser, but it cannot open a window.
+priv fn chrome_candidates(home: str, headless: bool) -> Vec<str> {
+    let names: Vec<str> = if headless { ["chrome-headless-shell", "chromium-headless-shell"] } else { [] }
+    for name in ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "/opt/google/chrome/chrome", "/snap/bin/chromium"] {
+        names.push(name.clone())
+    }
+    for app in ["Google Chrome for Testing", "Google Chrome", "Chromium"] {
+        names.push("/Applications/$app.app/Contents/MacOS/$app")
+        if !home.is_empty() { names.push("$home/Applications/$app.app/Contents/MacOS/$app") }
+    }
+    names
+}
+
+/// Chrome's command line. The user's own arguments come last, so they win.
+priv fn chrome_flags(options: LaunchOptions, profile: str) -> Vec<str> {
+    let flags: Vec<str> = [
+        "--user-data-dir=$profile",
+        // Only this machine can connect, on a port the system picks.
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-debugging-port=0",
+        "--no-first-run",
+        "--no-default-browser-check",
+        // Without these macOS asks for the keychain password on every launch.
+        "--use-mock-keychain",
+        "--password-store=basic",
+        // No requests of Chrome's own beside those of the pages under test.
+        "--disable-background-networking",
+        "--disable-component-update",
+    ]
+    if options.headless { flags.push("--headless=new") }
+    // Instead of the new tab page, which loads things from the network.
+    flags.push("about:blank")
+    for arg in options.args { flags.push(arg.clone()) }
+    flags
+}
+
+/// A path that does not exist yet. Chrome creates the folder.
+priv fn temp_profile_path() -> str needs { std.sys.Env, std.sys.Random } fails { Error } {
+    let random = try { std.sys.Random.bytes(16)? } catch {
+        e => fail .Launch { detail: "no random bytes for the profile name: ${e.message()}" },
+    }
+    std.path.join(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", "bloodwright-${std.enc.hex_str(random)}")
+}
+
+/// Our own environment, with exactly one `TEMP_PROFILE_VAR`. An inherited one must never pass:
+/// it names a folder to delete.
+priv fn watchdog_env(temp_profile: str) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = ["$TEMP_PROFILE_VAR=$temp_profile"]
+    for (key, value) in std.sys.Env.vars() {
+        if key != TEMP_PROFILE_VAR { entries.push("$key=$value") }
+    }
+    entries
+}
+
+/// Reads Chrome's stderr until it prints its address.
+priv fn await_endpoint(mut child: std.sys.IoChild, executable: str, timeout_ms: u64) -> str needs { std.sys.Clock } fails { Error } {
+    let log = std.bytes.Bytes.new()
+    let deadline = deadline_after(timeout_ms)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail .Launch { detail: "$executable did not report a DevTools address within ${timeout_ms}ms${log_tail(log.view_of())}" }
+        }
+        let got = try child.read_stderr_within(mut log, deadline - now)
+        if devtools_endpoint(std.text.from_utf8_lossy(log.view_of())) is .Some(endpoint) { return endpoint }
+        match got {
+            .Ok(0) => fail .Launch { detail: "$executable exited before it was ready${log_tail(log.view_of())}" },
+            .Ok(_) | .Err(std.sys.IoError { kind: .TimedOut, .. }) => {},
+            .Err(e) => fail .Launch { detail: "$executable: ${e.kind.message()}" },
+        }
+    }
+}
+
+/// The address in a finished `DevTools listening on ws://...` line of Chrome's stderr.
+priv fn devtools_endpoint(log: str) -> Option<str> {
+    let prefix = "DevTools listening on "
+    let start: u64 = 0
+    while (try log.find_from("\n", start)) is .Ok(end) {
+        let line: view str = log[start..end]
+        if line.starts_with(prefix) { return .Some(line[prefix.len()..line.len()].trim()) }
+        start = end + 1
+    }
+    .None
+}
+
+/// The end of what Chrome printed, ready to append to an error message.
+priv fn log_tail(log: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(log).trim()
+    if text.is_empty() { return "" }
+    let start = text.floor_char_boundary(text.len().saturating_sub(MAX_LOG_TAIL))
+    "; it printed: ${text[start..text.len()]}"
+}
+
+/// In bytes. Enough for the last few lines, where Chrome says why it gave up.
+priv const MAX_LOG_TAIL: u64 = 1_000
+
+/// The address to dial for `endpoint`, which must be `ws://` on this machine: `127.0.0.1`,
+/// `[::1]` or `localhost`. Fails before anything is dialed. `localhost` becomes `127.0.0.1`,
+/// where Chrome listens, because Bloodwright never asks a name server.
+priv fn loopback_endpoint(endpoint: str) -> str fails { Error } {
+    let scheme = "ws://"
+    if !endpoint.starts_with(scheme) { fail .Connect { endpoint: endpoint.clone(), detail: "only ws:// addresses are supported" } }
+    let rest: view str = endpoint[scheme.len()..endpoint.len()]
+    let end = rest.find("/") ?? rest.len()
+    let authority: view str = rest[0..end]
+    for host in ["127.0.0.1", "[::1]", "localhost"] {
+        if !authority.starts_with(host) { continue }
+        let port: view str = authority[host.len()..authority.len()]
+        if !is_port_suffix(port) { continue }
+        let dialed = if host == "localhost" { "127.0.0.1" } else { host.clone() }
+        return "$scheme$dialed$port${rest[end..rest.len()]}"
+    }
+    fail .Connect {
+        endpoint: endpoint.clone(),
+        detail: "only this machine is allowed: the address must start with ws://127.0.0.1:PORT, ws://[::1]:PORT or ws://localhost:PORT",
+    }
+}
+
+/// Whether `text` is `:` and a port number.
+priv fn is_port_suffix(text: str) -> bool {
+    if !text.starts_with(":") { return false }
+    let port = std.num.parse_u64(text[1..text.len()]) ?? 0
+    port >= 1 && port <= 65_535
+}

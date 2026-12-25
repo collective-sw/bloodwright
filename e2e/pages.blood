@@ -1,0 +1,11 @@
+// The local pages in `e2e/pages/`, for the examples and the Chrome tests.
+
+namespace e2e
+
+/// The `file://` address of `e2e/pages/<name>`. Programs of this package run in the project's root.
+pub fn page_file(name: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cwd = std.sys.Process.run_status(std.sys.command("/bin/pwd"))?.stdout.trim()
+    // The three characters that would end the path or be decoded.
+    let path = cwd.replace("%", "%25").replace("#", "%23").replace("?", "%3F")
+    "file://$path/e2e/pages/$name"
+}

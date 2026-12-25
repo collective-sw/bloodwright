@@ -1,0 +1,243 @@
+namespace bloodwright
+
+const CLICKABLE: str = r#"{"count":1,"state":"ready","element":"<button#go>","x":10.5,"y":20.25}"#
+
+/// What the guard says of a press or a release that was right.
+const HIT: str = "\"\""
+
+/// Chrome's reply to the next `n` mouse or key events.
+fn events_done(kind: str, n: u64) -> Vec<Canned> { [Canned { method: "Input.dispatch${kind}Event", events: [], result: "{}" } for _ in 0..n] }
+
+/// A page that answers the probes with `found` and takes every click that follows.
+fn clickable(found: Vec<str>) -> Vec<Canned> {
+    let script = values(found)
+    for answer in move events_done("Mouse", 3 * found.len()) { script.push(answer) }
+    script
+}
+
+/// The frames sent so far, without those that carry JavaScript.
+fn input_sent() -> Vec<str> needs { Wire.FakeControl } {
+    [frame.clone() for frame in Wire.FakeControl.sent() if !frame.contains("Runtime.evaluate")]
+}
+
+@tag("unit")
+test "a click looks, moves, presses, asks the guard, releases and asks again" {
+    provide { std.sys.Clock.Test, Wire.Fake(clickable([CLICKABLE, HIT, HIT])), Browser.Live } {
+        test_page().locator("#go").click()?
+        let sent = Wire.FakeControl.sent()
+        assert sent.len() == 6
+        assert sent[0].contains("bloodwright.guard") && sent[0].contains(r##"(\"css\", \"#go\", null, false, "##)
+        assert sent[1] == r#"{"id":2,"method":"Input.dispatchMouseEvent","sessionId":"S1","params":{"type":"mouseMoved","x":10.5,"y":20.25}}"#
+        assert sent[2] == r#"{"id":3,"method":"Input.dispatchMouseEvent","sessionId":"S1","params":{"type":"mousePressed","x":10.5,"y":20.25,"button":"left","buttons":1,"clickCount":1}}"#
+        assert sent[3] == "{\"id\":4,\"method\":\"Runtime.evaluate\",\"sessionId\":\"S1\",\"params\":{\"expression\":${json_string(PRESSED_JS)},\"returnByValue\":true,\"awaitPromise\":true}}"
+        assert sent[4] == r#"{"id":5,"method":"Input.dispatchMouseEvent","sessionId":"S1","params":{"type":"mouseReleased","x":10.5,"y":20.25,"button":"left","buttons":0,"clickCount":1}}"#
+        assert sent[5].contains(json_string(RELEASED_JS))
+        assert Browser.now_ms() == 0
+    }
+}
+
+@tag("unit")
+test "a click does not wait for the reply to the mouse move" {
+    let script = values([CLICKABLE, HIT, HIT])
+    // The reply to the move, command 2, comes only after the press.
+    script.push(Canned { method: "Input.dispatchMouseEvent", events: [], result: "" })
+    script.push(Canned { method: "Input.dispatchMouseEvent", events: [r#"{"id":2,"result":{}}"#], result: "{}" })
+    script.push(Canned { method: "Input.dispatchMouseEvent", events: [], result: "{}" })
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        test_page().locator("#go").click()?
+        assert Browser.now_ms() == 0
+    }
+}
+
+@tag("unit")
+test "a click waits for each state that is not ready, and names it when the time is up" {
+    for (answer, why) in [
+        (MISSING, "missing"),
+        (r#"{"count":1,"state":"hidden","element":"<button#go>","detail":"is not displayed"}"#, "hidden: <button#go> is not displayed"),
+        (r#"{"count":1,"state":"disabled"}"#, "disabled"),
+        (r#"{"count":1,"state":"moving"}"#, "moving"),
+        (r#"{"count":1,"state":"removed"}"#, "removed"),
+        (r#"{"count":1,"state":"outside the window"}"#, "outside the window"),
+        (r#"{"count":1,"state":"covered","detail":"<div#modal>"}"#, "covered by <div#modal>"),
+    ] {
+        // Every 20 ms, where a read looks every 50.
+        provide { std.sys.Clock.Test, Wire.Fake(always(answer, 11)), Browser.Live } {
+            let go = test_page().with_timeout(200).locator("#go")
+            assert message(try go.click()) == "click locator(\"#go\"): timed out after 200ms; element was $why (checked 11 times)"
+            assert Browser.now_ms() == 200
+            assert input_sent().is_empty()
+        }
+        provide { std.sys.Clock.Test, Wire.Fake(always(answer, 11)), Browser.Live } {
+            let go = test_page().with_timeout(200).locator("#go")
+            assert message(try go.press("Enter")) == "press locator(\"#go\"): timed out after 200ms; element was $why (checked 11 times)"
+            assert input_sent().is_empty()
+        }
+        provide { std.sys.Clock.Test, Wire.Fake(clickable([answer.clone(), CLICKABLE, HIT, HIT])), Browser.Live } {
+            test_page().locator("#go").click()?
+            assert Browser.now_ms() == 20
+        }
+    }
+}
+
+@tag("unit")
+test "a click that landed elsewhere is tried again within the same deadline" {
+    provide { std.sys.Clock.Test, Wire.Fake(clickable([CLICKABLE, r#""<div#ad>""#, MISSING, CLICKABLE, HIT, HIT])), Browser.Live } {
+        test_page().locator("#go").click()?
+        assert input_sent().len() == 6
+        assert Browser.now_ms() == 40
+    }
+    // The press was right, and then something got in the way of the release.
+    provide { std.sys.Clock.Test, Wire.Fake(clickable([CLICKABLE, HIT, r#""<div#ad>""#, CLICKABLE, HIT, HIT])), Browser.Live } {
+        test_page().locator("#go").click()?
+        assert input_sent().len() == 6
+        assert Browser.now_ms() == 20
+    }
+    // By the clock: 0, 20, 40.
+    let missed: Vec<str> = []
+    for _ in 0..3 { missed.push(CLICKABLE.clone()); missed.push(r#""<div#ad>""#) }
+    provide { std.sys.Clock.Test, Wire.Fake(clickable(missed)), Browser.Live } {
+        assert message(try test_page().locator("#go").with_timeout(40).click()) == "click locator(\"#go\"): timed out after 40ms; the click landed on <div#ad> (checked 3 times)"
+        assert Browser.now_ms() == 40
+        // The button never stays down.
+        assert input_sent().len() == 9
+        assert input_sent()[8].contains("mouseReleased")
+    }
+}
+
+@tag("unit")
+test "a page that navigates under the button gets another click" {
+    let script = clickable([CLICKABLE])
+    script.push(Canned { method: "Runtime.evaluate", events: [refused(4, "Inspected target navigated or closed")], result: "" })
+    for answer in move clickable([CLICKABLE, HIT, HIT]) { script.push(answer) }
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        test_page().locator("#go").click()?
+        assert input_sent().len() == 6
+        assert Browser.now_ms() == 20
+    }
+}
+
+@tag("unit")
+test "a page that closes itself in answer to a click has handled it" {
+    let script = values([CLICKABLE, HIT])
+    for answer in move events_done("Mouse", 2) { script.push(answer) }
+    script.push(Canned { method: "Input.dispatchMouseEvent", events: [r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"S1"}}"#], result: "" })
+    script.push(Canned { method: "Runtime.evaluate", events: [refused(6, "Session with given id not found.")], result: "" })
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } { test_page().locator("#go").click()? }
+    // A page that was closed before is an error.
+    let gone: Vec<Canned> = [Canned { method: "Runtime.evaluate", events: [refused(1, "Session with given id not found.")], result: "" }]
+    provide { std.sys.Clock.Test, Wire.Fake(move gone), Browser.Live } {
+        assert message(try test_page().locator("#go").click()) == "Runtime.evaluate failed: the page is closed"
+    }
+}
+
+@tag("unit")
+test "a page that never finishes handling a click uses up the timeout" {
+    let script = values([CLICKABLE])
+    script.push(Canned { method: "Input.dispatchMouseEvent", events: [], result: "{}" })
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        assert message(try test_page().locator("#go").with_timeout(3000).click()) == "click locator(\"#go\"): timed out after 3000ms; the page was still handling the last event"
+        assert Browser.now_ms() == 3000
+    }
+}
+
+@tag("unit")
+test "fill makes the element ready and then types the text over it" {
+    for text in ["say \"hi\"\n", ""] {
+        let script = values([r#"{"count":1,"state":"ready"}"#])
+        script.push(Canned { method: "Input.insertText", events: [], result: "{}" })
+        provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+            test_page().by_test_id("q").fill(text)?
+            let sent = Wire.FakeControl.sent()
+            assert sent.len() == 2
+            assert sent[0].contains(json_string("$LOOK_EDITABLE, ${json_string(text)})").strip_prefix("\"") ?? "nothing")
+            assert sent[1] == "{\"id\":2,\"method\":\"Input.insertText\",\"sessionId\":\"S1\",\"params\":{\"text\":${json_string(text)}}}"
+            assert Browser.now_ms() == 0
+        }
+    }
+}
+
+@tag("unit")
+test "fill waits for what can change and fails at once for what cannot" {
+    for (answer, why) in [
+        (MISSING, "missing"),
+        (r#"{"count":1,"state":"hidden","element":"<input#q>","detail":"has an empty box"}"#, "hidden: <input#q> has an empty box"),
+        (r#"{"count":1,"state":"disabled"}"#, "disabled"),
+        (r#"{"count":1,"state":"readonly"}"#, "readonly"),
+        (r#"{"count":1,"state":"not taking the focus"}"#, "not taking the focus"),
+    ] {
+        provide { std.sys.Clock.Test, Wire.Fake(always(answer, 7)), Browser.Live } {
+            assert message(try test_page().locator("#q").with_timeout(200).fill("x")) == "fill locator(\"#q\"): timed out after 200ms; element was $why (checked 7 times)"
+            assert input_sent().is_empty()
+        }
+    }
+    provide { std.sys.Clock.Test, Wire.Fake(always(r#"{"count":1,"state":"unusable","element":"<div#q>","detail":"cannot be filled"}"#, 1)), Browser.Live } {
+        let r = try test_page().locator("#q").fill("x")
+        assert r.err() == .Some(.Selector { target: "locator(\"#q\")", detail: "<div#q> cannot be filled" })
+        assert Browser.now_ms() == 0
+        assert input_sent().is_empty()
+    }
+}
+
+@tag("unit")
+test "press sends the key down and up: the exact commands" {
+    provide { std.sys.Clock.Test, Wire.Fake(events_done("Key", 6)), Browser.Live } {
+        let page = test_page()
+        page.press("Enter")?
+        page.press("Tab")?
+        page.press("\"")?
+        assert Wire.FakeControl.sent() == [
+            r#"{"id":1,"method":"Input.dispatchKeyEvent","sessionId":"S1","params":{"type":"keyDown","key":"Enter","code":"Enter","windowsVirtualKeyCode":13,"modifiers":0,"text":"\r"}}"#,
+            r#"{"id":2,"method":"Input.dispatchKeyEvent","sessionId":"S1","params":{"type":"keyUp","key":"Enter","code":"Enter","windowsVirtualKeyCode":13,"modifiers":0}}"#,
+            r#"{"id":3,"method":"Input.dispatchKeyEvent","sessionId":"S1","params":{"type":"rawKeyDown","key":"Tab","code":"Tab","windowsVirtualKeyCode":9,"modifiers":0}}"#,
+            r#"{"id":4,"method":"Input.dispatchKeyEvent","sessionId":"S1","params":{"type":"keyUp","key":"Tab","code":"Tab","windowsVirtualKeyCode":9,"modifiers":0}}"#,
+            r#"{"id":5,"method":"Input.dispatchKeyEvent","sessionId":"S1","params":{"type":"keyDown","key":"\"","code":"Quote","windowsVirtualKeyCode":222,"modifiers":8,"text":"\""}}"#,
+            r#"{"id":6,"method":"Input.dispatchKeyEvent","sessionId":"S1","params":{"type":"keyUp","key":"\"","code":"Quote","windowsVirtualKeyCode":222,"modifiers":8}}"#,
+        ]
+        assert Browser.now_ms() == 0
+    }
+}
+
+@tag("unit")
+test "a locator is focused before its key is pressed" {
+    let script = values([MISSING, CLICKABLE])
+    for answer in move events_done("Key", 2) { script.push(answer) }
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        test_page().locator("#q").press("a")?
+        assert Wire.FakeControl.sent()[1].contains(r##", \"press\")"##)
+        assert input_sent().len() == 2
+        assert Browser.now_ms() == 20
+    }
+}
+
+@tag("unit")
+test "a lost connection names the action" {
+    provide { std.sys.Clock.Test, LostOnRecv, Browser.Live } {
+        assert message(try test_page().locator("#go").click()) == "the browser closed during click locator(\"#go\")"
+        assert message(try test_page().locator("#go").fill("x")) == "the browser closed during fill locator(\"#go\")"
+        assert message(try test_page().press("Enter")) == "the browser closed during press \"Enter\""
+    }
+}
+
+// Chrome mostly runs press, release and click before any task of the page. So the steps of a click
+// are taken one by one here, to get the cover between them.
+@tag("chrome")
+test "a cover that comes between the press and the release keeps the click from the page" {
+    provide { std.sys.Host, Wire.Auto(LaunchOptions {}), Browser.Live } {
+        let context = new_context()?
+        let page = context.new_page()?
+        page.set_content("<button id=go>Go</button><div id=cover hidden style='position: fixed; inset: 0'></div><script>window.clicks = 0; document.onclick = () => clicks++</script>")?
+        let go = page.locator("#go")
+        let wait = watching_wait(go, "click")
+        let found = wait_ready(mut wait, page.session, probe_js(go.by, go.index, .One, LOOK_ACTIONABLE, "click"))?
+        let x = found.x ?? 0.0
+        let y = found.y ?? 0.0
+        cdp_mouse_press(page.session, x, y, 5000)?
+        assert ask_guard(page.session, PRESSED_JS, 5000)?.is_empty()
+        // Its priority puts it behind the guard's own task.
+        page.run("scheduler.postTask(() => { cover.hidden = false }, { priority: 'background' })")?
+        cdp_mouse_release(page.session, x, y, 5000)?
+        assert ask_guard(page.session, RELEASED_JS, 5000)? == "<div#cover>"
+        assert page.eval<u64>("clicks")? == 0
+        context.close()?
+    }
+}

@@ -1,0 +1,258 @@
+// The JavaScript that waits and locators send to a page. Text from a user goes in only through
+// `json_string`, so nothing in it can end a string and run.
+//
+// A locator's probe is one expression: `PROBE_JS` finds the elements, and a `LOOK_*` function
+// says what to do with them. Every probe answers with the members of `Probe`.
+
+namespace bloodwright
+
+/// What one look at the page found. JavaScript leaves out the members it has no use for.
+@derive(std.Json, std.Eq, std.Show)
+priv struct Probe {
+    /// `ready` ends a wait. `invalid`, `ambiguous` and `unusable` end it with `Error.Selector`.
+    /// Any other word means "not yet", and `not_yet` in `wait.blood` puts it into a sentence.
+    state: str
+    /// How many elements the selector matched, before `nth` picked one.
+    count: u64 = 0
+    /// The element in a few characters, such as `<div#modal>`.
+    element: str = ""
+    /// More about `state`, for a message.
+    detail: str = ""
+    /// The text, attribute or value that was asked for. For `other text`, the text we wait for.
+    value: Option<str>
+    texts: Vec<str> = []
+    /// Where to click, in the coordinates of the window.
+    x: Option<f64> = .None
+    y: Option<f64> = .None
+}
+
+/// Finds elements and hands them to `look(it, arg, tools)`: the one element that is meant, or all
+/// of them as an array when `every` is true. `look` may be async, and what it returns is added to
+/// the answer.
+///
+/// `text` searches from the body down and only follows elements that show the text. So it never
+/// meets what is not displayed, such as scripts and styles, and it ends at the smallest elements.
+priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg) => {
+  const cut = (text, max) => Array.from(text.slice(0, 2 * max)).slice(0, max).join("");
+  const textOf = el => {
+    if (el.innerText !== undefined) return el.innerText.trim();
+    const copy = el.cloneNode(true);
+    for (const unseen of copy.querySelectorAll("script, style, title, desc, metadata")) unseen.remove();
+    return copy.textContent.trim();
+  };
+  const nameOf = el => {
+    const id = el.getAttribute("id"), first = el.classList[0];
+    return cut(`<${el.localName}${id ? `#${id}` : first ? `.${first}` : ""}`, 59) + ">";
+  };
+  const hiddenWhy = el => {
+    const box = el.getBoundingClientRect(), { visibility } = getComputedStyle(el);
+    if (el.getClientRects().length === 0) return "is not displayed";
+    if (box.width === 0 || box.height === 0) return "has an empty box";
+    return visibility === "visible" ? "" : `has visibility: ${visibility}`;
+  };
+  // A disabled button does not pass clicks on to what is in it. A disabled fieldset disables its
+  // controls, which then say so themselves, and nothing else.
+  const isDisabled = el => el.closest(":disabled:not(fieldset), [aria-disabled=true]") !== null;
+  const byText = wanted => {
+    const found = [];
+    const visit = el => {
+      if (!el.checkVisibility() && getComputedStyle(el).display !== "contents") return false;
+      if (!textOf(el).toLowerCase().includes(wanted)) return false;
+      let deeper = false;
+      for (const child of el.children) if (visit(child)) deeper = true;
+      if (!deeper) found.push(el);
+      return true;
+    };
+    if (document.body) visit(document.body);
+    return found;
+  };
+  let found;
+  if (by === "text") found = byText(want.trim().toLowerCase());
+  else {
+    const css = by === "test id" ? `[data-testid="${CSS.escape(want)}"]` : want;
+    try { found = [...document.querySelectorAll(css)]; } catch { return { state: "invalid" }; }
+  }
+  const count = found.length;
+  if (index !== null) found = found.slice(index, index + 1);
+  const tools = { cut, textOf, nameOf, hiddenWhy, isDisabled };
+  if (every) return { count, state: "ready", ...await look(found, arg, tools) };
+  if (found.length === 0) return { count, state: "missing" };
+  if (found.length > 1) return { count, state: "ambiguous" };
+  return { count, state: "ready", element: nameOf(found[0]), ...await look(found[0], arg, tools) };
+})"#
+
+priv const LOOK_TEXT: str = "(el, _, { textOf }) => ({ value: textOf(el) })"
+
+/// `null` for a missing attribute, which decodes as `None`.
+priv const LOOK_ATTR: str = "(el, name) => ({ value: el.getAttribute(name) })"
+
+/// The value of an `li` is a number and that of a `div` does not exist. Neither is a form control.
+priv const LOOK_VALUE: str = r#"el => typeof el.value === "string" ? { value: el.value } : { state: "unusable", detail: "is not a form control and has no value" }"#
+
+priv const LOOK_VISIBLE: str = r#"(el, _, { hiddenWhy }) => {
+  const detail = hiddenWhy(el);
+  return detail ? { state: "hidden", detail } : {};
+}"#
+
+/// One character more than a message quotes, so that `quoted` can tell that there was more.
+priv const LOOK_FOR_TEXT: str = r#"(el, want, { textOf, cut }) => {
+  const text = textOf(el);
+  return text.includes(want) ? {} : { state: "other text", detail: cut(text, 201), value: want };
+}"#
+
+/// Whether the element is ready for the mouse, which takes two frames. Then it gets ready for what
+/// `act` says: `press` gives it the focus, and `click` sets a guard.
+///
+/// The guard sees the next press and release of the mouse before the page does. When one of them
+/// lands on another element, the guard keeps it and the rest of the click from the page.
+/// `PRESSED_JS` and `RELEASED_JS` ask the guard about it. A page may answer the press by moving the
+/// element or covering it, as a menu does. That is no accident, so then the release may land
+/// anywhere.
+///
+/// The point to click is the middle of the element. When its text runs over several lines, that
+/// can be beside it, so there it is the middle of its largest part.
+priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisabled }) => {
+  const unready = () => {
+    const detail = hiddenWhy(el);
+    return detail ? { state: "hidden", detail } : isDisabled(el) ? { state: "disabled" } : null;
+  };
+  const middle = () => {
+    let best = { width: 0, height: 0 };
+    for (const part of el.getClientRects()) if (part.width * part.height > best.width * best.height) best = part;
+    return [best.x + best.width / 2, best.y + best.height / 2];
+  };
+  const at = () => document.elementFromPoint(...middle());
+  // The largest thing that `inner` belongs to and `el` does not: a whole dialog, not a word in it.
+  const nameOfOther = inner => {
+    while (inner.parentElement && !inner.parentElement.contains(el)) inner = inner.parentElement;
+    return nameOf(inner);
+  };
+  const frame = () => new Promise(done => requestAnimationFrame(done));
+  const box = () => { const { x, y, width, height } = el.getBoundingClientRect(); return `${x} ${y} ${width} ${height}`; };
+  // An animation that began after the first look has not shown yet that it moves the element. On a
+  // busy machine, one that is new can stand at its start for some frames.
+  const beganAfter = then => document.getAnimations().some(a =>
+    a.playState === "running" && a.timeline === document.timeline && a.effect?.target?.contains(el) &&
+    (a.startTime === null || a.startTime > then - 1));
+
+  const early = unready();
+  if (early) return early;
+  if (!el.contains(at())) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  await frame();
+  const before = box(), then = document.timeline.currentTime;
+  // A browser that has just started can run two frames for one moment, and nothing moves in those.
+  do await frame(); while (document.timeline.currentTime === then);
+  if (!el.isConnected) return { state: "removed" };
+  const late = unready();
+  if (late) return late;
+  if (box() !== before || beganAfter(then)) return { state: "moving" };
+  const hit = at();
+  if (!hit) return { state: "outside the window" };
+  if (!el.contains(hit)) return { state: "covered", detail: nameOfOther(hit) };
+
+  if (act === "press") {
+    el.focus();
+    return el.contains(document.activeElement) ? {} : { state: "unusable", detail: "cannot take the focus" };
+  }
+  const [x, y] = middle(), steps = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];
+  const inTheWay = () => {
+    const now = document.elementFromPoint(x, y);
+    return el.contains(now) ? "" : now ? nameOfOther(now) : "nothing";
+  };
+  let landed, stays = false;
+  const retire = () => { for (const step of steps) removeEventListener(step, guard, true); };
+  const guard = event => {
+    if (!event.isTrusted) return;
+    if (event.type.endsWith("down") && landed === undefined) {
+      landed = event.composedPath().includes(el) ? "" : nameOfOther(event.target);
+      if (!landed) scheduler.postTask(() => { stays = !inTheWay(); }, { priority: "user-blocking" });
+    }
+    else if (event.type === "pointerdown") return retire();
+    else if (event.type.endsWith("up") && !landed) {
+      if (landed === "" && stays) landed = inTheWay();
+      if (!landed) return retire();
+    }
+    if (!landed) return;
+    event.stopImmediatePropagation();
+    // Without its default action, a mousedown does not move the focus either.
+    if (!event.type.startsWith("pointer")) event.preventDefault();
+    if (event.type === "click") retire();
+  };
+  for (const step of steps) addEventListener(step, guard, true);
+  // Without any event the page itself hides them from us, or a frame took them.
+  window[Symbol.for("bloodwright.guard")] = { pressed: () => landed ?? inTheWay(), released: () => landed ?? "" };
+  return { x, y };
+}"#
+
+/// Where the mouse was pressed: empty for the element that was meant, or what was there instead.
+///
+/// A document without a guard has replaced the one that was looked at. The press was not meant for
+/// it, so here the rest of the click is kept from the page.
+priv const PRESSED_JS: str = r#"(() => {
+  const guard = window[Symbol.for("bloodwright.guard")];
+  if (guard) return guard.pressed();
+  const steps = ["pointerdown", "pointerup", "mouseup", "click"];
+  const stop = event => {
+    if (event.type !== "pointerdown") { event.stopImmediatePropagation(); event.preventDefault(); }
+    if (event.type === "click" || event.type === "pointerdown") for (const step of steps) removeEventListener(step, stop, true);
+  };
+  for (const step of steps) addEventListener(step, stop, true);
+  return "another page";
+})()"#
+
+/// The same for the release, after a press that was right. In a document without a guard the click
+/// has led to another page, so it did arrive.
+priv const RELEASED_JS: str = r#"(() => {
+  const key = Symbol.for("bloodwright.guard"), guard = window[key];
+  delete window[key];
+  return guard ? guard.released() : "";
+})()"#
+
+/// Whether the element can be typed into. Then it takes the focus and selects all that is in it, so
+/// that the text typed next replaces that.
+priv const LOOK_EDITABLE: str = r#"(el, text, { hiddenWhy, isDisabled }) => {
+  const unusable = detail => ({ state: "unusable", detail });
+  const input = el instanceof HTMLInputElement, field = input || el instanceof HTMLTextAreaElement;
+  if (input && !["text", "email", "password", "search", "number", "tel", "url"].includes(el.type)) return unusable(`of type ${el.type} cannot be filled`);
+  if (!field && !el.isContentEditable) return unusable("cannot be filled");
+  if (el.type === "number" && Number.isNaN(Number(text))) return unusable("takes only a number");
+  const detail = hiddenWhy(el);
+  if (detail) return { state: "hidden", detail };
+  if (isDisabled(el)) return { state: "disabled" };
+  if (field && el.readOnly) return { state: "readonly" };
+  el.focus();
+  const focused = document.activeElement;
+  if (focused !== el && (field || !focused?.contains(el))) return { state: "not taking the focus" };
+  if (field) el.select(); else getSelection().selectAllChildren(el);
+  return {};
+}"#
+
+/// For all matches: only `count` is wanted.
+priv const LOOK_NO_FURTHER: str = "() => ({})"
+
+/// For all matches.
+priv const LOOK_TEXTS: str = "(found, _, { textOf }) => ({ texts: found.map(textOf) })"
+
+/// Whether a probe looks at the one element that is meant or at all that match.
+@derive(Copy, Eq)
+priv enum Reach { One, Every }
+
+/// The expression that finds the elements of `by` and looks at them with the function `look`.
+priv fn probe_js(by: By, index: Option<u64>, reach: Reach, look: str, arg: str) -> str {
+    let (kind, want) = match by {
+        .Css(css) => ("css", json_string(css)),
+        .Text(text) => ("text", json_string(text)),
+        .TestId(id) => ("test id", json_string(id)),
+    }
+    let nth = if index is .Some(i) { "$i" } else { "null" }
+    "$PROBE_JS(\"$kind\", $want, $nth, ${reach == .Every}, $look, ${json_string(arg)})"
+}
+
+/// A document that is still being parsed is not ready, because the next read could miss a part.
+priv const URL_JS: str = r#"(part => ({
+  state: !location.href.includes(part) ? "elsewhere" : document.readyState === "loading" ? "loading" : "ready",
+  detail: location.href.slice(0, 201),
+}))"#
+
+/// The expression that is ready when the page's URL contains `part`.
+priv fn url_js(part: str) -> str { "$URL_JS(${json_string(part)})" }

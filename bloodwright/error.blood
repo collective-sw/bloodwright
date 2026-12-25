@@ -1,0 +1,60 @@
+namespace bloodwright
+
+/// Every failure Bloodwright reports. One type, so `try f()` gives a `Result<T, Error>`.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    /// Chrome could not be started or never announced its DevTools address.
+    Launch { detail: str },
+    /// The WebSocket to the browser could not be opened.
+    Connect { endpoint: str, detail: str },
+    /// The browser or the connection went away while `during` was running.
+    Closed { during: str },
+    /// An action or wait ran out of time. `last` is the last observed state.
+    Timeout { action: str, target: str, waited_ms: u64, last: str },
+    /// The browser refused or failed a navigation.
+    Navigation { url: str, detail: str },
+    /// A locator matched no usable element set: bad selector or more than one match.
+    Selector { target: str, detail: str },
+    /// JavaScript run in the page threw.
+    Script { detail: str },
+    /// A JavaScript result did not fit the requested Blood type.
+    Decode { detail: str },
+    /// Chrome answered a command with an error, or sent something unreadable.
+    Protocol { method: str, detail: str },
+}
+
+/// The longest piece of page content a message quotes, in characters.
+priv const MAX_QUOTED_CHARS: u64 = 200
+
+/// `text` cut to `MAX_QUOTED_CHARS` characters, marked with `...` when something was cut.
+priv fn quoted(text: str) -> str {
+    let end: u64 = 0
+    let taken: u64 = 0
+    while end < text.len() && taken < MAX_QUOTED_CHARS {
+        end += 1
+        while !text.is_char_boundary(end) { end += 1 }
+        taken += 1
+    }
+    if end == text.len() { return text.clone() }
+    "${text[0..end]}..."
+}
+
+/// One sentence a person can act on.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Launch { detail } => "could not start Chrome: $detail",
+        .Connect { endpoint, detail } => "could not connect to $endpoint: $detail",
+        .Closed { during } => "the browser closed during $during",
+        .Timeout { action, target, waited_ms, last } => {
+            let what = if target.is_empty() { action.clone() } else { "$action $target" }
+            let seen = if last.is_empty() { "" } else { "; $last" }
+            "$what: timed out after ${waited_ms}ms$seen"
+        },
+        .Navigation { url, detail } => "goto $url: $detail",
+        .Selector { target, detail } => "$target: $detail",
+        // These two carry text that comes from the page, so it is cut to a readable length.
+        .Script { detail } => "JavaScript threw: ${quoted(detail)}",
+        .Decode { detail } => "JavaScript result has the wrong shape: ${quoted(detail)}",
+        .Protocol { method, detail } => "$method failed: $detail",
+    }
+}

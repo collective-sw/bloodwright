@@ -1,0 +1,238 @@
+namespace bloodwright
+
+@tag("unit")
+test "version asks the browser and returns its product" {
+    let script: Vec<Canned> = [Canned {
+        method: "Browser.getVersion",
+        events: [],
+        result: r#"{"protocolVersion":"1.3","product":"Chrome/158.0.8127.18","jsVersion":"15"}"#,
+    }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        assert version()? == "Chrome/158.0.8127.18"
+        assert Wire.FakeControl.sent() == [r#"{"id":1,"method":"Browser.getVersion","params":{}}"#]
+    }
+}
+
+@tag("unit")
+test "a reply without the expected member is Error.Protocol" {
+    let script: Vec<Canned> = [Canned { method: "Browser.getVersion", events: [], result: "{}" }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let r = try version()
+        let .Err(.Protocol { method, detail }) = r else { fail Error.Closed { during: "the wrong error" } }
+        assert method == "Browser.getVersion"
+        assert detail.starts_with("unexpected reply: ")
+    }
+}
+
+/// A script of plain answers, one for each command in turn.
+fn answers(pairs: Vec<(str, str)>) -> Vec<Canned> {
+    [Canned { method: method.clone(), events: [], result: result.clone() } for (method, result) in pairs]
+}
+
+/// Chrome refusing command `id`.
+fn refused(id: u64, message: str) -> str { "{\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"$message\"}}" }
+
+@tag("unit")
+test "contexts and tabs: the exact commands and the ids in their replies" {
+    let script = answers([
+        ("Target.createBrowserContext", r#"{"browserContextId":"C1"}"#),
+        ("Target.createTarget", r#"{"targetId":"T1"}"#),
+        ("Target.createTarget", r#"{"targetId":"T2"}"#),
+        ("Target.attachToTarget", r#"{"sessionId":"S1"}"#),
+        ("Target.closeTarget", r#"{"success":true}"#),
+        ("Target.disposeBrowserContext", "{}"),
+    ])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        assert cdp_create_context()? == "C1"
+        assert cdp_create_target("C1")? == "T1"
+        assert cdp_create_target("")? == "T2"
+        assert cdp_attach("T1")? == "S1"
+        cdp_close_target("T1")?
+        cdp_dispose_context("C1")?
+        assert Wire.FakeControl.sent() == [
+            r#"{"id":1,"method":"Target.createBrowserContext","params":{"disposeOnDetach":true}}"#,
+            r#"{"id":2,"method":"Target.createTarget","params":{"url":"about:blank","newWindow":true,"browserContextId":"C1"}}"#,
+            r#"{"id":3,"method":"Target.createTarget","params":{"url":"about:blank","newWindow":true}}"#,
+            r#"{"id":4,"method":"Target.attachToTarget","params":{"targetId":"T1","flatten":true}}"#,
+            r#"{"id":5,"method":"Target.closeTarget","params":{"targetId":"T1"}}"#,
+            r#"{"id":6,"method":"Target.disposeBrowserContext","params":{"browserContextId":"C1"}}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "documents: the exact commands and what is read from their replies" {
+    let script = answers([
+        ("Page.enable", "{}"),
+        ("Page.setLifecycleEventsEnabled", "{}"),
+        ("Page.navigate", r#"{"frameId":"F1","loaderId":"L1","isDownload":false}"#),
+        ("Page.navigate", r#"{"frameId":"F1","loaderId":"L2","errorText":"net::ERR_ABORTED"}"#),
+        ("Page.navigate", r#"{"frameId":"F1"}"#),
+        ("Page.getFrameTree", r#"{"frameTree":{"frame":{"id":"F1","loaderId":"L1","url":"about:blank"},"childFrames":[]}}"#),
+        ("Page.stopLoading", "{}"),
+        ("Page.setDocumentContent", "{}"),
+    ])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        cdp_enable_page_events("S1")?
+        let plain = cdp_navigate("S1", "http://a/?q=\"x\"", 100)?
+        assert plain.frameId == "F1" && plain.loaderId == .Some("L1") && plain.errorText == .None
+        assert cdp_navigate("S1", "http://b/", 100)?.errorText == .Some("net::ERR_ABORTED")
+        assert cdp_navigate("S1", "a#c", 100)?.loaderId == .None
+        let frame = cdp_main_frame("S1", 100)?
+        assert frame.id == "F1" && frame.loaderId == "L1"
+        cdp_stop_loading("S1", 100)?
+        cdp_set_document("S1", "F1", "<p class=\"a\">\n</p>", 100)?
+        assert Wire.FakeControl.sent() == [
+            r#"{"id":1,"method":"Page.enable","sessionId":"S1","params":{}}"#,
+            r#"{"id":2,"method":"Page.setLifecycleEventsEnabled","sessionId":"S1","params":{"enabled":true}}"#,
+            r#"{"id":3,"method":"Page.navigate","sessionId":"S1","params":{"url":"http://a/?q=\"x\""}}"#,
+            r#"{"id":4,"method":"Page.navigate","sessionId":"S1","params":{"url":"http://b/"}}"#,
+            r#"{"id":5,"method":"Page.navigate","sessionId":"S1","params":{"url":"a#c"}}"#,
+            r#"{"id":6,"method":"Page.getFrameTree","sessionId":"S1","params":{}}"#,
+            r#"{"id":7,"method":"Page.stopLoading","sessionId":"S1","params":{}}"#,
+            r#"{"id":8,"method":"Page.setDocumentContent","sessionId":"S1","params":{"frameId":"F1","html":"<p class=\"a\">\n</p>"}}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "page events are read for what they say about a document" {
+    assert cdp_page_event(r#"{"method":"Page.frameNavigated","params":{"frame":{"id":"F1","loaderId":"L1","url":"http://a/"},"type":"Navigation"},"sessionId":"S1"}"#) == .Committed { frame: "F1", loader: "L1" }
+    assert cdp_page_event(r#"{"method":"Page.documentOpened","params":{"frame":{"id":"F1","loaderId":"L1"}}}"#) == .Reopened { frame: "F1" }
+    assert cdp_page_event(r#"{"method":"Page.lifecycleEvent","params":{"frameId":"F1","loaderId":"L1","name":"load","timestamp":1.5}}"#) == .Loaded { frame: "F1", loader: "L1" }
+    assert cdp_page_event(r#"{"method":"Page.lifecycleEvent","params":{"frameId":"F1","loaderId":"L1","name":"DOMContentLoaded"}}"#) == .Other
+    assert cdp_page_event(r#"{"method":"Page.navigatedWithinDocument","params":{"frameId":"F1","url":"http://a/#b"}}"#) == .Moved { frame: "F1" }
+    assert cdp_page_event(r#"{"method":"Inspector.targetCrashed","params":{}}"#) == .Crashed
+    assert cdp_page_event(r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"S1"}}"#) == .Closed
+    for other in ["", "[]", r#"{"method":"Page.loadEventFired","params":{"timestamp":1}}"#, r#"{"method":"Page.frameNavigated","params":{}}"#, r#"{"method":"Page.lifecycleEvent"}"#] {
+        assert cdp_page_event(other) == .Other
+    }
+}
+
+@tag("unit")
+test "evaluate and run: the exact commands" {
+    let value = r#"{"result":{"type":"number","value":2}}"#
+    let script = answers([("Runtime.evaluate", value.clone()), ("Runtime.evaluate", value)])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        assert cdp_evaluate("S1", "\"a\\n\".length", 100)? == .Some("2")
+        cdp_run("S1", "go()", 100)?
+        assert Wire.FakeControl.sent() == [
+            r#"{"id":1,"method":"Runtime.evaluate","sessionId":"S1","params":{"expression":"\"a\\n\".length","returnByValue":true,"awaitPromise":true}}"#,
+            r#"{"id":2,"method":"Runtime.evaluate","sessionId":"S1","params":{"expression":"go()","returnByValue":false,"awaitPromise":true}}"#,
+        ]
+    }
+}
+
+@tag("unit")
+test "evaluate gives the raw JSON of a value, and nothing for undefined" {
+    let cases: Vec<(str, Option<str>)> = [
+        (r#"{"type":"object","value":{"a": [1, "é\n"]}}"#, .Some(r#"{"a": [1, "é\n"]}"#)),
+        (r#"{"type":"object","subtype":"null","value":null}"#, .Some("null")),
+        (r#"{"type":"undefined"}"#, .None),
+        (r#"{"type":"number","unserializableValue":"-0","description":"-0"}"#, .Some("0")),
+    ]
+    for (result, want) in cases {
+        provide { std.sys.Clock.Test, Wire.Fake(answers([("Runtime.evaluate", "{\"result\":$result}")])), Browser.Live } {
+            assert cdp_evaluate("S1", "x", 100)? == want
+        }
+    }
+}
+
+@tag("unit")
+test "a value that JSON cannot carry is Error.Decode" {
+    let script: Vec<Canned> = [
+        Canned { method: "Runtime.evaluate", events: [refused(1, "Object couldn't be returned by value")], result: "" },
+        Canned { method: "Runtime.evaluate", events: [refused(2, "Object reference chain is too long")], result: "" },
+        Canned { method: "Runtime.evaluate", events: [], result: r#"{"result":{"type":"number","unserializableValue":"NaN","description":"NaN"}}"# },
+    ]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        assert (try cdp_evaluate("S1", "Symbol()", 100)) == .Err(.Decode { detail: "this kind of value has no JSON form" })
+        assert (try cdp_evaluate("S1", "window", 100)) == .Err(.Decode { detail: "a value that is nested without end has no JSON form" })
+        assert (try cdp_evaluate("S1", "NaN", 100)) == .Err(.Decode { detail: "NaN has no JSON form" })
+    }
+}
+
+@tag("unit")
+test "a throw is Error.Script with what was thrown and no stack" {
+    for (details, want) in [
+        (r#"{"text":"Uncaught","exception":{"type":"object","description":"ReferenceError: nope is not defined\n    at <anonymous>:1:1"}}"#, "ReferenceError: nope is not defined"),
+        (r#"{"text":"Uncaught (in promise) Error: a\nb","exception":{"type":"object","description":"Error: a\nb\n    at f (<anonymous>:1:16)"}}"#, "Error: a\nb"),
+        (r#"{"text":"Uncaught","exception":{"type":"string","value":"plain \"text\""}}"#, "plain \"text\""),
+        (r#"{"text":"Uncaught","exception":{"type":"object","value":{"a":1}}}"#, r#"{"a":1}"#),
+        (r#"{"text":"Uncaught (in promise) undefined","exception":{"type":"undefined"}}"#, "Uncaught (in promise) undefined"),
+        (r#"{"text":"Uncaught"}"#, "Uncaught"),
+    ] {
+        let reply = "{\"result\":{\"type\":\"object\"},\"exceptionDetails\":$details}"
+        provide { std.sys.Clock.Test, Wire.Fake(answers([("Runtime.evaluate", reply)])), Browser.Live } {
+            assert (try cdp_evaluate("S1", "x", 100)) == .Err(.Script { detail: want.clone() })
+        }
+    }
+}
+
+@tag("unit")
+test "run fails on a throw and accepts every value" {
+    let script = answers([
+        ("Runtime.evaluate", r#"{"result":{"type":"object","description":"Window","objectId":"1.2"}}"#),
+        ("Runtime.evaluate", r#"{"result":{"type":"number","unserializableValue":"NaN"}}"#),
+        ("Runtime.evaluate", r#"{"result":{"type":"number","value":5},"exceptionDetails":{"text":"Uncaught","exception":{"type":"number","value":5,"description":"5"}}}"#),
+    ])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        cdp_run("S1", "window", 100)?
+        cdp_run("S1", "NaN", 100)?
+        assert (try cdp_run("S1", "throw 5", 100)).err() == .Some(.Script { detail: "5" })
+    }
+}
+
+@tag("unit")
+test "only a document that went away counts as a lost context" {
+    for reason in ["Inspected target navigated or closed", "Execution context was destroyed.", "Cannot find default execution context", "Cannot find context with specified id"] {
+        let script: Vec<Canned> = [Canned { method: "Runtime.evaluate", events: [refused(1, reason)], result: "" }]
+        provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+            let e = (try cdp_evaluate("S1", "x", 100)).err() ?? Error.Closed { during: "nothing" }
+            assert is_context_lost(e)
+            assert e == .Protocol { method: "Runtime.evaluate", detail: reason.clone() }
+        }
+    }
+    let others: Vec<Error> = [
+        .Protocol { method: "Runtime.evaluate", detail: PAGE_CLOSED },
+        .Protocol { method: "Runtime.evaluate", detail: PAGE_CRASHED },
+        .Protocol { method: "Page.navigate", detail: "Inspected target navigated or closed" },
+        .Script { detail: "Execution context was destroyed." },
+        .Closed { during: "Runtime.evaluate" },
+        .Timeout { action: "Runtime.evaluate", target: "", waited_ms: 5, last: "" },
+    ]
+    for e in others { assert !is_context_lost(e) }
+}
+
+@tag("unit")
+test "a page or context that is gone is named plainly" {
+    for (said, plain) in [
+        ("Session with given id not found.", "the page is closed"),
+        ("No target found for targetId", "the page is closed"),
+        ("No target with given id found", "the page is closed"),
+        ("Failed to find context with id 33A0", "the context is closed"),
+        ("browserContextId", "the context is closed"),
+        ("Something else", "Something else"),
+    ] {
+        let script: Vec<Canned> = [Canned { method: "Page.enable", events: [refused(1, said)], result: "" }]
+        provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+            assert (try cdp_call("S1", "Page.enable", "{}", 100)) == .Err(.Protocol { method: "Page.enable", detail: plain.clone() })
+        }
+    }
+}
+
+@tag("unit")
+test "a screenshot is decoded, and a broken one is Error.Protocol" {
+    let script = answers([
+        ("Page.captureScreenshot", r#"{"data":"iVBORw0KGgo="}"#),
+        ("Page.captureScreenshot", r#"{"data":"%%%"}"#),
+        ("Page.captureScreenshot", "{}"),
+    ])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        assert cdp_screenshot("S1")? == [0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n']
+        assert (try cdp_screenshot("S1")) == .Err(.Protocol { method: "Page.captureScreenshot", detail: "the image is not base64" })
+        let .Err(.Protocol { detail, .. }) = try cdp_screenshot("S1") else { fail Error.Closed { during: "the wrong error" } }
+        assert detail.starts_with("unexpected reply: ")
+        assert Wire.FakeControl.sent()[0] == r#"{"id":1,"method":"Page.captureScreenshot","sessionId":"S1","params":{"format":"png"}}"#
+    }
+}

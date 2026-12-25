@@ -1,0 +1,26 @@
+// The browser as a whole, and its contexts.
+
+namespace bloodwright
+
+/// "Chrome/158.0.8127.18", as the browser reports it.
+pub fn version() -> str needs { Browser } fails { Error } { cdp_version()? }
+
+/// An isolated set of cookies and storage, like a fresh browser profile.
+pub struct Context { priv id: str, priv timeout_ms: u64 }
+
+/// Opens a context of its own for a test or a login. It lasts until it is closed or our
+/// connection to the browser ends.
+pub fn new_context() -> Context needs { Browser } fails { Error } {
+    Context { id: cdp_create_context()?, timeout_ms: DEFAULT_TIMEOUT_MS }
+}
+
+/// A page in the browser's default context.
+///
+/// All users of a shared browser share that context, and its pages stay open until they are
+/// closed. A test is better off with `new_context`.
+pub fn new_page() -> Page needs { Browser } fails { Error } { open_page("", DEFAULT_TIMEOUT_MS)? }
+
+pub fn Context.new_page(c: Context) -> Page needs { Browser } fails { Error } { open_page(c.id, c.timeout_ms)? }
+
+/// Closes every page of the context and forgets its cookies and storage.
+pub fn Context.close(move c: Context) needs { Browser } fails { Error } { cdp_dispose_context(c.id)? }

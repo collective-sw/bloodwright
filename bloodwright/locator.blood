@@ -1,0 +1,192 @@
+// Finding elements, reading them, waiting for them and acting on them.
+
+namespace bloodwright
+
+/// How a locator finds its element.
+pub enum By { Css(str), Text(str), TestId(str) }
+
+/// A way to find one element, resolved again on every use.
+///
+/// A plain value that makes no call to the browser until it is used. Unless `nth` picks a match,
+/// every use that needs one element fails with `Error.Selector` when several match.
+pub struct Locator { priv session: str, priv by: By, priv index: Option<u64>, priv timeout_ms: u64 }
+
+priv fn locate(p: Page, move by: By) -> Locator {
+    Locator { session: p.session.clone(), by: move by, index: .None, timeout_ms: p.timeout_ms }
+}
+
+/// By CSS selector.
+pub fn Page.locator(p: Page, css: str) -> Locator { locate(p, .Css(css.clone())) }
+
+/// By visible text, ignoring case and surrounding space; the smallest element that contains it.
+///
+/// Text that is not displayed is not found. Neither is the label of an `<input type="submit">`,
+/// which is a value and not a text.
+pub fn Page.by_text(p: Page, text: str) -> Locator { locate(p, .Text(text.clone())) }
+
+/// By `data-testid` attribute.
+pub fn Page.by_test_id(p: Page, id: str) -> Locator { locate(p, .TestId(id.clone())) }
+
+/// The `i`-th match (from 0) instead of requiring exactly one.
+pub fn Locator.nth(move l: Locator, i: u64) -> Locator { Locator { index: .Some(i), ..l } }
+
+/// The same locator with another timeout. A new locator has the timeout of its page.
+pub fn Locator.with_timeout(move l: Locator, ms: u64) -> Locator { Locator { timeout_ms: ms, ..l } }
+
+/// The call that made the locator, for messages: `locator(".row").nth(2)`.
+priv fn locator_target(l: Locator) -> str {
+    let call = match l.by {
+        .Css(css) => "locator(${json_string(css)})",
+        .Text(text) => "by_text(${json_string(text)})",
+        .TestId(id) => "by_test_id(${json_string(id)})",
+    }
+    if l.index is .Some(i) { "$call.nth($i)" } else { call }
+}
+
+priv fn locator_wait(l: Locator, action: str) -> Wait needs { Browser } { wait_start(action, locator_target(l), l.timeout_ms) }
+
+/// The wait of an action that also watches the element for two frames. It pauses only 20 ms, so that
+/// both together stay below 60 ms once the element is ready.
+priv fn watching_wait(l: Locator, action: str) -> Wait needs { Browser } { Wait { pause_ms: 20, ..locator_wait(l, action) } }
+
+/// Waits until the one element is there and `look` finds it ready.
+priv fn await_element(l: Locator, action: str, look: str, arg: str) -> Probe needs { Browser } fails { Error } {
+    let wait = locator_wait(l, action)
+    wait_ready(mut wait, l.session, probe_js(l.by, l.index, .One, look, arg))?
+}
+
+/// Looks once, whatever there is to see.
+priv fn look_now(l: Locator, action: str, reach: Reach, look: str) -> Probe needs { Browser } fails { Error } {
+    let wait = locator_wait(l, action)
+    wait_answer(mut wait, l.session, probe_js(l.by, l.index, reach, look, ""))?
+}
+
+/// The text a person would see (`innerText`), trimmed.
+///
+/// For an element that is not displayed, all the text in it.
+pub fn Locator.text(l: Locator) -> str needs { Browser } fails { Error } { await_element(l, "text", LOOK_TEXT, "")?.value ?? "" }
+
+/// The attribute as the document has it, or `None` when the element does not have it.
+pub fn Locator.attr(l: Locator, name: str) -> Option<str> needs { Browser } fails { Error } { await_element(l, "attr", LOOK_ATTR, name)?.value }
+
+/// The current value of a form control.
+///
+/// Any other kind of element is `Error.Selector` at once.
+pub fn Locator.value(l: Locator) -> str needs { Browser } fails { Error } { await_element(l, "value", LOOK_VALUE, "")?.value ?? "" }
+
+/// How many elements match right now. Does not wait.
+///
+/// With `nth`, 1 when there is such a match and 0 when there is not.
+pub fn Locator.count(l: Locator) -> u64 needs { Browser } fails { Error } {
+    let matched = look_now(l, "count", .Every, LOOK_NO_FURTHER)?.count
+    match l.index {
+        .Some(i) => if matched > i { 1 } else { 0 },
+        .None => matched,
+    }
+}
+
+/// The text of every match right now, in document order. Does not wait.
+pub fn Locator.all_texts(l: Locator) -> Vec<str> needs { Browser } fails { Error } { look_now(l, "all_texts", .Every, LOOK_TEXTS)?.texts }
+
+/// Whether the element exists and is visible right now. Does not wait.
+///
+/// No match is `false`. Several matches without `nth` are `Error.Selector`, as everywhere else.
+pub fn Locator.is_visible(l: Locator) -> bool needs { Browser } fails { Error } { look_now(l, "is_visible", .One, LOOK_VISIBLE)?.state == "ready" }
+
+/// Waits until the element is visible.
+///
+/// That is, until it has a box that is not empty and its computed `visibility` is `visible`. It
+/// can still be transparent, covered by another element or outside the window.
+pub fn Locator.wait_for(l: Locator) needs { Browser } fails { Error } { let _ = await_element(l, "wait_for", LOOK_VISIBLE, "")? }
+
+/// Waits until the element's text contains `want`.
+///
+/// The text is what `text` returns. Upper and lower case are different here.
+pub fn Locator.wait_for_text(l: Locator, want: str) needs { Browser } fails { Error } { let _ = await_element(l, "wait_for_text", LOOK_FOR_TEXT, want)? }
+
+/// Clicks the middle of the element with the left mouse button.
+///
+/// Waits until the element is visible, enabled, at rest and not covered, and scrolls to it when it
+/// has to. If something else gets in the way at the last moment, that does not get the click, and
+/// the wait goes on. Returns when the page has handled the click. A navigation that it starts goes
+/// on: the next call waits by itself, or use `wait_for_url`.
+pub fn Locator.click(l: Locator) needs { Browser } fails { Error } {
+    let wait = watching_wait(l, "click")
+    let js = probe_js(l.by, l.index, .One, LOOK_ACTIONABLE, "click")
+    loop {
+        let found = wait_ready(mut wait, l.session, js)?
+        let landed = click_at(wait, l.session, found.x ?? 0.0, found.y ?? 0.0)?
+        if landed.is_empty() { return }
+        wait_retry(mut wait, "the click landed on $landed")?
+    }
+}
+
+priv const NO_REPLY: str = "the page was still handling the last event"
+
+/// One click. Returns what was there instead of the element that the guard is for, if anything.
+///
+/// The guard is also asked while the button is down, because a page that has replaced the one that
+/// was looked at must not get the rest of the click.
+priv fn click_at(w: Wait, session: str, x: f64, y: f64) -> str needs { Browser } fails { Error } {
+    let pressed_on = try {
+        cdp_mouse_move(session, x, y)?
+        cdp_mouse_press(session, x, y, answer_time(w))?
+        let asked = try ask_guard(session, PRESSED_JS, answer_time(w))
+        let landed = match move asked {
+            .Ok(name) => name,
+            .Err(e) => if is_context_lost(e) { "another page" } else { fail e },
+        }
+        last_event(try cdp_mouse_release(session, x, y, answer_time(w)))?
+        landed
+    } catch { e => fail during(w, e, NO_REPLY) }
+    if !pressed_on.is_empty() { return pressed_on }
+    // The page has the click now. If it cannot answer any more, that is what the click did.
+    ask_guard(session, RELEASED_JS, answer_time(w)) ?? ""
+}
+
+/// What the guard says: empty, or the name of the wrong element.
+priv fn ask_guard(session: str, js: str, timeout_ms: u64) -> str needs { Browser } fails { Error } {
+    let json = cdp_evaluate(session, js, timeout_ms)? ?? "null"
+    try { std.json.decode<str>(json)? } catch { bad => fail .Decode { detail: bad.format() } }
+}
+
+/// The outcome of the last event of an action. A page that closes itself in answer to it has
+/// handled it.
+priv fn last_event(move r: Result<(), Error>) fails { Error } {
+    match move r {
+        .Ok(_) => {},
+        .Err(.Protocol { detail, .. }) if detail == PAGE_CLOSED => {},
+        .Err(e) => fail e,
+    }
+}
+
+/// Replaces the value of an input, textarea or contenteditable.
+///
+/// Waits until the element is visible, enabled and not `readonly`. The page sees one edit by a
+/// person, with `beforeinput` and `input` events, and `change` when the element loses the focus or
+/// Enter is pressed in it. An empty `text` clears the element. An element that is not made for
+/// text, such as a checkbox or a date, is `Error.Selector` at once.
+pub fn Locator.fill(l: Locator, text: str) needs { Browser } fails { Error } {
+    let wait = locator_wait(l, "fill")
+    let _ = wait_ready(mut wait, l.session, probe_js(l.by, l.index, .One, LOOK_EDITABLE, text))?
+    try { cdp_insert_text(l.session, text, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
+}
+
+/// Focuses the element, then presses one key.
+///
+/// Waits as `click` does. The names of the keys are those of `Page.press`. An element that cannot
+/// have the focus is `Error.Selector`.
+pub fn Locator.press(l: Locator, key: str) needs { Browser } fails { Error } {
+    let known = find_key(key)?
+    let wait = watching_wait(l, "press")
+    let _ = wait_ready(mut wait, l.session, probe_js(l.by, l.index, .One, LOOK_ACTIONABLE, "press"))?
+    press_key(wait, l.session, known)?
+}
+
+/// Presses `key` and lets it go.
+priv fn press_key(w: Wait, session: str, key: Key) needs { Browser } fails { Error } {
+    try {
+        cdp_key_down(session, key, answer_time(w))?
+        last_event(try cdp_key_up(session, key, answer_time(w)))?
+    } catch { e => fail during(w, e, NO_REPLY) }
+}

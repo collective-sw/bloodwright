@@ -1,0 +1,172 @@
+namespace bloodwright
+
+const READY: str = "DevTools listening on ws://127.0.0.1:51664/devtools/browser/dce52d31\n"
+
+/// A machine where looking for an installed Chrome prints `found`.
+layer Installed(move found: str): std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output {
+        std.sys.Output { status: .Code { code: 0 }, stdout: found.clone(), stderr: "" }
+    }
+    fn self_path() -> str { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+@tag("unit")
+test "every launch has the safety flags, whatever the options" {
+    let all: Vec<LaunchOptions> = [
+        LaunchOptions {},
+        LaunchOptions { headless: false },
+        LaunchOptions { executable: "/bin/chrome", profile_dir: "/p", args: ["--lang=de", "--mute-audio"] },
+    ]
+    for options in all {
+        let flags = chrome_flags(options, "/tmp/p 1")
+        for flag in [
+            "--user-data-dir=/tmp/p 1",
+            "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-port=0",
+            "--use-mock-keychain",
+            "--password-store=basic",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ] {
+            assert flags.contains(flag)
+        }
+        assert !flags.contains("--no-sandbox")
+    }
+}
+
+@tag("unit")
+test "only a headless launch asks for headless mode" {
+    assert chrome_flags(LaunchOptions {}, "/p").contains("--headless=new")
+    for flag in chrome_flags(LaunchOptions { headless: false }, "/p") { assert !flag.starts_with("--headless") }
+}
+
+@tag("unit")
+test "the user's arguments come last and in order" {
+    let flags = chrome_flags(LaunchOptions { args: ["--lang=de", "--no-sandbox"] }, "/p")
+    assert flags.slice(flags.len() - 2, flags.len()) == ["--lang=de", "--no-sandbox"]
+}
+
+@tag("unit")
+test "the DevTools address is read from its own line" {
+    assert devtools_endpoint(READY) == .Some("ws://127.0.0.1:51664/devtools/browser/dce52d31")
+    assert devtools_endpoint("\n[1224/1:ERROR:x.mm(1)] noise DevTools listening on ws://no\n${READY}more\n") == .Some("ws://127.0.0.1:51664/devtools/browser/dce52d31")
+    assert devtools_endpoint("DevTools listening on ws://127.0.0.1:5/a\r\n") == .Some("ws://127.0.0.1:5/a")
+}
+
+@tag("unit")
+test "without a finished DevTools line there is no address" {
+    assert devtools_endpoint("") == .None
+    assert devtools_endpoint("\nsome noise\nmore noise\n") == .None
+    // The rest of the line may still be on its way.
+    assert devtools_endpoint("DevTools listening on ws://127.0.0.1:516") == .None
+}
+
+@tag("unit")
+test "endpoints on this machine are accepted" {
+    assert loopback_endpoint("ws://127.0.0.1:9222/devtools/browser/abc")? == "ws://127.0.0.1:9222/devtools/browser/abc"
+    assert loopback_endpoint("ws://[::1]:9222/devtools/browser/abc")? == "ws://[::1]:9222/devtools/browser/abc"
+    assert loopback_endpoint("ws://localhost:9222/devtools/browser/abc")? == "ws://127.0.0.1:9222/devtools/browser/abc"
+    assert loopback_endpoint("ws://127.0.0.1:65535")? == "ws://127.0.0.1:65535"
+}
+
+@tag("unit")
+test "every other endpoint is refused before anything is dialed" {
+    for endpoint in [
+        "",
+        "127.0.0.1:9222/a",
+        "http://127.0.0.1:9222/a",
+        "wss://127.0.0.1:9222/a",
+        "ws://127.0.0.1.evil.com/",
+        "ws://127.0.0.1.evil.com:9222/a",
+        "ws://localhost.evil.com:9222/a",
+        "ws://127.0.0.1:9222@evil.com/a",
+        "ws://127.0.0.1@evil.com:9222/a",
+        "ws://evil.com:9222/127.0.0.1:9222",
+        "ws://evil.com:9222?ws://127.0.0.1:9222/",
+        "ws://192.168.1.20:9222/a",
+        "ws://10.0.0.1:9222/a",
+        "ws://0.0.0.0:9222/a",
+        "ws://127.0.0.2:9222/a",
+        "ws://[::ffff:192.168.1.20]:9222/a",
+        "ws://::1:9222/a",
+        "ws://127.0.0.1/a",
+        "ws://127.0.0.1:/a",
+        "ws://127.0.0.1:0/a",
+        "ws://127.0.0.1:65536/a",
+        "ws://127.0.0.1:92 22/a",
+    ] {
+        let r = try loopback_endpoint(endpoint)
+        assert r is .Err(.Connect { .. })
+        assert r.err().map { move e => e.message().starts_with("could not connect to $endpoint: only ") } == .Some(true)
+    }
+}
+
+@tag("unit")
+test "Chrome is taken from the options, then the environment, then the machine" {
+    let named = LaunchOptions { executable: "/opt/mine" }
+    let with_chrome = std.sys.EnvMap.from([("BLOODWRIGHT_CHROME", "/opt/env")])?
+    provide { std.sys.Env.Fixed(move with_chrome), Installed("/usr/bin/chromium") } {
+        assert find_chrome(named)? == "/opt/mine"
+        assert find_chrome(LaunchOptions {})? == "/opt/env"
+    }
+    let with_empty = std.sys.EnvMap.from([("BLOODWRIGHT_CHROME", "")])?
+    provide { std.sys.Env.Fixed(move with_empty), Installed("/usr/bin/chromium") } {
+        assert find_chrome(LaunchOptions {})? == "/usr/bin/chromium"
+    }
+}
+
+@tag("unit")
+test "with no Chrome anywhere the error says what to set" {
+    provide { std.sys.Env.Empty, Installed("") } {
+        let r = try find_chrome(LaunchOptions {})
+        assert r.err().map { move e => e.message() }
+            == .Some("could not start Chrome: no executable found; set BLOODWRIGHT_CHROME or LaunchOptions.executable")
+    }
+}
+
+@tag("unit")
+test "a headless shell is preferred, and never used for a visible window" {
+    let headless = chrome_candidates("/home/ada", true)
+    assert headless[0] == "chrome-headless-shell"
+    assert headless.contains("google-chrome")
+    assert headless.contains("/home/ada/Applications/Chromium.app/Contents/MacOS/Chromium")
+    for name in chrome_candidates("", false) {
+        assert !name.contains("headless")
+        assert !name.starts_with("/Applications/") || name.contains(".app/Contents/MacOS/")
+    }
+}
+
+@tag("unit")
+test "a temporary profile is a new random folder under TMPDIR" {
+    let env = std.sys.EnvMap.from([("TMPDIR", "/var/tmp/")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.Random.Fixed } {
+        let path = temp_profile_path()?
+        assert path.starts_with("/var/tmp/bloodwright-")
+        assert path.len() == "/var/tmp/bloodwright-".len() + 32
+    }
+    provide { std.sys.Env.Empty, std.sys.Random.Fixed } { assert temp_profile_path()?.starts_with("/tmp/bloodwright-") }
+}
+
+@tag("unit")
+test "the watchdog never inherits the name of a folder to delete" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/ada"), ("BLOODWRIGHT_TEMP_PROFILE", "/home/ada")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert watchdog_env("") == ["BLOODWRIGHT_TEMP_PROFILE=", "HOME=/home/ada"]
+        assert watchdog_env("/tmp/p") == ["BLOODWRIGHT_TEMP_PROFILE=/tmp/p", "HOME=/home/ada"]
+    }
+}
+
+@tag("unit")
+test "an error quotes the end of a long log" {
+    assert log_tail(std.bytes.of_str(" \n")) == ""
+    assert log_tail(std.bytes.of_str("boom\n")) == "; it printed: boom"
+    let long = "start"
+    for _ in 0..1_000 { long.push("é") }
+    let tail = log_tail(std.bytes.of_str(long))
+    assert !tail.contains("start")
+    assert tail.len() == "; it printed: ".len() + MAX_LOG_TAIL
+}

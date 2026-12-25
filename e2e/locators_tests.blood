@@ -1,0 +1,356 @@
+namespace e2e
+
+// Finding, reading and waiting on real pages. The pages change by their own `setTimeout`, and the
+// tests never sleep.
+
+const SHOP: str = r#"<!doctype html>
+<title>Shop</title>
+<style>.sign { text-transform: uppercase } /* Checkout */</style>
+<script>const label = "Checkout"</script>
+<main id="shop">
+  <h1>  The <em>small</em> shop  </h1>
+  <ul>
+    <li class="row">Lamp</li>
+    <li class="row">Desk <b>lamp</b></li>
+    <li class="row">Chair</li>
+  </ul>
+  <div><p><span class="sign">Check</span>out</p></div>
+  <p hidden>Checkout is closed</p>
+  <a data-testid="help" href="/help?a=1&amp;b=2" title="">Help</a>
+  <svg><style>.x { fill: red }</style><text y="20">Drawn</text></svg>
+  <form>
+    <input data-testid="user" value="ada">
+    <textarea id="note">first
+second</textarea>
+    <select id="size"><option value="s">Small</option><option value="l" selected>Large</option></select>
+    <input id="agree" type="checkbox">
+  </form>
+</main>"#
+
+/// The message of the error in `r`.
+fn message<T>(move r: Result<T, bloodwright.Error>) -> str {
+    match move r { .Ok(_) => "no error", .Err(e) => e.message() }
+}
+
+@tag("chrome")
+test "locators find by CSS, by test id and by the smallest element with a text" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(SHOP)?
+        assert page.locator("main h1").text()? == "The small shop"
+        assert page.by_test_id("help").text()? == "Help"
+        // Any case, and spaces around it.
+        assert page.by_text("  CHAIR ").text()? == "Chair"
+        assert page.by_text("small shop").attr("class")? == .None
+        assert page.by_text("small shop").text()? == "The small shop"
+        // Not the script, the style or the hidden paragraph, and in the case that is shown.
+        assert page.by_text("checkout").all_texts()? == ["CHECKout"]
+        // The bold word alone, not the row around it.
+        assert page.by_text("lamp").all_texts()? == ["Lamp", "lamp"]
+        assert page.by_text("Drawn").text()? == "Drawn"
+        assert page.by_text("fill: red").count()? == 0
+        assert page.by_text("no such text").count()? == 0
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "nth picks a match, and several matches without it fail at once" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(SHOP)?
+        let rows = page.locator(".row")
+        assert rows.clone().nth(0).text()? == "Lamp"
+        assert rows.clone().nth(2).text()? == "Chair"
+        let started = bloodwright.Browser.now_ms()
+        let several = "locator(\".row\"): matched 3 elements; add .nth(i) or a narrower selector"
+        assert message(try rows.text()) == several
+        assert message(try rows.attr("class")) == several
+        assert message(try rows.value()) == several
+        assert message(try rows.is_visible()) == several
+        assert message(try rows.wait_for()) == several
+        assert message(try rows.wait_for_text("Lamp")) == several
+        assert message(try page.by_text("lamp").text()) == "by_text(\"lamp\"): matched 2 elements; add .nth(i) or a narrower selector"
+        assert bloodwright.Browser.now_ms() - started < 3_000
+        let r = try rows.nth(3).with_timeout(100).text()
+        assert message(move r).starts_with("text locator(\".row\").nth(3): timed out after 100ms; element was missing, only 3 matched (checked ")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "count and all_texts take none, one or many, and do not wait" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(SHOP)?
+        let started = bloodwright.Browser.now_ms()
+        let cases: Vec<(str, Vec<str>)> = [("table", []), ("h1", ["The small shop"]), (".row", ["Lamp", "Desk lamp", "Chair"])]
+        for (css, want) in cases {
+            assert page.locator(css).count()? == want.len()
+            assert page.locator(css).all_texts()? == want
+        }
+        assert page.locator(".row").nth(1).count()? == 1
+        assert page.locator(".row").nth(1).all_texts()? == ["Desk lamp"]
+        assert page.locator(".row").nth(9).count()? == 0
+        assert page.locator(".row").nth(9).all_texts()?.is_empty()
+        assert bloodwright.Browser.now_ms() - started < 3_000
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "attr and value read what is there now" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(SHOP)?
+        let help = page.by_test_id("help")
+        assert help.attr("href")? == .Some("/help?a=1&b=2")
+        assert help.attr("title")? == .Some("")
+        assert help.attr("target")? == .None
+        assert page.by_test_id("user").value()? == "ada"
+        assert page.locator("#note").value()? == "first\nsecond"
+        assert page.locator("#size").value()? == "l"
+        page.run("document.querySelector('[data-testid=user]').value = 'grace'; document.querySelector('#size').value = 's'")?
+        assert page.by_test_id("user").value()? == "grace"
+        assert page.by_test_id("user").attr("value")? == .Some("ada")
+        assert page.locator("#size").value()? == "s"
+        assert message(try page.locator("h1").value()) == "locator(\"h1\"): <h1> is not a form control and has no value"
+        assert message(try page.locator(".row").nth(0).value()) == "locator(\".row\").nth(0): <li.row> is not a form control and has no value"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "text waits for an element that appears after 300 ms" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let started = bloodwright.Browser.now_ms()
+        page.run("setTimeout(() => { document.body.innerHTML = '<p id=late title=t>Here</p>' }, 300)")?
+        assert page.locator("#late").text()? == "Here"
+        assert bloodwright.Browser.now_ms() - started >= 290
+        page.run("setTimeout(() => { document.body.innerHTML = '<input id=later value=v title=t>' }, 100)")?
+        assert page.locator("#later").attr("title")? == .Some("t")
+        assert page.locator("#later").value()? == "v"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "an element that is replaced during a wait is looked up again" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<p id=x>first</p>")?
+        // Gone for a while, then back as another element. The old one never gets the new text.
+        page.run("setTimeout(() => x.remove(), 60); setTimeout(() => { document.body.innerHTML = '<p id=x>second</p>' }, 200)")?
+        let x = page.locator("#x")
+        x.wait_for_text("second")?
+        assert x.text()? == "second"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "wait_for waits until the element is visible" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        for (hidden, show) in [
+            ("display: none", "x.style.display = 'block'"),
+            ("visibility: hidden", "x.style.visibility = 'visible'"),
+            ("width: 0; height: 0", "x.style = 'width: 9px; height: 9px'"),
+        ] {
+            page.set_content("<div id=x style='$hidden'>x</div>")?
+            assert !page.locator("#x").is_visible()?
+            page.run("setTimeout(() => { $show }, 150)")?
+            page.locator("#x").wait_for()?
+            assert page.locator("#x").is_visible()?
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "wait_for on an element that stays hidden says how it is hidden" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        for (body, why) in [
+            ("<div id=x style='display: none'>x</div>", "<div#x> is not displayed"),
+            ("<div hidden><p id=x>x</p></div>", "<p#x> is not displayed"),
+            ("<div style='visibility: hidden'><p id=x>x</p></div>", "<p#x> has visibility: hidden"),
+            ("<div id=x style='width: 0'></div>", "<div#x> has an empty box"),
+        ] {
+            page.set_content(body)?
+            let started = bloodwright.Browser.now_ms()
+            let said = message(try page.locator("#x").with_timeout(150).wait_for())
+            let waited = bloodwright.Browser.now_ms() - started
+            assert said.starts_with("wait_for locator(\"#x\"): timed out after 150ms; element was hidden: $why (checked ")
+            assert waited >= 150 && waited < 2_000
+            // It is there all the same.
+            assert page.locator("#x").count()? == 1
+            assert page.locator("#x").attr("id")? == .Some("x")
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "is_visible answers at once: yes, no, and no for a missing element" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(SHOP)?
+        let started = bloodwright.Browser.now_ms()
+        assert page.locator("h1").is_visible()?
+        assert !page.locator("p[hidden]").is_visible()?
+        assert !page.locator("#missing").is_visible()?
+        assert page.locator(".row").nth(1).is_visible()?
+        assert !page.locator(".row").nth(3).is_visible()?
+        assert bloodwright.Browser.now_ms() - started < 3_000
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "wait_for_text waits for a text that changes, and quotes the last one" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<p id=state>Loading</p>")?
+        page.run("setTimeout(() => { state.textContent = 'Almost' }, 60); setTimeout(() => { state.textContent = 'All done now' }, 200)")?
+        page.locator("#state").wait_for_text("done")?
+        assert page.locator("#state").text()? == "All done now"
+        let short = page.with_timeout(100)
+        assert message(try short.locator("#state").wait_for_text("DONE")).starts_with("wait_for_text locator(\"#state\"): timed out after 100ms; element text was \"All done now\", not \"DONE\" (checked ")
+        // A text of characters that take two units each in JavaScript is cut between them.
+        short.run("state.textContent = '🧪'.repeat(5000)")?
+        let tubes = ""
+        for _ in 0..200u64 { tubes.push("🧪") }
+        assert message(try short.locator("#state").wait_for_text("x")).contains("element text was \"$tubes...\", not \"x\"")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "wait_for_url sees a followed link through to the new document" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        for _ in 0..5 {
+            page.goto(page_file("link.html")?)?
+            page.run("document.querySelector('a').click()")?
+            page.wait_for_url("arrived.html?from=link")?
+            // No waiting is left to do.
+            assert page.locator("#news").count()? == 1
+            assert page.title()? == "Arrived"
+        }
+        let said = message(try page.with_timeout(100).wait_for_url("/dashboard"))
+        assert said.starts_with("wait_for_url \"/dashboard\": timed out after 100ms; the URL was file://")
+        assert said.contains("/arrived.html?from=link (checked ")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "wait_for_url does not take a half written document" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.goto(page_file("link.html")?)?
+        page.run("document.open(); document.write('<p>one'); setTimeout(() => { document.write('<p id=end>two'); document.close() }, 200)")?
+        let said = message(try page.clone().with_timeout(50).wait_for_url("link.html"))
+        assert said.starts_with("wait_for_url \"link.html\": timed out after 50ms; the page was still loading (checked ")
+        page.wait_for_url("link.html")?
+        assert page.locator("#end").count()? == 1
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a read during a navigation is answered by the new document" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        for _ in 0..5 {
+            page.goto(page_file("link.html")?)?
+            page.run("document.querySelector('a').click()")?
+            assert page.locator("#news").text()? == "Only here"
+        }
+        // Here the old document surely has the question when it goes away: it takes every object
+        // for a promise, answers none of them, and leaves.
+        for _ in 0..5 {
+            page.goto(page_file("link.html")?)?
+            page.run("Object.prototype.then = () => { location.href = 'arrived.html' }; 0")?
+            assert page.locator("h1").text()? == "After"
+            page.goto(page_file("link.html")?)?
+            page.run("Object.prototype.then = () => { location.href = 'arrived.html' }; 0")?
+            assert page.locator("h1").count()? == 1
+            assert page.title()? == "Arrived"
+        }
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "quotes, backslashes and markup in a selector or a text are only text" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<title>safe</title><p></p>")?
+        for text in [r#"say "hi""#, "it's", r"C:\new\table", r#"\"); document.title = "broken"; (""#, "</script><b>bold</b>", r"`${document.title = 'broken'}`", "a]b[c"] {
+            let quoted = std.json.encode(text)
+            page.run("{ const p = document.querySelector('p'); p.textContent = $quoted; p.dataset.testid = $quoted; p.title = $quoted }")?
+            assert page.by_text(text).text()? == text
+            assert page.by_test_id(text).attr("title")? == .Some(text.clone())
+            page.locator("p").wait_for_text(text)?
+            // JSON and CSS agree on how to escape quotes and backslashes.
+            assert page.locator("p[title=$quoted]").count()? == 1
+        }
+        assert page.title()? == "safe"
+        for css in ["p[", "", "p\"); document.title = 'broken'; (\""] {
+            let started = bloodwright.Browser.now_ms()
+            let r = try page.locator(css).text()
+            assert r == .Err(.Selector { target: "locator(${std.json.encode(css)})", detail: "not a valid CSS selector" })
+            assert bloodwright.Browser.now_ms() - started < 3_000
+        }
+        assert page.title()? == "safe"
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a locator on a closed page fails at once" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let button = page.locator("button")
+        let handle = page.clone()
+        page.close()?
+        let started = bloodwright.Browser.now_ms()
+        assert (try button.text()) == .Err(page_closed("Runtime.evaluate"))
+        assert (try button.wait_for()).err() == .Some(page_closed("Runtime.evaluate"))
+        assert (try button.count()) == .Err(page_closed("Runtime.evaluate"))
+        assert (try handle.wait_for_url("x")).err() == .Some(page_closed("Runtime.evaluate"))
+        assert bloodwright.Browser.now_ms() - started < 3_000
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a page that closes itself during a wait ends the wait" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.run("setTimeout(() => window.close(), 100)")?
+        let started = bloodwright.Browser.now_ms()
+        assert (try page.locator("button").text()) == .Err(page_closed("Runtime.evaluate"))
+        assert bloodwright.Browser.now_ms() - started < 4_000
+        context.close()?
+    }
+}

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Log in</title>
+<main>
+  <h1>Log in to your account</h1>
+  <form>
+    <label>User name <input data-testid="username"></label>
+    <label>Password <input data-testid="password" type="password"></label>
+    <button>Sign in</button>
+    <p class="error" role="alert"></p>
+  </form>
+</main>
+<script>
+  // There is no server, so the page itself knows the one right password.
+  document.querySelector("form").addEventListener("submit", event => {
+    event.preventDefault()
+    const [user, password] = document.querySelectorAll("input")
+    if (user.value === "ada" && password.value === "correct horse") {
+      location.hash = "dashboard"
+      document.title = "Dashboard"
+      document.querySelector("main").innerHTML = "<h1>Welcome, Ada</h1>"
+    } else {
+      document.querySelector(".error").textContent = "Wrong user name or password"
+    }
+  })
+</script>
+</html>

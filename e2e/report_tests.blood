@@ -1,0 +1,24 @@
+namespace e2e
+
+@tag("unit")
+test "a consumer package can build a Bloodwright error and read its message" {
+    let e = bloodwright.Error.Navigation { url: "http://127.0.0.1:1/", detail: "net::ERR_CONNECTION_REFUSED" }
+    assert failure_line("login", e) == "login: goto http://127.0.0.1:1/: net::ERR_CONNECTION_REFUSED"
+}
+
+@tag("unit")
+test "a consumer package can script the browser with no browser" {
+    let script: Vec<bloodwright.Canned> = [bloodwright.Canned {
+        method: "Browser.getVersion",
+        events: [r#"{"method":"Target.targetCreated","params":{}}"#],
+        result: r#"{"product":"Chrome/158.0.8127.18"}"#,
+    }]
+    provide { std.sys.Clock.Test, bloodwright.Wire.Fake(move script), bloodwright.Browser.Live } {
+        assert bloodwright.Browser.call("", "Browser.getVersion", "{}", 5000)? == r#"{"product":"Chrome/158.0.8127.18"}"#
+        assert bloodwright.Browser.take_events("") == [r#"{"method":"Target.targetCreated","params":{}}"#]
+        assert bloodwright.Wire.FakeControl.sent() == [r#"{"id":1,"method":"Browser.getVersion","params":{}}"#]
+        let r = try bloodwright.Browser.call("", "Browser.getVersion", "{}", 300)
+        assert failure_line("version", r.err() ?? bloodwright.Error.Closed { during: "nothing" }) == "version: Browser.getVersion: timed out after 300ms"
+        assert bloodwright.Browser.now_ms() == 300
+    }
+}

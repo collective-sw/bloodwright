@@ -1,0 +1,353 @@
+// The Chrome DevTools Protocol, typed. This is the only library file that names a CDP method,
+// which `tools/check-cdp-strings.sh` enforces.
+//
+// Each command has one `cdp_*` function that takes and returns plain Blood values. A reply that
+// is read has a struct with just the fields we use, spelled as Chrome spells them. Commands to a
+// page take its `session` first.
+
+namespace bloodwright
+
+/// How long one command may take, unless its caller has a deadline of its own.
+priv const COMMAND_TIMEOUT_MS: u64 = 30_000
+
+/// Sends one command and returns the raw JSON of its result. Says plainly when its page or
+/// context is gone.
+priv fn cdp_call(session: str, method: str, params: str, timeout_ms: u64) -> str needs { Browser } fails { Error } {
+    try { Browser.call(session, method, params, timeout_ms)? } catch {
+        e => fail plain_refusal(e),
+    }
+}
+
+/// Runs one command and decodes its reply. Unknown members of the reply are ignored.
+priv fn cdp_command<T: std.Json>(session: str, method: str, params: str, timeout_ms: u64) -> T needs { Browser } fails { Error } {
+    let reply = cdp_call(session, method, params, timeout_ms)?
+    try { std.json.decode<T>(reply)? } catch { bad => fail unexpected_reply(method, bad) }
+}
+
+priv fn unexpected_reply(method: str, bad: std.json.Bad) -> Error {
+    .Protocol { method: method.clone(), detail: "unexpected reply: ${bad.format()}" }
+}
+
+priv const PAGE_CLOSED: str = "the page is closed"
+priv const PAGE_CRASHED: str = "the page crashed"
+
+/// Chrome's words for a page or context that is gone, in words a person can act on. Other errors
+/// pass unchanged.
+priv fn plain_refusal(e: Error) -> Error {
+    let .Protocol { method, detail } = e else { return e.clone() }
+    if detail == "Session with given id not found." || detail == "No target with given id found" || detail == "No target found for targetId" {
+        return .Protocol { method: method.clone(), detail: PAGE_CLOSED }
+    }
+    // The second one is all that newer versions say when they create a page.
+    if detail.starts_with("Failed to find context with id") || detail.starts_with("Failed to find browser context with id") || detail == "browserContextId" {
+        return .Protocol { method: method.clone(), detail: "the context is closed" }
+    }
+    e.clone()
+}
+
+@derive(std.Json)
+priv struct VersionReply { product: str }
+
+/// The product and version, such as "Chrome/158.0.8127.18".
+priv fn cdp_version() -> str needs { Browser } fails { Error } {
+    cdp_command<VersionReply>("", "Browser.getVersion", "{}", COMMAND_TIMEOUT_MS)?.product
+}
+
+// ---- Contexts and tabs -----------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct ContextReply { browserContextId: str }
+
+/// A new context's id. Chrome also closes the context when our connection ends, so a run that
+/// dies leaves nothing behind in a shared browser.
+priv fn cdp_create_context() -> str needs { Browser } fails { Error } {
+    cdp_command<ContextReply>("", "Target.createBrowserContext", r#"{"disposeOnDetach":true}"#, COMMAND_TIMEOUT_MS)?.browserContextId
+}
+
+/// Closes a context with all its pages.
+priv fn cdp_dispose_context(context: str) needs { Browser } fails { Error } {
+    let _ = cdp_call("", "Target.disposeBrowserContext", "{\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?
+}
+
+@derive(std.Json)
+priv struct TargetReply { targetId: str }
+
+/// Opens an empty tab in `context`, or in the default context when that is empty. Each tab has a
+/// window of its own. In a shared window only the newest tab is visible: Chrome slows down the
+/// timers of the others and never runs their animation frames.
+priv fn cdp_create_target(context: str) -> str needs { Browser } fails { Error } {
+    let in_context = if context.is_empty() { "" } else { ",\"browserContextId\":${json_string(context)}" }
+    cdp_command<TargetReply>("", "Target.createTarget", "{\"url\":\"about:blank\",\"newWindow\":true$in_context}", COMMAND_TIMEOUT_MS)?.targetId
+}
+
+@derive(std.Json)
+priv struct SessionReply { sessionId: str }
+
+/// The session that commands to the tab `target` must name.
+priv fn cdp_attach(target: str) -> str needs { Browser } fails { Error } {
+    cdp_command<SessionReply>("", "Target.attachToTarget", "{\"targetId\":${json_string(target)},\"flatten\":true}", COMMAND_TIMEOUT_MS)?.sessionId
+}
+
+priv fn cdp_close_target(target: str) needs { Browser } fails { Error } {
+    let _ = cdp_call("", "Target.closeTarget", "{\"targetId\":${json_string(target)}}", COMMAND_TIMEOUT_MS)?
+}
+
+// ---- Documents -------------------------------------------------------------------------------
+
+/// Turns on the events that `cdp_page_event` reads, and the one that announces a dialog.
+priv fn cdp_enable_page_events(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.enable", "{}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#, COMMAND_TIMEOUT_MS)?
+}
+
+/// `loaderId` names the document being loaded. Without one, the navigation stays in the current
+/// document, as a change of `#fragment` does.
+@derive(std.Json)
+priv struct Navigation { frameId: str, loaderId: Option<str>, errorText: Option<str> }
+
+/// Starts a navigation. Returns once the server has answered, before the document is loaded.
+priv fn cdp_navigate(session: str, url: str, timeout_ms: u64) -> Navigation needs { Browser } fails { Error } {
+    try { cdp_command<Navigation>(session, "Page.navigate", "{\"url\":${json_string(url)}}", timeout_ms)? } catch {
+        Error.Protocol { detail: "Cannot navigate to invalid URL", .. } => fail .Navigation { url: url.clone(), detail: "not a valid URL" },
+        e => fail e,
+    }
+}
+
+@derive(std.Json)
+priv struct MainFrame { id: str, loaderId: str }
+
+@derive(std.Json)
+priv struct FrameTree { frame: MainFrame }
+
+@derive(std.Json)
+priv struct FrameTreeReply { frameTree: FrameTree }
+
+/// The page's top frame and the document in it.
+priv fn cdp_main_frame(session: str, timeout_ms: u64) -> MainFrame needs { Browser } fails { Error } {
+    cdp_command<FrameTreeReply>(session, "Page.getFrameTree", "{}", timeout_ms)?.frameTree.frame
+}
+
+/// Gives up on what the page is still loading. Its scripts keep running.
+priv fn cdp_stop_loading(session: str, timeout_ms: u64) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.stopLoading", "{}", timeout_ms)?
+}
+
+/// Writes `html` over the document in `frame`. Returns when it is parsed, maybe before it is loaded.
+priv fn cdp_set_document(session: str, frame: str, html: str, timeout_ms: u64) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.setDocumentContent", "{\"frameId\":${json_string(frame)},\"html\":${json_string(html)}}", timeout_ms)?
+}
+
+/// What an event says about the documents of a page.
+@derive(Eq, Show)
+priv enum PageEvent {
+    /// `frame` now shows the new document `loader`.
+    Committed { frame: str, loader: str },
+    /// The document in `frame` is being written anew, by `cdp_set_document` or by a script.
+    Reopened { frame: str },
+    /// The `load` event of document `loader` has fired.
+    Loaded { frame: str, loader: str },
+    /// `frame` went to another place in the same document.
+    Moved { frame: str },
+    /// The process that ran the page died.
+    Crashed,
+    /// The page was closed, by us or by itself.
+    Closed,
+    Other,
+}
+
+@derive(std.Json)
+priv struct EventFrame { id: str, loaderId: str }
+
+/// The members, over all the events we read, that say which document an event is about.
+@derive(std.Json)
+priv struct PageEventParams { frame: Option<EventFrame>, frameId: Option<str>, loaderId: Option<str>, name: Option<str> }
+
+@derive(std.Json)
+priv struct PageEventFrame { method: str, params: PageEventParams }
+
+priv fn cdp_page_event(event: str) -> PageEvent {
+    let method = std.json.Cursor.new(event).str_or("method", "") ?? return .Other
+    if method == "Inspector.targetCrashed" { return .Crashed }
+    if method == "Target.detachedFromTarget" { return .Closed }
+    let known: Vec<str> = ["Page.frameNavigated", "Page.documentOpened", "Page.lifecycleEvent", "Page.navigatedWithinDocument"]
+    if !known.contains(method) { return .Other }
+    let PageEventParams { frame, frameId, loaderId, name } = (std.json.decode<PageEventFrame>(event) ?? return .Other).params
+    if move frame is .Some(shown) {
+        return if method == "Page.frameNavigated" { .Committed { frame: shown.id, loader: shown.loaderId } } else { .Reopened { frame: shown.id } }
+    }
+    let .Some(id) = frameId else { return .Other }
+    if method == "Page.navigatedWithinDocument" { return .Moved { frame: id } }
+    let .Some(loader) = loaderId else { return .Other }
+    if name == .Some("load") { .Loaded { frame: id, loader } } else { .Other }
+}
+
+// ---- JavaScript ------------------------------------------------------------------------------
+
+/// Runs a JavaScript expression, awaits it if it is a promise, and returns its value as JSON, or
+/// `None` for `undefined`. A throw is `Error.Script`, a value with no JSON form `Error.Decode`.
+/// When the page navigates meanwhile the error is one that `is_context_lost` knows.
+priv fn cdp_evaluate(session: str, expression: str, timeout_ms: u64) -> Option<str> needs { Browser } fails { Error } {
+    match evaluate(session, expression, true, timeout_ms)? {
+        .Value { json } => .Some(json),
+        .Undefined => .None,
+        .Threw { detail } => fail .Script { detail },
+        .NoJson { what } => fail .Decode { detail: "$what has no JSON form" },
+    }
+}
+
+/// Runs JavaScript, awaits it if it gives a promise, and ignores the value, even one with no JSON
+/// form. Fails as `cdp_evaluate` does.
+priv fn cdp_run(session: str, script: str, timeout_ms: u64) needs { Browser } fails { Error } {
+    if evaluate(session, script, false, timeout_ms)? is .Threw { detail } { fail .Script { detail } }
+}
+
+/// Whether `e` only means that the page navigated while JavaScript ran in it, which took the old
+/// document away. The same JavaScript can be run again, on the new document.
+priv fn is_context_lost(e: Error) -> bool {
+    let .Protocol { method, detail } = e else { return false }
+    if method != "Runtime.evaluate" { return false }
+    for reason in [
+        "Inspected target navigated or closed",
+        "Execution context was destroyed",
+        "Cannot find default execution context",
+        "Cannot find context with specified id",
+    ] {
+        if detail.starts_with(reason) { return true }
+    }
+    false
+}
+
+/// How a piece of JavaScript ended.
+priv enum Evaluated {
+    Value { json: str },
+    Undefined,
+    Threw { detail: str },
+    /// The value is `what`, such as `NaN`, which JSON cannot carry.
+    NoJson { what: str },
+}
+
+priv fn evaluate(session: str, script: str, by_value: bool, timeout_ms: u64) -> Evaluated needs { Browser } fails { Error } {
+    let params = "{\"expression\":${json_string(script)},\"returnByValue\":$by_value,\"awaitPromise\":true}"
+    let r = try cdp_call(session, "Runtime.evaluate", params, timeout_ms)
+    match move r {
+        .Ok(reply) => try { read_evaluated(reply)? } catch { bad => fail unexpected_reply("Runtime.evaluate", bad) },
+        .Err(.Protocol { detail: "Object couldn't be returned by value", .. }) => .NoJson { what: "this kind of value" },
+        .Err(.Protocol { detail: "Object reference chain is too long", .. }) => .NoJson { what: "a value that is nested without end" },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn read_evaluated(reply: str) -> Evaluated fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(reply)
+    if cur.opt_field("exceptionDetails")? is .Some(thrown) { return .Threw { detail: thrown_text(thrown)? } }
+    let result = cur.field("result")?
+    if result.get_field("value")? is .Some(value) { return .Value { json: raw_json(value)? } }
+    if result.str_or("type", "")? == "undefined" { return .Undefined }
+    // NaN, Infinity, -0 and BigInt. JSON.stringify makes 0 of -0, and so do we.
+    let what = result.str_or("unserializableValue", "an object")?
+    if what == "-0" { .Value { json: "0" } } else { .NoJson { what } }
+}
+
+/// What was thrown, without the stack below an `Error`: it names our own evaluated script.
+priv fn thrown_text(details: std.json.Cursor) -> str fails { std.json.Bad } {
+    let fallback = details.str_or("text", "unknown error")?
+    let .Some(exception) = details.opt_field("exception")? else { return fallback }
+    if exception.opt_str("description")? is .Some(text) {
+        let end = text.find("\n    at ") ?? text.len()
+        return text[0..end].clone()
+    }
+    let .Some(value) = exception.get_field("value")? else { return fallback }
+    if value.kind()? is .Str { value.as_str()? } else { raw_json(value)? }
+}
+
+priv fn raw_json(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_slice(value.raw()?) ?? fail std.json.Bad { at: value.offset(), expected: "UTF-8", found: .Other }
+}
+
+// ---- Mouse and keyboard ----------------------------------------------------------------------
+
+/// Moves the mouse, and does not wait for the reply. Chrome holds that back until the page paints
+/// its next frame, unless another mouse event follows. Commands are run in order, so the next one
+/// finds the mouse in its place, and it also reports a page that is gone.
+priv fn cdp_mouse_move(session: str, x: f64, y: f64) needs { Browser } fails { Error } {
+    // With no time to wait, a call only sends. Its reply is dropped later, as a late one.
+    let r = try cdp_call(session, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y}", 0)
+    match move r {
+        .Ok(_) | .Err(.Timeout { .. }) => {},
+        .Err(e) => fail e,
+    }
+}
+
+/// Presses the left button. Returns when the page has handled that.
+priv fn cdp_mouse_press(session: str, x: f64, y: f64, timeout_ms: u64) needs { Browser } fails { Error } {
+    let params = "{\"type\":\"mousePressed\",\"x\":$x,\"y\":$y,\"button\":\"left\",\"buttons\":1,\"clickCount\":1}"
+    let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
+}
+
+/// Releases the left button. Returns when the page has handled that and the click that it makes.
+priv fn cdp_mouse_release(session: str, x: f64, y: f64, timeout_ms: u64) needs { Browser } fails { Error } {
+    let params = "{\"type\":\"mouseReleased\",\"x\":$x,\"y\":$y,\"button\":\"left\",\"buttons\":0,\"clickCount\":1}"
+    let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
+}
+
+/// Replaces the selection in the focused element with `text`, as one edit by a person.
+priv fn cdp_insert_text(session: str, text: str, timeout_ms: u64) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Input.insertText", "{\"text\":${json_string(text)}}", timeout_ms)?
+}
+
+priv fn cdp_key_down(session: str, key: Key, timeout_ms: u64) needs { Browser } fails { Error } {
+    // Only a `keyDown` types its text. `rawKeyDown` is for the keys that have none.
+    let kind = if key.text.is_empty() { "rawKeyDown" } else { "keyDown" }
+    let text = if key.text.is_empty() { "" } else { ",\"text\":${json_string(key.text)}" }
+    let _ = cdp_call(session, "Input.dispatchKeyEvent", "{\"type\":\"$kind\",${key_members(key)}$text}", timeout_ms)?
+}
+
+priv fn cdp_key_up(session: str, key: Key, timeout_ms: u64) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Input.dispatchKeyEvent", "{\"type\":\"keyUp\",${key_members(key)}}", timeout_ms)?
+}
+
+priv fn key_members(key: Key) -> str {
+    // In Chrome's bit field of modifiers, 8 is Shift.
+    let modifiers: u64 = if key.shift { 8 } else { 0 }
+    "\"key\":${json_string(key.key)},\"code\":\"${key.code}\",\"windowsVirtualKeyCode\":${key.windows_code},\"modifiers\":$modifiers"
+}
+
+// ---- Screenshots -----------------------------------------------------------------------------
+
+/// The bytes of a PNG of the visible part of the page.
+priv fn cdp_screenshot(session: str) -> Vec<u8> needs { Browser } fails { Error } {
+    let method = "Page.captureScreenshot"
+    let reply = cdp_call(session, method, r#"{"format":"png"}"#, COMMAND_TIMEOUT_MS)?
+    // Read in place: the image can be many megabytes long.
+    try { std.enc.base64_decode_vec(std.json.Cursor.new(reply).field("data")?.as_str_raw()?, .Standard)? } catch {
+        std.json.Bad { at, field, expected, found } => fail unexpected_reply(method, std.json.Bad { at, field, expected, found }),
+        std.Malformed { .. } => fail .Protocol { method, detail: "the image is not base64" },
+    }
+}
+
+// ---- Events that Browser.Live must act on ----------------------------------------------------
+
+/// A command that answers an event, sent to the session the event came from.
+priv struct AutoReply { method: str, params: str }
+
+/// The command that must be sent at once because `event`, of type `method`, arrived, if any. This
+/// is the one place to add automatic answers. A page stands still while a dialog is open. The
+/// question whether the page may be left gets a yes, so that a navigation goes on. The others are
+/// dismissed: `confirm` gives false and `prompt` gives null.
+priv fn auto_reply(method: str, event: str) -> Option<AutoReply> {
+    if method != "Page.javascriptDialogOpening" { return .None }
+    let accept = try { std.json.Cursor.new(event).field("params")?.str_or("type", "")? == "beforeunload" } catch { std.json.Bad { .. } => false }
+    .Some(AutoReply { method: "Page.handleJavaScriptDialog", params: "{\"accept\":$accept}" })
+}
+
+/// A session that will answer no more commands, and why.
+priv struct SessionEnd { session: str, why: str }
+
+/// The session that event `method`, sent by session `from`, says is over. Chrome sends no reply
+/// to a command that is running when its page goes away.
+priv fn session_end(from: str, method: str, event: str) -> Option<SessionEnd> {
+    if method == "Inspector.targetCrashed" { return .Some(SessionEnd { session: from.clone(), why: PAGE_CRASHED }) }
+    if method != "Target.detachedFromTarget" { return .None }
+    let session = try { std.json.Cursor.new(event).field("params")?.field("sessionId")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+    .Some(SessionEnd { session, why: PAGE_CLOSED })
+}

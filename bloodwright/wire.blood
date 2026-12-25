@@ -1,0 +1,238 @@
+// The connection to the browser: whole text frames out and in, with no idea what they mean.
+// This is the only file that uses the WebSocket client of `http`.
+
+namespace bloodwright
+
+/// The raw connection: one text frame out, one text frame in. Swap it in tests.
+///
+/// A lost connection fails with `Error.Closed` from then on. A `Wire` does not know what it
+/// carries, so it leaves `during` empty, and `Browser.Live` fills it in.
+pub service Wire {
+    fn send(frame: str) fails { Error }
+    /// The next frame, or `None` once `deadline_ns` (on `std.sys.Clock.now`) has passed.
+    fn recv(deadline_ns: u64) -> Option<str> fails { Error }
+}
+
+/// One scripted answer of the fake connection, used up by the first command named `method`.
+///
+/// `events` are whole frames, delivered first and as written. Then comes the reply: the
+/// command's own id with `result`, which is JSON text. An empty `result` means no reply, so
+/// `events` alone can script everything else. Ids count up from 1 for each `Browser.Live`.
+///
+/// - Chrome refuses command 1: `events: [r#"{"id":1,"error":{"code":-32000,"message":"No"}}"#]`
+///   with an empty `result`.
+/// - A late reply to command 1: put `{"id":1,"result":{}}` in the `events` of command 2.
+/// - An event that arrives after the reply: write the reply into `events` too, before the event,
+///   with an empty `result`.
+pub struct Canned { pub method: str, pub events: Vec<str>, pub result: str }
+
+/// Reads what the code under test sent to a `Wire.Fake`.
+pub service Wire.FakeControl {
+    /// Every frame sent so far, oldest first.
+    fn sent() -> Vec<str>
+}
+
+/// `script` holds the answers not used yet, `inbox` the frames not received yet.
+priv struct FakeWire { script: Vec<Canned>, inbox: Vec<str>, sent: Vec<str> }
+
+priv fn fake_wire(move script: Vec<Canned>) -> std.sync.Shared<std.sync.Mutex<FakeWire>> {
+    std.sync.Shared.new_mutex(FakeWire { script: move script, inbox: [], sent: [] })
+}
+
+priv fn free_fake_wire(move cell: std.sync.Shared<std.sync.Mutex<FakeWire>>) { std.sync.Shared.release_mutex(move cell) }
+
+priv fn fake_send(mut w: FakeWire, frame: str) {
+    w.sent.push(frame.clone())
+    let cur = std.json.Cursor.new(frame)
+    let id = cur.u64_or("id", 0) ?? return
+    let method = cur.str_or("method", "") ?? return
+    for i in 0..w.script.len() {
+        if w.script[i].method != method { continue }
+        let Canned { events, result, .. } = w.script.remove(i) ?? return
+        for event in move events { w.inbox.push(event) }
+        if !result.is_empty() { w.inbox.push("{\"id\":$id,\"result\":$result}") }
+        return
+    }
+}
+
+priv fn fake_next(mut w: FakeWire) -> Option<str> {
+    .Some(w.inbox.remove(0) ?? return .None)
+}
+
+/// A scripted connection for unit tests: no browser, no sockets, virtual time.
+///
+/// Each command takes the first unused `Canned` with its method. A command with none left gets
+/// no reply. With nothing to deliver, `recv` sleeps the clock to its deadline, so under
+/// `std.sys.Clock.Test` a timeout takes no real time.
+pub layer Wire.Fake(move script: Vec<Canned>): Wire, Wire.FakeControl needs { std.sys.Clock } {
+    let cell: std.sync.Shared<std.sync.Mutex<FakeWire>> = fake_wire(move script)
+    defer free_fake_wire(move cell)
+
+    fn send(frame: str) {
+        std.sync.Shared.with_mutex(cell) { mut w => fake_send(mut w, frame) }
+    }
+    fn recv(deadline_ns: u64) -> Option<str> {
+        let next = std.sync.Shared.with_mutex(cell) { mut w => fake_next(mut w) }
+        if next.is_none() {
+            let now = std.sys.Clock.now()
+            if deadline_ns > now { std.sys.Clock.sleep(std.time.nanos(deadline_ns - now)) }
+        }
+        next
+    }
+    fn sent() -> Vec<str> {
+        std.sync.Shared.with_mutex(cell) { mut w => w.sent.clone() }
+    }
+}
+
+/// The largest message Chrome may send. A full page screenshot can take tens of megabytes.
+priv const MAX_MESSAGE_BYTES: u64 = 256 * 1024 * 1024
+
+/// How long Chrome may take to accept one frame.
+priv const SEND_TIMEOUT_MS: u64 = 5_000
+
+/// How long to wait for the closing handshake.
+priv const CLOSE_TIMEOUT_MS: u64 = 500
+
+/// Opens the WebSocket at `endpoint`, on this machine only. With no trust roots and no name
+/// server, this can never do TLS or DNS.
+priv fn dial(endpoint: str) -> http.WsConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let url = loopback_endpoint(endpoint)?
+    let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+    config.client.max_message_bytes = MAX_MESSAGE_BYTES
+    config.client.max_frame_bytes = MAX_MESSAGE_BYTES
+    provide { std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        try { http.WsConn.connect(url, [], .None, config)? } catch {
+            e => fail .Connect { endpoint: endpoint.clone(), detail: dial_failure(e) },
+        }
+    }
+}
+
+priv fn dial_failure(e: http.WsConnError) -> str {
+    match e {
+        .Transport(.Network { err }) => std.text.ascii_lower_str(err.kind.message()),
+        .Transport(.Timeout) => "timed out",
+        .Transport(.Short) => "the server hung up during the handshake",
+        .Protocol(_) | .Transport(_) => "$e",
+    }
+}
+
+priv fn ws_send(mut ws: http.WsConn, frame: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    try { ws.send_text(frame, deadline_after(SEND_TIMEOUT_MS))? } catch { e => fail lost(e) }
+}
+
+/// The next text frame, or `None` once `deadline_ns` has passed.
+priv fn ws_recv(mut ws: http.WsConn, deadline_ns: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    loop {
+        let event = try { ws.next_event(deadline_ns)? } catch {
+            http.WsConnError.Transport(.Timeout) => return .None,
+            e => fail lost(e),
+        }
+        match move event {
+            .Some(.Message(.Text(frame))) => return .Some(frame),
+            .Some(_) => {},
+            .None => fail .Closed { during: "" },
+        }
+    }
+}
+
+/// What a failed read or write means. Only bytes that break the WebSocket rules are not a lost
+/// connection. `InvalidState` is any use of a connection after it was lost.
+priv fn lost(e: http.WsConnError) -> Error {
+    match e {
+        .Protocol(.InvalidState) | .Transport(_) => .Closed { during: "" },
+        .Protocol(why) => .Protocol { method: "WebSocket", detail: "$why" },
+    }
+}
+
+priv fn connect(endpoint: str) -> std.sync.Shared<std.sync.Mutex<http.WsConn>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let ws = dial(endpoint)?
+    std.sync.Shared.new_mutex(move ws)
+}
+
+priv fn disconnect(move cell: std.sync.Shared<std.sync.Mutex<http.WsConn>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    std.sync.Shared.release_mutex_with(move cell) { move ws => http.WsConn.close(move ws, http.WsClose.normal(), CLOSE_TIMEOUT_MS) }
+}
+
+/// Connects to a Chrome that is already running, by its `ws://127.0.0.1:PORT/devtools/browser/ID` address.
+/// That Chrome keeps running when the `provide` block ends.
+pub layer Wire.Connect(move endpoint: str): Wire
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let cell: std.sync.Shared<std.sync.Mutex<http.WsConn>> = connect(endpoint)?
+    defer disconnect(move cell)
+
+    fn send(frame: str) fails { Error } {
+        std.sync.Shared.with_mutex(cell) { mut ws => ws_send(mut ws, frame)? }
+    }
+    fn recv(deadline_ns: u64) -> Option<str> fails { Error } {
+        std.sync.Shared.with_mutex(cell) { mut ws => ws_recv(mut ws, deadline_ns)? }
+    }
+}
+
+/// A connection, and the Chrome at its other end if we started it.
+priv struct LiveBrowser { ws: http.WsConn, chrome: Option<Chrome> }
+
+priv fn launch(options: LaunchOptions) -> std.sync.Shared<std.sync.Mutex<LiveBrowser>>
+    needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let chrome = start_chrome(options)?
+    errdefer stop_chrome(move chrome)
+    let ws = dial(chrome.endpoint)?
+    std.sync.Shared.new_mutex(LiveBrowser { ws: move ws, chrome: .Some(move chrome) })
+}
+
+priv fn connect_or_launch(options: LaunchOptions) -> std.sync.Shared<std.sync.Mutex<LiveBrowser>>
+    needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let .Some(endpoint) = std.sys.Env.var_non_empty("BLOODWRIGHT_ENDPOINT") else { return launch(options)? }
+    let ws = dial(endpoint)?
+    std.sync.Shared.new_mutex(LiveBrowser { ws: move ws, chrome: .None })
+}
+
+priv fn stop(move cell: std.sync.Shared<std.sync.Mutex<LiveBrowser>>)
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    std.sync.Shared.release_mutex_with(move cell) { move browser =>
+        let LiveBrowser { ws, chrome } = move browser
+        http.WsConn.close(move ws, http.WsClose.normal(), CLOSE_TIMEOUT_MS)
+        if move chrome is .Some(ours) { stop_chrome(move ours) }
+    }
+}
+
+/// Starts Chrome and connects to it. Chrome is stopped when the `provide` block ends.
+pub layer Wire.Launch(move options: LaunchOptions): Wire
+    needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let cell: std.sync.Shared<std.sync.Mutex<LiveBrowser>> = launch(options)?
+    defer stop(move cell)
+
+    fn send(frame: str) fails { Error } {
+        std.sync.Shared.with_mutex(cell) { mut browser => ws_send(mut browser.ws, frame)? }
+    }
+    fn recv(deadline_ns: u64) -> Option<str> fails { Error } {
+        std.sync.Shared.with_mutex(cell) { mut browser => ws_recv(mut browser.ws, deadline_ns)? }
+    }
+}
+
+/// The fast default for tests: connects to the browser named by `$BLOODWRIGHT_ENDPOINT` when
+/// that is set (one shared browser for a whole test run), and launches one otherwise.
+pub layer Wire.Auto(move options: LaunchOptions): Wire
+    needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let cell: std.sync.Shared<std.sync.Mutex<LiveBrowser>> = connect_or_launch(options)?
+    defer stop(move cell)
+
+    fn send(frame: str) fails { Error } {
+        std.sync.Shared.with_mutex(cell) { mut browser => ws_send(mut browser.ws, frame)? }
+    }
+    fn recv(deadline_ns: u64) -> Option<str> fails { Error } {
+        std.sync.Shared.with_mutex(cell) { mut browser => ws_recv(mut browser.ws, deadline_ns)? }
+    }
+}

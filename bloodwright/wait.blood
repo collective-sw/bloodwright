@@ -1,0 +1,95 @@
+// The one retry loop. A wait runs a probe from `inject.blood` until its state is `ready`.
+//
+// To wait for something new, write JavaScript that answers with a `Probe`, and give each new state
+// a sentence in `not_yet`. An action that can fail after its probe was ready calls `wait_retry`
+// and probes again: its one `Wait` keeps the deadline and the count over all of it.
+
+namespace bloodwright
+
+/// The least time a probe gets to answer. The last one starts when no time is left, and on a busy
+/// machine a page can take a few hundred milliseconds to answer. So a wait can last this much
+/// longer than its timeout, but only while the page does not answer.
+priv const MIN_ANSWER_MS: u64 = 1_000
+
+/// One wait: what it is for, when it ends, how long it pauses after the first two looks, how often it
+/// has looked and what it saw last.
+priv struct Wait { action: str, target: str, timeout_ms: u64, deadline: u64, pause_ms: u64 = 50, checks: u64, seen: str }
+
+/// Starts the clock. `target` is empty or reads like the call that made the locator.
+priv fn wait_start(action: str, target: str, timeout_ms: u64) -> Wait needs { Browser } {
+    Wait { action: action.clone(), target: target.clone(), timeout_ms, deadline: Browser.now_ms().saturating_add(timeout_ms), checks: 0, seen: "" }
+}
+
+/// Runs the probe `js` until it is ready: at once, then after 20, 20 and from then on `pause_ms`.
+priv fn wait_ready(mut w: Wait, session: str, js: str) -> Probe needs { Browser } fails { Error } {
+    loop {
+        let probe = wait_answer(mut w, session, js)?
+        if probe.state == "ready" { return probe }
+        wait_retry(mut w, not_yet(probe))?
+    }
+}
+
+/// Runs the probe `js` and returns its first answer, ready or not. Asks again only when the page
+/// navigates before it can answer.
+priv fn wait_answer(mut w: Wait, session: str, js: str) -> Probe needs { Browser } fails { Error } {
+    loop {
+        w.checks += 1
+        let r = try cdp_evaluate(session, js, answer_time(w))
+        let unanswered = match move r {
+            .Ok(json) => return read_probe(w, json ?? "null")?,
+            .Err(.Timeout { .. }) => if w.seen.is_empty() { "the page did not answer" } else { "${w.seen}, and then the page did not answer" },
+            .Err(e) => if is_context_lost(e) { "the page was navigating" } else { fail during(w, e, "") },
+        }
+        wait_retry(mut w, unanswered)?
+    }
+}
+
+/// How long the page gets for the next answer.
+priv fn answer_time(w: Wait) -> u64 needs { Browser } { std.num.max(w.deadline.saturating_sub(Browser.now_ms()), MIN_ANSWER_MS) }
+
+/// The error `e` of one command, told as that of the whole action. `last` says what the page was
+/// doing if it did not answer in time.
+priv fn during(w: Wait, e: Error, last: str) -> Error {
+    match e {
+        .Closed { .. } => .Closed { during: "${w.action} ${w.target}" },
+        .Timeout { .. } => .Timeout { action: w.action.clone(), target: w.target.clone(), waited_ms: w.timeout_ms, last: last.clone() },
+        _ => e.clone(),
+    }
+}
+
+/// Pauses before the next look. When the time is up it fails instead, and `last` tells what the
+/// last look saw.
+priv fn wait_retry(mut w: Wait, last: str) needs { Browser } fails { Error } {
+    let now = Browser.now_ms()
+    if now >= w.deadline {
+        let times = if w.checks == 1 { "time" } else { "times" }
+        fail .Timeout { action: w.action.clone(), target: w.target.clone(), waited_ms: w.timeout_ms, last: "$last (checked ${w.checks} $times)" }
+    }
+    w.seen = last.clone()
+    Browser.pause(std.num.min(if w.checks <= 2 { 20 } else { w.pause_ms }, w.deadline - now))?
+}
+
+/// Decodes a probe. The states that no waiting can mend are errors.
+priv fn read_probe(w: Wait, json: str) -> Probe fails { Error } {
+    let probe = try { std.json.decode<Probe>(json)? } catch { bad => fail .Decode { detail: bad.format() } }
+    let why = match probe.state {
+        "invalid" => "not a valid CSS selector",
+        "ambiguous" => "matched ${probe.count} elements; add .nth(i) or a narrower selector",
+        "unusable" => "${probe.element} ${probe.detail}",
+        _ => return probe,
+    }
+    fail .Selector { target: w.target.clone(), detail: why }
+}
+
+/// The sentence for a probe that is not ready, as the `last` of a timeout.
+priv fn not_yet(p: Probe) -> str {
+    match p.state {
+        "missing" if p.count > 0 => "element was missing, only ${p.count} matched",
+        "hidden" => "element was hidden: ${p.element} ${p.detail}",
+        "covered" => "element was covered by ${p.detail}",
+        "other text" => "element text was \"${quoted(p.detail)}\", not \"${quoted(p.value ?? "")}\"",
+        "elsewhere" => "the URL was ${quoted(p.detail)}",
+        "loading" => STILL_LOADING,
+        state => "element was $state",
+    }
+}

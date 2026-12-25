@@ -1,0 +1,334 @@
+namespace bloodwright
+
+const LOADED: str = r#"{"method":"Page.loadEventFired","params":{"timestamp":1},"sessionId":"S1"}"#
+const LOGGED: str = r#"{"method":"Runtime.consoleAPICalled","params":{},"sessionId":"S1"}"#
+const OTHER_TAB: str = r#"{"method":"Page.loadEventFired","params":{},"sessionId":"S2"}"#
+const CREATED: str = r#"{"method":"Target.targetCreated","params":{}}"#
+
+/// A browser that never answers but sends `LOADED` every 30 ms.
+layer Chatter: Wire needs { std.sys.Clock } {
+    fn send(_frame: str) {}
+    fn recv(deadline_ns: u64) -> Option<str> {
+        let now = std.sys.Clock.now()
+        if now + 30_000_000 > deadline_ns {
+            if deadline_ns > now { std.sys.Clock.sleep(std.time.nanos(deadline_ns - now)) }
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(30))
+        .Some(LOADED)
+    }
+}
+
+/// A connection that fails every use with `error`.
+layer Broken(move error: Error): Wire {
+    fn send(_frame: str) fails { Error } { fail error.clone() }
+    fn recv(_deadline_ns: u64) -> Option<str> fails { Error } { fail error.clone() }
+}
+
+/// A connection that takes commands and is lost before the reply.
+layer LostOnRecv: Wire {
+    fn send(_frame: str) {}
+    fn recv(_deadline_ns: u64) -> Option<str> fails { Error } { fail .Closed { during: "" } }
+}
+
+@tag("unit")
+test "call sends one frame and returns the raw result of its reply" {
+    let script: Vec<Canned> = [Canned { method: "Runtime.evaluate", events: [], result: r#"{"result": {"value":"a\"b"}}"# }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        assert Browser.call("S1", "Runtime.evaluate", r#"{"expression":"1"}"#, 5000)? == r#"{"result": {"value":"a\"b"}}"#
+        assert Wire.FakeControl.sent() == [r#"{"id":1,"method":"Runtime.evaluate","sessionId":"S1","params":{"expression":"1"}}"#]
+        assert Browser.now_ms() == 0
+    }
+}
+
+@tag("unit")
+test "calls are numbered from 1" {
+    let script: Vec<Canned> = [
+        Canned { method: "Page.enable", events: [], result: r#"{"n":1}"# },
+        Canned { method: "Page.enable", events: [], result: r#"{"n":2}"# },
+    ]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        assert Browser.call("", "Page.enable", "{}", 5000)? == r#"{"n":1}"#
+        assert Browser.call("", "Page.enable", "{}", 5000)? == r#"{"n":2}"#
+        assert Wire.FakeControl.sent() == [r#"{"id":1,"method":"Page.enable","params":{}}"#, r#"{"id":2,"method":"Page.enable","params":{}}"#]
+    }
+}
+
+@tag("unit")
+test "events that arrive before the reply are kept in order, per session" {
+    let script: Vec<Canned> = [Canned { method: "Page.navigate", events: [LOGGED, OTHER_TAB, CREATED, LOADED], result: "{}" }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        assert Browser.call("S1", "Page.navigate", "{}", 5000)? == "{}"
+        assert Browser.take_events("S1") == [LOGGED, LOADED]
+        assert Browser.take_events("S1").is_empty()
+        assert Browser.take_events("S2") == [OTHER_TAB]
+        assert Browser.take_events("") == [CREATED]
+    }
+}
+
+@tag("unit")
+test "a call after a timed out one drops the late reply and finds its own" {
+    let script: Vec<Canned> = [Canned { method: "Second", events: [r#"{"id":1,"result":{"late":true}}"#], result: r#"{"mine":true}"# }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let first = try Browser.call("", "First", "{}", 100)
+        assert first == .Err(.Timeout { action: "First", target: "", waited_ms: 100, last: "" })
+        assert Browser.call("", "Second", "{}", 100)? == r#"{"mine":true}"#
+        assert Browser.now_ms() == 100
+        assert Browser.take_events("").is_empty()
+    }
+}
+
+@tag("unit")
+test "a CDP error becomes Error.Protocol with Chrome's message" {
+    let refusal = r#"{"id":1,"error":{"code":-32602,"message":"No target with given id found"}}"#
+    let script: Vec<Canned> = [Canned { method: "Target.attachToTarget", events: [refusal], result: "" }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let r = try Browser.call("", "Target.attachToTarget", "{}", 5000)
+        assert r == .Err(.Protocol { method: "Target.attachToTarget", detail: "No target with given id found" })
+        assert Browser.now_ms() == 0
+    }
+}
+
+@tag("unit")
+test "an unreadable frame fails the call at once" {
+    let script: Vec<Canned> = [Canned { method: "Page.enable", events: ["{}"], result: "{}" }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let r = try Browser.call("", "Page.enable", "{}", 5000)
+        assert r == .Err(.Protocol { method: "Page.enable", detail: "message has no id and no method" })
+        assert Browser.now_ms() == 0
+    }
+}
+
+@tag("unit")
+test "a call with no reply fails after exactly its timeout" {
+    provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        std.sys.Clock.sleep(std.time.millis(70))
+        let r = try Browser.call("", "Browser.getVersion", "{}", 5000)
+        assert std.sys.Clock.now() == 5_070_000_000
+        assert r is .Err(.Timeout { .. })
+        assert r.err().map { move e => e.message() } == .Some("Browser.getVersion: timed out after 5000ms")
+    }
+}
+
+@tag("unit")
+test "a stream of events does not extend a call" {
+    provide { std.sys.Clock.Test, Chatter, Browser.Live } {
+        let r = try Browser.call("S1", "Page.enable", "{}", 100)
+        assert r == .Err(.Timeout { action: "Page.enable", target: "", waited_ms: 100, last: "" })
+        assert std.sys.Clock.now() == 100_000_000
+        assert Browser.take_events("S1") == [LOADED, LOADED, LOADED]
+    }
+}
+
+@tag("unit")
+test "a reply behind a backlog that outlasts the timeout is too late" {
+    let script: Vec<Canned> = [Canned { method: "Page.enable", events: [LOADED, LOADED, LOADED, LOADED, LOADED], result: "{}" }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        // Each look at the clock costs 30 ms, so the deadline passes after the fourth event.
+        std.sys.Clock.TestControl.set_step(std.time.millis(30))
+        let r = try Browser.call("S1", "Page.enable", "{}", 100)
+        assert r == .Err(.Timeout { action: "Page.enable", target: "", waited_ms: 100, last: "" })
+        assert Browser.take_events("S1").len() == 4
+    }
+}
+
+@tag("unit")
+test "pause takes exactly its time and keeps the events that arrive meanwhile" {
+    provide { std.sys.Clock.Test, Chatter, Browser.Live } {
+        Browser.pause(100)?
+        assert std.sys.Clock.now() == 100_000_000
+        assert Browser.now_ms() == 100
+        assert Browser.take_events("S1") == [LOADED, LOADED, LOADED]
+        Browser.pause(0)?
+        assert Browser.now_ms() == 100
+    }
+}
+
+@tag("unit")
+test "pause drops late replies and keeps events that followed a reply" {
+    let script: Vec<Canned> = [Canned {
+        method: "Page.navigate",
+        events: [r#"{"id":1,"result":{}}"#, LOGGED, r#"{"id":1,"result":{}}"#, LOADED],
+        result: "",
+    }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        assert Browser.call("S1", "Page.navigate", "{}", 5000)? == "{}"
+        assert Browser.take_events("S1").is_empty()
+        Browser.pause(20)?
+        assert Browser.now_ms() == 20
+        assert Browser.take_events("S1") == [LOGGED, LOADED]
+    }
+}
+
+@tag("unit")
+test "a lost connection is Error.Closed and names what it interrupted" {
+    provide { std.sys.Clock.Test, LostOnRecv, Browser.Live } {
+        let called = try Browser.call("", "Page.enable", "{}", 5000)
+        assert called == .Err(.Closed { during: "Page.enable" })
+        let paused = try Browser.pause(10)
+        assert paused.err() == .Some(.Closed { during: "pause" })
+    }
+    provide { std.sys.Clock.Test, Broken(Error.Closed { during: "" }), Browser.Live } {
+        assert (try Browser.call("", "Page.enable", "{}", 5000)) == .Err(.Closed { during: "Page.enable" })
+    }
+}
+
+@tag("unit")
+test "other connection errors pass through unchanged" {
+    let error = Error.Protocol { method: "WebSocket", detail: "invalid UTF-8" }
+    provide { std.sys.Clock.Test, Broken(error.clone()), Browser.Live } {
+        assert (try Browser.call("", "Page.enable", "{}", 5000)) == .Err(error.clone())
+        assert (try Browser.pause(10)).err() == .Some(error.clone())
+    }
+}
+
+@tag("unit")
+test "the longest possible timeout does not overflow" {
+    let script: Vec<Canned> = [Canned { method: "Page.enable", events: [], result: "{}" }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        std.sys.Clock.sleep(std.time.millis(1))
+        assert Browser.call("", "Page.enable", "{}", std.u64.MAX)? == "{}"
+    }
+}
+
+const DIALOG: str = r#"{"method":"Page.javascriptDialogOpening","params":{"message":"hi","type":"alert"},"sessionId":"S2"}"#
+
+@tag("unit")
+test "a dialog is dismissed at once in its own page, and the running call still gets its reply" {
+    let script: Vec<Canned> = [
+        Canned { method: "Runtime.evaluate", events: [DIALOG], result: r#"{"mine":true}"# },
+        Canned { method: "Page.handleJavaScriptDialog", events: [LOGGED], result: r#"{"not":"yours"}"# },
+        Canned { method: "Page.enable", events: [], result: r#"{"next":true}"# },
+    ]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        assert Browser.call("S1", "Runtime.evaluate", "{}", 100)? == r#"{"mine":true}"#
+        // The reply to the dismissal arrives during this call, and is not taken for its own.
+        assert Browser.call("S1", "Page.enable", "{}", 100)? == r#"{"next":true}"#
+        assert Wire.FakeControl.sent() == [
+            r#"{"id":1,"method":"Runtime.evaluate","sessionId":"S1","params":{}}"#,
+            r#"{"id":2,"method":"Page.handleJavaScriptDialog","sessionId":"S2","params":{"accept":false}}"#,
+            r#"{"id":3,"method":"Page.enable","sessionId":"S1","params":{}}"#,
+        ]
+        assert Browser.take_events("S1") == [LOGGED]
+        assert Browser.take_events("S2") == [DIALOG]
+        assert Browser.now_ms() == 0
+    }
+}
+
+@tag("unit")
+test "the question whether a page may be left gets a yes, and every other dialog a no" {
+    for (kind, accept) in [("beforeunload", true), ("alert", false), ("confirm", false), ("prompt", false), ("", false)] {
+        // The text of a dialog is the page's own, and says nothing about its kind.
+        let dialog = "{\"method\":\"Page.javascriptDialogOpening\",\"params\":{\"message\":\"beforeunload\",\"type\":\"$kind\"},\"sessionId\":\"S1\"}"
+        let script: Vec<Canned> = [Canned { method: "Page.navigate", events: [dialog], result: "{}" }]
+        provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+            let _ = Browser.call("S1", "Page.navigate", "{}", 100)?
+            assert Wire.FakeControl.sent()[1] == "{\"id\":2,\"method\":\"Page.handleJavaScriptDialog\",\"sessionId\":\"S1\",\"params\":{\"accept\":$accept}}"
+        }
+    }
+}
+
+@tag("unit")
+test "a dialog is dismissed during a pause too" {
+    let script: Vec<Canned> = [
+        Canned { method: "Page.enable", events: [r#"{"id":1,"result":{}}"#, DIALOG], result: "" },
+        Canned { method: "Page.handleJavaScriptDialog", events: [], result: "{}" },
+    ]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert Wire.FakeControl.sent().len() == 1
+        Browser.pause(50)?
+        assert Wire.FakeControl.sent()[1] == r#"{"id":2,"method":"Page.handleJavaScriptDialog","sessionId":"S2","params":{"accept":false}}"#
+        assert Browser.now_ms() == 50
+    }
+}
+
+@tag("unit")
+test "a call whose page goes away fails at once, because no reply will come" {
+    let detached = r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"S1","targetId":"T1"}}"#
+    let crashed = r#"{"method":"Inspector.targetCrashed","params":{},"sessionId":"S1"}"#
+    for (event, why) in [(detached, "the page is closed"), (crashed, "the page crashed")] {
+        let script: Vec<Canned> = [
+            Canned { method: "Runtime.evaluate", events: [event.clone()], result: "" },
+            Canned { method: "Page.enable", events: [event.clone()], result: "{}" },
+        ]
+        provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+            let r = try Browser.call("S1", "Runtime.evaluate", "{}", 5000)
+            assert r == .Err(.Protocol { method: "Runtime.evaluate", detail: why.clone() })
+            assert Browser.now_ms() == 0
+            // The end of one page is nothing to another.
+            assert Browser.call("S2", "Page.enable", "{}", 5000)? == "{}"
+        }
+    }
+}
+
+@tag("unit")
+test "after a crash every call to that page fails at once, and nothing is sent" {
+    let crashed = r#"{"method":"Inspector.targetCrashed","params":{},"sessionId":"S1"}"#
+    let script: Vec<Canned> = [
+        // The crash comes while nobody waits for that page.
+        Canned { method: "Browser.getVersion", events: [crashed], result: "{}" },
+        Canned { method: "Page.enable", events: [], result: "{}" },
+        Canned { method: "Target.closeTarget", events: [r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"S1"}}"#], result: "{}" },
+        Canned { method: "Page.enable", events: [refused(4, "Session with given id not found.")], result: "" },
+    ]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let _ = Browser.call("", "Browser.getVersion", "{}", 5000)?
+        for _ in 0..2 {
+            assert (try Browser.call("S1", "Runtime.evaluate", "{}", 5000)) == .Err(.Protocol { method: "Runtime.evaluate", detail: "the page crashed" })
+        }
+        assert message(try test_page().locator("a").click()) == "Runtime.evaluate failed: the page crashed"
+        assert message(try test_page().goto("http://a/")) == "Page.navigate failed: the page crashed"
+        assert Wire.FakeControl.sent().len() == 1
+        assert Browser.call("S2", "Page.enable", "{}", 5000)? == "{}"
+        // It can still be closed. From then on Chrome answers for it.
+        let _ = Browser.call("", "Target.closeTarget", "{}", 5000)?
+        assert message(try cdp_call("S1", "Page.enable", "{}", 5000)) == "Page.enable failed: the page is closed"
+        assert Browser.now_ms() == 0
+    }
+}
+
+/// What the browser sends while command `id` runs, drawn at random: events, late replies to
+/// earlier commands, and in most cases the reply, with more events behind it. Counts the events
+/// in `sent`. The last command always gets its reply.
+fn drawn_answer(mut t: std.Tape, id: u64, last: bool, mut sent: Vec<str>) -> Canned {
+    let frames: Vec<str> = []
+    let answered = last || t.pick(4) > 0
+    for part in 0..2u64 {
+        for _ in 0..t.pick(4) {
+            if t.bool() && id > 1 { frames.push("{\"id\":${t.uint_span(1, id - 1)},\"result\":{\"late\":true}}") }
+            else {
+                sent.push("{\"method\":\"E.e\",\"params\":{\"n\":${sent.len()}},\"sessionId\":\"S1\"}")
+                frames.push(sent[sent.len() - 1].clone())
+            }
+        }
+        if part == 0 && answered { frames.push("{\"id\":$id,\"result\":{\"for\":$id}}") }
+    }
+    Canned { method: "M.m", events: frames, result: "" }
+}
+
+/// Runs one command for each of `script`. Holds when every command got its own reply or, without
+/// one, timed out, and every event was kept, in order.
+fn replies_and_events_hold(script: Vec<Canned>, events: Vec<str>) -> bool needs { Browser } {
+    for i in 0..script.len() {
+        let id = i + 1
+        let got = try Browser.call("S1", "M.m", "{}", 10)
+        let answered = script[i].events.contains("{\"id\":$id,\"result\":{\"for\":$id}}")
+        let right = if answered { got == .Ok("{\"for\":$id}") } else { got is .Err(.Timeout { .. }) }
+        if !right { return false }
+    }
+    // Frames behind the last reply are still on the wire.
+    Browser.pause(1) ?? return false
+    Browser.take_events("S1") == events
+}
+
+@tag("unit")
+test "whatever the order of events and replies, each command gets its own and no event is lost" {
+    verify.property(name: "mux interleavings", seed: 20_261_224, trials: 500) { mut t =>
+        let count = t.uint_span(1, 6)
+        let events: Vec<str> = []
+        let script: Vec<Canned> = []
+        for id in 1..=count { script.push(drawn_answer(mut t, id, id == count, mut events)) }
+        provide { std.sys.Clock.Test, Wire.Fake(script.clone()), Browser.Live } { replies_and_events_hold(script, events) }
+    }
+}
