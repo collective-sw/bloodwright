@@ -37,6 +37,8 @@ pub enum By {
     Level(u64),
     Parent,
     Last,
+    /// The element of an `ElementHandle`.
+    Kept(KeptElement),
 }
 
 /// How a text is compared. All but `Pattern` ignore how it is spaced.
@@ -224,6 +226,7 @@ priv fn step_call(by: By, index: Option<u64>) -> str {
         .Last => "last()",
         .Enter => "content_frame()",
         .Owner => "owner()",
+        .Kept(kept) => kept.call.clone(),
     }
     if index is .Some(i) { "$call.nth($i)" } else { call }
 }

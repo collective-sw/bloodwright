@@ -1768,3 +1768,12 @@ priv fn cdp_init_command(script: str) -> Command { Command { session: "", method
 
 /// Asks for the requests of a worker.
 priv fn cdp_traffic_command(session: str) -> Command { Command { session: session.clone(), method: "Network.enable", params: r#"{"maxPostDataSize":1048576}"# } }
+
+// ---- Element handles (0.5) ---------------------------------------------------------------------
+
+/// The node of the `<iframe>` that shows `frame`. `holder` is the session of the document around it.
+priv fn cdp_frame_owner(holder: str, frame: str) -> u64 needs { Browser } fails { Error } {
+    let ask = cdp_frame_owner_command(holder, frame)
+    let reply = cdp_call(holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
+    try { std.json.Cursor.new(reply).field("backendNodeId")?.as_u64()? } catch { bad => fail unexpected_reply(ask.method, bad) }
+}

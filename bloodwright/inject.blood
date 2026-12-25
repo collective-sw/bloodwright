@@ -379,6 +379,13 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
     "role": (scopes, name) => byRole(scopes, name, false),
     "any role": (scopes, name) => byRole(scopes, name, true),
     "frame": bySelector,
+    // The element that a handle keeps, whatever has become of it. `attached` asks that it is in a page.
+    "kept": (_, [key, attached]) => {
+      const el = globalThis[Symbol.for("bloodwright.kept")]?.things.get(key);
+      if (!el) stop({ state: "invalid", detail: "the element is gone: its handle was disposed, or the page has gone to another document" });
+      if (attached && !(el.isConnected && el.ownerDocument.defaultView)) stop({ state: "invalid", detail: "the element is not attached to the document any more" });
+      return [el];
+    },
   };
   const keepText = (found, words, want) => { const test = matcher(words); return found.filter(el => test(fullText(el)) === want); };
   // A locator in a locator is searched in the documents where we are, unless it goes into frames.
@@ -871,6 +878,7 @@ priv fn step_js(by: By) -> (str, str) {
         .Last => ("last", "null"),
         .Enter => ("enter", "null"),
         .Owner => ("owner", "null"),
+        .Kept(kept) => ("kept", "[${json_string(kept.key)},${kept.attached}]"),
     }
 }
 

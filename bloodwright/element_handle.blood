@@ -1,0 +1,473 @@
+// Handles on elements. A handle means one element of one document, and keeps it, where a locator looks
+// again on every use.
+//
+// The element stays in a table of its page, under a key that no other document has. The first step of a
+// locator can take it from there, so every action and every read of a handle is that of a locator.
+
+namespace bloodwright
+
+/// The way from a locator to an element that the page keeps. `attached`: it must be in a document.
+/// `call` is how messages call it.
+pub struct KeptElement { priv key: str, priv attached: bool, priv call: str }
+
+/// One element that stays in the page, however the page changes around it.
+///
+/// It is there until `dispose`, or until the page goes to another document. Then every call fails at once
+/// with `Error.Selector`. A `Locator` is the better way for most tests: it finds the element again when
+/// the page has drawn it anew.
+///
+/// Actions wait as those of a locator do, for as long as the timeout of the page or of `with_timeout`.
+/// When the element is taken out of the document they fail at once. Reads still work then.
+pub struct ElementHandle { priv owner: Page, priv key: str, priv call: str }
+
+// ---- The table -------------------------------------------------------------------------------
+
+/// Puts a thing into the table of the page and gives its key. The mark in it is of this document alone, so
+/// a handle of an earlier document finds nothing, and not something else.
+priv const KEEP_JS: str = r#"(thing => {
+  const store = globalThis[Symbol.for("bloodwright.kept")] ??= { mark: [...crypto.getRandomValues(new Uint32Array(2))].join("-"), last: 0, things: new Map() };
+  const key = `${store.mark}-${++store.last}`;
+  store.things.set(key, thing);
+  return key;
+})"#
+
+priv fn kept_js(key: str) -> str { "globalThis[Symbol.for('bloodwright.kept')]?.things.get(${json_string(key)})" }
+
+/// Takes a thing out of the table.
+priv fn take_kept_js(key: str) -> str {
+    "(() => { const all = globalThis[Symbol.for('bloodwright.kept')]?.things, key = ${json_string(key)}, thing = all?.get(key); all?.delete(key); return thing; })()"
+}
+
+/// The look that keeps the element when `look` is ready.
+priv fn keeping(look: str) -> str {
+    "async (el, arg, tools) => { const now = await ($look)(el, arg, tools); return now.state ? now : { value: $KEEP_JS(el) }; }"
+}
+
+priv const LOOK_ANY: str = "() => ({})"
+
+/// The wait of a call that only reads.
+priv fn reading_wait(l: Locator, action: str) -> Wait needs { Browser } { wait_start(action, locator_target(l), l.timeout_ms) }
+
+/// The handle for what a probe of `l` has kept.
+priv fn handle_of(l: Locator, session: str, key: str, call: str) -> ElementHandle {
+    ElementHandle { owner: Page { session: session.clone(), timeout_ms: l.timeout_ms, ..l.owner.clone() }, key: key.clone(), call: call.clone() }
+}
+
+/// The element as a locator. `attached`: it must be in a document.
+priv fn held(h: ElementHandle, attached: bool) -> Locator { locate(h.owner, .Kept(KeptElement { key: h.key.clone(), attached, call: h.call.clone() })) }
+
+// ---- Finding ---------------------------------------------------------------------------------
+
+/// The handle for what `l` matches now, or `None`. Several matches are `Error.Selector`.
+priv fn query_now(l: Locator, call: str) -> Option<ElementHandle> needs { Browser } fails { Error } {
+    let wait = reading_wait(l, "query")
+    let found = wait_answer(mut wait, l.session, chain_js(l, .One, keeping(LOOK_ANY), ""))?
+    if found.value is .Some(key) { .Some(handle_of(l, found.session, key, call)) } else { .None }
+}
+
+/// A handle for each match of `l` now.
+priv fn query_every(l: Locator, call: str) -> Vec<ElementHandle> needs { Browser } fails { Error } {
+    let wait = reading_wait(l, "query_all")
+    let found = wait_answer(mut wait, l.session, chain_js(l, .Every, "found => ({ texts: found.map($KEEP_JS) })", ""))?
+    let all: Vec<ElementHandle> = []
+    for i in 0..found.texts.len() { all.push(handle_of(l, found.session, found.texts[i], "$call[$i]")) }
+    all
+}
+
+priv fn select_in(l: Locator, strict: bool) -> Locator { if strict { l.clone() } else { l.first() } }
+
+/// A handle on the first element that `selector` finds now, or `None`. Does not wait.
+///
+/// The selector is as in `Page.locator`. With `strict`, several matches are `Error.Selector`.
+pub fn Page.query(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> Option<ElementHandle> needs { Browser } fails { Error } {
+    query_now(select_in(p.locator(selector), options.strict), "query(${json_string(selector)})")?
+}
+
+/// A handle on each element that `selector` finds now, in document order. Does not wait.
+pub fn Page.query_all(p: Page, selector: str) -> Vec<ElementHandle> needs { Browser } fails { Error } {
+    query_every(p.locator(selector), "query_all(${json_string(selector)})")?
+}
+
+/// As `Page.query`, inside the element.
+pub fn ElementHandle.query(h: ElementHandle, selector: str, options: StrictOptions = StrictOptions {}) -> Option<ElementHandle> needs { Browser } fails { Error } {
+    query_now(select_in(held(h, false).locator(selector), options.strict), "${h.call}.query(${json_string(selector)})")?
+}
+
+/// As `Page.query_all`, inside the element.
+pub fn ElementHandle.query_all(h: ElementHandle, selector: str) -> Vec<ElementHandle> needs { Browser } fails { Error } {
+    query_every(held(h, false).locator(selector), "${h.call}.query_all(${json_string(selector)})")?
+}
+
+/// As `Page.query`, in the frame.
+pub fn Frame.query(f: Frame, selector: str, options: StrictOptions = StrictOptions {}) -> Option<ElementHandle> needs { Browser } fails { Error } { await_scripts(f)?.query(selector, options)? }
+
+/// As `Page.query_all`, in the frame.
+pub fn Frame.query_all(f: Frame, selector: str) -> Vec<ElementHandle> needs { Browser } fails { Error } { await_scripts(f)?.query_all(selector)? }
+
+/// A handle on the one element of the locator. Waits until it exists, visible or not.
+pub fn Locator.element_handle(l: Locator) -> ElementHandle needs { Browser } fails { Error } {
+    let wait = reading_wait(l, "element_handle")
+    keep_ready(l, mut wait, LOOK_ANY, "${locator_target(l)}.element_handle()")?
+}
+
+/// A handle on each match right now, in document order. Does not wait.
+pub fn Locator.element_handles(l: Locator) -> Vec<ElementHandle> needs { Browser } fails { Error } { query_every(l, "${locator_target(l)}.element_handles()")? }
+
+priv fn keep_ready(l: Locator, mut wait: Wait, look: str, call: str) -> ElementHandle needs { Browser } fails { Error } {
+    let found = wait_ready(mut wait, l.session, chain_js(l, .One, keeping(look), ""))?
+    handle_of(l, found.session, found.value ?? "", call)
+}
+
+// ---- JavaScript about what a selector finds ----------------------------------------------------
+
+/// The JSON of a script about the first match. Fails when there is none.
+priv fn eval_first(l: Locator, selector: str, js: str) -> Option<str> needs { Browser } fails { Error } {
+    let wait = reading_wait(l, "eval_on")
+    let found = wait_answer(mut wait, l.session, chain_js(l, .One, look_eval(js), ""))?
+    if found.state == "missing" { fail .Selector { target: "eval_on(${json_string(selector)})", detail: "matched no element" } }
+    found.value
+}
+
+priv fn decode_value<T: std.Json>(value: Option<str>) -> T fails { Error } {
+    try { std.json.decode<T>(value ?? "null")? } catch {
+        bad => fail .Decode { detail: if value.is_none() { "expected ${bad.expected}, found undefined" } else { bad.format() } },
+    }
+}
+
+/// Runs a JavaScript expression about the first element that `selector` finds now, which is `el` in it, and
+/// decodes its JSON value: `page.eval_on<str>("#name", "el.value")`.
+///
+/// Does not wait. No match is `Error.Selector`. `Locator.eval` waits for the element.
+pub fn Page.eval_on<T: std.Json>(p: Page, selector: str, js: str, options: StrictOptions = StrictOptions {}) -> T needs { Browser } fails { Error } {
+    decode_value<T>(eval_first(select_in(p.locator(selector), options.strict), selector, js)?)?
+}
+
+/// Runs a JavaScript expression about all elements that `selector` finds now, which are the array `els` in
+/// it, and decodes its JSON value. Does not wait: `els` can be empty.
+pub fn Page.eval_on_all<T: std.Json>(p: Page, selector: str, js: str) -> T needs { Browser } fails { Error } { p.locator(selector).eval_all<T>(js)? }
+
+/// As `Page.eval_on`, inside the element.
+pub fn ElementHandle.eval_on<T: std.Json>(h: ElementHandle, selector: str, js: str, options: StrictOptions = StrictOptions {}) -> T needs { Browser } fails { Error } {
+    decode_value<T>(eval_first(select_in(held(h, false).locator(selector), options.strict), selector, js)?)?
+}
+
+/// As `Page.eval_on_all`, inside the element.
+pub fn ElementHandle.eval_on_all<T: std.Json>(h: ElementHandle, selector: str, js: str) -> T needs { Browser } fails { Error } { held(h, false).locator(selector).eval_all<T>(js)? }
+
+/// As `Page.eval_on`, in the frame.
+pub fn Frame.eval_on<T: std.Json>(f: Frame, selector: str, js: str, options: StrictOptions = StrictOptions {}) -> T needs { Browser } fails { Error } { await_scripts(f)?.eval_on<T>(selector, js, options)? }
+
+/// As `Page.eval_on_all`, in the frame.
+pub fn Frame.eval_on_all<T: std.Json>(f: Frame, selector: str, js: str) -> T needs { Browser } fails { Error } { await_scripts(f)?.eval_on_all<T>(selector, js)? }
+
+// ---- Waiting for a selector --------------------------------------------------------------------
+
+/// What `wait_for_selector` waits for.
+@derive(Copy, std.Eq, std.Show)
+pub enum SelectorState {
+    /// It exists, visible or not.
+    Attached,
+    /// It does not exist.
+    Detached,
+    /// In the sense of `Locator.wait_for`.
+    Visible,
+    /// Not visible, or not there at all.
+    Hidden,
+}
+
+@derive(Copy)
+pub struct WaitSelectorOptions {
+    pub state: SelectorState = .Visible,
+    /// Several matches are an error. Without it, the first one is taken.
+    pub strict: bool = false,
+    /// `None`: the time of the page.
+    pub timeout_ms: Option<u64> = .None,
+}
+
+/// Waits until what `selector` finds is in this state, and returns a handle on it. For `.Hidden` and
+/// `.Detached` there is none.
+///
+/// `Locator.wait_for` and its kin do the same without a handle.
+pub fn Page.wait_for_selector(p: Page, selector: str, options: WaitSelectorOptions = WaitSelectorOptions {}) -> Option<ElementHandle> needs { Browser } fails { Error } {
+    wait_for_state_of(p.locator(selector), options, "wait_for_selector(${json_string(selector)})")?
+}
+
+/// As `Page.wait_for_selector`, in the frame.
+pub fn Frame.wait_for_selector(f: Frame, selector: str, options: WaitSelectorOptions = WaitSelectorOptions {}) -> Option<ElementHandle> needs { Browser } fails { Error } {
+    f.document().wait_for_selector(selector, options)?
+}
+
+/// As `Page.wait_for_selector`, inside the element.
+pub fn ElementHandle.wait_for_selector(h: ElementHandle, selector: str, options: WaitSelectorOptions = WaitSelectorOptions {}) -> Option<ElementHandle> needs { Browser } fails { Error } {
+    wait_for_state_of(held(h, false).locator(selector), options, "${h.call}.wait_for_selector(${json_string(selector)})")?
+}
+
+priv fn wait_for_state_of(all: Locator, options: WaitSelectorOptions, call: str) -> Option<ElementHandle> needs { Browser } fails { Error } {
+    let l = select_in(all, options.strict)
+    if options.timeout_ms is .Some(ms) { l = l.with_timeout(ms) }
+    let action = "wait_for_selector"
+    match options.state {
+        .Hidden => { expect_as(l, action, .Hidden, ExpectOptions {}, true)?; .None },
+        .Detached => { expect_as(l, action, .Attached, ExpectOptions {}, false)?; .None },
+        .Attached | .Visible => {
+            let wait = locator_wait(l, action)
+            .Some(ElementHandle { owner: all.owner.clone(), ..keep_ready(l, mut wait, if options.state == .Visible { LOOK_VISIBLE } else { LOOK_ANY }, call)? })
+        },
+    }
+}
+
+// ---- Other handles -----------------------------------------------------------------------------
+
+/// The value as a handle on an element, or `None` when it is none.
+///
+/// Both handles are on the same element. Each needs its own `dispose`.
+pub fn JsHandle.as_element(h: JsHandle) -> Option<ElementHandle> needs { Browser } fails { Error } {
+    let .Some(owner) = h.page else { return .None }
+    if h.value.kind != "node" { return .None }
+    let key = h.eval<str>("it => it.nodeType === Node.ELEMENT_NODE ? $KEEP_JS(it) : ''")?
+    if key.is_empty() { .None } else { .Some(ElementHandle { owner: Page { session: h.session.clone(), ..owner.clone() }, key, call: "as_element()" }) }
+}
+
+/// The element as a plain `JsHandle`, for `property`, `properties` and JavaScript functions.
+pub fn ElementHandle.as_js_handle(h: ElementHandle) -> JsHandle needs { Browser } fails { Error } {
+    let value = try { cdp_evaluate_remote(h.owner.session, kept_js(h.key))? } catch { e => fail if is_context_lost(e) { element_gone(h) } else { e } }
+    if value.object.is_empty() { fail element_gone(h) }
+    JsHandle { session: h.owner.session.clone(), value, page: .Some(h.owner.clone()) }
+}
+
+priv fn element_gone(h: ElementHandle) -> Error {
+    .Selector { target: h.call.clone(), detail: "the element is gone: its handle was disposed, or the page has gone to another document" }
+}
+
+/// Runs a JavaScript expression about the element, which is `el` in it, and keeps its value in the page.
+///
+/// Waits until the element exists. Awaits the value if it is a promise.
+pub fn Locator.eval_handle(l: Locator, js: str) -> JsHandle needs { Browser } fails { Error } {
+    let wait = reading_wait(l, "eval_handle")
+    let look = "async el => ({ value: $KEEP_JS(await (async el => ($js\n))(el)) })"
+    let found = wait_ready(mut wait, l.session, chain_js(l, .One, look, ""))?
+    let value = try { cdp_evaluate_remote(found.session, take_kept_js(found.value ?? ""))? } catch { e => fail handle_gone(e) }
+    JsHandle { session: found.session.clone(), value, page: .Some(Page { session: found.session.clone(), timeout_ms: l.timeout_ms, ..l.owner.clone() }) }
+}
+
+/// Lets the page forget the element. Any later use of the handle, or of a clone of it, fails.
+///
+/// After the page has gone to another document there is nothing to forget, and this does nothing.
+pub fn ElementHandle.dispose(move h: ElementHandle) needs { Browser } fails { Error } {
+    match try cdp_run(h.owner.session, "globalThis[Symbol.for('bloodwright.kept')]?.things.delete(${json_string(h.key)})", COMMAND_TIMEOUT_MS) {
+        .Ok(_) => {},
+        .Err(e) => if !is_context_lost(e) && !is_detached_error(e) && !page_is_gone(e) { fail e },
+    }
+}
+
+/// The same handle with another timeout.
+pub fn ElementHandle.with_timeout(move h: ElementHandle, ms: u64) -> ElementHandle { ElementHandle { owner: h.owner.clone().with_timeout(ms), ..h } }
+
+/// The page of the element.
+pub fn ElementHandle.page(h: ElementHandle) -> Page { whole_page(h.owner) }
+
+/// How the handle was made, as messages show it.
+pub fn ElementHandle.to_string(h: ElementHandle) -> str { h.call.clone() }
+
+// ---- Frames ------------------------------------------------------------------------------------
+
+/// The frame that an `<iframe>` shows, of any site. `None` for any other element, and for an `<iframe>`
+/// that is not in the document.
+pub fn ElementHandle.content_frame(h: ElementHandle) -> Option<Frame> needs { Browser } fails { Error } {
+    if !h.eval<bool>("['iframe', 'frame', 'object', 'embed', 'fencedframe'].includes(el.localName)")? { return .None }
+    frame_of_node(h, kept_js(h.key))?
+}
+
+/// The frame whose document the element is in. `None` when that document is not shown any more.
+pub fn ElementHandle.owner_frame(h: ElementHandle) -> Option<Frame> needs { Browser } fails { Error } {
+    if !h.eval<bool>("!!el.ownerDocument.defaultView && !!el.ownerDocument.documentElement")? { return .None }
+    frame_of_node(h, "${kept_js(h.key)}.ownerDocument.documentElement")?
+}
+
+priv fn frame_of_node(h: ElementHandle, node: str) -> Option<Frame> needs { Browser } fails { Error } {
+    let id = try { cdp_frame_of(h.owner.session, node, COMMAND_TIMEOUT_MS)? } catch { e => fail if is_context_lost(e) { element_gone(h) } else { e } }
+    let page = whole_page(h.owner)
+    settle(page)?
+    for state in Browser.frames(page.session) { if state.id == id { return .Some(frame_value(page, state)) } }
+    .None
+}
+
+/// A handle on the `<iframe>` that shows the frame. The main frame has none, and neither has one that is
+/// detached: both are `Error.Protocol`.
+pub fn Frame.frame_element(f: Frame) -> ElementHandle needs { Browser } fails { Error } {
+    let action = "frame_element"
+    let .Some(state) = frame_now(f)? else { fail .Protocol { method: action, detail: FRAME_DETACHED } }
+    if state.parent.is_empty() { fail .Protocol { method: action, detail: "the main frame is in no element" } }
+    let page = split_session(f.page.session).0
+    let holder = session_of(page, known_frame(Browser.frames(page), state.parent)?)
+    let owner = cdp_resolve_node(holder, cdp_frame_owner(holder, f.id)?)?
+    let key = cdp_call_on(holder, owner.object, KEEP_JS, true)?.json ?? "\"\""
+    cdp_release(holder, owner.object)?
+    ElementHandle { owner: Page { session: holder, ..f.page.clone() }, key: std.json.decode<str>(key) ?? "", call: "frame_element()" }
+}
+
+// ---- Actions -------------------------------------------------------------------------------------
+//
+// Each is the one of `Locator` with the same name, with its waits, options and messages.
+
+/// `Locator.click` on the element.
+pub fn ElementHandle.click(h: ElementHandle, options: ClickOptions = ClickOptions {}) needs { Browser } fails { Error } { held(h, true).click(options)? }
+
+/// `Locator.dblclick` on the element.
+pub fn ElementHandle.dblclick(h: ElementHandle, options: ClickOptions = ClickOptions {}) needs { Browser } fails { Error } { held(h, true).dblclick(options)? }
+
+/// `Locator.hover` on the element.
+pub fn ElementHandle.hover(h: ElementHandle, options: HoverOptions = HoverOptions {}) needs { Browser } fails { Error } { held(h, true).hover(options)? }
+
+/// `Locator.tap` on the element.
+pub fn ElementHandle.tap(h: ElementHandle, options: TapOptions = TapOptions {}) needs { Browser } fails { Error } { held(h, true).tap(options)? }
+
+/// `Locator.fill` on the element.
+pub fn ElementHandle.fill(h: ElementHandle, text: str, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } { held(h, true).fill(text, options)? }
+
+/// `Locator.clear` on the element.
+pub fn ElementHandle.clear(h: ElementHandle, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } { held(h, true).clear(options)? }
+
+/// `Locator.press` on the element.
+pub fn ElementHandle.press(h: ElementHandle, key: str, options: PressOptions = PressOptions {}) needs { Browser } fails { Error } { held(h, true).press(key, options)? }
+
+/// `Locator.press_sequentially` on the element.
+pub fn ElementHandle.press_sequentially(h: ElementHandle, text: str, delay_ms: u64 = 0) needs { Browser } fails { Error } { held(h, true).press_sequentially(text, delay_ms)? }
+
+/// `Locator.check` on the element.
+pub fn ElementHandle.check(h: ElementHandle, options: CheckOptions = CheckOptions {}) needs { Browser } fails { Error } { held(h, true).check(options)? }
+
+/// `Locator.uncheck` on the element.
+pub fn ElementHandle.uncheck(h: ElementHandle, options: CheckOptions = CheckOptions {}) needs { Browser } fails { Error } { held(h, true).uncheck(options)? }
+
+/// `Locator.set_checked` on the element.
+pub fn ElementHandle.set_checked(h: ElementHandle, checked: bool, options: CheckOptions = CheckOptions {}) needs { Browser } fails { Error } { held(h, true).set_checked(checked, options)? }
+
+/// `Locator.select_option` on the element.
+pub fn ElementHandle.select_option(h: ElementHandle, value: str, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } { held(h, true).select_option(value, options)? }
+
+/// `Locator.select_options` on the element.
+pub fn ElementHandle.select_options(h: ElementHandle, choices: Vec<OptionChoice>, options: ForceOptions = ForceOptions {}) -> Vec<str> needs { Browser } fails { Error } { held(h, true).select_options(choices, options)? }
+
+/// `Locator.select_text` on the element.
+pub fn ElementHandle.select_text(h: ElementHandle, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } { held(h, true).select_text(options)? }
+
+/// `Locator.set_input_files` on the element.
+pub fn ElementHandle.set_input_files(h: ElementHandle, paths: Vec<str>) needs { Browser, std.sys.Fs } fails { Error } { held(h, true).set_input_files(paths)? }
+
+/// `Locator.set_input_file_data` on the element.
+pub fn ElementHandle.set_input_file_data(h: ElementHandle, files: Vec<FileData>) needs { Browser } fails { Error } { held(h, true).set_input_file_data(files)? }
+
+/// `Locator.focus` on the element.
+pub fn ElementHandle.focus(h: ElementHandle) needs { Browser } fails { Error } { held(h, true).focus()? }
+
+/// `Locator.scroll_into_view` on the element.
+pub fn ElementHandle.scroll_into_view(h: ElementHandle) needs { Browser } fails { Error } { held(h, true).scroll_into_view()? }
+
+/// `Locator.screenshot` of the element.
+pub fn ElementHandle.screenshot(h: ElementHandle, options: ShotOptions = ShotOptions {}) -> Png needs { Browser } fails { Error } { held(h, true).screenshot(options)? }
+
+/// `Locator.dispatch_event` on the element, which can be outside the document.
+pub fn ElementHandle.dispatch_event(h: ElementHandle, kind: str, init: str = "{}") needs { Browser } fails { Error } { held(h, false).dispatch_event(kind, init)? }
+
+// ---- Reads ---------------------------------------------------------------------------------------
+//
+// The element is there, so none of them waits.
+
+/// `Locator.text` of the element.
+pub fn ElementHandle.text(h: ElementHandle) -> str needs { Browser } fails { Error } { held(h, false).text()? }
+
+/// `Locator.text_content` of the element.
+pub fn ElementHandle.text_content(h: ElementHandle) -> str needs { Browser } fails { Error } { held(h, false).text_content()? }
+
+/// `Locator.inner_html` of the element.
+pub fn ElementHandle.inner_html(h: ElementHandle) -> str needs { Browser } fails { Error } { held(h, false).inner_html()? }
+
+/// `Locator.value` of the element.
+pub fn ElementHandle.value(h: ElementHandle) -> str needs { Browser } fails { Error } { held(h, false).value()? }
+
+/// `Locator.attr` of the element.
+pub fn ElementHandle.attr(h: ElementHandle, name: str) -> Option<str> needs { Browser } fails { Error } { held(h, false).attr(name)? }
+
+/// `Locator.is_visible` of the element. One that is outside the document is not visible.
+pub fn ElementHandle.is_visible(h: ElementHandle) -> bool needs { Browser } fails { Error } { held(h, false).is_visible()? }
+
+/// `Locator.is_hidden` of the element. One that is outside the document is hidden.
+pub fn ElementHandle.is_hidden(h: ElementHandle) -> bool needs { Browser } fails { Error } { held(h, false).is_hidden()? }
+
+/// `Locator.is_enabled` of the element.
+pub fn ElementHandle.is_enabled(h: ElementHandle) -> bool needs { Browser } fails { Error } { held(h, false).is_enabled()? }
+
+/// `Locator.is_disabled` of the element.
+pub fn ElementHandle.is_disabled(h: ElementHandle) -> bool needs { Browser } fails { Error } { held(h, false).is_disabled()? }
+
+/// `Locator.is_editable` of the element.
+pub fn ElementHandle.is_editable(h: ElementHandle) -> bool needs { Browser } fails { Error } { held(h, false).is_editable()? }
+
+/// `Locator.is_checked` of the element.
+pub fn ElementHandle.is_checked(h: ElementHandle) -> bool needs { Browser } fails { Error } { held(h, false).is_checked()? }
+
+/// `Locator.eval` about the element.
+pub fn ElementHandle.eval<T: std.Json>(h: ElementHandle, js: str) -> T needs { Browser } fails { Error } { held(h, false).eval<T>(js)? }
+
+/// `Locator.run` about the element.
+pub fn ElementHandle.run(h: ElementHandle, script: str) needs { Browser } fails { Error } { held(h, false).run(script)? }
+
+/// `Locator.eval_handle` about the element.
+pub fn ElementHandle.eval_handle(h: ElementHandle, js: str) -> JsHandle needs { Browser } fails { Error } { held(h, false).eval_handle(js)? }
+
+/// Where the element is in the window and how big, or `None` when it is not displayed. Does not wait.
+pub fn ElementHandle.bounding_box(h: ElementHandle) -> Option<Rect> needs { Browser } fails { Error } {
+    let l = held(h, false)
+    if look_now(l, "bounding_box", .One, LOOK_BOX)?.state == "hidden" { return .None }
+    .Some(l.bounding_box()?)
+}
+
+// ---- Waiting -------------------------------------------------------------------------------------
+
+/// What `ElementHandle.wait_for_state` waits for.
+@derive(Copy, std.Eq, std.Show)
+pub enum ElementState {
+    Visible,
+    /// Not visible, or not in the document any more.
+    Hidden,
+    /// Visible and at the same place for two frames.
+    Stable,
+    Enabled,
+    Disabled,
+    /// Enabled and not `readonly`.
+    Editable,
+}
+
+/// Waits until the element is in this state.
+///
+/// When it is taken out of the document meanwhile, this fails at once, but for `.Hidden`.
+pub fn ElementHandle.wait_for_state(h: ElementHandle, state: ElementState) needs { Browser } fails { Error } {
+    let action = "wait_for_state(${"$state".replace("ElementState.", "")})"
+    let check: Check = match state {
+        .Stable => {
+            let l = held(h, true)
+            let wait = watching_wait(l, action)
+            let _ = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_STABLE, ""))?
+            return
+        },
+        .Visible => .Visible,
+        .Hidden => .Hidden,
+        .Enabled => .Enabled,
+        .Disabled => .Disabled,
+        .Editable => .Editable,
+    }
+    expect_as(held(h, state != .Hidden), action, check, ExpectOptions {}, true)?
+}
+
+/// As the start of `LOOK_ACTIONABLE`: visible, and in one place for two frames.
+priv const LOOK_STABLE: str = r#"async (el, _, { hiddenWhy, boxOf, drawn }) => {
+  const detail = hiddenWhy(el);
+  if (detail) return { state: "hidden", detail };
+  const box = () => Object.values(boxOf(el)).join(" ");
+  if (!await drawn(el)) return { state: "outside the window" };
+  const before = box(), then = document.timeline.currentTime;
+  do if (!await drawn(el)) return { state: "outside the window" }; while (document.timeline.currentTime === then);
+  if (!el.isConnected || !el.ownerDocument.defaultView) return { state: "removed" };
+  return box() === before ? {} : { state: "moving" };
+}"#

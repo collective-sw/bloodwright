@@ -1,4 +1,5 @@
-// Objects that stay in the page, for JavaScript that needs more than one step.
+// Objects that stay in the page, for JavaScript that needs more than one step. Those that are elements
+// have more in `element_handle.blood`.
 
 namespace bloodwright
 
@@ -6,11 +7,16 @@ namespace bloodwright
 ///
 /// It is there until `dispose`, or until the page goes to another document. For an element, a
 /// `Locator` is the better way: it finds the element again when the page has drawn it anew.
-pub struct JsHandle { priv session: str, priv value: RemoteValue }
+pub struct JsHandle {
+    priv session: str,
+    priv value: RemoteValue,
+    /// The page that it is in. `None` for a value of a worker.
+    priv page: Option<Page> = .None,
+}
 
 /// Runs a JavaScript expression and keeps its value in the page. Awaits it if it is a promise.
 pub fn Page.eval_handle(p: Page, expression: str) -> JsHandle needs { Browser } fails { Error } {
-    JsHandle { session: p.session.clone(), value: cdp_evaluate_remote(p.session, expression)? }
+    JsHandle { session: p.session.clone(), value: cdp_evaluate_remote(p.session, expression)?, page: .Some(p.clone()) }
 }
 
 /// Runs a JavaScript expression in the worker and keeps its value there.
@@ -28,7 +34,7 @@ pub fn JsHandle.eval<T: std.Json>(h: JsHandle, function: str) -> T needs { Brows
 
 /// Calls a JavaScript function with the value, and keeps what it returns in the page.
 pub fn JsHandle.eval_handle(h: JsHandle, function: str) -> JsHandle needs { Browser } fails { Error } {
-    JsHandle { session: h.session.clone(), value: handle_call(h, function, false)? }
+    JsHandle { session: h.session.clone(), value: handle_call(h, function, false)?, page: h.page.clone() }
 }
 
 /// Only objects have an id. Any other value goes along as JSON.
@@ -62,11 +68,11 @@ pub fn JsHandle.properties(h: JsHandle) -> Vec<(str, JsHandle)> needs { Browser 
     if h.value.object.is_empty() { return [] }
     let found = try { cdp_properties(h.session, h.value.object)? } catch { e => fail handle_gone(e) }
     let all: Vec<(str, JsHandle)> = []
-    for (name, value) in found { all.push((name.clone(), JsHandle { session: h.session.clone(), value: value.clone() })) }
+    for (name, value) in found { all.push((name.clone(), JsHandle { session: h.session.clone(), value: value.clone(), page: h.page.clone() })) }
     all
 }
 
-/// Whether the value is a node of the document, such as an element.
+/// Whether the value is a node of the document, such as an element. `as_element` gives a handle on it.
 pub fn JsHandle.is_element(h: JsHandle) -> bool { h.value.kind == "node" }
 
 /// Lets the page forget the value. Any later use of the handle fails.

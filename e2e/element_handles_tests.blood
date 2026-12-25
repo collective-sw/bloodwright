@@ -1,0 +1,352 @@
+// Handles on elements: the calls that make them, those that use them, and what is left of them when the page
+// changes.
+
+namespace e2e
+
+const KEPT_PAGE: str = r#"<!DOCTYPE html><title>Kept</title><body style="margin:0">
+<ul id=list><li class=row>one</li><li class=row>two <b>bold</b></li><li class=row hidden>three</li></ul>
+<button id=go title=Tip>Go</button><button id=off disabled>Off</button>
+<input id=name value=Ada><input id=fixed readonly><input id=agree type=checkbox><input id=file type=file>
+<select id=size><option value=s>Small<option value=l>Large</select><select id=many multiple><option>a<option>b<option>c</select>
+<p id=ghost style="display:none">ghost</p><div id=box style="position:absolute; left:30px; top:400px; width:50px; height:20px; background:red"></div>
+<div style="height:2000px"></div><a id=low href=#x>low</a>
+<script>window.got = []; for (const kind of ['click', 'dblclick', 'mouseover', 'touchstart', 'party']) addEventListener(kind, e => got.push(kind + ' ' + e.target.id), true)
+window.had = what => { const yes = got.includes(what); got.length = 0; return yes }</script>"#
+
+const HANDLE_GONE: str = "the element is gone: its handle was disposed, or the page has gone to another document"
+const HANDLE_LOOSE: str = "the element is not attached to the document any more"
+
+fn kept_page() -> bloodwright.Page needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = bloodwright.new_context()?.new_page()?
+    page.set_content(KEPT_PAGE)?
+    page
+}
+
+/// The handle that must be there.
+fn sure(found: Option<bloodwright.ElementHandle>) -> bloodwright.ElementHandle fails { bloodwright.Error } {
+    let .Some(h) = found else { fail bloodwright.Error.Closed { during: "looking for a handle" } }
+    h.clone()
+}
+
+@tag("chrome")
+test "query and query_all give handles on what is there now" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = kept_page()?
+        assert page.query("#none")?.is_none()
+        let row = sure(page.query(".row")?)?
+        assert row.text()? == "one"
+        assert row.to_string() == "query(\".row\")"
+        assert refusal(try page.query(".row", strict: true)) == "locator(\".row\"): matched 3 elements; add .nth(i) or a narrower selector"
+        assert sure(page.query("#go", strict: true)?)?.text()? == "Go"
+        assert refusal(try page.query("li[")).contains("li[")
+
+        let rows = page.query_all(".row")?
+        assert rows.len() == 3
+        assert rows[1].text()? == "two bold"
+        assert rows[1].to_string() == "query_all(\".row\")[1]"
+        assert page.query_all("#none")?.is_empty()
+
+        // Inside an element.
+        let list = sure(page.query("#list")?)?
+        assert list.query_all("li")?.len() == 3
+        assert sure(list.query("b")?)?.text()? == "bold"
+        assert list.query("button")?.is_none()
+        assert refusal(try list.query("li", strict: true)).contains("matched 3 elements")
+
+        // JavaScript about what a selector finds.
+        assert page.eval_on<str>("#name", "el.value")? == "Ada"
+        assert page.eval_on_all<u64>(".row", "els.length")? == 3
+        assert page.eval_on_all<u64>("#none", "els.length")? == 0
+        assert list.eval_on<str>("b", "el.textContent")? == "bold"
+        assert list.eval_on_all<u64>("b, i", "els.length")? == 1
+        assert refusal(try page.eval_on<str>("#none", "el.id")) == "eval_on(\"#none\"): matched no element"
+        assert refusal(try page.eval_on<str>(".row", "el.id", strict: true)).contains("matched 3 elements")
+        assert refusal(try list.eval_on<str>("#go", "el.id")) == "eval_on(\"#go\"): matched no element"
+    }
+}
+
+@tag("chrome")
+test "an element handle acts as a locator does" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { has_touch: true })?
+        let page = context.new_page()?
+        page.set_content(KEPT_PAGE)?
+        let go = sure(page.query("#go")?)?
+        go.click()?
+        assert page.eval<bool>("had('click go')")?
+        go.dblclick()?
+        assert page.eval<bool>("had('dblclick go')")?
+        page.mouse_move(0.0, 500.0)?
+        page.eval<bool>("had('')")?
+        go.hover()?
+        assert page.eval<bool>("had('mouseover go')")?
+        go.tap()?
+        assert page.eval<bool>("had('touchstart go')")?
+        go.dispatch_event("party")?
+        assert page.eval<bool>("had('party go')")?
+
+        let name = sure(page.query("#name")?)?
+        name.fill("Eve")?
+        assert name.value()? == "Eve"
+        name.press("End")?
+        name.press_sequentially("lyn")?
+        assert name.value()? == "Evelyn"
+        name.select_text()?
+        assert page.eval<u64>("document.activeElement.selectionEnd")? == 6
+        name.clear()?
+        assert name.value()? == ""
+        sure(page.query("#agree")?)?.focus()?
+        assert page.eval<str>("document.activeElement.id")? == "agree"
+
+        let agree = sure(page.query("#agree")?)?
+        agree.check()?
+        assert agree.is_checked()?
+        agree.uncheck()?
+        assert !agree.is_checked()?
+        agree.set_checked(true)?
+        assert agree.is_checked()?
+
+        let size = sure(page.query("#size")?)?
+        size.select_option("l")?
+        assert size.value()? == "l"
+        let many = sure(page.query("#many")?)?
+        assert many.select_options([.Value("a"), .Value("c")])? == ["a", "c"]
+        let file = sure(page.query("#file")?)?
+        file.set_input_file_data([bloodwright.FileData { name: "a.txt", mime_type: "text/plain", bytes: b"abc".to_vec() }])?
+        assert file.eval<str>("el.files[0].name")? == "a.txt"
+
+        let low = sure(page.query("#low")?)?
+        low.scroll_into_view()?
+        assert page.eval<f64>("scrollY")? > 500.0
+        page.eval<bool>("(scrollTo(0, 0), true)")?
+        let picture = sure(page.query("#box")?)?.screenshot()?
+        assert (picture.bytes[19], picture.bytes[23]) == (50, 20)
+
+        // It waits as a locator does, and says the same.
+        let off = sure(page.query("#off")?)?.with_timeout(100)
+        assert refusal(try off.click()).starts_with("click query(\"#off\"): timed out after 100ms")
+        assert refusal(try off.click()).contains("disabled")
+        page.run("setTimeout(() => document.querySelector('#off').disabled = false, 100)")?
+        off.with_timeout(5000).click()?
+        assert page.eval<bool>("had('click off')")?
+        assert refusal(try go.fill("x")).starts_with("query(\"#go\")")
+    }
+}
+
+@tag("chrome")
+test "an element handle reads its element" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = kept_page()?
+        let row = page.query_all(".row")?[1]
+        assert row.text()? == "two bold" && row.text_content()? == "two bold"
+        assert row.inner_html()? == "two <b>bold</b>"
+        assert row.attr("class")? == .Some("row") && row.attr("id")?.is_none()
+        let ghost = sure(page.query("#ghost")?)?
+        assert row.is_visible()? && !row.is_hidden()?
+        assert !ghost.is_visible()? && ghost.is_hidden()?
+        let (off, fixed) = (sure(page.query("#off")?)?, sure(page.query("#fixed")?)?)
+        assert row.is_enabled()? && !row.is_disabled()?
+        assert off.is_disabled()? && !off.is_enabled()?
+        assert !fixed.is_editable()? && sure(page.query("#name")?)?.is_editable()?
+        assert row.eval<str>("el.localName")? == "li"
+        row.run("el.dataset.mark = await Promise.resolve('set')")?
+        assert row.attr("data-mark")? == .Some("set")
+        assert row.eval_handle("({ inner: el.children })")?.eval<u64>("it => it.inner.length")? == 1
+        let .Some(box) = sure(page.query("#box")?)?.bounding_box()? else { fail bloodwright.Error.Closed { during: "bounding_box" } }
+        assert (box.x, box.y, box.width, box.height) == (30.0, 400.0, 50.0, 20.0)
+        assert ghost.bounding_box()?.is_none()
+        assert row.page().title()? == "Kept"
+
+        // From one kind of handle to the other.
+        assert row.as_js_handle()?.property("className")?.json<str>()? == "row"
+        let same = sure(page.eval_handle("document.querySelector('#go')")?.as_element()?)?
+        assert same.text()? == "Go"
+        assert page.eval_handle("document")?.as_element()?.is_none()
+        assert page.eval_handle("({})")?.as_element()?.is_none()
+        assert page.eval_handle("41")?.as_element()?.is_none()
+        assert sure(row.eval_handle("el.firstElementChild")?.as_element()?)?.text()? == "bold"
+        assert refusal(try row.eval_handle("el.none.x")).contains("Cannot read properties of undefined")
+    }
+}
+
+@tag("chrome")
+test "an element handle means one element, and fails when it is gone" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = kept_page()?
+        let go = sure(page.query("#go")?)?
+        // A new element in its place is another one.
+        page.run("const old = document.querySelector('#go'); old.replaceWith(old.cloneNode(true))")?
+        assert go.text()? == "Go" && go.attr("title")? == .Some("Tip")
+        assert !go.is_visible()? && go.is_hidden()?
+        assert go.bounding_box()?.is_none()
+        assert refusal(try go.click()) == "query(\"#go\"): $HANDLE_LOOSE"
+        assert refusal(try go.fill("x")) == "query(\"#go\"): $HANDLE_LOOSE"
+        assert refusal(try go.screenshot()) == "query(\"#go\"): $HANDLE_LOOSE"
+        go.dispatch_event("party")?
+        // Back in the page it can be used again.
+        page.run("window.kept = null")?
+        go.run("document.body.append(el)")?
+        go.click()?
+        assert page.eval<bool>("had('click go')")?
+
+        let copy = go.clone()
+        go.dispose()?
+        assert refusal(try copy.text()) == "query(\"#go\"): $HANDLE_GONE"
+        assert refusal(try copy.click()) == "query(\"#go\"): $HANDLE_GONE"
+        assert refusal(try copy.is_visible()) == "query(\"#go\"): $HANDLE_GONE"
+        assert refusal(try copy.as_js_handle()) == "query(\"#go\"): $HANDLE_GONE"
+        assert page.eval<u64>("globalThis[Symbol.for('bloodwright.kept')].things.size")? == 0
+        // Twice is as good as once.
+        copy.dispose()?
+
+        // A handle of an earlier document finds nothing in the next one, not even with handles there.
+        let old = sure(page.query("#name")?)?
+        page.goto("about:blank")?
+        page.set_content(KEPT_PAGE)?
+        for _ in 0..4 { let _ = sure(page.query("#go")?)? }
+        assert refusal(try old.value()) == "query(\"#name\"): $HANDLE_GONE"
+        assert refusal(try old.click()) == "query(\"#name\"): $HANDLE_GONE"
+        assert refusal(try old.content_frame()) == "query(\"#name\"): $HANDLE_GONE"
+        old.dispose()?
+        let last = sure(page.query("#name")?)?
+        page.close()?
+        last.dispose()?
+    }
+}
+
+@tag("chrome")
+test "wait_for_selector waits for each state" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = kept_page()?
+        let list = sure(page.query("#list")?)?
+        // Visible is the default.
+        page.run("setTimeout(() => document.querySelector('#ghost').style.display = '', 100)")?
+        let ghost = sure(page.wait_for_selector("#ghost")?)?
+        assert ghost.is_visible()?
+        assert ghost.to_string() == "wait_for_selector(\"#ghost\")"
+        page.run("setTimeout(() => document.querySelector('#list').insertAdjacentHTML('beforeend', '<i hidden>late</i>'), 100)")?
+        assert sure(list.wait_for_selector("i", state: .Attached)?)?.text_content()? == "late"
+        page.run("setTimeout(() => document.querySelector('#ghost').hidden = true, 100)")?
+        assert page.wait_for_selector("#ghost", state: .Hidden)?.is_none()
+        page.run("setTimeout(() => document.querySelector('i').remove(), 100)")?
+        assert list.wait_for_selector("i", state: .Detached)?.is_none()
+        assert page.wait_for_selector("#none", state: .Hidden)?.is_none()
+
+        assert refusal(try page.wait_for_selector("#ghost", timeout_ms: .Some(100))).starts_with("wait_for_selector locator(\"#ghost\").nth(0): timed out after 100ms; element was hidden")
+        assert refusal(try page.wait_for_selector("#none", state: .Attached, timeout_ms: .Some(100))).contains("timed out after 100ms")
+        assert refusal(try page.wait_for_selector("#go", state: .Hidden, timeout_ms: .Some(100))).contains("timed out after 100ms")
+        assert refusal(try page.wait_for_selector("#go", state: .Detached, timeout_ms: .Some(100))).contains("timed out after 100ms")
+        assert refusal(try page.wait_for_selector("li", strict: true)).contains("matched 3 elements")
+        assert sure(page.wait_for_selector("li")?)?.text()? == "one"
+    }
+}
+
+@tag("chrome")
+test "wait_for_state waits for the state of one element" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = kept_page()?
+        let (ghost, off, fixed, box) = (sure(page.query("#ghost")?)?, sure(page.query("#off")?)?, sure(page.query("#fixed")?)?, sure(page.query("#box")?)?)
+        page.run("setTimeout(() => document.querySelector('#ghost').style.display = '', 100)")?
+        ghost.wait_for_state(.Visible)?
+        page.run("setTimeout(() => document.querySelector('#ghost').style.display = 'none', 100)")?
+        ghost.wait_for_state(.Hidden)?
+        off.wait_for_state(.Disabled)?
+        page.run("setTimeout(() => document.querySelector('#off').disabled = false, 100)")?
+        off.wait_for_state(.Enabled)?
+        page.run("setTimeout(() => document.querySelector('#fixed').readOnly = false, 100)")?
+        fixed.wait_for_state(.Editable)?
+        page.run("const box = document.querySelector('#box'); window.moving = box.animate([{ left: '0px' }, { left: '300px' }], { duration: 300 }); moving.onfinish = () => window.still = true")?
+        box.wait_for_state(.Stable)?
+        assert page.eval<bool>("window.still === true")?
+
+        page.run("document.querySelector('#box').animate([{ left: '0px' }, { left: '300px' }], { duration: 300, iterations: Infinity })")?
+        assert refusal(try box.clone().with_timeout(150).wait_for_state(.Stable)).starts_with("wait_for_state(Stable) query(\"#box\"): timed out after 150ms; element was moving")
+        assert refusal(try off.clone().with_timeout(100).wait_for_state(.Disabled)).starts_with("wait_for_state(Disabled) query(\"#off\"): timed out after 100ms")
+        assert refusal(try ghost.clone().with_timeout(100).wait_for_state(.Visible)).contains("timed out after 100ms")
+        // Out of the document it is hidden, and nothing else.
+        page.run("setTimeout(() => document.querySelector('#off').remove(), 100)")?
+        off.wait_for_state(.Hidden)?
+        assert refusal(try off.wait_for_state(.Enabled)) == "query(\"#off\"): $HANDLE_LOOSE"
+        assert refusal(try off.wait_for_state(.Stable)) == "query(\"#off\"): $HANDLE_LOOSE"
+    }
+}
+
+@tag("chrome")
+test "a locator gives handles" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = kept_page()?
+        page.run("setTimeout(() => document.querySelector('#list').insertAdjacentHTML('beforeend', '<i hidden>late</i>'), 100)")?
+        let late = page.locator("i").element_handle()?
+        assert late.text_content()? == "late"
+        assert late.to_string() == "locator(\"i\").element_handle()"
+        assert page.locator("li").element_handles()?.len() == 3
+        assert page.locator("#none").element_handles()?.is_empty()
+        assert refusal(try page.locator("li").element_handle()).contains("matched 3 elements")
+        assert refusal(try page.locator("#none").with_timeout(100).element_handle()).starts_with("element_handle locator(\"#none\"): timed out after 100ms; element was missing")
+        let kept = page.locator("#name").eval_handle("Promise.resolve({ it: el })")?
+        assert kept.eval<str>("k => k.it.value")? == "Ada"
+        assert page.locator("#name").eval_handle("41")?.eval<u64>("n => n + 1")? == 42
+    }
+}
+
+fn use_handles_in_frames(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = nest_page(port, NEST_ONE)?
+    let kid = frame_of(page, "kid")?
+    kid.wait_for_load_state(.Load)?
+    let button = sure(kid.query("#b")?)?
+    button.click()?
+    assert kid.eval<bool>("had('click b')")?
+    assert kid.query_all("button")?.len() == 2
+    assert kid.eval_on<str>("#b2", "el.textContent")? == "Stop"
+    assert kid.eval_on_all<u64>("button", "els.length")? == 2
+    assert sure(kid.wait_for_selector("#b2")?)?.text()? == "Stop"
+    // The place is that in the window of the page, scrolled or not.
+    let .Some(near) = button.bounding_box()? else { fail bloodwright.Error.Closed { during: "bounding_box" } }
+    assert near == kid.locator("#b").bounding_box()?
+
+    // From the element to its frame, and back.
+    let .Some(owner) = button.owner_frame()? else { fail bloodwright.Error.Closed { during: "owner_frame" } }
+    assert owner.name()? == "kid"
+    let iframe = kid.frame_element()?
+    assert iframe.attr("name")? == .Some("kid")
+    let .Some(inside) = iframe.content_frame()? else { fail bloodwright.Error.Closed { during: "content_frame" } }
+    assert inside.eval<str>("document.title")? == "Form"
+    let .Some(around) = iframe.owner_frame()? else { fail bloodwright.Error.Closed { during: "owner_frame" } }
+    assert around.parent()?.is_none()
+    assert button.content_frame()?.is_none()
+    assert refusal(try page.main_frame().frame_element()) == "frame_element failed: the main frame is in no element"
+
+    // Through a frame locator, whose element is in the frame.
+    let through = page.frame_locator("[name=kid]").locator("#b2").element_handle()?
+    assert through.text()? == "Stop"
+    through.click()?
+    assert kid.eval<bool>("had('click b2')")?
+
+    // A frame in the frame.
+    let deep = nest_page(port, "<iframe name=mid src='NEAR/mid' style='width:600px; height:300px'></iframe>")?
+    let inner = frame_of(deep, "inner")?
+    assert inner.frame_element()?.attr("id")? == .Some("inner")
+    let .Some(middle) = inner.frame_element()?.owner_frame()? else { fail bloodwright.Error.Closed { during: "owner_frame" } }
+    assert middle.name()? == "mid"
+
+    // Without its frame the element is gone.
+    page.run("document.querySelector('iframe').remove()")?
+    assert iframe.content_frame()?.is_none()
+    assert refusal(try kid.frame_element()).starts_with("frame_element failed: ")
+    assert refusal(try button.text()).len() > 10
+    button.dispose()?
+}
+
+@tag("chrome")
+test "handles on elements in frames, of one process" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live, std.tasks.PoolTasks, Nest } {
+        with_site() { port => bloodwright.expect_ok(try use_handles_in_frames(port))? }?
+    }
+}
+
+@tag("chrome")
+test "handles on elements in frames, of two processes" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live, std.tasks.PoolTasks, Nest } {
+        with_site() { port => bloodwright.expect_ok(try use_handles_in_frames(port))? }?
+    }
+}

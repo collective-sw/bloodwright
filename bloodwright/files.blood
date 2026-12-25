@@ -162,7 +162,7 @@ pub fn FileChooser.element(c: FileChooser) -> JsHandle needs { Browser } fails {
         Error.Protocol { detail, .. } if detail.starts_with("No node") || detail.starts_with("Node with given id") => fail .Protocol { method: "file_chooser", detail: "the input is gone: the page has gone to another document" },
         e => fail e,
     }
-    JsHandle { session: c.session.clone(), value }
+    JsHandle { session: c.session.clone(), value, page: .Some(c.page.clone()) }
 }
 
 /// Chooses these files, or one folder, by the rules of `Locator.set_input_files`. No paths take away
