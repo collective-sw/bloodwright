@@ -1,0 +1,149 @@
+// Groups of tests, as `test.describe` of Playwright has them, and what their tags say.
+//
+// The group of a test is in its name: "guests > the list > sorts" is in "the list", which is in "guests".
+// That is the name in the source, or the one that the test gives to `page_test`. All tests of a file are
+// a group too. A tag that begins with "describe-" on any test of a group speaks for the whole group, and for
+// the groups in it. On a test without a group it speaks for the file.
+
+namespace runner
+
+pub const GROUP_TAG: str = "describe-"
+
+/// How the tests of a group run.
+@derive(Copy, std.Eq, std.Show)
+priv enum GroupMode {
+    /// Side by side.
+    Parallel,
+    /// One after the other, whatever comes of them.
+    Ordered,
+    /// One after the other until one fails. Then all are tried again.
+    Serial,
+}
+
+/// What a tag says, and for which group.
+priv struct GroupWord { file: str, path: Vec<str>, name: str, value: Option<u64> }
+
+/// What is settled for a test by the groups that it is in.
+@derive(std.Eq, std.Show)
+priv struct GroupPlan {
+    groups: Vec<str> = [],
+    mode: Option<GroupMode> = .None,
+    /// The group whose tests run one after the other, and the serial group in it or around it.
+    unit: str = "",
+    block: str = "",
+    only: bool = false,
+    skip: str = "",
+    after: bool = false,
+    retries: Option<u64> = .None,
+    timeout_ms: Option<u64> = .None,
+}
+
+/// The parts of a name before its last " > ".
+priv fn groups_in(name: str) -> Vec<str> {
+    let parts: Vec<str> = [part.trim() for part in name.split(" > ")]
+    parts.truncate(parts.len() - 1)
+    parts
+}
+
+priv fn groups_of(p: Place) -> Vec<str> {
+    let own = groups_in(p.title)
+    if own.is_empty() { groups_in(p.helper) } else { own }
+}
+
+/// A name for a group that no other group of the workspace has.
+priv fn group_key(file: str, path: Vec<str>) -> str { if path.is_empty() { file.clone() } else { "$file > ${std.text.join(path, " > ")}" } }
+
+/// Whether `inner` is `outer` or a group in it.
+priv fn is_within(inner: Vec<str>, outer: Vec<str>) -> bool {
+    if inner.len() < outer.len() { return false }
+    for i in 0..outer.len() { if inner[i] != outer[i] { return false } }
+    true
+}
+
+priv const GROUP_WORDS: str = "describe-serial, describe-default, describe-parallel, describe-only, describe-skip, describe-fixme, describe-after, describe-retries-N and describe-timeout-MS"
+
+priv const PLAIN_WORDS: Vec<str> = ["serial", "default", "parallel", "only", "skip", "fixme", "after"]
+
+priv fn read_group_word(p: Place, tag: str) -> GroupWord fails { Trouble } {
+    let said = tag[GROUP_TAG.len()..tag.len()].clone()
+    let word = GroupWord { file: p.file.clone(), path: groups_of(p), name: said.clone(), value: .None }
+    if PLAIN_WORDS.contains(said) { return word }
+    for name in ["retries", "timeout"] {
+        if !said.starts_with("$name-") { continue }
+        let value: Option<u64> = try std.num.parse_u64(said[name.len() + 1..said.len()])
+        if value.is_none() { continue }
+        word.name = name.clone()
+        word.value = value
+        return word
+    }
+    fail Trouble { message: "${p.file}:${p.line}: there is no tag \"$tag\"; there are $GROUP_WORDS" }
+}
+
+/// What the groups say for each test, by its name.
+priv fn plan_groups(places: Map<str, Place>) -> Map<str, GroupPlan> fails { Trouble } {
+    let words: Map<str, Vec<GroupWord>> = Map.new()
+    for name in places.keys_view() {
+        let .Some(p) = places.get_view(name) else { continue }
+        for tag in p.tags {
+            if !tag.starts_with(GROUP_TAG) { continue }
+            let found = words.lookup(p.file) ?? []
+            found.push(read_group_word(p, tag)?)
+            words.insert(p.file.clone(), found)
+        }
+    }
+    let out: Map<str, GroupPlan> = Map.new()
+    for name in places.keys_view() {
+        let .Some(p) = places.get_view(name) else { continue }
+        out.insert(name.clone(), group_plan(p, words.lookup(p.file) ?? []))
+    }
+    out
+}
+
+/// `words` are those of the file of the test. Of two that say different things, the inner group counts.
+priv fn group_plan(p: Place, words: Vec<GroupWord>) -> GroupPlan {
+    let g = GroupPlan { groups: groups_of(p), after: p.tags.contains("${GROUP_TAG}after") }
+    // How deep the group is that has had its say, plus one.
+    let (by_skip, by_retries, by_timeout) = (0u64, 0u64, 0u64)
+    // For the file, and then for each group from the outside in.
+    let modes: Vec<Option<GroupMode>> = [.None for _ in 0..g.groups.len() + 1]
+    for w in words {
+        if !is_within(g.groups, w.path) { continue }
+        let depth = w.path.len() + 1
+        match w.name {
+            "serial" => modes[depth - 1] = .Some(.Serial),
+            "default" => modes[depth - 1] = .Some(.Ordered),
+            "parallel" => modes[depth - 1] = .Some(.Parallel),
+            "only" => g.only = true,
+            "skip" | "fixme" => if depth > by_skip { by_skip = depth; g.skip = w.name.clone() },
+            "retries" => if depth > by_retries { by_retries = depth; g.retries = w.value },
+            "timeout" => if depth > by_timeout { by_timeout = depth; g.timeout_ms = w.value },
+            _ => {},
+        }
+    }
+    // A group in an ordered or a serial one is a part of it. Only "parallel" leaves it.
+    for depth in 0..modes.len() {
+        let .Some(mode) = modes[depth] else { continue }
+        let key = group_key(p.file, g.groups[0..depth].to_vec())
+        if mode == .Parallel {
+            g.unit = ""
+            g.block = ""
+        } else if g.unit.is_empty() { g.unit = key.clone() }
+        if mode == .Serial && g.block.is_empty() { g.block = key }
+        g.mode = .Some(if g.block.is_empty() { mode } else { GroupMode.Serial })
+    }
+    g
+}
+
+/// Gives a case what its groups say. `parallel` is what the config says about tests without a mode.
+priv fn settle_group(mut c: Case, g: GroupPlan, parallel: bool, timed: bool) {
+    // What they were for is settled here. Nobody needs to see them.
+    c.tags.retain({ tag => !tag.starts_with(GROUP_TAG) })
+    c.groups = g.groups.clone()
+    c.after = g.after
+    c.retries = g.retries
+    if !timed { c.group_timeout_ms = g.timeout_ms }
+    if g.only && !c.tags.contains(ONLY_TAG) { c.tags.push(ONLY_TAG.clone()) }
+    if !g.skip.is_empty() && c.skip_reason.is_empty() { c.skip_reason = "$GROUP_TAG${g.skip}" }
+    c.block = g.block.clone()
+    c.unit = if parallel || g.mode == .Some(.Parallel) { g.unit.clone() } else { c.file.clone() }
+}

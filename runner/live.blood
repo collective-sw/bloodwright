@@ -1,0 +1,69 @@
+// Results while `blood test` still runs. It tells its own at the end of a call, all at once. But a test with
+// the test helpers writes a `result.json` when it begins and again when it ends, and the runner looks for
+// those. Other tests are told when the call has ended.
+
+namespace runner
+
+/// What was seen during one call.
+priv struct Live {
+    folder: str,
+    /// The tests of the call by their names, as places in the report.
+    index_of: Map<str, u64>,
+    /// Folders with a finished result, and the results.
+    done: Set<str> = Set.new(),
+    files: Vec<TestFile> = [],
+    /// Tests that have begun, and tests that were told to the reporters and how.
+    begun: Set<u64> = Set.new(),
+    told: Map<u64, Status> = Map.new(),
+    /// How many of those have failed for good.
+    lost: u64 = 0,
+}
+
+/// How the library begins the error of the result that a test writes at its start, for the case that it does
+/// not come to its end.
+priv const NOT_OVER: str = "the process ended before the test was over"
+
+/// Whether a `result.json` is the one that a test writes at its end.
+priv fn is_final(f: TestFile) -> bool { (f.duration_ms ?? 0) > 0 || f.status != "failed" || !(f.error.is_empty() || f.error.starts_with(NOT_OVER)) }
+
+/// The result of the test at `i`: the one with the name in its source, or else the one that its title finds.
+priv fn own_result(results: Vec<TestFile>, cases: Vec<Case>, i: u64, index_of: Map<str, u64>) -> Option<TestFile> {
+    let name = cases[i].helper
+    if !name.is_empty() {
+        let same: u64 = 0
+        for k in index_of.values_view() { if cases[k].helper == name { same += 1 } }
+        if same == 1 { for r in results { if r.name == name { return .Some(r.clone()) } } }
+    }
+    result_for(results, cases[i], index_of)
+}
+
+/// The test of the call that wrote `f`.
+priv fn case_for(f: TestFile, cases: Vec<Case>, index_of: Map<str, u64>) -> Option<u64> {
+    let only: Vec<TestFile> = [f.clone()]
+    for i in index_of.values_view() { if own_result(only, cases, i, index_of).is_some() { return .Some(i) } }
+    .None
+}
+
+/// Reads what is new in the folder of the call. Gives the tests that have begun, and those that have ended.
+priv fn look_for_results(mut live: Live, cases: Vec<Case>) -> (Vec<u64>, Vec<(u64, TestFile)>) needs { std.sys.Fs } {
+    let begun: Vec<u64> = []
+    let ended: Vec<(u64, TestFile)> = []
+    for entry in std.sys.Fs.list(live.folder) ?? [] {
+        let place = "${live.folder}/${entry.name}"
+        if !(entry.kind is .Dir) || live.done.contains(place) { continue }
+        let .Some(file) = read_result(place, std.sys.Fs.read_text("$place/result.json") ?? "") else { continue }
+        let case = case_for(file, cases, live.index_of)
+        if case is .Some(i) { if !live.begun.contains(i) { live.begun.insert(i); begun.push(i) } }
+        if !is_final(file) { continue }
+        live.done.insert(place)
+        live.files.push(file.clone())
+        if case is .Some(i) { if live.told.lookup(i).is_none() { ended.push((i, file.clone())) } }
+    }
+    (begun, ended)
+}
+
+/// What a test wrote about itself, as an attempt. Only `blood test` knows what it printed.
+priv fn live_attempt(f: TestFile, limit_ms: u64) -> Attempt {
+    let stop = if f.status == "failed" { "Failed" } else { "Complete" }
+    read_attempt(Choice { name: f.name.clone(), limit_ms, refusal: "", observation: .Some(Observation { stop, detail: "", stdout: "", stderr: "" }) }, .Some(f.clone()), 0)
+}

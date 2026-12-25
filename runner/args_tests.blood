@@ -48,14 +48,15 @@ test "a shard is a part of a whole" {
 }
 
 test "update-snapshots has a mode or none" {
-    assert parsed("-u")?.update_snapshots == .Some("all")
+    assert parsed("-u")?.update_snapshots == .Some("changed")
     let a = parsed("-u none pay")?
     assert a.update_snapshots == .Some("none")
     assert a.filters == ["pay"]
     let b = parsed("-u pay")?
-    assert b.update_snapshots == .Some("all")
+    assert b.update_snapshots == .Some("changed")
     assert b.filters == ["pay"]
-    assert args_error("-u missing") == "writing only missing snapshots is not supported; use all, changed or none"
+    assert parsed("-u missing")?.update_snapshots == .Some("missing")
+    assert args_error("--update-snapshots=some") == "snapshots can be updated in the mode all, changed, missing or none, not \"some\""
 }
 
 test "only-changed has a revision or none" {
@@ -80,7 +81,7 @@ test "the errors of a command line say what is wrong" {
 }
 
 test "the help names every option that the reader knows, and has no dashes as pauses" {
-    for name in ["--grep", "--grep-invert", "--project", "--no-deps", "--shard", "--last-failed", "--only-changed", "--test-list", "--test-list-invert", "--list", "--retries", "--repeat-each", "--workers", "--timeout", "--global-timeout", "-x", "--max-failures", "--forbid-only", "--fail-on-flaky-tests", "--pass-with-no-tests", "--update-snapshots", "--trace", "--headed", "--shared-browser", "--reporter", "--output", "--quiet", "--config", "--help", "--version"] {
+    for name in ["--grep", "--grep-invert", "--project", "--no-deps", "--shard", "--last-failed", "--only-changed", "--test-list", "--test-list-invert", "--list", "--retries", "--repeat-each", "--workers", "--timeout", "--global-timeout", "-x", "--max-failures", "--forbid-only", "--fail-on-flaky-tests", "--pass-with-no-tests", "--update-snapshots", "--trace", "--headed", "--shared-browser", "--reporter", "--fully-parallel", "--ignore-snapshots", "--output", "--quiet", "--config", "--help", "--version"] {
         assert HELP.contains(name)
     }
     assert !HELP.contains("—") && !HELP.contains("–") && !HELP.contains(" - ")

@@ -51,7 +51,9 @@ priv fn load_config(args: Args) -> (Config, str) needs { std.sys.Fs } fails { Tr
         std.sys.IoError { kind, .. } => fail Trouble { message: "cannot read the config $path: ${kind.message()}" },
         std.Malformed { .. } => fail Trouble { message: "the config $path is not text" },
     }
-    (parse_config(text, std.path.relative(cwd, path))?, path[0..path_start(path) - 1].clone())
+    let config = parse_config(text, std.path.relative(cwd, path))?
+    config.file = path.clone()
+    (config, path[0..path_start(path) - 1].clone())
 }
 
 /// What changes while the tests run.
@@ -67,6 +69,8 @@ priv struct Progress {
     told: u64,
     failures: u64,
     halt: Option<Halt>,
+    /// Requests for helpers that were seen.
+    asked: Set<str>,
 }
 
 priv fn run_tests(args: Args) -> u8
@@ -110,14 +114,15 @@ priv fn run_watched(plan: Plan, look: Look, watch: Watch) -> u8
 {
     let started = std.sys.Clock.now()
     let report = empty_report(plan)
-    let verdict = match ask_blood(plan.root, ["--list"], [], watch)? {
+    let verdict = match ask_and_wait(plan.root, ["--list"], watch)? {
         .Done { verdict } => verdict,
         .Stopped { why } => { std.sys.Stdio.eprintln("Error: ${halt_text(why, plan)}"); return halt_code(why) },
+        .Enough => return FAILED,
     }
     // A file that does not compile takes all tests with it.
     let refused: Vec<str> = [r.why.clone() for r in verdict.refusals if !r.why.contains("no matching tests")]
     if !refused.is_empty() { fail Trouble { message: "the tests cannot be listed:\n${std.text.join(refused, "\n")}" } }
-    report.cases = pick_cases(plan, listed_tests(verdict), find_places(plan.root, [plan.output.clone()])?, narrowing(plan)?)?
+    report.cases = pick_cases(plan, listed_tests(verdict), find_places(plan.root, [plan.output.clone()])?, narrowing(plan, watch)?)?
     if report.cases.is_empty() && !plan.pass_with_no_tests { fail Trouble { message: "no tests found" } }
     if plan.list {
         say(list_text(report))
@@ -125,10 +130,12 @@ priv fn run_watched(plan: Plan, look: Look, watch: Watch) -> u8
     }
     clear_output(plan.output)?
     for p in plan.projects { clear_output(p.output)? }
-    let progress = Progress { report, reporters: plan.reporters.clone(), look, env: [], read: Set.new(), told: 0, failures: 0, halt: .None }
+    let progress = Progress { report, reporters: plan.reporters.clone(), look, env: [], read: Set.new(), told: 0, failures: 0, halt: .None, asked: Set.new() }
     if !progress.report.cases.is_empty() {
+        progress.env.push(("BLOODWRIGHT_RUN_INFO", write_run_info(plan, progress.report)?))
         tell_start(plan, progress)
         with_surroundings(plan, mut progress, watch)
+        std.sys.Fs.remove_tree(plan.run_folder) ?? ()
     }
     if progress.halt is .Some(why) {
         progress.report.interrupted = true
@@ -183,13 +190,29 @@ priv fn empty_report(plan: Plan) -> Report needs { std.sys.Clock } {
 }
 
 /// Reads what the filters need from the disk and from git.
-priv fn narrowing(plan: Plan) -> Narrowing needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+priv fn narrowing(plan: Plan, watch: Watch) -> Narrowing needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Trouble } {
     let n = Narrowing {}
     if plan.last_failed { n.failed_ids = .Some(read_last_failed(plan.output)) }
-    if plan.only_changed is .Some(since) { n.changed = .Some(changed_files(plan.root, since)?) }
+    if plan.only_changed is .Some(since) {
+        let files = changed_files(plan.root, since)?
+        n.reached = tests_that_use(plan.root, files, watch)?
+        n.changed = .Some(files)
+    }
+    for p in plan.projects { if p.respect_git_ignore && n.ignored.is_empty() { n.ignored = ignored_files(plan.root)? } }
     if plan.test_list is .Some(path) { n.names = .Some(read_test_list(below(plan.root, path))?) }
     if plan.test_list_invert is .Some(path) { n.left_out = read_test_list(below(plan.root, path))? }
     n
+}
+
+/// The names of the tests that use what is in `files`, however far away. `blood test` knows.
+priv fn tests_that_use(root: str, files: Vec<str>, watch: Watch) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Trouble } {
+    let words: Vec<str> = ["--list", "--all-reaching"]
+    for f in files { if f.ends_with(".blood") && !f.ends_with("package.blood") && (std.sys.Fs.exists("$root/$f") ?? false) { words.push(f.clone()) } }
+    if words.len() == 2 { return [] }
+    match ask_and_wait(root, words, watch)? {
+        .Done { verdict } => [t.name.clone() for t in listed_tests(verdict)],
+        _ => fail Trouble { message: "--only-changed: stopped" },
+    }
 }
 
 /// Starts the servers and the browser, runs the set-up, the tests and the tear-down, and stops
@@ -350,29 +373,56 @@ priv fn run_projects(plan: Plan, mut p: Progress, watch: Watch)
 /// Whether enough tests have failed to stop.
 priv fn is_over(plan: Plan, p: Progress) -> bool { plan.max_failures > 0 && p.failures >= plan.max_failures }
 
-/// Runs `cases` of one project, and the failed ones again.
+/// Runs `cases` of one project, and the failed ones again. What cleans up after a group comes last.
 priv fn run_group(plan: Plan, project: Project, repeat: u64, cases: Vec<u64>, mut p: Progress, watch: Watch)
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
 {
-    let pending: Vec<u64> = []
+    let tests: Vec<u64> = []
+    let cleaners: Vec<u64> = []
     for i in cases {
-        if p.report.cases[i].skip_reason.is_empty() { pending.push(i); continue }
-        // `blood test` leaves these out by itself.
-        record(mut p, i, Attempt { retry: 0, status: .Skipped, started_ms: std.sys.Clock.wall().ns / 1_000_000, duration_ms: 0 }, false)
+        if !p.report.cases[i].skip_reason.is_empty() {
+            // `blood test` leaves out its own by itself.
+            let left_out = Attempt { retry: 0, status: .Skipped, started_ms: std.sys.Clock.wall().ns / 1_000_000, duration_ms: 0 }
+            tell_test(mut p, i, left_out, false)
+            p.report.cases[i].attempts.push(left_out)
+        } else if p.report.cases[i].after { cleaners.push(i) } else { tests.push(i) }
     }
-    let may_stop = plan.max_failures > 0 && !is_teardown(plan, project)
-    while !pending.is_empty() && p.halt.is_none() && !(may_stop && is_over(plan, p)) {
-        let before = pending.len()
-        run_round(plan, project, repeat, 0, pending, may_stop, mut p, watch)
-        for retry in 1..=project.retries {
-            let failed: Vec<u64> = [i for i in pending if is_bad_now(p, i)]
-            if failed.is_empty() || p.halt.is_some() { break }
-            run_round(plan, project, repeat, retry, failed, false, mut p, watch)
+    let helpers: Vec<Helper> = std.Vec.new_linear()
+    run_lines(plan, project, repeat, make_lines(p.report.cases, tests), plan.max_failures > 0 && !is_teardown(plan, project), mut p, mut helpers, watch)
+    // Also after too many failures: this is what cleans up. A group that has not begun has nothing to clean.
+    cleaners.retain({ i => has_run(p.report.cases, tests, i) })
+    if p.halt.is_none() { run_lines(plan, project, repeat, make_lines(p.report.cases, cleaners), false, mut p, mut helpers, watch) }
+    stop_helpers(move helpers)
+}
+
+/// Whether one of `tests` has run that is in the group of the test at `cleaner`.
+priv fn has_run(cases: Vec<Case>, tests: Vec<u64>, cleaner: u64) -> bool {
+    let a = cases[cleaner]
+    for i in tests { if cases[i].file == a.file && is_within(cases[i].groups, a.groups) && !cases[i].attempts.is_empty() { return true } }
+    false
+}
+
+priv fn retries_for(project: Project, c: Case) -> u64 { c.retries ?? project.retries }
+
+/// Makes one call after the other until every line is through. With `limited`, also until enough tests have failed.
+priv fn run_lines(plan: Plan, project: Project, repeat: u64, move lines: Vec<Line>, limited: bool, mut p: Progress, mut helpers: Vec<Helper>, watch: Watch)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+{
+    while p.halt.is_none() && !(limited && is_over(plan, p)) {
+        let ready = next_lines(lines, limited)
+        if ready.is_empty() { break }
+        let cases: Vec<u64> = [lines[k].cases[lines[k].at] for k in ready]
+        let before: Vec<u64> = [p.report.cases[i].attempts.len() for i in cases]
+        run_call(plan, project, repeat, lines[ready[0]].retry, cases, limited, mut p, mut helpers, watch)
+        let moved = false
+        for n in 0..ready.len() {
+            let i = cases[n]
+            let turn = if p.report.cases[i].attempts.len() == before[n] { Turn.Missed } else if is_bad_now(p, i) { Turn.Bad } else { Turn.Good }
+            if turn != .Missed { moved = true }
+            if move_on(mut lines[ready[n]], turn, retries_for(project, p.report.cases[i])) { p.failures += 1 }
         }
-        for i in pending { if is_bad_now(p, i) { p.failures += 1 } }
-        // With a limit, `blood test` stops at the first failure and leaves the rest for the next turn.
-        pending.retain({ i => p.report.cases[i].attempts.is_empty() })
-        if pending.len() == before { break }
+        // `blood test` refused them all, and has said why.
+        if !moved { break }
     }
 }
 
@@ -387,7 +437,10 @@ priv fn is_bad_now(p: Progress, i: u64) -> bool {
 }
 
 /// One call of `blood test` for `cases`, and one more attempt for each of them that ran.
-priv fn run_round(plan: Plan, project: Project, repeat: u64, retry: u64, cases: Vec<u64>, fail_fast: bool, mut p: Progress, watch: Watch)
+///
+/// There is one call for many tests, and never two at the same time. A call of its own for each test would
+/// cost seconds in a workspace of some size: every choice of tests is linked to a program of its own.
+priv fn run_call(plan: Plan, project: Project, repeat: u64, retry: u64, cases: Vec<u64>, limited: bool, mut p: Progress, mut helpers: Vec<Helper>, watch: Watch)
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
 {
     let folder = "${project.output}/${project.slug}"
@@ -396,35 +449,103 @@ priv fn run_round(plan: Plan, project: Project, repeat: u64, retry: u64, cases: 
     if (try open_run_folder(folder)) is .Err(e) { p.report.errors.push(e.message.clone()); return }
     // `--slowest` is where `blood test` says how long each test took.
     let words: Vec<str> = ["--show-output", "--slowest", "${cases.len() + 1}"]
-    if fail_fast { words.push("-x") }
+    // Without a result of its own, a failure is only seen when the call ends. So it must end at the first one.
+    let unseen = false
+    for i in cases { unseen = unseen || p.report.cases[i].helper.is_empty() }
+    if limited && unseen { words.push("-x") }
     let index_of: Map<str, u64> = Map.new()
     for i in cases {
-        words.push(p.report.cases[i].name.clone())
-        index_of.insert(p.report.cases[i].name.clone(), i)
+        let c = p.report.cases[i]
+        if c.group_timeout_ms is .Some(ms) { words.push("--timeout"); words.push("${c.name}=${whole_seconds(ms)}") }
+        words.push(c.name.clone())
+        index_of.insert(c.name.clone(), i)
     }
+    let env = round_env(plan, project, folder, repeat, retry, p.env)
+    let timeouts = own_timeouts(p.report.cases, cases)
+    if !timeouts.is_empty() { env.push(("BLOODWRIGHT_TEST_TIMEOUTS", timeouts)) }
     let started_ms = std.sys.Clock.wall().ns / 1_000_000
-    let verdict = match try ask_blood(plan.root, words, round_env(plan, project, folder, repeat, retry, p.env), watch) {
+    let live = Live { folder: folder.clone(), index_of: index_of.clone(), done: p.read.clone() }
+    let answer = try ask_blood(plan.root, words, env, watch) { =>
+        look_after_helpers(plan, env, mut helpers, mut p.asked)
+        tell_new(project, retry, started_ms, mut live, mut p)
+        limited && plan.max_failures > 0 && p.failures + live.lost >= plan.max_failures
+    }
+    // What came after the last look.
+    if !(answer is .Ok(.Done { .. })) { tell_new(project, retry, started_ms, mut live, mut p) }
+    p.read = live.done.clone()
+    let verdict = match answer {
         .Ok(.Done { verdict }) => verdict,
-        .Ok(.Stopped { why }) => {
-            p.halt = .Some(why)
-            for i in cases { record(mut p, i, Attempt { retry, status: .Interrupted, started_ms, duration_ms: 0 }, false) }
-            return
-        },
-        .Err(e) => { p.report.errors.push(e.message.clone()); return },
+        .Ok(.Stopped { why }) => { p.halt = .Some(why); keep_live(live, cases, retry, started_ms, true, mut p); return },
+        .Ok(.Enough) => { keep_live(live, cases, retry, started_ms, false, mut p); return },
+        .Err(e) => { p.report.errors.push(e.message.clone()); keep_live(live, cases, retry, started_ms, false, mut p); return },
     }
     for r in verdict.refusals { p.report.errors.push("blood test: ${r.name}: ${r.why}") }
-    let results = new_results(folder, mut p.read)
+    let results = live.files.clone()
+    for f in move new_results(folder, mut p.read) { results.push(f) }
+    let seats = read_seats(std.sys.Fs.read_text("${plan.run_folder}/workers.log") ?? "", project.name, repeat, retry)
     let took: Map<str, u64> = Map.new()
     for s in verdict.slowest { took.insert(s.name.clone(), s.elapsed_ms) }
     for choice in verdict.choices {
         let .Some(i) = index_of.lookup(choice.name) else { continue }
         if choice.observation.is_none() && choice.refusal.is_empty() { continue }
         p.report.cases[i].timeout_ms = choice.limit_ms
-        let attempt = read_attempt(choice, result_for(results, p.report.cases[i], index_of), took.lookup(choice.name) ?? 0)
+        let file = own_result(results, p.report.cases, i, index_of)
+        let attempt = read_attempt(choice, file, took.lookup(choice.name) ?? 0)
         attempt.retry = retry
         attempt.started_ms = started_ms
-        record(mut p, i, move attempt, retry < project.retries)
+        if file is .Some(f) { if seats.lookup(f.name) is .Some((worker, seat)) { attempt.worker = .Some(worker); attempt.parallel = .Some(seat) } }
+        // `blood test` has the last word: a test can still fail after it has written its result.
+        if live.told.lookup(i) != .Some(attempt.status) { tell_test(mut p, i, attempt, retry < retries_for(project, p.report.cases[i])) }
+        p.report.cases[i].attempts.push(move attempt)
     }
+}
+
+/// Tells the reporters about the tests that have begun or ended since the last look.
+priv fn tell_new(project: Project, retry: u64, started_ms: i64, mut live: Live, mut p: Progress) needs { std.sys.Fs, std.sys.Stdio } {
+    let (begun, ended) = look_for_results(mut live, p.report.cases)
+    for i in begun { tell_begin(p, i, retry) }
+    for (i, file) in ended {
+        let attempt = live_attempt(file, p.report.cases[i].timeout_ms)
+        attempt.retry = retry
+        attempt.started_ms = started_ms
+        let last = retry >= retries_for(project, p.report.cases[i])
+        if last && attempt.status.is_bad() { live.lost += 1 }
+        live.told.insert(i, attempt.status)
+        tell_test(mut p, i, attempt, !last)
+    }
+}
+
+/// After a call that was stopped: the tests that have ended keep their results. Those that ran are interrupted.
+/// With `all`, so are those of which nobody knows.
+priv fn keep_live(live: Live, cases: Vec<u64>, retry: u64, started_ms: i64, all: bool, mut p: Progress) needs { std.sys.Stdio } {
+    for i in cases {
+        let attempt = Attempt { retry, status: .Interrupted, started_ms, duration_ms: 0 }
+        if live.told.lookup(i).is_some() {
+            for f in live.files { if case_for(f, p.report.cases, live.index_of) == .Some(i) { attempt = live_attempt(f, p.report.cases[i].timeout_ms) } }
+            attempt.retry = retry
+            attempt.started_ms = started_ms
+        } else if all || live.begun.contains(i) { tell_test(mut p, i, attempt, false) } else { continue }
+        p.report.cases[i].attempts.push(move attempt)
+    }
+}
+
+/// `blood test` takes the time of a single test in whole seconds.
+priv fn whole_seconds(ms: u64) -> u64 { if ms == 0 { NO_LIMIT_MS / 1_000 } else { (ms + 999) / 1_000 } }
+
+/// The times of the tests whose groups have one, by the names that they give themselves. "" when there are none.
+priv fn own_timeouts(all: Vec<Case>, cases: Vec<u64>) -> str {
+    let w = std.json.Writer.new()
+    let some = false
+    w.object() { mut w =>
+        for i in cases {
+            if all[i].group_timeout_ms is .Some(ms) {
+                some = true
+                w.field_u64(if all[i].helper.is_empty() { all[i].title } else { all[i].helper }, whole_seconds(ms) * 1_000)
+            }
+        }
+    }
+    let made = std.json.Writer.finish(move w)
+    if some { made } else { "" }
 }
 
 /// The variables of the contract with the test helpers, and those of `blood test`.
@@ -490,9 +611,8 @@ priv fn read_attempt(choice: Choice, file: Option<TestFile>, elapsed_ms: u64) ->
         a.steps = f.steps.clone()
         a.attachments = f.attachments.clone()
         a.annotations = f.annotations.clone()
-        // The test helpers write a file when a test begins, with 0 for the time, and again when it
-        // ends. With only the first, `blood test` alone knows how the test ended.
-        let cut_off = f.duration_ms == .Some(0)
+        // The test helpers write a file when a test begins, and again when it ends. With only the first, `blood test` alone knows how the test ended.
+        let cut_off = !is_final(f)
         if f.duration_ms is .Some(ms) { if !cut_off { a.duration_ms = ms } }
         if cut_off { if stop == "Failed" { a.errors.push(verdict_text(detail)) } } else if !f.error.is_empty() { a.errors.push(f.error.clone()) }
         for soft in f.soft_failures { if !soft.is_empty() && !a.errors.contains(soft) { a.errors.push(soft.clone()) } }
@@ -546,8 +666,16 @@ priv fn before_verdict(text: str) -> str {
 /// `blood test` prints the value of a test, `()`, after its output.
 priv fn without_unit(text: str) -> str { if text.ends_with("()\n") { text[0..text.len() - 3].clone() } else { text.clone() } }
 
-/// Adds the attempt to its case and tells the live reporters.
-priv fn record(mut p: Progress, i: u64, move attempt: Attempt, will_retry: bool) needs { std.sys.Stdio } {
+/// Tells the reporters that a test runs. On a terminal the line reporter shows it.
+priv fn tell_begin(p: Progress, i: u64, retry: u64) needs { std.sys.Stdio } {
+    if !p.look.tty { return }
+    for r in p.reporters { if r.name == "line" { say("\r\u{1b}[2K[${p.told + 1}/${p.report.cases.len()}] ${p.report.cases[i].label()}${if retry > 0 { " (retry #$retry)" } else { "" }}") } }
+}
+
+/// Tells the reporters that a test has ended. Every finished test comes through here, once: while the others
+/// still run if it wrote a result, and else when its call has ended. It comes a second time only when `blood
+/// test` says something else about it than the test itself.
+priv fn tell_test(mut p: Progress, i: u64, attempt: Attempt, will_retry: bool) needs { std.sys.Stdio } {
     p.told += 1
     let will = will_retry && attempt.status.is_bad()
     for r in p.reporters {
@@ -562,7 +690,6 @@ priv fn record(mut p: Progress, i: u64, move attempt: Attempt, will_retry: bool)
             _ => {},
         }
     }
-    p.report.cases[i].attempts.push(move attempt)
 }
 
 priv fn tell_start(plan: Plan, p: Progress) needs { std.sys.Stdio } {

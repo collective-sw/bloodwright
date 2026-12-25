@@ -1,0 +1,220 @@
+// What `bloodwright-test` tells a test about itself: where it is written, its tags, the config, and which
+// worker runs it. `blood test` tells a test none of this.
+//
+// The runner writes one file for the whole run and names it in `BLOODWRIGHT_RUN_INFO`. It is read when a test
+// asks for the first time, and not before. Without the runner, all of it is empty.
+//
+// Each test is a process of its own, so nobody can hand it a number. It takes one: a seat is a file that a
+// process locks for as long as it lives. No more tests run at once than there are workers, so the first seat
+// that is free is always one of theirs.
+
+namespace bloodwright
+
+/// The settings of the run that `bloodwright-test` has made of its config and its command line.
+@derive(Eq, Show, std.Json)
+pub struct RunConfig {
+    /// The folder of the config. Empty without the runner.
+    pub root_dir: str = "",
+    /// Empty when there is none.
+    pub config_file: str = "",
+    /// How many tests run at the same time.
+    pub workers: u64 = 0,
+    pub fully_parallel: bool = false,
+    pub forbid_only: bool = false,
+    pub quiet: bool = false,
+    /// 0: no limit.
+    pub global_timeout_ms: u64 = 0,
+    pub max_failures: u64 = 0,
+    pub preserve_output: str = "",
+    /// `all`, `changed`, `missing` or `none`. Empty when nobody has said.
+    pub update_snapshots: str = "",
+    pub grep: Vec<str> = [],
+    pub grep_invert: Vec<str> = [],
+    /// Which part of the tests this is, and of how many. 0 of 0 without shards.
+    pub shard_current: u64 = 0,
+    pub shard_total: u64 = 0,
+    pub tags: Vec<str> = [],
+    /// Any JSON that the config has under `metadata`.
+    pub metadata: str = "{}",
+    /// The projects of this run, by name.
+    pub projects: Vec<str> = [],
+    /// The version of the runner.
+    pub version: str = "",
+}
+
+/// The settings of the project that the test runs in.
+@derive(Eq, Show, std.Json)
+pub struct RunProject {
+    pub name: str = "",
+    pub test_dir: str = "",
+    pub output_dir: str = "",
+    pub snapshot_dir: str = "",
+    pub retries: u64 = 0,
+    pub repeat_each: u64 = 0,
+    pub timeout_ms: u64 = 0,
+    pub grep: Vec<str> = [],
+    pub grep_invert: Vec<str> = [],
+    pub test_match: Vec<str> = [],
+    pub test_ignore: Vec<str> = [],
+    pub dependencies: Vec<str> = [],
+    pub teardown: str = "",
+    /// The options under `use`, as JSON.
+    pub options: str = "{}",
+    pub metadata: str = "{}",
+}
+
+/// What the runner knows about one test.
+@derive(Eq, Show, std.Json)
+priv struct TestFacts {
+    /// As `blood test` has it: the namespace, a dot, and the title.
+    name: str,
+    /// The name in the call of `page_test`, when the source has it.
+    helper: str = "",
+    project: str = "",
+    repeat: u64 = 0,
+    id: str = "",
+    /// Absolute.
+    file: str = "",
+    line: u64 = 0,
+    column: u64 = 0,
+    tags: Vec<str> = [],
+    /// The group of the test, by a name that no other group has.
+    group: str = "",
+}
+
+@derive(std.Json)
+priv struct RunFile { config: RunConfig = RunConfig {}, projects: Vec<RunProject> = [], tests: Vec<TestFacts> = [] }
+
+/// What is known of the running test from outside.
+@derive(Eq, Show)
+pub struct Whereabouts {
+    priv facts: TestFacts = TestFacts { name: "" },
+    priv config: RunConfig = RunConfig {},
+    priv project: RunProject = RunProject {},
+    priv worker: u64 = 0,
+    priv parallel: u64 = 0,
+    priv repeat: u64 = 0,
+    /// Where the tests of a run leave things for one another. Empty without the runner.
+    priv folder: str = "",
+}
+
+/// What the environment says for this file.
+@derive(Eq, Show)
+priv struct RunnerWords { info: str = "", repeat: str = "", worker: str = "", parallel: str = "" }
+
+priv fn read_runner_words() -> RunnerWords needs { std.sys.Env } {
+    RunnerWords {
+        info: std.sys.Env.var_non_empty("BLOODWRIGHT_RUN_INFO") ?? "",
+        repeat: std.sys.Env.var_non_empty("BLOODWRIGHT_REPEAT") ?? "",
+        worker: std.sys.Env.var_non_empty("BLOODWRIGHT_WORKER_INDEX") ?? "",
+        parallel: std.sys.Env.var_non_empty("BLOODWRIGHT_PARALLEL_INDEX") ?? "",
+    }
+}
+
+/// The seat of this process, none or one, and what was read from the file of the runner.
+priv struct SeatCell { words: RunnerWords, seats: Vec<Seat>, known: Option<Whereabouts> = .None }
+
+/// `file` is locked as long as it is open.
+priv struct Seat { file: std.os.Fd, path: str, worker: u64, parallel: u64 }
+
+priv fn new_seat_cell() -> std.sync.Shared<std.sync.Mutex<SeatCell>> needs { std.sys.Env } { std.sync.Shared.new_mutex(SeatCell { words: read_runner_words(), seats: std.Vec.new_linear() }) }
+
+/// The process ends well, so the next test in this seat has the same worker.
+priv fn free_seat_cell(move cell: std.sync.Shared<std.sync.Mutex<SeatCell>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move cell) { move c =>
+        let SeatCell { seats, .. } = move c
+        std.Vec.drain_with(move seats) { move taken =>
+            let Seat { file, path, worker, .. } = move taken
+            std.sys.write_text("$path.worker", "$worker") ?? ()
+            std.sys.Fs.close(move file) ?? ()
+        }
+    }
+}
+
+/// Takes a seat for the test `t`, once. A test that cannot have one goes on without.
+priv fn sit_down(mut c: SeatCell, t: TestState) needs { std.sys.Fs } {
+    if !c.seats.is_empty() || c.words.info.is_empty() { return }
+    let taken = try take_seat(std.path.parent(c.words.info) ?? ".", "${t.setup.project}\n${c.words.repeat}\n${t.setup.retry}", t.name)
+    if move taken is .Ok(seat) { std.Vec.push_linear(mut c.seats, move seat) }
+}
+
+/// More workers than any machine has.
+priv const MAX_SEATS: u64 = 4_096
+
+/// Playwright starts a new worker after a failure, for a retry and for another project. So the number of the
+/// worker stays with the seat only while tests of the same `kind` end well in it.
+priv fn take_seat(folder: str, kind: str, name: str) -> Seat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$folder/seats")?
+    let number: u64 = 0
+    while number < MAX_SEATS {
+        let path = "$folder/seats/$number"
+        let file = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+        if (try std.sys.Fs.lock(file, .ExclusiveNonBlocking)).is_err() {
+            std.sys.Fs.close(move file) ?? ()
+            number += 1
+            continue
+        }
+        let worker = try seat_worker(folder, path, number, kind, name)
+        if worker is .Ok(found) { return Seat { file: move file, path, worker: found, parallel: number } }
+        std.sys.Fs.close(move file) ?? ()
+        break
+    }
+    fail std.sys.io(.NotFound, "$folder/seats")
+}
+
+/// The number of the worker in a seat that is ours, and a note for the runner about who sits there.
+priv fn seat_worker(folder: str, path: str, number: u64, kind: str, name: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = std.sys.Fs.read_text("$path.worker") ?? ""
+    let same = !before.is_empty() && (std.sys.Fs.read_text("$path.kind") ?? "") == kind
+    // Written again when the test ends well.
+    std.sys.Fs.remove("$path.worker") ?? ()
+    std.sys.write_text("$path.kind", kind)?
+    let lock = std.sys.Fs.open("$folder/workers", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close(move lock) ?? ()
+    std.sys.Fs.lock(lock, .Exclusive)?
+    let worker: u64 = std.num.parse_u64(before) ?? 0
+    if !same {
+        worker = std.num.parse_u64(std.sys.Fs.read_text("$folder/workers.next") ?? "0") ?? 0
+        std.sys.write_text("$folder/workers.next", "${worker + 1}")?
+    }
+    let notes = std.sys.Fs.open("$folder/workers.log", .Append)?
+    defer std.sys.Fs.close(move notes) ?? ()
+    std.sys.Fs.write_all(notes, "$worker\t$number\t${json_string(kind)}\t${json_string(name)}\n")?
+    worker
+}
+
+/// Looks up the test `t`. Reads the file of the runner the first time.
+priv fn find_whereabouts(mut c: SeatCell, t: TestState) -> Whereabouts needs { std.sys.Fs } {
+    sit_down(mut c, t)
+    if c.known is .Some(w) { if w.facts.name.is_empty() == false || t.name.is_empty() { return w.clone() } }
+    let w = Whereabouts { repeat: std.num.parse_u64(c.words.repeat) ?? 0, worker: std.num.parse_u64(c.words.worker) ?? 0, parallel: std.num.parse_u64(c.words.parallel) ?? 0 }
+    if !c.seats.is_empty() {
+        if c.words.worker.is_empty() { w.worker = c.seats[0].worker }
+        if c.words.parallel.is_empty() { w.parallel = c.seats[0].parallel }
+    }
+    if !c.words.info.is_empty() {
+        w.folder = std.path.parent(c.words.info) ?? "."
+        let file = std.json.decode<RunFile>(std.sys.Fs.read_text(c.words.info) ?? "{}") ?? RunFile {}
+        w.config = file.config.clone()
+        for p in file.projects { if p.name == t.setup.project { w.project = p.clone() } }
+        let ours: Vec<TestFacts> = [f.clone() for f in file.tests if f.project == t.setup.project && f.repeat == w.repeat]
+        if facts_for(ours, t.name) is .Some(found) { w.facts = found.clone() }
+    }
+    c.known = .Some(w.clone())
+    w
+}
+
+/// The test that calls itself `name`: by the name in the source, or by its title when only one test has it.
+priv fn facts_for(tests: Vec<TestFacts>, name: str) -> Option<TestFacts> {
+    if name.is_empty() { return .None }
+    for t in tests { if t.name == name { return .Some(t.clone()) } }
+    let by_helper: Vec<TestFacts> = [t.clone() for t in tests if t.helper == name]
+    if !by_helper.is_empty() { return if by_helper.len() == 1 { .Some(by_helper[0].clone()) } else { .None } }
+    let parts = name.split(" > ")
+    let title = parts[parts.len() - 1].trim()
+    for wanted in [name.clone(), title] {
+        let found: Vec<TestFacts> = [t.clone() for t in tests if t.name.ends_with(".$wanted")]
+        if found.len() == 1 { return .Some(found[0].clone()) }
+    }
+    .None
+}

@@ -20,6 +20,8 @@ pub service Test {
     fn state() -> TestState
     /// The limit that ends first, of the test or of one of its steps. `None`: there is none.
     fn limit() -> Option<TimeLimit>
+    /// What the runner knows about the test, and which worker runs it.
+    fn whereabouts() -> Whereabouts
 }
 
 priv fn new_test_cell() -> std.sync.Shared<std.sync.Mutex<TestState>> needs { std.sys.Env } { std.sync.Shared.new_mutex(TestState { setup: read_setup() }) }
@@ -27,13 +29,24 @@ priv fn new_test_cell() -> std.sync.Shared<std.sync.Mutex<TestState>> needs { st
 priv fn free_test_cell(move cell: std.sync.Shared<std.sync.Mutex<TestState>>) { std.sync.Shared.release_mutex(move cell) }
 
 /// The one real `Test`. It reads the settings of the test run from the environment.
-pub layer Test.Live: Test needs { std.sys.Clock, std.sys.Env } {
+pub layer Test.Live: Test needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let cell: std.sync.Shared<std.sync.Mutex<TestState>> = new_test_cell()
     defer free_test_cell(move cell)
+    let seat: std.sync.Shared<std.sync.Mutex<SeatCell>> = new_seat_cell()
+    defer free_seat_cell(move seat)
 
     fn change(move change: TestChange) {
         let now = std.sys.Clock.now() / NS_PER_MS
+        let begins = change is .Begin(_)
         std.sync.Shared.with_mutex(cell) { mut t => change_test(mut t, move change, now) }
+        if begins {
+            let state = std.sync.Shared.with_mutex(cell) { mut t => t.clone() }
+            std.sync.Shared.with_mutex(seat) { mut s => sit_down(mut s, state) }
+        }
+    }
+    fn whereabouts() -> Whereabouts {
+        let state = std.sync.Shared.with_mutex(cell) { mut t => t.clone() }
+        std.sync.Shared.with_mutex(seat) { mut s => find_whereabouts(mut s, state) }
     }
     fn state() -> TestState { std.sync.Shared.with_mutex(cell) { mut t => t.clone() } }
     fn limit() -> Option<TimeLimit> {
@@ -179,6 +192,8 @@ priv struct TestSetup {
     /// `BLOODWRIGHT_RETRY`.
     retry: str = "",
     snapshots: str = "",
+    /// `BLOODWRIGHT_TEST_TIMEOUTS`: the time of single tests, as JSON.
+    timeouts: str = "",
     /// How long `blood test` lets a test run.
     patience_ms: u64 = BLOOD_TEST_MS,
 }
@@ -194,8 +209,16 @@ priv fn read_setup() -> TestSetup needs { std.sys.Env } {
         settings: std.sys.Env.var_non_empty("BLOODWRIGHT_PROJECT_OPTIONS") ?? "",
         retry: std.sys.Env.var_non_empty("BLOODWRIGHT_RETRY") ?? "",
         snapshots: std.sys.Env.var_non_empty("BLOODWRIGHT_SNAPSHOT_DIR") ?? "",
+        timeouts: std.sys.Env.var_non_empty("BLOODWRIGHT_TEST_TIMEOUTS") ?? "",
         patience_ms: std.num.parse_u64(said) ?? BLOOD_TEST_MS,
     }
+}
+
+/// How long `blood test` lets the test `name` run. The runner says so when its group has a time of its own.
+priv fn patience_for(setup: TestSetup, name: str) -> u64 {
+    if setup.timeouts.is_empty() { return setup.patience_ms }
+    let all = std.json.Value.parse(setup.timeouts) ?? std.json.Value.Null
+    match all.get_view(name) { .Some(ms) => ms.as_u64() ?? setup.patience_ms, .None => setup.patience_ms }
 }
 
 /// How long something may still take, or for how long it should have been over.
@@ -556,7 +579,7 @@ priv fn begin_test(name: str, options: TestOptions) -> TestPlan needs { Test, Br
     let wanted: Option<ArtifactMode> = if setup.output.is_empty() { .None } else { .Some(.OnlyOnFailure) }
     let folder = std.path.join(if setup.output.is_empty() { USUAL_OUTPUT } else { setup.output }, slug(name))
     let start = TestStart {
-        name: name.clone(), retry: 0, allowed_ms: options.timeout_ms ?? setup.patience_ms / 6 * 5, folder, writes: wanted.is_some(),
+        name: name.clone(), retry: 0, allowed_ms: options.timeout_ms ?? patience_for(setup, name) / 6 * 5, folder, writes: wanted.is_some(),
         snapshot_dir: if !options.snapshot_dir.is_empty() { options.snapshot_dir.clone() } else if !setup.snapshots.is_empty() { setup.snapshots.clone() } else { USUAL_SNAPSHOTS },
         annotations: options.annotations.clone(),
     }
@@ -719,7 +742,8 @@ pub fn annotate(kind: str, description: str = "") needs { Test } { Test.change(.
 @derive(Eq, Show)
 pub struct TestInfo {
     pub name: str,
-    /// The last part of a name such as "guests > the list > sorts by name", and all of its parts.
+    /// The last part of a name such as "guests > the list > sorts by name", and all of its parts. When the
+    /// runner says where the test is, its file comes first.
     pub title: str,
     pub title_path: Vec<str>,
     /// The name of the project. Empty without one.
@@ -735,14 +759,43 @@ pub struct TestInfo {
     pub annotations: Vec<Annotation>,
     pub attachments: Vec<Attachment>,
     pub soft_failures: Vec<str>,
+    // What only `bloodwright-test` knows. Without it, all of this is empty.
+    /// The source of the test, as an absolute path, and where the test begins in it, from 1.
+    pub file: str = "",
+    pub line: u64 = 0,
+    pub column: u64 = 0,
+    /// Without the "@".
+    pub tags: Vec<str> = [],
+    /// The same in every run, and the one that the reports have.
+    pub test_id: str = "",
+    /// The number of the worker. A new one starts after a failure, for a retry and for another project.
+    pub worker_index: u64 = 0,
+    /// Which of the workers that work at the same time: from 0 to one less than there are. For what two
+    /// tests must not share, such as a user or a database.
+    pub parallel_index: u64 = 0,
+    /// From 0 on with `--repeat-each`.
+    pub repeat_each_index: u64 = 0,
+    pub config: RunConfig = RunConfig {},
+    /// The settings of the project. `project` is its name.
+    pub project_config: RunProject = RunProject {},
 }
 
 pub fn test_info() -> TestInfo needs { Test } {
     let t = Test.state()
+    let w = Test.whereabouts()
     let path: Vec<str> = [part.trim().clone() for part in t.name.split(" > ")]
+    let title = path[path.len() - 1].clone()
+    // As with Playwright, the file comes first when it is known.
+    if !w.facts.file.is_empty() {
+        let whole: Vec<str> = [std.path.relative(w.config.root_dir, w.facts.file)]
+        for part in move path { whole.push(part) }
+        path = whole
+    }
     TestInfo {
-        name: t.name.clone(), title: path[path.len() - 1].clone(), title_path: path.clone(), project: t.setup.project.clone(), retry: t.retry, timeout_ms: t.allowed_ms,
+        name: t.name.clone(), title, title_path: path.clone(), project: t.setup.project.clone(), retry: t.retry, timeout_ms: t.allowed_ms,
         expected_status: t.expected, output_dir: t.folder.clone(), snapshot_dir: t.snapshot_dir.clone(),
         annotations: t.annotations.clone(), attachments: t.attachments.clone(), soft_failures: t.soft.clone(),
+        file: w.facts.file.clone(), line: w.facts.line, column: w.facts.column, tags: w.facts.tags.clone(), test_id: w.facts.id.clone(),
+        worker_index: w.worker, parallel_index: w.parallel, repeat_each_index: w.repeat, config: w.config.clone(), project_config: w.project.clone(),
     }
 }

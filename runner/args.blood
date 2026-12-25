@@ -34,6 +34,8 @@ pub struct Args {
     pub only_changed: Option<str> = .None,
     pub test_list: Option<str> = .None,
     pub test_list_invert: Option<str> = .None,
+    pub fully_parallel: bool = false,
+    pub ignore_snapshots: bool = false,
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -44,8 +46,8 @@ pub const VERSION: str = "bloodwright-test 0.5.0"
 pub const HELP: str = r#"usage: bloodwright-test [test] [options] [FILTER...]
        bloodwright-test merge-reports [--reporter NAMES] FOLDER
 
-Runs the tests of the Blood workspace or package in this folder. A FILTER is a part of a file path
-(with :LINE for one test) or a part of a test name. A test runs when one of them fits.
+Runs the tests of the Blood workspace or package in this folder. A FILTER is a part of a file path or a
+regular expression for it (with :LINE for one test), or a part of a test name. A test runs when one of them fits.
 
 Which tests
   -g, --grep PATTERN        only tests that fit this regular expression
@@ -54,7 +56,8 @@ Which tests
       --no-deps             do not run the projects that these depend on
       --shard N/TOTAL       one part of the tests, such as 2/5
       --last-failed         only what failed in the last run
-      --only-changed [REF]  only test files that git sees as changed, since REF when given
+      --only-changed [REF]  only tests that git sees as changed, or that use what has changed,
+                            since REF when given
       --test-list FILE      only the tests named in a file, one on each line
       --test-list-invert FILE
                             all but the tests named in a file
@@ -66,13 +69,16 @@ How they run
   -j, --workers N           how many tests at the same time: a number, or a part of the cores as in 50%
       --timeout MS          time for one test, 0 for no limit
       --global-timeout MS   time for the whole run
+      --fully-parallel      tests of one file side by side, also when the config says no
   -x                        stop after the first failure
       --max-failures N      stop after N failures
       --forbid-only         fail when a test has the tag "only"
       --fail-on-flaky-tests fail when a test passed only on a retry
       --pass-with-no-tests  no tests found is not a failure
   -u, --update-snapshots [MODE]
-                            write new baselines: all, changed (the same) or none
+                            write new baselines: all, changed (those that differ, and what -u means
+                            alone), missing or none
+      --ignore-snapshots    snapshot checks always pass
       --trace MODE          passed on to the tests as the option "trace"
       --headed              passed on to the tests as the option "headless": false
       --shared-browser      one headless browser for all tests
@@ -144,7 +150,7 @@ pub fn parse_args(words: Vec<str>) -> Args fails { Trouble } {
             "--test-list" => { args.test_list = .Some(value_of(name, own, words, mut i)?); taken = true },
             "--test-list-invert" => { args.test_list_invert = .Some(value_of(name, own, words, mut i)?); taken = true },
             "-u" | "--update-snapshots" => {
-                let mode = "all"
+                let mode = "changed"
                 if own is .Some(text) { mode = text.clone() } else if i < words.len() && SNAPSHOT_MODES.contains(words[i]) { mode = words[i].clone(); i += 1 }
                 args.update_snapshots = .Some(snapshot_mode(mode)?)
                 taken = true
@@ -163,8 +169,8 @@ pub fn parse_args(words: Vec<str>) -> Args fails { Trouble } {
             "--quiet" => args.quiet = true,
             "--headed" => args.headed = true,
             "--shared-browser" => args.shared_browser = true,
-            // Blood runs all tests at the same time already.
-            "--fully-parallel" => {},
+            "--fully-parallel" => args.fully_parallel = true,
+            "--ignore-snapshots" => args.ignore_snapshots = true,
             "-h" | "--help" => args.command = .Help,
             "-V" | "--version" => args.command = .Version,
             _ => fail Trouble { message: "$name is not an option; --help lists them" },
@@ -217,11 +223,9 @@ priv fn check_shard(shard: Shard, shown: str) -> Shard fails { Trouble } {
 
 priv const SNAPSHOT_MODES: Vec<str> = ["all", "changed", "missing", "none"]
 
-/// The library writes all baselines that differ or are missing, or none.
 priv fn snapshot_mode(mode: str) -> str fails { Trouble } {
     match mode {
-        "all" | "changed" | "none" => mode.clone(),
-        "missing" => fail Trouble { message: "writing only missing snapshots is not supported; use all, changed or none" },
-        _ => fail Trouble { message: "snapshots can be updated in the mode all, changed or none, not \"$mode\"" },
+        "all" | "changed" | "missing" | "none" => mode.clone(),
+        _ => fail Trouble { message: "snapshots can be updated in the mode all, changed, missing or none, not \"$mode\"" },
     }
 }

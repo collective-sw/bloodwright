@@ -38,6 +38,7 @@ test "what the test wrote about itself comes first" {
     assert a.errors == ["expected 1", "soft"]
     // A test that was cut off, as by an assert, has written 0.
     f.duration_ms = .Some(0)
+    f.error = "the process ended before the test was over: by an assert that failed"
     let cut = read_attempt(choice("Failed", "blood failure: assert failed in a#118447dedf2c#dfb96a5ca7f9 (b#1)\n1 != 2"), .Some(f), 5)
     assert cut.errors == ["blood failure: assert failed in a (b#1)\n1 != 2", "soft", "expected 1"]
     assert cut.duration_ms == 5
@@ -81,7 +82,7 @@ test "a result with groups before its title belongs to the only test with that t
 test "the environment of a round is the contract" {
     let plan = make_plan(Args { update_snapshots: .Some("none") }, parse_config(r#"{"timeout": 0, "workers": 2, "snapshotDir": "s", "projects": [{"name": "p", "use": {"a": 1}}]}"#, "c")?, "/w", 8, false, false)?
     let env = round_env(plan, plan.projects[0], "/w/o/p", 2, 1, [("TOKEN", "t")])
-    for wanted in ["TOKEN=t", "BLOODWRIGHT_OUTPUT=/w/o/p", "BLOODWRIGHT_PROJECT=p", "BLOODWRIGHT_PROJECT_OPTIONS={\"a\":1}", "BLOODWRIGHT_RETRY=1", "BLOODWRIGHT_REPEAT=2", "BLOODWRIGHT_UPDATE_SNAPSHOTS=0", "BLOODWRIGHT_SNAPSHOT_DIR=/w/s", "BLOOD_NO_VERDICT_CACHE=1", "BLOOD_TEST_TIMEOUT_MS=86400000", "BLOOD_JOBS=2"] {
+    for wanted in ["TOKEN=t", "BLOODWRIGHT_OUTPUT=/w/o/p", "BLOODWRIGHT_PROJECT=p", "BLOODWRIGHT_PROJECT_OPTIONS={\"a\":1,\"updateSnapshots\":\"none\"}", "BLOODWRIGHT_RETRY=1", "BLOODWRIGHT_REPEAT=2", "BLOODWRIGHT_UPDATE_SNAPSHOTS=0", "BLOODWRIGHT_SNAPSHOT_DIR=/w/s", "BLOOD_NO_VERDICT_CACHE=1", "BLOOD_TEST_TIMEOUT_MS=86400000", "BLOOD_JOBS=2"] {
         assert ["$key=$value" for (key, value) in env].contains(wanted)
     }
 }

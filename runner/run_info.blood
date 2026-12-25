@@ -1,0 +1,105 @@
+// What the runner tells the tests about the run, and the folder where the tests of a run leave things for one
+// another. The library reads it in `whereabouts.blood` and `once.blood`.
+
+namespace runner
+
+/// Makes the folder and the file that BLOODWRIGHT_RUN_INFO names. Only this user can look inside: what a test
+/// makes once for others, such as a login, is kept there while the tests run.
+priv fn write_run_info(plan: Plan, report: Report) -> str needs { std.sys.Fs } fails { Trouble } {
+    let path = "${plan.run_folder}/run.json"
+    try {
+        std.sys.Fs.make_dir_all(plan.output)?
+        std.sys.Fs.create_dir_mode(plan.run_folder, 448)?
+        std.sys.write_text("${plan.run_folder}/$RUN_MARK", "Made by bloodwright-test, which deletes this folder at its end.\n")?
+        std.sys.write_text(path, run_info(plan, report))?
+    } catch { e => fail io_trouble("cannot make the folder ${plan.run_folder}", e) }
+    path
+}
+
+priv fn write_texts(mut w: std.json.Writer, key: str, texts: Vec<str>) { w.field_array(key) { mut w => for t in texts { w.str(t) } } }
+
+priv fn texts_of(patterns: Vec<Pattern>) -> Vec<str> { [p.text.clone() for p in patterns] }
+
+priv fn json_or_empty(v: std.json.Value) -> str { if v.is_null() { "{}" } else { v.encode() } }
+
+priv fn run_info(plan: Plan, report: Report) -> str {
+    let parallel = true
+    for p in plan.projects { parallel = parallel && p.fully_parallel }
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_object("config") { mut w =>
+            w.field_str("root_dir", plan.root)
+            w.field_str("config_file", plan.config_file)
+            w.field_u64("workers", report.workers)
+            w.field_bool("fully_parallel", parallel)
+            w.field_bool("forbid_only", plan.forbid_only)
+            w.field_bool("quiet", plan.quiet)
+            w.field_u64("global_timeout_ms", plan.global_timeout_ms)
+            w.field_u64("max_failures", plan.max_failures)
+            w.field_str("preserve_output", plan.preserve_output)
+            w.field_str("update_snapshots", plan.snapshot_mode)
+            write_texts(mut w, "grep", match plan.grep { .Some(p) => [p.text.clone()], .None => [] })
+            write_texts(mut w, "grep_invert", match plan.grep_invert { .Some(p) => [p.text.clone()], .None => [] })
+            w.field_u64("shard_current", match plan.shard { .Some(s) => s.current, .None => 0 })
+            w.field_u64("shard_total", match plan.shard { .Some(s) => s.total, .None => 0 })
+            write_texts(mut w, "tags", plan.tags)
+            w.field_str("metadata", json_or_empty(plan.metadata))
+            write_texts(mut w, "projects", [p.name.clone() for p in plan.projects])
+            w.field_str("version", VERSION)
+        }
+        w.field_array("projects") { mut w =>
+            for p in plan.projects {
+                w.object() { mut w =>
+                    w.field_str("name", p.name)
+                    w.field_str("test_dir", p.test_dir)
+                    w.field_str("output_dir", p.output)
+                    w.field_str("snapshot_dir", p.snapshot_dir)
+                    w.field_u64("retries", p.retries)
+                    w.field_u64("repeat_each", p.repeat_each)
+                    w.field_u64("timeout_ms", p.timeout_ms ?? DEFAULT_TIMEOUT_MS)
+                    write_texts(mut w, "grep", texts_of(p.grep))
+                    write_texts(mut w, "grep_invert", texts_of(p.grep_invert))
+                    write_texts(mut w, "test_match", texts_of(p.test_match))
+                    write_texts(mut w, "test_ignore", texts_of(p.test_ignore))
+                    write_texts(mut w, "dependencies", p.dependencies)
+                    w.field_str("teardown", p.teardown)
+                    w.field_str("options", json_or_empty(p.options))
+                    w.field_str("metadata", json_or_empty(p.metadata))
+                }
+            }
+        }
+        w.field_array("tests") { mut w =>
+            for c in report.cases {
+                w.object() { mut w =>
+                    w.field_str("name", c.name)
+                    w.field_str("helper", c.helper)
+                    w.field_str("project", c.project)
+                    w.field_u64("repeat", c.repeat)
+                    w.field_str("id", c.id)
+                    w.field_str("file", if c.file.is_empty() { "" } else { "${plan.root}/${c.file}" })
+                    w.field_u64("line", c.line)
+                    w.field_u64("column", c.column)
+                    write_texts(mut w, "tags", c.tags)
+                    w.field_str("group", group_key(c.file, c.groups))
+                }
+            }
+        }
+    }
+    std.json.Writer.finish(move w)
+}
+
+/// Who sat where: the worker and the seat of each test that said so, by the name it gave itself.
+priv fn read_seats(text: str, project: str, repeat: u64, retry: u64) -> Map<str, (u64, u64)> {
+    let kind = "$project\n$repeat\n$retry"
+    let out: Map<str, (u64, u64)> = Map.new()
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 4 { continue }
+        let said_kind = std.json.decode<str>(parts[2]) ?? ""
+        let name = std.json.decode<str>(parts[3]) ?? ""
+        let worker: Option<u64> = try std.num.parse_u64(parts[0])
+        let seat: Option<u64> = try std.num.parse_u64(parts[1])
+        if said_kind == kind && worker is .Some(w) && seat is .Some(s) { out.insert(name, (w, s)) }
+    }
+    out
+}

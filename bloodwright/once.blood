@@ -1,0 +1,143 @@
+// Work that is done once for many tests: `beforeAll` and `afterAll` of Playwright.
+//
+// Each test is a process of its own, so the tests of a group cannot share a variable. They share a value that
+// is a text. The first test that asks does the work, the others wait for it and get the same text. It lies in
+// the folder of the run, which only this user can open and which `bloodwright-test` deletes at its end.
+//
+// Without the runner nothing is shared: each test does the work for itself.
+
+namespace bloodwright
+
+/// Who shares the value.
+@derive(Copy, Eq, Show)
+pub enum OnceFor {
+    /// The tests around this one: the group in the name of the test, or its file. A retry makes a new value,
+    /// as Playwright does after a failure.
+    Group,
+    /// The tests of the group that have the same `worker_index`.
+    Worker,
+    /// All tests of the project.
+    Project,
+    /// All tests of the run.
+    Run,
+}
+
+/// What a set-up has come to. `failed` is empty when it went well.
+@derive(std.Json)
+priv struct OnceNote { retry: u64, done: bool = false, value: str = "", failed: str = "", skipped: bool = false }
+
+/// Gives the value of `body`, which runs once for all tests that share it:
+///
+///     let login = bloodwright.once("sign in") { try { sign_in("ada")? } }?
+///
+/// A body that fails fails every test that asks. A retry does the work again. A test with the tag "describe-after"
+/// can clean up: `made_once` gives it the values.
+pub fn once(name: str, share: OnceFor = .Group, body: () -> Result<str, Error>) -> str needs { Test, std.sys.Fs } fails { Error } {
+    once_for(Test.state(), Test.whereabouts(), name, share, { => body() })?
+}
+
+priv fn once_for(state: TestState, w: Whereabouts, name: str, share: OnceFor, body: () -> Result<str, Error>) -> str needs { std.sys.Fs } fails { Error } {
+    if name.is_empty() { fail .Check { detail: "once needs a name" } }
+    if w.folder.is_empty() {
+        return match body() { .Ok(value) => value, .Err(e) => fail e }
+    }
+    let retry: u64 = std.num.parse_u64(state.setup.retry) ?? 0
+    let place = "${once_folder(state, w, name, share)}/${match share { .Group => "$retry", .Worker => "${w.worker}", _ => "0" }}"
+    let lock = open_once(place)?
+    defer std.sys.Fs.close(move lock) ?? ()
+    // Waits for the test that does the work. The lock goes with its process, however it ends.
+    try { std.sys.Fs.lock(lock, .Exclusive)? } catch { e => fail output_fault("$place.lock", e) }
+    let known: Option<OnceNote> = try std.json.decode<OnceNote>(std.sys.Fs.read_text("$place.json") ?? "")
+    if known is .Some(note) {
+        if note.done && note.failed.is_empty() { return note.value.clone() }
+        if note.retry >= retry {
+            if note.skipped { fail .Skipped { reason: note.failed.clone() } }
+            fail .Check { detail: "once(${json_string(name)}) has failed in another test: ${if note.done { note.failed.clone() } else { "that test ended in the middle of it" }}" }
+        }
+    }
+    write_once(place, OnceNote { retry })?
+    match body() {
+        .Ok(value) => { write_once(place, OnceNote { retry, done: true, value: value.clone() })?; value },
+        .Err(e) => {
+            let (skipped, failed) = match e { .Skipped { reason } => (true, reason.clone()), other => (false, other.message()) }
+            write_once(place, OnceNote { retry, done: true, failed: if failed.is_empty() { "it was skipped" } else { failed }, skipped })?
+            fail e
+        },
+    }
+}
+
+/// The values that `once` has made under this name, in the order of the retries or the workers. For a test that
+/// cleans up. Empty when no test has asked, when the work has failed, and without the runner.
+pub fn made_once(name: str, share: OnceFor = .Group) -> Vec<str> needs { Test, std.sys.Fs } {
+    values_made(Test.state(), Test.whereabouts(), name, share)
+}
+
+priv fn values_made(state: TestState, w: Whereabouts, name: str, share: OnceFor) -> Vec<str> needs { std.sys.Fs } {
+    if w.folder.is_empty() { return [] }
+    let folder = once_folder(state, w, name, share)
+    let found: Vec<(u64, str)> = []
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        if !entry.name.ends_with(".json") { continue }
+        let known: Option<OnceNote> = try std.json.decode<OnceNote>(std.sys.Fs.read_text("$folder/${entry.name}") ?? "")
+        if known is .Some(note) { if note.done && note.failed.is_empty() { found.push((std.num.parse_u64(entry.name[0..entry.name.len() - 5]) ?? 0, note.value.clone())) } }
+    }
+    found.sort_by({ (a: (u64, str), b: (u64, str)) -> std.Ordering => a.0.cmp(b.0) })
+    [value.clone() for (_, value) in found]
+}
+
+/// Where the values of `name` are for all that can share them.
+priv fn once_folder(state: TestState, w: Whereabouts, name: str, share: OnceFor) -> str {
+    let own = groups_of_name(state.name)
+    let group = if w.facts.group.is_empty() { own } else { w.facts.group.clone() }
+    let who = match share {
+        .Group | .Worker => "${state.setup.project}\n${w.repeat}\n$group",
+        .Project => "${state.setup.project}\n${w.repeat}",
+        .Run => "",
+    }
+    let kind = match share { .Group => "group", .Worker => "worker", .Project => "project", .Run => "run" }
+    "${w.folder}/once/${std.enc.hex_str(std.hash.blake3("$kind\n$who\n$name"))[0..32]}"
+}
+
+priv fn groups_of_name(name: str) -> str { match try name.rfind(" > ") { .Ok(at) => name[0..at].clone(), .Err(_) => "" } }
+
+priv fn open_once(place: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(place) ?? ".")?
+        std.sys.Fs.open("$place.lock", .ReadWriteCreateNoFollow)?
+    } catch { e => fail output_fault("$place.lock", e) }
+}
+
+priv fn write_once(place: str, note: OnceNote) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.write_atomic("$place.json", std.bytes.of_str(std.json.encode(note)))? } catch { e => fail output_fault("$place.json", e) }
+}
+
+/// How long the runner has to start a helper.
+priv const HELPER_MS: u64 = 10_000
+
+/// Starts a program that lives as long as the group of the test, such as a mail server. The runner holds it, and
+/// stops it after the last test of the project, also when the run is stopped or killed. It runs in a shell, in
+/// the folder of the config. All tests of the group that ask for the same name share it.
+///
+/// It is started and not awaited. Wait for what it offers with `to_pass`. Only `bloodwright-test` can do this.
+pub fn start_helper(name: str, command: str) needs { Test, Browser, std.sys.Fs } fails { Error } {
+    let w = Test.whereabouts()
+    if w.folder.is_empty() { fail .Check { detail: "start_helper(${json_string(name)}): only bloodwright-test can hold a program for a group of tests" } }
+    let _ = once("start_helper $name") { try {
+        let folder = "${w.folder}/helpers"
+        let key = once_folder(Test.state(), w, name, .Group)
+        let path = "$folder/${std.enc.hex_str(std.hash.blake3("$key\n${Test.state().retry}"))[0..32]}"
+        let text = "{\"key\":${json_string(key)},\"name\":${json_string(name)},\"command\":${json_string(command)}}"
+        try {
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.Fs.write_atomic("$path.request", std.bytes.of_str(text))?
+        } catch { e => fail output_fault("$path.request", e) }
+        let until = Browser.now_ms().saturating_add(HELPER_MS)
+        while !(std.sys.Fs.exists("$path.started") ?? false) {
+            let ended = std.sys.Fs.read_text("$path.ended") ?? ""
+            if !ended.is_empty() { fail .Check { detail: "start_helper(${json_string(name)}): $ended" } }
+            if Browser.now_ms() >= until { fail .Check { detail: "start_helper(${json_string(name)}): the runner did not start it" } }
+            Browser.pause(20)?
+        }
+        "started"
+    } }?
+}

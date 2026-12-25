@@ -68,6 +68,10 @@ pub struct Attempt {
     pub stderr: str = "",
     /// The folder that the test wrote to. Empty when it wrote nothing.
     pub folder: str = "",
+    /// Which worker ran the test, and its seat among those that work at the same time. `.None` when the
+    /// test did not say: only the test helpers of Bloodwright do.
+    pub worker: Option<u64> = .None,
+    pub parallel: Option<u64> = .None,
 }
 
 /// One test in one project, once for each repeat.
@@ -88,6 +92,24 @@ pub struct Case {
     /// Why `@skip` leaves it out. Such a case has one attempt with the status skipped.
     pub skip_reason: str = "",
     pub attempts: Vec<Attempt> = [],
+    /// Where the test begins in its line, from 1. 0 when the source was not found.
+    pub column: u64 = 0,
+    /// The name that the test gives to `page_test` or `run_test`.
+    pub helper: str = "",
+    /// The groups around the test, the outermost first: "guests" and "the list" for a test with the
+    /// name "guests > the list > sorts".
+    pub groups: Vec<str> = [],
+    /// Tests with the same `unit` run one after the other, in the order of the source. Empty: the test
+    /// runs side by side with all others.
+    pub unit: str = "",
+    /// The serial group, inside the unit or the same: after a failure its others do not run, and all of
+    /// them are tried again together.
+    pub block: str = "",
+    /// Cleans up after its group.
+    pub after: bool = false,
+    /// What its group says in place of the project.
+    pub retries: Option<u64> = .None,
+    pub group_timeout_ms: Option<u64> = .None,
 }
 
 pub fn Case.outcome(c: Case) -> Outcome {
@@ -97,8 +119,14 @@ pub fn Case.outcome(c: Case) -> Outcome {
         .Skipped => .Skipped,
         .Interrupted => .NotRun,
         .Failed | .TimedOut => .Unexpected,
-        .Passed => if n > 1 { .Flaky } else { .Expected },
+        // A test of a serial group runs again when another one of the group has failed.
+        .Passed => if has_bad(c.attempts) { .Flaky } else { .Expected },
     }
+}
+
+priv fn has_bad(attempts: Vec<Attempt>) -> bool {
+    for a in attempts { if a.status.is_bad() { return true } }
+    false
 }
 
 /// All attempts together.
