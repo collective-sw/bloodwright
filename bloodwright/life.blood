@@ -122,7 +122,12 @@ priv struct Life {
 
 /// The default times of a page or of a context, as far as a test has set them.
 @derive(Copy, Eq, Show)
-pub struct Times { priv timeout_ms: Option<u64> = .None, priv load_ms: Option<u64> = .None }
+pub struct Times {
+    priv timeout_ms: Option<u64> = .None,
+    priv load_ms: Option<u64> = .None,
+    /// Of checks. A later `timeout_ms` alone counts for them too.
+    priv check_ms: Option<u64> = .None,
+}
 
 /// What an event says about pages, frames, workers and what they do.
 @derive(Eq, Show)
@@ -394,6 +399,7 @@ priv fn life_change(mut l: Life, move change: LifeChange) {
         .TimesSet { key, times } => {
             for (known, old) in mut l.times {
                 if known != key { continue }
+                old.check_ms = if times.timeout_ms.is_some() { times.check_ms } else { first_set(times.check_ms, old.check_ms) }
                 old.timeout_ms = first_set(times.timeout_ms, old.timeout_ms)
                 old.load_ms = first_set(times.load_ms, old.load_ms)
                 return
@@ -725,7 +731,8 @@ priv fn life_times(l: Life, session: str) -> Times {
     // The default context of the browser can go by an empty name.
     let around = if life_page(l, key) is .Some(i) { times_under(l, l.pages[i].context) } else { Times {} }
     let timeout_ms = first_set(own.timeout_ms, around.timeout_ms)
-    Times { timeout_ms, load_ms: first_set(first_set(own.load_ms, own.timeout_ms), first_set(around.load_ms, around.timeout_ms)) }
+    let check_ms = first_set(first_set(own.check_ms, own.timeout_ms), first_set(around.check_ms, around.timeout_ms))
+    Times { timeout_ms, check_ms, load_ms: first_set(first_set(own.load_ms, own.timeout_ms), first_set(around.load_ms, around.timeout_ms)) }
 }
 
 priv fn times_under(l: Life, key: str) -> Times {

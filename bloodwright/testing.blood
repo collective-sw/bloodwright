@@ -75,6 +75,7 @@ pub layer Browser.InTest: Browser needs { Browser, Test } {
     fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)> { Browser.untold_events(query, after) }
     fn times(key: str) -> Times { Browser.times(key) }
     fn engine(name: str) -> Option<str> { Browser.engine(name) }
+    fn test_rules() -> TestRules { rules_of(Test.state()) }
     fn is_stepping() -> bool { Browser.is_stepping() }
     fn stepping() -> Option<Inspector> { Browser.stepping() }
     fn is_taping() -> bool { Browser.is_taping() }
@@ -280,6 +281,11 @@ pub struct TestState {
     priv folder: str = "",
     priv writes: bool = false,
     priv snapshot_dir: str = "",
+    /// `TestOptions.file`.
+    priv file: str = "",
+    /// What the project and the options say about snapshots and checks.
+    priv rules: SnapshotRules = SnapshotRules {},
+    priv checks: CheckTimes = CheckTimes {},
     /// How many snapshots without a name there were.
     priv unnamed: u64 = 0,
 }
@@ -318,7 +324,15 @@ pub struct TestStart {
     priv writes: bool,
     priv snapshot_dir: str,
     priv annotations: Vec<Annotation>,
+    priv file: str = "",
+    priv rules: SnapshotRules = SnapshotRules {},
+    priv checks: CheckTimes = CheckTimes {},
 }
+
+priv fn rules_of(t: TestState) -> TestRules { TestRules { snapshots: t.rules.clone(), times: t.checks.clone(), owner: owner_in(t) } }
+
+/// The test that a snapshot belongs to.
+priv fn owner_in(t: TestState) -> SnapshotOwner { SnapshotOwner { name: t.name.clone(), file: t.file.clone() } }
 
 priv const CAUGHT: str = "it failed, and the test went on"
 
@@ -326,8 +340,8 @@ priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
     match move change {
         .Begin(start) => {
             let setup = t.setup.clone()
-            let TestStart { name, retry, allowed_ms, folder, writes, snapshot_dir, annotations } = move start
-            t = TestState { setup, name, running: true, began: now, retry, folder, writes, snapshot_dir, annotations }
+            let TestStart { name, retry, allowed_ms, folder, writes, snapshot_dir, annotations, file, rules, checks } = move start
+            t = TestState { setup, name, running: true, began: now, retry, folder, writes, snapshot_dir, annotations, file, rules, checks }
             allow(mut t, allowed_ms)
         },
         .StepBegins { name, boxed, timeout_ms } => {
@@ -439,6 +453,9 @@ pub struct TestOptions {
     pub timeout_ms: Option<u64> = .None,
     /// How long each action and wait of the page may take. `None`: 5 seconds.
     pub action_timeout_ms: Option<u64> = .None,
+    /// How long each check of a page or a locator waits, and `poll` and `poll_equal`. `None`: what
+    /// `expect.timeout` of the project says, or else as long as an action.
+    pub expect_timeout_ms: Option<u64> = .None,
     /// When to keep a picture of every page. `None`: after a failure if `BLOODWRIGHT_OUTPUT` is set, and
     /// else never.
     pub screenshot: Option<ArtifactMode> = .None,
@@ -452,6 +469,9 @@ pub struct TestOptions {
     /// The folder of the snapshots. Empty: `$BLOODWRIGHT_SNAPSHOT_DIR`, or else "snapshots".
     pub snapshot_dir: str = "",
     pub annotations: Vec<Annotation> = [],
+    /// The source of the test, such as "e2e/shop_tests.blood". Blood does not tell it. Only a
+    /// `snapshotPathTemplate` that asks for the file needs it.
+    pub file: str = "",
 }
 
 /// What came of a test.
@@ -558,7 +578,7 @@ priv fn begin_test(name: str, options: TestOptions) -> TestPlan needs { Test, Br
     let start = TestStart {
         name: name.clone(), retry: 0, allowed_ms: options.timeout_ms ?? setup.patience_ms / 6 * 5, folder, writes: wanted.is_some(),
         snapshot_dir: if !options.snapshot_dir.is_empty() { options.snapshot_dir.clone() } else if !setup.snapshots.is_empty() { setup.snapshots.clone() } else { USUAL_SNAPSHOTS },
-        annotations: options.annotations.clone(),
+        annotations: options.annotations.clone(), file: options.file.clone(),
     }
     // The test has begun before anything can go wrong, so that this is told as a failure of the test.
     Test.change(.Begin(start.clone()))
@@ -566,6 +586,8 @@ priv fn begin_test(name: str, options: TestOptions) -> TestPlan needs { Test, Br
     if !setup.retry.is_empty() { start.retry = std.num.parse_u64(setup.retry) ?? fail .Check { detail: "BLOODWRIGHT_RETRY must be a number, not ${json_string(quoted(setup.retry))}" } }
     let settings = with_options(read_project(setup.settings)?, options)
     start.allowed_ms = settings.timeout_ms ?? start.allowed_ms
+    start.rules = settings.snapshots.clone()
+    start.checks = settings.checks.clone()
     let screenshot = settings.screenshot ?? wanted ?? ArtifactMode.Off
     let page_files = settings.page_files ?? wanted ?? ArtifactMode.Off
     // What this try does not record needs no folder either.

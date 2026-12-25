@@ -1,0 +1,131 @@
+// What a project says about snapshots, checks, windows and recordings, against Chrome. The settings are
+// in `BLOODWRIGHT_PROJECT_OPTIONS`, as `bloodwright-test` hands them to a test.
+
+namespace e2e
+
+/// The environment of a test of a project with these settings, which keeps its files in `folder`.
+fn project_env(folder: str, settings: str) -> std.sys.EnvPatch fails { std.Malformed } {
+    std.sys.EnvPatch.new().set("BLOODWRIGHT_OUTPUT", "$folder/out")?.set("BLOODWRIGHT_PROJECT_OPTIONS", settings)?
+}
+
+/// A body of 100 by 100 pixels with a square in it, 10 by 10. Another colour makes 100 pixels differ.
+fn square(colour: str) -> str { "<body style='margin:0;background:white'><div id=box style='width:100px;height:100px'><div id=dot style='width:10px;height:10px;background:$colour'></div></div>" }
+
+@tag("chrome")
+test "pictures are compared as the project says, and what the call says goes first" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        std.sys.write_text("$dir/quiet.css", "#dot { background: lime !important }")?
+        let settings = "{\"snapshotPathTemplate\":\"$dir/{projectName}/{testFileName}/{testName}/{arg}{ext}\",\"expect\":{\"toHaveScreenshot\":{\"maxDiffPixels\":100}}}"
+        provide { bloodwright.ChromeTest, std.sys.Env.Overlay(project_env(dir, settings)?.set("BLOODWRIGHT_PROJECT", "desk")?) } {
+            let result = bloodwright.attempt_page_test("a square", bloodwright.TestOptions { file: "e2e/x_tests.blood" }) { page => try {
+                let options = bloodwright.SnapshotOptions {}
+                let strict = bloodwright.SnapshotOptions { compare: bloodwright.CompareOptions { max_diff_pixels: .Some(99) } }
+                page.set_content(square("red"))?
+                let box = page.locator("#box")
+                bloodwright.soft(try box.expect_screenshot("box", options))
+                bloodwright.soft(try page.expect_screenshot("page", options))
+                bloodwright.soft(try box.expect_own_screenshot())
+                // 100 pixels are others now, and the project allows them.
+                page.set_content(square("blue"))?
+                box.expect_screenshot("box", options)?
+                page.expect_screenshot("page", options)?
+                bloodwright.soft(try box.expect_screenshot("box", strict))
+                box.expect_not_screenshot("box", strict)?
+                bloodwright.soft(try box.clone().with_timeout(60).expect_not_screenshot("box", options))
+                bloodwright.soft(try box.expect_screenshot("box", bloodwright.SnapshotOptions { project_rules: false }))
+                // The files of `style_path` hold for the picture only.
+                page.set_content(square("red"))?
+                bloodwright.soft(try box.expect_screenshot("styled", bloodwright.SnapshotOptions { style_path: ["$dir/quiet.css"] }))
+                page.set_content(square("lime"))?
+                box.expect_screenshot("styled", strict)?
+                bloodwright.soft(try box.expect_screenshot("styled", bloodwright.SnapshotOptions { style_path: ["$dir/none.css"] }))
+            } }
+            std.r#test.assert_eq_str("error", result.error, "")
+            let place = "$dir/desk/x_tests.blood/a-square"
+            let wrote = [line.contains("there was no baseline, so this run wrote $place/") for line in result.soft_failures]
+            assert wrote == [true, true, true, false, false, false, true, false]
+            assert result.soft_failures[2].contains("/a-square-1.png.") && result.soft_failures[3].contains("100 of 10000 pixels") && result.soft_failures[5].contains("100 of 10000 pixels")
+            assert result.soft_failures[4].ends_with("the image looked like the baseline $place/box.png for 60ms, and it should not")
+            assert result.soft_failures[7] == "snapshot styled: could not read the style sheet $dir/none.css of style_path"
+        }
+        // The project can have the style sheet too, and a call another one instead.
+        let styled = "{\"snapshotPathTemplate\":\"$dir/desk/x_tests.blood/a-square/{arg}{ext}\",\"expect\":{\"toHaveScreenshot\":{\"stylePath\":\"$dir/quiet.css\"}}}"
+        provide { bloodwright.ChromeTest, std.sys.Env.Overlay(project_env(dir, styled)?) } {
+            std.sys.write_text("$dir/plain.css", "body { color: black }")?
+            let result = bloodwright.attempt_page_test("styles") { page => try {
+                page.set_content(square("red"))?
+                page.locator("#box").expect_screenshot("styled")?
+                page.locator("#box").expect_screenshot("box", bloodwright.SnapshotOptions { style_path: ["$dir/plain.css"] })?
+            } }
+            assert result.error == ""
+        }
+    }
+}
+
+@tag("chrome")
+test "an aria snapshot follows the project, and can be one that must not fit" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        std.sys.write_text("$dir/list.aria.yml", "- list:\n  - listitem: Ada\n")?
+        std.sys.write_text("$dir/broken.aria.yml", "- lst\n")?
+        let settings = "{\"expect\":{\"timeout\":80,\"toMatchAriaSnapshot\":{\"children\":\"equal\",\"pathTemplate\":\"$dir/{arg}{ext}\"}}}"
+        provide { bloodwright.ChromeTest, std.sys.Env.Overlay(project_env(dir, settings)?) } {
+            let result = bloodwright.attempt_page_test("lists") { page => try {
+                page.set_content("<body><ul><li>Ada</li></ul></body>")?
+                let body = page.locator("body")
+                body.expect_aria_snapshot("list")?
+                body.expect(.AriaSnapshot("- list"))?
+                // Waited for until the time of the project is over.
+                bloodwright.soft(try body.expect_not_aria_snapshot("list"))
+                page.set_content("<body><h1>Guests</h1><ul><li>Ada</li></ul></body>")?
+                // There is a heading that the template does not list.
+                bloodwright.soft(try body.expect(.AriaSnapshot("- list")))
+                body.expect(.AriaSnapshot("- /children: contain\n- list"))?
+                body.expect_not_aria_snapshot("list")?
+                page.set_content("<body><ul><li>Ada</li></ul></body>")?
+                page.run("setTimeout(() => document.querySelector('li').textContent = 'Eve', 20)")?
+                body.expect_not_aria_snapshot("list")?
+                bloodwright.soft(try body.expect_not_aria_snapshot("gone"))
+                body.expect_not_aria_snapshot("broken")?
+            } }
+            assert result.soft_failures.len() == 3
+            assert result.soft_failures[0].starts_with("snapshot list: the aria snapshot fitted the baseline $dir/list.aria.yml for ")
+            assert result.soft_failures[1].contains("timed out after 80ms") && result.soft_failures[1].contains("heading \"Guests\"")
+            assert result.soft_failures[2] == "snapshot gone: there is no baseline $dir/gone.aria.yml, and expect_not_aria_snapshot does not write one"
+            assert result.error.starts_with("snapshot broken: the baseline $dir/broken.aria.yml is not an aria snapshot: ")
+            assert !std.sys.Fs.exists("$dir/gone.aria.yml")?
+        }
+    }
+}
+
+@tag("chrome")
+test "checks wait as long as the project says, and as long as the test says after that" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { bloodwright.ChromeTest, std.sys.Env.Overlay(project_env(temp.path(), r#"{"actionTimeout":70,"expect":{"timeout":40}}"#)?) } {
+            let result = bloodwright.attempt_page_test("times") { page => try {
+                page.set_content("<title>T</title><p>x</p>")?
+                let gone = page.locator("#gone")
+                bloodwright.soft(try gone.click())
+                bloodwright.soft(try gone.expect(.Visible))
+                bloodwright.soft(try page.expect(.Title("U")))
+                bloodwright.soft(try gone.clone().with_timeout(30).expect(.Visible))
+                bloodwright.soft(try page.clone().with_timeout(35).expect(.Title("U")))
+                // What the test sets for all of the page counts for checks too.
+                page.set_default_timeout(50)
+                bloodwright.soft(try gone.expect(.Visible))
+                bloodwright.soft(try page.expect(.Title("U")))
+            } }
+            assert result.error == "" && result.soft_failures.len() == 7
+            for (i, ms) in [(0u64, 70u64), (1, 40), (2, 40), (3, 30), (4, 35), (5, 50), (6, 50)] { std.r#test.assert_eq_str(result.soft_failures[i], if result.soft_failures[i].contains("timed out after ${ms}ms") { "right" } else { "not $ms" }, "right") }
+            let own = bloodwright.attempt_page_test("own", bloodwright.TestOptions { expect_timeout_ms: .Some(25) }) { page => try { page.locator("#gone").expect(.Visible)? } }
+            assert own.error.contains("timed out after 25ms")
+        }
+    }
+}

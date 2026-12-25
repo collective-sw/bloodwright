@@ -24,6 +24,10 @@ priv struct ProjectSettings {
     page_files: Option<ArtifactMode> = .None,
     trace: Option<RecordingMode> = .None,
     video: Option<RecordingMode> = .None,
+    /// `snapshotPathTemplate`, `ignoreSnapshots`, `updateSnapshots` and what `expect` says about snapshots.
+    snapshots: SnapshotRules = SnapshotRules {},
+    /// What `expect` says about times.
+    checks: CheckTimes = CheckTimes {},
 }
 
 priv fn bad_project(why: str) -> Error { .Check { detail: "BLOODWRIGHT_PROJECT_OPTIONS: $why" } }
@@ -101,6 +105,12 @@ priv fn read_settings(json: str) -> ProjectSettings fails { Error, std.json.Bad 
             // For whom the runner is there, and not the test.
             "trace" => { s.trace = .Some(recording_named(v.as_str()?)?) },
             "video" => { s.video = .Some(recording_named(v.as_str()?)?) },
+            "snapshotpathtemplate" => { s.snapshots.template = read_template("snapshotPathTemplate", v)? },
+            "ignoresnapshots" => { s.snapshots.ignored = v.as_bool()? },
+            "updatesnapshots" => { s.snapshots.update = .Some(update_named(v.as_str()?)?) },
+            "expect" => read_expect(v, mut s.snapshots, mut s.checks)?,
+            // What the paths of the project begin with, for `{testDir}`.
+            "testdir" => { s.snapshots.test_dir = v.as_str()? },
             "browsername" | "headless" | "channel" => {},
             _ => fail bad_project("there is no setting ${json_string(quoted(key))}"),
         }
@@ -146,6 +156,7 @@ priv fn with_options(base: ProjectSettings, own: TestOptions) -> ProjectSettings
     s.context = laid_over(base.context, own.context)
     if own.timeout_ms.is_some() { s.timeout_ms = own.timeout_ms }
     if own.action_timeout_ms.is_some() { s.action_timeout_ms = own.action_timeout_ms }
+    if own.expect_timeout_ms.is_some() { s.checks.timeout_ms = own.expect_timeout_ms }
     if own.screenshot.is_some() { s.screenshot = own.screenshot }
     if own.page_files.is_some() { s.page_files = own.page_files }
     if own.trace.is_some() { s.trace = own.trace }
@@ -194,7 +205,17 @@ priv fn open_test_context(s: ProjectSettings) -> Context needs { Browser, std.sy
     if s.any_certificate { context.set_ignore_https_errors(true)? }
     if s.bypass_csp { context.set_bypass_csp(true)? }
     if s.no_workers { context.block_service_workers()? }
-    if s.action_timeout_ms is .Some(ms) { context.with_timeout(ms) } else { context }
+    set_project_times(context, s)
+    context
+}
+
+/// The times of the project, as if the test had set them first. So whatever the test says later wins.
+priv fn set_project_times(c: Context, s: ProjectSettings) needs { Browser } {
+    // A time for actions alone would count for navigations too.
+    let load_ms: Option<u64> = if s.action_timeout_ms.is_some() { .Some(s.context.navigation_timeout_ms) } else { .None }
+    let times = Times { timeout_ms: s.action_timeout_ms, load_ms, check_ms: s.checks.timeout_ms }
+    let nothing = Times {}
+    if times != nothing { Browser.change_life(.TimesSet { key: c.id.clone(), times }) }
 }
 
 /// A context as `page_test` opens it, set up by the project and then by `options`. For `run_test`, which

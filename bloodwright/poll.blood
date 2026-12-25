@@ -5,10 +5,12 @@ namespace bloodwright
 /// How often and how long `poll`, `poll_equal` and `to_pass` try.
 @derive(Eq, Show)
 pub struct PollOptions {
-    /// `None`: 5 seconds for `poll` and `poll_equal`, and without an end for `to_pass`, which then ends with
-    /// the test. 0: without an end.
+    /// `None`: what the project says in `expect.timeout` or `expect.toPass.timeout`. When it says nothing: 5
+    /// seconds for `poll` and `poll_equal`, and without an end for `to_pass`, which then ends with the test.
+    /// 0: without an end.
     pub timeout_ms: Option<u64> = .None,
-    /// The pauses between two tries. The last one is used again and again.
+    /// The pauses between two tries. The last one is used again and again. `to_pass` takes those of
+    /// `expect.toPass.intervals` in the project, unless these are others than here.
     pub intervals_ms: Vec<u64> = [100, 250, 500, 1_000],
     /// Goes before the message of a failure.
     pub message: str = "",
@@ -48,7 +50,7 @@ priv fn next_try(mut t: Tries, last: str) needs { Browser } fails { Error } {
 ///
 /// A failure of `read` is not tried again. `to_pass` is for that.
 pub fn poll<T: std.Show>(holds: T -> bool, options: PollOptions = PollOptions {}, read: () -> T fails E) -> T needs { Browser } fails { Error, E } {
-    let tries = new_tries("poll", options, DEFAULT_TIMEOUT_MS)
+    let tries = new_tries("poll", options, Browser.test_rules().times.timeout_ms ?? DEFAULT_TIMEOUT_MS)
     loop {
         let value = read()?
         if holds(value) { return value }
@@ -58,7 +60,7 @@ pub fn poll<T: std.Show>(holds: T -> bool, options: PollOptions = PollOptions {}
 
 /// Reads a value again and again until it is `want`.
 pub fn poll_equal<T: std.Eq + std.Show>(want: T, options: PollOptions = PollOptions {}, read: () -> T fails E) needs { Browser } fails { Error, E } {
-    let tries = new_tries("poll_equal", options, DEFAULT_TIMEOUT_MS)
+    let tries = new_tries("poll_equal", options, Browser.test_rules().times.timeout_ms ?? DEFAULT_TIMEOUT_MS)
     loop {
         let value = read()?
         if std.Eq.eq(value, want) { return }
@@ -75,7 +77,10 @@ pub fn poll_equal<T: std.Eq + std.Show>(want: T, options: PollOptions = PollOpti
 ///
 /// It goes on until the test ends, unless `PollOptions.timeout_ms` says otherwise.
 pub fn to_pass<T>(options: PollOptions = PollOptions {}, body: () -> Result<T, Error>) -> T needs { Browser } fails { Error } {
-    let tries = new_tries("to_pass", options, 0)
+    let project = Browser.test_rules().times
+    let tries = new_tries("to_pass", options, project.pass_ms ?? 0)
+    let usual = PollOptions {}
+    if !project.pass_intervals.is_empty() && options.intervals_ms == usual.intervals_ms { tries.intervals = project.pass_intervals.clone() }
     loop {
         match body() {
             .Ok(value) => return value,

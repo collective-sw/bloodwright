@@ -44,8 +44,9 @@ pub fn Locator.expect_screenshot(l: Locator, name: str, options: SnapshotOptions
     needs { Browser, std.sys.Fs, std.sys.Env } fails { Error }
 {
     // Before the browser does anything, because a bad name or folder is found at once.
-    let place = find_place(name, ".png", options)?
-    settle_image(place, steady_element(l, more_masks(options, mask))?, options.compare)?
+    let place = find_place(name, ".png", owned(options), .Screenshot)?
+    if place.ignored { return }
+    settle_image(place, steady_element(l, more_masks(with_style_files(name, place.options)?, mask))?)?
 }
 
 /// Fails unless the element looks different from the baseline `<name>.png`.
@@ -55,10 +56,12 @@ pub fn Locator.expect_screenshot(l: Locator, name: str, options: SnapshotOptions
 pub fn Locator.expect_not_screenshot(l: Locator, name: str, options: SnapshotOptions = SnapshotOptions {})
     needs { Browser, std.sys.Fs, std.sys.Env } fails { Error }
 {
-    let baseline = read_unwanted(find_place(name, ".png", options)?)?
-    let shot = shot_of_snapshot(options)
+    let place = find_place(name, ".png", owned(options), .Screenshot)?
+    if place.ignored { return }
+    let baseline = read_unwanted(place)?
+    let shot = shot_of_snapshot(with_style_files(name, place.options)?)
     check_subject(.Element(l.clone()), shot)?
-    await_other(.Element(l.clone()), watching_wait(l, "expect_not_screenshot"), shot, baseline, options.compare)?
+    await_other(.Element(l.clone()), Wait { pause_ms: 20, ..check_wait(l, "expect_not_screenshot") }, shot, baseline, place.options.compare)?
 }
 
 priv fn more_masks(options: SnapshotOptions, mask: Vec<Locator>) -> Shot {
@@ -71,7 +74,7 @@ priv fn steady_element(l: Locator, shot: Shot) -> Png needs { Browser } fails { 
     let subject: Subject = .Element(l.clone())
     check_subject(subject, shot)?
     let page = page_of(subject)
-    let wait = watching_wait(l, "expect_screenshot")
+    let wait = Wait { pause_ms: 20, ..check_wait(l, "expect_screenshot") }
     defer undress(page, shot)
     let previous: Vec<u8> = []
     loop {
