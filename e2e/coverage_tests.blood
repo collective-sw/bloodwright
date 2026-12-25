@@ -1,0 +1,67 @@
+// Coverage over more than one document.
+
+namespace e2e
+
+/// How often the function `used` ran, in each document of /covered.
+fn uses(scripts: Vec<bloodwright.JsCoverage>) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for script in scripts { for f in script.functions { if f.name == "used" && script.source.contains("Zoë 🧪") { all.push(f.ranges[0].count) } } }
+    all
+}
+
+@tag("chrome")
+test "coverage can keep the documents that the page left" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        with_site() { port =>
+            let base = "http://127.0.0.1:$port"
+            page.start_js_coverage(reset_on_navigation: false)?
+            page.start_css_coverage(reset_on_navigation: false)?
+            page.goto("$base/covered")?
+            page.eval<u64>("used() + used()")?
+            // A document that asks whether it may be left, and stays, goes on counting.
+            page.run("dispatchEvent(new Event('beforeunload'))")?
+            page.eval<u64>("used()")?
+            page.goto("$base/")?
+            // The page goes by itself this time.
+            page.goto("$base/covered?2")?
+            page.eval<u64>("used()")?
+            page.run("location.href = '/covered?3'")?
+            page.wait_for_url_glob("**/covered?3")?
+            let scripts = page.stop_js_coverage()?
+            assert uses(scripts) == [3, 1, 0]
+            assert [s.url.clone() for s in scripts if s.source.contains("Zoë 🧪")] == ["$base/covered", "$base/covered?2", "$base/covered?3"]
+            for script in scripts {
+                assert script.url.starts_with(base)
+                for f in script.functions { if f.name == "used" { assert script.source[f.ranges[0].start..f.ranges[0].end].starts_with("function used()") } }
+            }
+
+            let sheets = [sheet.clone() for sheet in page.stop_css_coverage()? if sheet.url.contains("covered")]
+            assert [sheet.url.clone() for sheet in sheets] == ["$base/covered", "$base/covered?2", "$base/covered?3"]
+            for sheet in sheets { assert [sheet.text[from..to].clone() for (from, to) in sheet.used] == ["p { color: red }", "b { color: green }"] }
+            // Nothing stops the page any more.
+            page.goto("$base/")?
+
+            // Those without an address are left out unless they are asked for.
+            page.start_js_coverage(bloodwright.JsCoverageOptions { report_anonymous: true, reset_on_navigation: false })?
+            page.run("(function mine() { return 5 })()")?
+            page.goto("$base/covered")?
+            assert [s.url.clone() for s in page.stop_js_coverage()? if s.source.contains("function mine()")] == [""]
+        }?
+    }
+}
+
+@tag("chrome")
+test "coverage goes along to another site" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        with_site() { port =>
+            page.start_js_coverage(reset_on_navigation: false)?
+            page.goto("http://127.0.0.1:$port/covered")?
+            page.eval<u64>("used() + used()")?
+            page.goto("http://localhost:$port/covered")?
+            page.eval<u64>("used()")?
+            assert uses(page.stop_js_coverage()?) == [2, 1]
+        }?
+    }
+}

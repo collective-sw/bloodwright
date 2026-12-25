@@ -158,6 +158,8 @@ pub enum PageChange {
     DownloadPicked(str),
     /// These held requests may be answered too late, and nobody is told.
     Hushed(Vec<str>),
+    /// As `RawSession(true)`, for one that asks and answers by itself: `cdp_follow_up` says what.
+    RawFollowed(Follow),
 }
 
 /// What an event says that changes the state of its page.
@@ -241,7 +243,7 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .CoverageRuns(run) => s.coverage.push(run),
         .CoverageOver { css } => s.coverage.retain({ run => run.css != css }),
         // `mux_change_page` takes care of these.
-        .ContextClosed | .RawSession(_) | .RawBack(_) => {},
+        .ContextClosed | .RawSession(_) | .RawBack(_) | .RawFollowed(_) => {},
         .UnrouteAll => { s.routes = [] },
         .Hushed(ids) => { for id in ids { s.hushed.push(id.clone()) } },
         .HoldNone => { for held in s.paused.clone() { let_go(mut s, held.case.paused.id) } },

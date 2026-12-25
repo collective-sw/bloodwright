@@ -16,7 +16,10 @@ priv struct BufferedEvent { session: str, frame: str }
 priv struct Mux { last_id: u64, last_told_id: u64 = 1_000_000_000, events: Vec<BufferedEvent>, crashed: Vec<str>, pages: Vec<PageState>, raw: Vec<RawEvents> = [], life: Life = Life {}, answers: Vec<(str, Answer)> = [] }
 
 /// The unread events of a session that belongs to the user, as in `CdpSession`.
-priv struct RawEvents { session: str, frames: Vec<str> }
+///
+/// Of a session that is followed, `frames` are the replies to what it asks by itself. `asked` has the
+/// numbers of those that are on their way, and what goes in front of each.
+priv struct RawEvents { session: str, frames: Vec<str>, follow: Option<Follow> = .None, asked: Vec<(u64, str)> = [] }
 
 /// How many of them are kept for each session.
 priv const MAX_RAW_EVENTS: u64 = 10_000
@@ -64,6 +67,11 @@ priv fn mux_keep_raw(mut m: Mux, session: str, frame: str) -> bool {
 }
 
 priv fn push_raw(mut r: RawEvents, frame: str) -> bool {
+    // Of these only what says where a style sheet is from is of use.
+    if r.follow.is_some() {
+        if cdp_sheet_added(frame).is_some() { r.frames.push(frame.clone()) }
+        return true
+    }
     if r.frames.len() >= MAX_RAW_EVENTS { let _ = r.frames.remove(0) ?? return true }
     r.frames.push(frame.clone())
     true
@@ -72,6 +80,39 @@ priv fn push_raw(mut r: RawEvents, frame: str) -> bool {
 priv fn mux_change_raw(mut m: Mux, session: str, open: bool) {
     m.raw.retain({ kept => kept.session != session })
     if open { m.raw.push(RawEvents { session: session.clone(), frames: [] }) }
+}
+
+priv fn mux_follow(mut m: Mux, session: str, follow: Follow) {
+    mux_change_raw(mut m, session, true)
+    m.raw[m.raw.len() - 1].follow = .Some(follow)
+}
+
+/// What an event of a followed session asks for, each with the number that it gets.
+priv fn mux_follow_up(mut m: Mux, session: str, method: str, frame: str) -> Vec<(u64, FollowUp)> {
+    let all: Vec<(u64, FollowUp)> = []
+    for i in 0..m.raw.len() {
+        if m.raw[i].session != session { continue }
+        let .Some(follow) = m.raw[i].follow else { return [] }
+        for ask in move cdp_follow_up(follow, method, frame) {
+            let id = mux_next_told_id(mut m)
+            if !ask.kept.is_empty() { m.raw[i].asked.push((id, ask.kept.clone())) }
+            all.push((id, ask))
+        }
+        return all
+    }
+    all
+}
+
+/// Keeps the reply to such a question. Nobody waits for the others that come here.
+priv fn mux_keep_reply(mut m: Mux, id: u64, frame: str) {
+    for raw in mut m.raw {
+        for i in 0..raw.asked.len() {
+            if raw.asked[i].0 != id { continue }
+            raw.frames.push("${raw.asked[i].1}$frame}")
+            let _ = raw.asked.remove(i) ?? return
+            return
+        }
+    }
 }
 
 priv fn mux_give_back(mut m: Mux, session: str, move frames: Vec<str>) {
@@ -142,6 +183,7 @@ priv fn mux_touch(mut m: Mux, session: str, now_ms: u64) {
 
 priv fn mux_change_page(mut m: Mux, session: str, move change: PageChange) {
     if change is .RawSession(open) { return mux_change_raw(mut m, session, open) }
+    if change is .RawFollowed(follow) { return mux_follow(mut m, session, follow) }
     if change is .RawBack(frames) { return mux_give_back(mut m, session, frames.clone()) }
     if change is .ContextClosed { return m.pages.retain({ page => page.session != session }) }
     if change is .Gone {

@@ -1,0 +1,57 @@
+namespace bloodwright
+
+priv fn range(start: u64, end: u64, count: u64) -> RangeRow { RangeRow { startOffset: start, endOffset: end, count } }
+
+priv fn shown(ranges: Vec<RangeRow>) -> str { std.text.join(["${r.startOffset}-${r.endOffset}:${r.count}" for r in ranges], " ") }
+
+@tag("unit")
+test "the counts of two looks at one function add up" {
+    // Without blocks.
+    assert shown(added_ranges([range(0, 90, 2)], [range(0, 90, 3)])) == "0-90:5"
+    // A block that ran in one look only, and one inside another.
+    assert shown(added_ranges([range(0, 90, 2), range(10, 20, 0)], [range(0, 90, 1)])) == "0-90:3 10-20:1"
+    assert shown(added_ranges([range(0, 90, 1), range(10, 50, 0)], [range(0, 90, 1), range(10, 50, 4), range(20, 30, 0)])) == "0-90:2 10-20:4 20-30:0 30-50:4"
+    // Blocks that touch and have the same count are one.
+    assert shown(added_ranges([range(0, 90, 1), range(10, 20, 0)], [range(0, 90, 1), range(20, 30, 0)])) == "0-90:2 10-30:1"
+}
+
+priv fn counted(url: str, count: u64) -> ScriptRow {
+    ScriptRow { scriptId: "3", url: url.clone(), functions: if count == 0 { [] } else { [FunctionRow { functionName: "f", ranges: [range(0, 9, count)] }] } }
+}
+
+@tag("unit")
+test "a look belongs to the last script of its number and address" {
+    let all: Vec<(ScriptRow, str)> = [(counted("a", 0), "old"), (counted("a", 0), "new")]
+    assert add_counts(mut all, counted("a", 1))
+    assert add_counts(mut all, counted("a", 2))
+    assert !add_counts(mut all, counted("b", 4))
+    assert all[0].0.functions.is_empty()
+    assert all[1].0.functions.len() == 1 && shown(all[1].0.functions[0].ranges) == "0-9:3"
+}
+
+priv fn follow_ups(mut m: Mux, method: str, params: str) -> Vec<str> {
+    [encode_command(id, "C1", ask.method, ask.params) for (id, ask) in mux_follow_up(mut m, "C1", method, "{\"method\":\"$method\",\"params\":$params,\"sessionId\":\"C1\"}")]
+}
+
+@tag("unit")
+test "a followed session asks and answers by itself, and keeps only the replies" {
+    let m = mux_new()
+    mux_change_page(mut m, "C1", .RawFollowed(Follow { css: false, anonymous: false }))
+    assert follow_ups(mut m, "Debugger.scriptParsed", r#"{"scriptId":"7","url":"http://a/x.js"}"#) == [r#"{"id":1000000001,"method":"Debugger.getScriptSource","sessionId":"C1","params":{"scriptId":"7"}}"#]
+    // Neither its own nor those that the library runs.
+    assert follow_ups(mut m, "Debugger.scriptParsed", r#"{"scriptId":"8","url":"bloodwright-leaving"}"#).is_empty()
+    assert follow_ups(mut m, "Debugger.scriptParsed", r#"{"scriptId":"9","url":""}"#).is_empty()
+    assert follow_ups(mut m, "Debugger.paused", "{}") == [
+        r#"{"id":1000000002,"method":"Profiler.takePreciseCoverage","sessionId":"C1","params":{}}"#,
+        r#"{"id":1000000003,"method":"Debugger.resume","sessionId":"C1","params":{}}"#,
+    ]
+    mux_keep_reply(mut m, 1_000_000_001, r#"{"id":1000000001,"result":{"scriptSource":"f()"}}"#)
+    mux_keep_reply(mut m, 1_000_000_002, r#"{"id":1000000002,"error":{"code":1,"message":"no"}}"#)
+    mux_keep_reply(mut m, 1_000_000_003, r#"{"id":1000000003,"result":{}}"#)
+    mux_keep_reply(mut m, 5, r#"{"id":5,"result":{}}"#)
+    assert mux_keep_raw(mut m, "C1", r#"{"method":"Debugger.resumed","params":{}}"#)
+    let frames = mux_take_events(mut m, "C1")
+    assert frames.len() == 2
+    assert cdp_kept_source(frames[0]).map { move kept => "${kept.0.scriptId} ${kept.0.url} ${kept.1}" } == .Some("7 http://a/x.js f()")
+    assert cdp_kept_counts(frames[1]).is_empty() && cdp_kept_source(frames[1]).is_none()
+}

@@ -349,7 +349,7 @@ priv fn page_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, metho
             .Reply { result } => return result,
             .Refused { detail, .. } => fail .Protocol { method: method.clone(), detail },
             .Malformed { detail } => fail .Protocol { method: method.clone(), detail },
-            .LateReply { .. } => {},
+            .LateReply { id: late } => std.sync.Shared.with_mutex(mux) { mut m => mux_keep_reply(mut m, late, frame) },
             .Event { session: from, method: event } => {
                 if on_event(mux, from, event, frame, now)? is .Some(end) && end.session == session {
                     fail .Protocol { method: method.clone(), detail: end.why.clone() }
@@ -373,7 +373,8 @@ priv fn live_pause(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ms: u64, asking: b
         match classify(frame, 0) {
             .Event { session, method } => { let _ = on_event(mux, session, method, frame, now)? },
             .Malformed { detail } => fail .Protocol { method: "pause", detail },
-            .Reply { .. } | .Refused { .. } | .LateReply { .. } => {},
+            .LateReply { id } => std.sync.Shared.with_mutex(mux) { mut m => mux_keep_reply(mut m, id, frame) },
+            .Reply { .. } | .Refused { .. } => {},
         }
     }
 }
@@ -386,6 +387,8 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
     // What a user's own session hears, our session of the same page hears too.
     let raw = std.sync.Shared.with_mutex(mux) { mut m => mux_keep_raw(mut m, session, frame) }
     if raw {
+        let asks = std.sync.Shared.with_mutex(mux) { mut m => mux_follow_up(mut m, session, method, frame) }
+        for (id, ask) in asks { Wire.send(encode_command(id, session, ask.method, ask.params))? }
         let ended = session_end(session, method, frame)
         if ended is .Some(end) { std.sync.Shared.with_mutex(mux) { mut m => mux_end_session(mut m, end) } }
         return ended

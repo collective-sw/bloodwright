@@ -1777,3 +1777,87 @@ priv fn cdp_frame_owner(holder: str, frame: str) -> u64 needs { Browser } fails 
     let reply = cdp_call(holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
     try { std.json.Cursor.new(reply).field("backendNodeId")?.as_u64()? } catch { bad => fail unexpected_reply(ask.method, bad) }
 }
+
+// ---- Coverage over more than one document (0.5) ----------------------------------------------
+
+/// The address of the script below, to know it among those of the page.
+priv const LEAVING_URL: str = "bloodwright-leaving"
+
+/// A document stops here before it is left. Then `cdp_follow_up` reads what it has counted, and lets it go.
+priv fn cdp_follow_documents(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Debugger.enable", "{}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Page.enable", "{}", COMMAND_TIMEOUT_MS)?
+    let source = json_string("addEventListener('beforeunload', () => { debugger })\n//# sourceURL=$LEAVING_URL")
+    let _ = cdp_call(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":$source,\"worldName\":\"bloodwright-coverage\",\"runImmediately\":true}", COMMAND_TIMEOUT_MS)?
+}
+
+/// What a followed session is for.
+@derive(Copy, Eq, Show)
+priv struct Follow { css: bool, anonymous: bool }
+
+/// A command that an event of a followed session asks for. Its reply is kept as `kept` and `}` around it,
+/// unless that is empty.
+priv struct FollowUp { method: str, params: str, kept: str }
+
+priv fn cdp_follow_up(follow: Follow, method: str, event: str) -> Vec<FollowUp> {
+    try {
+        match method {
+            "Debugger.scriptParsed" if !follow.css => {
+                let script = std.json.Cursor.new(event).field("params")?
+                let id = script.field("scriptId")?.as_str()?
+                let url = script.str_or("url", "")?
+                if url == LEAVING_URL || (url.is_empty() && !follow.anonymous) { return [] }
+                [FollowUp { method: "Debugger.getScriptSource", params: "{\"scriptId\":${json_string(id)}}", kept: "{\"source\":${json_string(id)},\"url\":${json_string(url)},\"reply\":" }]
+            },
+            "CSS.styleSheetAdded" => {
+                let id = std.json.Cursor.new(event).field("params")?.field("header")?.field("styleSheetId")?.as_str()?
+                [FollowUp { method: "CSS.getStyleSheetText", params: "{\"styleSheetId\":${json_string(id)}}", kept: "{\"sheet\":${json_string(id)},\"reply\":" }]
+            },
+            "Debugger.paused" => [
+                if follow.css { FollowUp { method: "CSS.takeCoverageDelta", params: "{}", kept: "{\"rules\":true,\"reply\":" } }
+                else { FollowUp { method: "Profiler.takePreciseCoverage", params: "{}", kept: "{\"counts\":true,\"reply\":" } },
+                FollowUp { method: "Debugger.resume", params: "{}", kept: "" },
+            ],
+            _ => [],
+        }
+    } catch { std.json.Bad { .. } => [] }
+}
+
+priv fn cdp_take_counts(session: str) -> Vec<ScriptRow> needs { Browser } fails { Error } {
+    cdp_command<ScriptsReply>(session, "Profiler.takePreciseCoverage", "{}", COMMAND_TIMEOUT_MS)?.result
+}
+
+/// A reply that was kept. Those of the other kinds do not decode. A command that Chrome refused has no
+/// `result`, such as one for a script that went before it was asked about.
+@derive(Copy, std.Json)
+priv struct Kept<T> { result: T }
+
+@derive(std.Json)
+priv struct KeptSource { source: str, url: str, reply: Kept<SourceReply> }
+
+@derive(std.Json)
+priv struct KeptCounts { counts: bool, reply: Kept<ScriptsReply> }
+
+@derive(std.Json)
+priv struct KeptText { sheet: str, reply: Kept<TextReply> }
+
+@derive(std.Json)
+priv struct DeltaReply { coverage: Vec<RuleRow> }
+
+@derive(std.Json)
+priv struct KeptRules { rules: bool, reply: Kept<DeltaReply> }
+
+/// A script without counts yet, and its source.
+priv fn cdp_kept_source(frame: str) -> Option<(ScriptRow, str)> {
+    let kept = std.json.decode<KeptSource>(frame) ?? return .None
+    .Some((ScriptRow { scriptId: kept.source.clone(), url: kept.url.clone(), functions: [] }, kept.reply.result.scriptSource.clone()))
+}
+
+priv fn cdp_kept_counts(frame: str) -> Vec<ScriptRow> { (std.json.decode<KeptCounts>(frame) ?? return []).reply.result.result.clone() }
+
+priv fn cdp_kept_text(frame: str) -> Option<(str, str)> {
+    let kept = std.json.decode<KeptText>(frame) ?? return .None
+    .Some((kept.sheet.clone(), kept.reply.result.text.clone()))
+}
+
+priv fn cdp_kept_rules(frame: str) -> Vec<RuleRow> { (std.json.decode<KeptRules>(frame) ?? return []).reply.result.coverage.clone() }
