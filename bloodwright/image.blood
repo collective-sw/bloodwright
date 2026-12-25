@@ -1,0 +1,177 @@
+// PNG images as pixels, and how two of them are compared. No browser and no files here: see
+// `snapshot.blood` for those. The `image` package reads and writes the PNG format.
+
+namespace bloodwright
+
+/// A picture as pixels.
+///
+/// Always whole: at least one pixel, and exactly `width * height * 4` bytes.
+pub struct Image { priv width: u64, priv height: u64, priv rgba: Vec<u8> }
+
+/// An image from its pixels: rows from top to bottom, four bytes for each pixel, red, green, blue
+/// and opacity. Any other number of bytes is `Error.Decode`, as is an image without pixels.
+pub fn Image.from_rgba(width: u64, height: u64, move rgba: Vec<u8>) -> Image fails { Error } {
+    let most = image.MAX_RASTER_PIXELS
+    if width == 0 || height == 0 || width > most || height > most || width * height > most {
+        fail .Decode { detail: "an image cannot be ${width}x$height pixels" }
+    }
+    if rgba.len() != width * height * 4 {
+        fail .Decode { detail: "an image of ${width}x$height pixels has ${width * height * 4} bytes, not ${rgba.len()}" }
+    }
+    Image { width, height, rgba: move rgba }
+}
+
+pub fn Image.width(i: Image) -> u64 { i.width }
+
+pub fn Image.height(i: Image) -> u64 { i.height }
+
+/// The pixels, laid out as `Image.from_rgba` takes them.
+pub fn Image.rgba(i: Image) -> [u8] { i.rgba.view_of() }
+
+/// The pixels of a PNG. Bytes that are not a whole, valid PNG are `Error.Decode`.
+pub fn Png.decode(p: Png) -> Image fails { Error } {
+    let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS, ..image.Caps.default() }
+    let decoded = try { image.png_decode(p.bytes, caps, .Libpng)? } catch {
+        image.Error.Malformed => fail .Decode { detail: "the PNG image is broken or cut short" },
+        image.Error.Unsupported => fail .Decode { detail: "the image is not a PNG, or a kind of PNG that is not supported" },
+        image.Error.PixelLimit { w, h } => fail .Decode { detail: "the PNG image is too large: ${w}x$h pixels" },
+    }
+    Image { width: decoded.w.to_u64(), height: decoded.h.to_u64(), rgba: move decoded.pixels }
+}
+
+/// The image as a PNG, without loss.
+pub fn Image.encode(i: Image) -> Png fails { Error } {
+    let source = image.Image { w: i.width.to_u32(), h: i.height.to_u32(), pixels: i.rgba.clone() }
+    let bytes = try { image.png_encode(source)? } catch {
+        _ => fail .Decode { detail: "an image of ${i.width}x${i.height} pixels does not fit in a PNG" },
+    }
+    Png { bytes: move bytes }
+}
+
+/// How much two images may differ and still count as equal.
+@derive(Copy, std.Eq, std.Show)
+pub struct CompareOptions {
+    /// How different two colors may look before the pixel counts, from 0 (any difference counts) to
+    /// 1 (none does).
+    pub threshold: f64 = 0.2,
+    /// How many pixels may differ. Without this and `max_diff_pixel_ratio`: none.
+    pub max_diff_pixels: Option<u64> = .None,
+    /// Which share of all pixels may differ, from 0 to 1. When both limits are set, both must hold.
+    pub max_diff_pixel_ratio: Option<f64> = .None,
+}
+
+/// What `compare` found.
+pub struct Comparison {
+    /// Whether the images have one size and differ within the limits.
+    pub equal: bool,
+    /// Images of two sizes are never equal, whatever the limits.
+    pub size_differs: bool,
+    /// How many pixels differ. When the sizes differ, both images lie on one canvas that holds
+    /// both, in its top left corner, and every pixel that is not in both counts.
+    pub different_pixels: u64,
+    /// `different_pixels` as a share of all pixels, from 0 to 1.
+    pub ratio: f64,
+    /// The expected image, pale and gray, with the differing pixels in red. `None` when no pixel
+    /// differs.
+    pub diff: Option<Image>,
+}
+
+/// Compares two images pixel by pixel.
+pub fn compare(expected: Image, actual: Image, options: CompareOptions = CompareOptions {}) -> Comparison {
+    let width = std.num.max(expected.width, actual.width)
+    let height = std.num.max(expected.height, actual.height)
+    let changed = changed_pixels(expected, actual, width, height, tolerance(options.threshold))
+    let ratio = changed.len().to_f64() / (width * height).to_f64()
+    let size_differs = expected.width != actual.width || expected.height != actual.height
+    Comparison {
+        equal: !size_differs && within_limits(changed.len(), ratio, options),
+        size_differs,
+        different_pixels: changed.len(),
+        ratio,
+        diff: if changed.is_empty() { .None } else { .Some(diff_image(expected, width, height, changed)) },
+    }
+}
+
+/// A limit that is not a number holds for nothing.
+priv fn within_limits(count: u64, ratio: f64, options: CompareOptions) -> bool {
+    if count == 0 { return true }
+    if options.max_diff_pixels.is_none() && options.max_diff_pixel_ratio.is_none() { return false }
+    let few = match options.max_diff_pixels { .Some(most) => count <= most, .None => true }
+    let small = match options.max_diff_pixel_ratio { .Some(most) => ratio <= most, .None => true }
+    few && small
+}
+
+/// The positions of the pixels that differ, counted row by row on a canvas of `width` by `height`.
+priv fn changed_pixels(expected: Image, actual: Image, width: u64, height: u64, most: f64) -> Vec<u32> {
+    let changed: Vec<u32> = []
+    for y in 0..height {
+        let a = row(expected, y)
+        let b = row(actual, y)
+        let shared = std.num.min(a.len(), b.len())
+        // Almost all rows of almost all comparisons.
+        if shared == width * 4 && a.eq(b) { continue }
+        for x in 0..width {
+            let at = x * 4
+            if at >= shared || color_distance(a, b, at) > most { changed.push((y * width + x).to_u32()) }
+        }
+    }
+    changed
+}
+
+/// The bytes of row `y`: none below the image.
+priv fn row(i: Image, y: u64) -> [u8] {
+    if y >= i.height { return i.rgba[0..0] }
+    i.rgba[y * i.width * 4..(y + 1) * i.width * 4]
+}
+
+/// The greatest `color_distance` there is, between black and white give or take a hue.
+priv const MAX_DISTANCE: f64 = 35215.0
+
+/// The `color_distance` that a threshold allows. The distance is a square, so the threshold is
+/// squared too. Anything that is not above 0, or not a number, allows nothing.
+priv fn tolerance(threshold: f64) -> f64 { if threshold > 0.0 { MAX_DISTANCE * threshold * threshold } else { 0.0 } }
+
+/// How different the pixels at byte `at` of two rows look: the squared distance of their colors in
+/// YIQ space, which weighs brightness over hue as the eye does. The weights are those of Kotsarenko
+/// and Ramos, "Measuring perceived color difference using YIQ NTSC transmission color space in
+/// mobile applications" (2010).
+priv fn color_distance(a: [u8], b: [u8], at: u64) -> f64 {
+    if a[at] == b[at] && a[at + 1] == b[at + 1] && a[at + 2] == b[at + 2] && a[at + 3] == b[at + 3] { return 0.0 }
+    let red = on_white(a[at], a[at + 3]) - on_white(b[at], b[at + 3])
+    let green = on_white(a[at + 1], a[at + 3]) - on_white(b[at + 1], b[at + 3])
+    let blue = on_white(a[at + 2], a[at + 3]) - on_white(b[at + 2], b[at + 3])
+    let y = 0.29889531 * red + 0.58662247 * green + 0.11448223 * blue
+    let i = 0.59597799 * red - 0.2741761 * green - 0.32180189 * blue
+    let q = 0.21147017 * red - 0.52261711 * green + 0.31114694 * blue
+    0.5053 * y * y + 0.299 * i * i + 0.1957 * q * q
+}
+
+/// One color channel as it looks on white paper.
+priv fn on_white(value: u8, opacity: u8) -> f64 { 255.0 - (255.0 - value.to_f64()) * opacity.to_f64() / 255.0 }
+
+priv fn diff_image(expected: Image, width: u64, height: u64, changed: [u32]) -> Image {
+    let rgba: Vec<u8> = Vec.filled(width * height * 4, 255)
+    for y in 0..expected.height {
+        let source = row(expected, y)
+        for x in 0..expected.width {
+            let gray = pale_gray(source[x * 4], source[x * 4 + 1], source[x * 4 + 2])
+            let at = (y * width + x) * 4
+            rgba[at] = gray
+            rgba[at + 1] = gray
+            rgba[at + 2] = gray
+        }
+    }
+    for pixel in changed {
+        let at = pixel.to_u64() * 4
+        rgba[at] = 255
+        rgba[at + 1] = 0
+        rgba[at + 2] = 0
+    }
+    Image { width, height, rgba: move rgba }
+}
+
+/// The brightness of a color, with nine tenths of white mixed in.
+priv fn pale_gray(red: u8, green: u8, blue: u8) -> u8 {
+    let brightness = (red.to_u32() * 77 + green.to_u32() * 150 + blue.to_u32() * 29) / 256
+    (255 - (255 - brightness) / 10).to_u8()
+}

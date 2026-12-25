@@ -1,0 +1,372 @@
+// Snapshot assertions: a value is compared with a baseline, a file that an earlier run wrote and a
+// person approved. Only this file reads and writes files.
+//
+// Every kind of value takes the same way: `find_place` says where its files are, `load_baseline`
+// reads the baseline or writes the first one, and `reject` reports a difference or, in update
+// mode, accepts it.
+
+namespace bloodwright
+
+/// Where snapshots are and how they are taken and compared.
+pub struct SnapshotOptions {
+    /// The folder of the baselines. Empty: `$BLOODWRIGHT_SNAPSHOT_DIR`.
+    pub dir: str = "",
+    /// Where a mismatch leaves its files. Empty: the folder `failures` in the baselines' folder.
+    pub results_dir: str = "",
+    /// How much images may differ. Text and bytes must be equal.
+    pub compare: CompareOptions = CompareOptions {},
+    /// Let animations run while `expect_screenshot` takes its screenshots.
+    pub allow_motion: bool = false,
+    /// Show the blinking text cursor on the screenshots of `expect_screenshot`.
+    pub show_caret: bool = false,
+}
+
+/// Fails unless the visible part of the page looks like the baseline `<name>.png`.
+///
+/// Takes screenshots until two in a row are the same, for as long as the page's timeout. Meanwhile
+/// animations stand still and the text cursor is hidden. Then compares, with the rules of
+/// `Png.expect_snapshot`.
+pub fn Page.expect_screenshot(p: Page, name: str, options: SnapshotOptions = SnapshotOptions {})
+    needs { Browser, std.sys.Fs, std.sys.Env } fails { Error }
+{
+    // Before the browser does anything, because a bad name or folder is found at once.
+    let place = find_place(name, ".png", options)?
+    settle_image(place, steady_screenshot(p, name, options)?, options.compare)?
+}
+
+/// Fails unless the image looks like the baseline `<name>.png`.
+///
+/// Without a baseline it writes one and fails, so that a person looks at it. With
+/// `BLOODWRIGHT_UPDATE_SNAPSHOTS=1` it writes a missing baseline, replaces one that differs, and
+/// does not fail. A mismatch writes the expected image, the actual one and their difference to
+/// `SnapshotOptions.results_dir`.
+pub fn Png.expect_snapshot(p: Png, name: str, options: SnapshotOptions = SnapshotOptions {}) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    settle_image(find_place(name, ".png", options)?, p, options.compare)?
+}
+
+/// Fails unless `text` equals the baseline `<name>.txt`, to the last byte. The error shows the
+/// lines that differ. Missing baselines, updates and mismatches go as in `Png.expect_snapshot`.
+pub fn expect_snapshot(name: str, text: str, options: SnapshotOptions = SnapshotOptions {}) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let place = find_place(name, ".txt", options)?
+    let actual: [u8] = text
+    let .Some(stored) = load_baseline(place, actual)? else { return }
+    if stored.view_of().eq(actual) { return }
+    let lines = diff_lines(std.text.from_utf8_lossy(stored), text)
+    let count = if lines.changed == 1 { "1 line differs" } else { "${lines.changed} lines differ" }
+    let why = "$count from the baseline (- is expected, + is actual):\n${first_lines(lines)}"
+    reject(place, why, stored, actual, .Some(all_lines(lines)))?
+}
+
+/// Fails unless `bytes` equal the baseline `<name>.bin`. Missing baselines, updates and mismatches
+/// go as in `Png.expect_snapshot`, but there is no file with the difference.
+pub fn expect_bytes_snapshot(name: str, bytes: [u8], options: SnapshotOptions = SnapshotOptions {}) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let place = find_place(name, ".bin", options)?
+    let .Some(stored) = load_baseline(place, bytes)? else { return }
+    if stored.view_of().eq(bytes) { return }
+    let same: u64 = 0
+    while same < stored.len() && same < bytes.len() && stored[same] == bytes[same] { same += 1 }
+    reject(place, "the bytes differ from the baseline from position $same on (${bytes.len()} bytes, expected ${stored.len()})", stored, bytes, .None)?
+}
+
+// ---- Baselines and result files --------------------------------------------------------------
+
+/// The files of one snapshot, and whether this run may replace its baseline.
+priv struct Place { name: str, baseline: str, results: str, stem: str, ending: str, update: bool }
+
+/// Where the snapshot `name` is kept. `ending` is part of the file's name, whether or not `name`
+/// has it already.
+priv fn find_place(name: str, ending: str, options: SnapshotOptions) -> Place needs { std.sys.Env } fails { Error } {
+    let stem = if name.ends_with(ending) { name[0..name.len() - ending.len()].clone() } else { name.clone() }
+    if !is_file_name(stem) {
+        fail .Snapshot { name: name.clone(), detail: "not a usable name; it becomes a file name, so it cannot be empty, start with a dot, or contain / or \\ or control characters" }
+    }
+    let dir = if options.dir.is_empty() { std.sys.Env.var_non_empty("BLOODWRIGHT_SNAPSHOT_DIR") ?? "" } else { options.dir.clone() }
+    if dir.is_empty() { fail .Snapshot { name: name.clone(), detail: "no snapshot folder; set SnapshotOptions.dir or BLOODWRIGHT_SNAPSHOT_DIR" } }
+    let results = if options.results_dir.is_empty() { std.path.join(dir, "failures") } else { options.results_dir.clone() }
+    let update = match std.sys.Env.var_non_empty("BLOODWRIGHT_UPDATE_SNAPSHOTS") {
+        .None => false,
+        .Some(value) if value == "0" => false,
+        .Some(value) if value == "1" => true,
+        .Some(value) => fail .Snapshot { name: name.clone(), detail: "BLOODWRIGHT_UPDATE_SNAPSHOTS must be 1 or 0, not \"${quoted(value)}\"" },
+    }
+    Place { name: name.clone(), baseline: std.path.join(dir, "$stem$ending"), results, stem, ending: ending.clone(), update }
+}
+
+/// Whether `name` stays in its folder and can be typed.
+priv fn is_file_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 0x20 || c == 0x7F || c == '/' || c == '\\' { return false }
+    }
+    true
+}
+
+/// The stored baseline. Without one, `actual` becomes the baseline. Then there is nothing to
+/// compare: that is `None` in update mode and an error otherwise.
+priv fn load_baseline(place: Place, actual: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let stored = std.bytes.Bytes.new()
+    let r = try std.sys.Fs.read_into(place.baseline, mut stored)
+    match r {
+        .Ok(_) => return .Some(stored.into_vec()),
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {},
+        .Err(e) => fail .Snapshot { name: place.name.clone(), detail: "could not read ${place.baseline}: ${e.kind.message()}" },
+    }
+    write_file(place, place.baseline, actual)?
+    if place.update { return .None }
+    fail .Snapshot { name: place.name.clone(), detail: "there was no baseline, so this run wrote ${place.baseline}. Check it, keep it, and run again" }
+}
+
+/// Ends a comparison that found a difference: with a new baseline in update mode, and otherwise
+/// with the result files and an error. `why` is the reason, in one line or more.
+priv fn reject(place: Place, why: str, expected: [u8], actual: [u8], diff: Option<Vec<u8>>) needs { std.sys.Fs } fails { Error } {
+    if place.update { return write_file(place, place.baseline, actual)? }
+    let expected_file = result_file(place, "expected")
+    let actual_file = result_file(place, "actual")
+    write_file(place, expected_file, expected)?
+    write_file(place, actual_file, actual)?
+    let files = "  expected: $expected_file\n  actual: $actual_file\n"
+    if diff is .Some(bytes) {
+        let diff_file = result_file(place, "diff")
+        write_file(place, diff_file, bytes)?
+        files.push("  difference: $diff_file\n")
+    }
+    fail .Snapshot { name: place.name.clone(), detail: "$why\n${files}To accept the change, run with BLOODWRIGHT_UPDATE_SNAPSHOTS=1" }
+}
+
+priv fn result_file(place: Place, what: str) -> str { std.path.join(place.results, "${place.stem}-$what${place.ending}") }
+
+/// Writes a whole file or none of it, and the folders above it.
+priv fn write_file(place: Place, path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Snapshot { name: place.name.clone(), detail: "could not write $path: ${kind.message()}" },
+    }
+}
+
+// ---- Images ----------------------------------------------------------------------------------
+
+priv fn settle_image(place: Place, shot: Png, options: CompareOptions) needs { std.sys.Fs } fails { Error } {
+    let actual = shot.decode()?
+    let .Some(stored) = load_baseline(place, shot.bytes)? else { return }
+    // The usual case: the browser drew and packed the same pixels again.
+    if stored == shot.bytes { return }
+    let r = try Png { bytes: stored.clone() }.decode()
+    let expected = match move r {
+        .Ok(image) => image,
+        .Err(_) => {
+            if place.update { return write_file(place, place.baseline, shot.bytes)? }
+            fail .Snapshot { name: place.name.clone(), detail: "the baseline ${place.baseline} is not a readable PNG image. To replace it, run with BLOODWRIGHT_UPDATE_SNAPSHOTS=1" }
+        },
+    }
+    let found = compare(expected, actual, options)
+    if found.equal { return }
+    let diff: Option<Vec<u8>> = .None
+    if found.diff is .Some(picture) { diff = .Some(picture.encode()?.bytes) }
+    reject(place, image_difference(expected, actual, found), stored, shot.bytes, diff)?
+}
+
+/// The reason for a mismatch.
+priv fn image_difference(expected: Image, actual: Image, found: Comparison) -> str {
+    let total = std.num.max(expected.width(), actual.width()) * std.num.max(expected.height(), actual.height())
+    let count = "${found.different_pixels} of $total pixels (${percent(found.different_pixels, total)}) differ from the baseline"
+    if !found.size_differs { return count }
+    "the image is ${actual.width()}x${actual.height()} pixels, but the baseline is ${expected.width()}x${expected.height()}. On a canvas for both, $count"
+}
+
+/// `part` of `total` with two decimals, and never `0.00%` for something.
+priv fn percent(part: u64, total: u64) -> str {
+    let hundredths = part * 10_000 / total
+    if hundredths == 0 && part > 0 { return "under 0.01%" }
+    let rest = hundredths % 100
+    "${hundredths / 100}.${rest / 10}${rest % 10}%"
+}
+
+/// Takes screenshots until two in a row are the same.
+priv fn steady_screenshot(p: Page, name: str, options: SnapshotOptions) -> Png needs { Browser } fails { Error } {
+    let wait = wait_start("expect_screenshot", json_string(name), p.timeout_ms)
+    defer thaw_quietly(p)
+    let previous: Vec<u8> = []
+    loop {
+        wait.checks += 1
+        let r = try still_screenshot(p, wait, options)
+        let unsteady = match move r {
+            .Ok(.Some(shot)) => {
+                if shot == previous { return Png { bytes: move shot } }
+                previous = move shot
+                "the page was still changing"
+            },
+            .Ok(.None) => { previous.clear(); "the page's fonts were still loading" },
+            .Err(e) => {
+                if !is_context_lost(e) { fail during(wait, e, "the page did not answer") }
+                previous.clear()
+                "the page was navigating"
+            },
+        }
+        // One screenshot says nothing about change, so there is always time for a second.
+        if wait.checks == 1 { Browser.pause(FIRST_PAUSE_MS)? } else { wait_retry(mut wait, unsteady)? }
+    }
+}
+
+priv const FIRST_PAUSE_MS: u64 = 20
+
+/// How long the page's fonts may take before we look again. Well below `MIN_ANSWER_MS`, so that
+/// slow fonts are never taken for a page that does not answer.
+priv const FONTS_PATIENCE_MS: u64 = 250
+
+/// One screenshot with everything held still, or `None` while fonts are loading.
+priv fn still_screenshot(p: Page, wait: Wait, options: SnapshotOptions) -> Option<Vec<u8>> needs { Browser } fails { Error } {
+    // Again before every screenshot, because the page may have started something new.
+    let patience = std.num.min(wait.deadline.saturating_sub(Browser.now_ms()), FONTS_PATIENCE_MS)
+    let js = "$FREEZE_JS(${!options.allow_motion}, ${!options.show_caret}, $patience)"
+    if cdp_evaluate(p.session, js, answer_time(wait))? != .Some("true") { return .None }
+    .Some(cdp_screenshot(p.session)?)
+}
+
+/// Best effort: the page may be gone or stuck, and what it did before that matters more.
+priv fn thaw_quietly(p: Page) needs { Browser } { cdp_run(p.session, THAW_JS, MIN_ANSWER_MS) ?? return }
+
+/// Holds the page still, and says whether its fonts are there. Runs in the page's own frames too,
+/// except those of other sites, and in open shadow trees.
+///
+/// Running animations and transitions jump to their end. Those without an end go back to how the
+/// page looks without them, and `THAW_JS` lets them go on from where they were. An animation that
+/// follows a scroll position moves only when the page scrolls, so it is left alone. The style sheet
+/// is made by script, which no content security policy forbids. What must be undone is kept on the
+/// document under a symbol, where the page does not come across it.
+priv const FREEZE_JS: str = r#"(async (stopMotion, hideCaret, patience) => {
+  const held = document[Symbol.for("bloodwright.held")] ??= { sheets: new Map(), endless: new Map() };
+  const documents = [];
+  const stop = animation => {
+    if (animation.playState !== "running" || typeof animation.currentTime !== "number") return;
+    if (!animation.effect || animation.playbackRate === 0) return;
+    if (Number.isFinite(animation.effect.getComputedTiming().endTime)) animation.finish();
+    else {
+      held.endless.set(animation, animation.currentTime);
+      animation.cancel();
+    }
+  };
+  const visit = root => {
+    if (root.defaultView) documents.push(root);
+    if (stopMotion) root.getAnimations().forEach(stop);
+    for (const el of root.querySelectorAll("*")) {
+      if (el.shadowRoot) visit(el.shadowRoot);
+      if (el.localName === "iframe" && el.contentDocument) visit(el.contentDocument);
+    }
+  };
+  visit(document);
+  for (const doc of documents) {
+    if (!hideCaret || held.sheets.has(doc)) continue;
+    const sheet = new doc.defaultView.CSSStyleSheet();
+    sheet.replaceSync("*, *::before, *::after { caret-color: transparent !important }");
+    doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, sheet];
+    held.sheets.set(doc, sheet);
+  }
+  const fonts = Promise.all(documents.map(doc => doc.fonts.ready)).then(() => true);
+  return Promise.race([fonts, new Promise(done => setTimeout(done, patience, false))]);
+})"#
+
+/// Undoes `FREEZE_JS`.
+priv const THAW_JS: str = r#"(() => {
+  const key = Symbol.for("bloodwright.held"), held = document[key];
+  if (!held) return;
+  delete document[key];
+  for (const [doc, sheet] of held.sheets) doc.adoptedStyleSheets = doc.adoptedStyleSheets.filter(other => other !== sheet);
+  for (const [animation, time] of held.endless) {
+    // Its element may be gone by now.
+    try { animation.play(); animation.currentTime = time; } catch {}
+  }
+})()"#
+
+// ---- Text ------------------------------------------------------------------------------------
+
+/// The lines of two texts that differ, ready to print: `line 3:`, then `- ` and the expected lines,
+/// then `+ ` and the actual ones. `changed` counts a replaced line once.
+priv struct LineDiff { changed: u64, lines: Vec<str> }
+
+/// How many lines of a difference an error message shows. The file has them all.
+priv const MAX_EXCERPT_LINES: u64 = 20
+
+/// How many pairs of lines are compared at most, to find the shortest difference. It takes four
+/// bytes for each.
+priv const MAX_LINE_PAIRS: u64 = 4_000_000
+
+priv fn all_lines(d: LineDiff) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for line in d.lines {
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    out.into_vec()
+}
+
+priv fn first_lines(d: LineDiff) -> str {
+    let shown = [quoted(d.lines[i]) for i in 0..std.num.min(d.lines.len(), MAX_EXCERPT_LINES)]
+    if d.lines.len() > MAX_EXCERPT_LINES { shown.push("and ${d.lines.len() - MAX_EXCERPT_LINES} more lines") }
+    std.text.join(shown, "\n")
+}
+
+priv fn diff_lines(expected: str, actual: str) -> LineDiff {
+    let a = std.text.split(expected, "\n")
+    let b = std.text.split(actual, "\n")
+    let start: u64 = 0
+    while start < a.len() && start < b.len() && a[start] == b[start] { start += 1 }
+    let a_end = a.len()
+    let b_end = b.len()
+    while a_end > start && b_end > start && a[a_end - 1] == b[b_end - 1] {
+        a_end -= 1
+        b_end -= 1
+    }
+    let common = common_lines(a.view_of()[start..a_end], b.view_of()[start..b_end])
+    // A pair that ends the last piece.
+    common.push((a_end - start, b_end - start))
+    let diff = LineDiff { changed: 0, lines: [] }
+    let i = start
+    let j = start
+    for (x, y) in common {
+        let removed = start + x - i
+        let added = start + y - j
+        if removed + added > 0 {
+            diff.changed += std.num.max(removed, added)
+            diff.lines.push("line ${i + 1}:")
+            for at in i..i + removed { diff.lines.push("- ${visible(a[at])}") }
+            for at in j..j + added { diff.lines.push("+ ${visible(b[at])}") }
+        }
+        i = start + x + 1
+        j = start + y + 1
+    }
+    diff
+}
+
+/// A carriage return would hide the line, and it is often the only difference.
+priv fn visible(line: str) -> str { line.replace("\r", "\\r") }
+
+/// The positions of a longest common subsequence, in order. None when there are too many lines to
+/// compare, so that the whole piece counts as replaced.
+priv fn common_lines(a: [str], b: [str]) -> Vec<(u64, u64)> {
+    let pairs: Vec<(u64, u64)> = []
+    if a.len() * b.len() > MAX_LINE_PAIRS { return pairs }
+    // `best[i * wide + j]`: the length of the longest one of the lines from `i` and from `j` on.
+    let wide = b.len() + 1
+    let best: Vec<u32> = Vec.filled((a.len() + 1) * wide, 0)
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        let j = b.len()
+        while j > 0 {
+            j -= 1
+            best[i * wide + j] = if a[i] == b[j] { best[(i + 1) * wide + j + 1] + 1 } else { std.num.max(best[(i + 1) * wide + j], best[i * wide + j + 1]) }
+        }
+    }
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            pairs.push((i, j))
+            i += 1
+            j += 1
+        } else if best[(i + 1) * wide + j] >= best[i * wide + j + 1] { i += 1 } else { j += 1 }
+    }
+    pairs
+}

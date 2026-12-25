@@ -21,6 +21,8 @@ pub enum Error {
     Decode { detail: str },
     /// Chrome answered a command with an error, or sent something unreadable.
     Protocol { method: str, detail: str },
+    /// A snapshot differs from its baseline, or there was no usable baseline to compare it with.
+    Snapshot { name: str, detail: str },
 }
 
 /// The longest piece of page content a message quotes, in characters.
@@ -56,5 +58,6 @@ pub fn Error.message(e: Error) -> str {
         .Script { detail } => "JavaScript threw: ${quoted(detail)}",
         .Decode { detail } => "JavaScript result has the wrong shape: ${quoted(detail)}",
         .Protocol { method, detail } => "$method failed: $detail",
+        .Snapshot { name, detail } => "snapshot $name: $detail",
     }
 }

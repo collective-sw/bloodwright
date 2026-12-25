@@ -1,0 +1,195 @@
+namespace bloodwright
+
+/// An image of one color.
+fn plain_image(width: u64, height: u64, color: [u8; 4]) -> Image fails { Error } {
+    let rgba: Vec<u8> = []
+    for _ in 0..width * height { rgba.push_bytes(color) }
+    Image.from_rgba(width, height, move rgba)?
+}
+
+/// The same image with the pixel at `x`, `y` in another color.
+fn with_pixel(i: Image, x: u64, y: u64, color: [u8; 4]) -> Image fails { Error } {
+    let rgba = i.rgba().to_vec()
+    for c in 0..4u64 { rgba[(y * i.width() + x) * 4 + c] = color[c] }
+    Image.from_rgba(i.width(), i.height(), move rgba)?
+}
+
+fn pixel(i: Image, x: u64, y: u64) -> Vec<u8> {
+    let at = (y * i.width() + x) * 4
+    i.rgba()[at..at + 4].to_vec()
+}
+
+fn png_from(base64: str) -> Png fails { std.Malformed } { Png { bytes: std.enc.base64_decode_vec(base64, .Standard)? } }
+
+const GRAY: [u8; 4] = [100, 100, 100, 255]
+const BLACK: [u8; 4] = [0, 0, 0, 255]
+const WHITE: [u8; 4] = [255, 255, 255, 255]
+
+// Two PNGs of 4 by 5 pixels made with Python's zlib. Row y uses PNG's filter type y, and the data
+// is in two pieces. Channel c of pixel x, y is (40x + 90y + 70c + 13xy) mod 256.
+const RGB_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAFCAIAAADtz9qMAAAAIElEQVR4nGNgcOvRyNsSMO1OxT4WxqgFz0xhgCkqKio9Pb2kpJalviUAAAAhSURBVKSxsZF5y/Wq29HRSUlJGRkZLECZGCA4XHKhMQYAFEgZWFPRTp8AAAAASUVORK5CYII="
+const RGBA_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAFCAYAAABirU3bAAAAJUlEQVR4nGNgcOu5pJG35VfAtDtKFftYvBijFjzTMUUCTFFAkA4EJUDQos1Y9gAAACVJREFUCATMW65Xzb0dHR2dBAQZQMACUhETE5Mec7gk5kJjTAwAZ7MhTEFGjpoAAAAASUVORK5CYII="
+
+@tag("unit")
+test "decode reads RGB and RGBA with every filter type" {
+    for (base64, channels) in [(RGB_PNG, 3u64), (RGBA_PNG, 4u64)] {
+        let image = png_from(base64)?.decode()?
+        assert image.width() == 4 && image.height() == 5
+        for y in 0..5u64 {
+            for x in 0..4u64 {
+                let want: Vec<u8> = [((40 * x + 90 * y + 70 * c + 13 * x * y) % 256).to_u8() for c in 0..channels]
+                if channels == 3 { want.push(255) }
+                assert pixel(image, x, y) == want
+            }
+        }
+    }
+}
+
+@tag("unit")
+test "what is not a whole PNG is Error.Decode" {
+    let whole = png_from(RGBA_PNG)?.bytes
+    let flipped = whole.clone()
+    flipped[50] = flipped[50] ^ 1
+    let broken = "the PNG image is broken or cut short"
+    assert (try Png { bytes: whole.slice(0, whole.len() - 20) }.decode()).err() == .Some(.Decode { detail: broken.clone() })
+    assert (try Png { bytes: flipped }.decode()).err() == .Some(.Decode { detail: broken })
+    for text in ["", "GIF89a, or so it says", "<svg></svg>"] {
+        let bytes: [u8] = text
+        assert (try Png { bytes: bytes.to_vec() }.decode()).err() is .Some(.Decode { .. })
+    }
+}
+
+@tag("unit")
+test "from_rgba takes exactly the bytes of its pixels" {
+    assert (try Image.from_rgba(2, 2, Vec.filled(16, 0))).is_ok()
+    assert (try Image.from_rgba(2, 2, Vec.filled(15, 0))).err() == .Some(.Decode { detail: "an image of 2x2 pixels has 16 bytes, not 15" })
+    assert (try Image.from_rgba(0, 2, [])).err() == .Some(.Decode { detail: "an image cannot be 0x2 pixels" })
+    assert (try Image.from_rgba(1 << 40, 1 << 40, [])).err() is .Some(.Decode { .. })
+}
+
+@tag("unit")
+test "the threshold is a distance as the eye sees it" {
+    let gray = plain_image(3, 3, GRAY)?
+    // By hand: 0.5053 d² for gray and 0.0565 d² for blue, against 35215 · 0.2² = 1408.6.
+    let cases: Vec<([u8; 4], bool)> = [
+        ([152, 152, 152, 255], true),
+        ([153, 153, 153, 255], false),
+        ([48, 48, 48, 255], true),
+        ([47, 47, 47, 255], false),
+        ([100, 100, 255, 255], true),
+        ([100, 255, 100, 255], false),
+    ]
+    for (color, same) in cases {
+        let found = compare(gray, with_pixel(gray, 1, 1, color)?)
+        assert found.equal == same
+        assert found.different_pixels == if same { 0 } else { 1 }
+    }
+}
+
+@tag("unit")
+test "threshold 0 sees the smallest change and 1 sees none" {
+    let gray = plain_image(3, 3, GRAY)?
+    let nearly = with_pixel(gray, 2, 0, [100, 100, 101, 255])?
+    assert !compare(gray, nearly, CompareOptions { threshold: 0.0 }).equal
+    assert !compare(gray, nearly, CompareOptions { threshold: -1.0 }).equal
+    assert !compare(gray, nearly, CompareOptions { threshold: 0.0 / 0.0 }).equal
+    assert compare(gray, nearly).equal
+    assert compare(plain_image(3, 3, BLACK)?, plain_image(3, 3, WHITE)?, CompareOptions { threshold: 1.0 }).equal
+}
+
+@tag("unit")
+test "opacity counts as it looks on white" {
+    let white = plain_image(2, 2, WHITE)?
+    assert compare(white, plain_image(2, 2, [0, 0, 0, 0])?, CompareOptions { threshold: 0.0 }).equal
+    assert !compare(white, plain_image(2, 2, [0, 0, 0, 128])?).equal
+}
+
+@tag("unit")
+test "the two limits, alone and together" {
+    let white = plain_image(10, 10, WHITE)?
+    let three = with_pixel(with_pixel(with_pixel(white, 0, 0, BLACK)?, 9, 9, BLACK)?, 5, 5, BLACK)?
+    let cases: Vec<(Option<u64>, Option<f64>, bool)> = [
+        (.None, .None, false),
+        (.Some(2), .None, false),
+        (.Some(3), .None, true),
+        (.None, .Some(0.029), false),
+        (.None, .Some(0.03), true),
+        (.Some(3), .Some(0.01), false),
+        (.Some(2), .Some(0.5), false),
+        (.Some(3), .Some(0.03), true),
+        (.None, .Some(0.0 / 0.0), false),
+    ]
+    for (max_diff_pixels, max_diff_pixel_ratio, equal) in cases {
+        let found = compare(white, three, CompareOptions { max_diff_pixels, max_diff_pixel_ratio })
+        assert found.equal == equal
+        assert found.different_pixels == 3 && found.ratio == 0.03
+    }
+    assert compare(white, white, CompareOptions { max_diff_pixel_ratio: .Some(0.0 / 0.0) }).equal
+}
+
+@tag("unit")
+test "images of two sizes never match, and the extra pixels count" {
+    let found = compare(plain_image(4, 2, WHITE)?, plain_image(3, 3, WHITE)?, CompareOptions { threshold: 1.0, max_diff_pixels: .Some(1000) })
+    assert !found.equal && found.size_differs
+    // A canvas of 4 by 3, of which 3 by 2 pixels are in both.
+    assert found.different_pixels == 6 && found.ratio == 0.5
+    let .Some(diff) = found.diff else { assert false; return }
+    assert diff.width() == 4 && diff.height() == 3
+    assert pixel(diff, 2, 1) == WHITE && pixel(diff, 3, 0) == [255, 0, 0, 255] && pixel(diff, 0, 2) == [255, 0, 0, 255]
+}
+
+@tag("unit")
+test "the difference is red on a pale copy" {
+    let black = plain_image(3, 2, BLACK)?
+    let found = compare(black, with_pixel(black, 2, 1, WHITE)?)
+    let .Some(diff) = found.diff else { assert false; return }
+    for y in 0..2u64 {
+        for x in 0..3u64 {
+            // A tenth of black on white.
+            assert pixel(diff, x, y) == if x == 2 && y == 1 { [255, 0, 0, 255] } else { [230, 230, 230, 255] }
+        }
+    }
+    assert compare(black, black).diff.is_none()
+}
+
+/// An image of up to 12 by 12 pixels.
+fn drawn_image(mut t: std.Tape) -> Image fails { Error } {
+    let width = t.uint_span(1, 12)
+    let height = t.uint_span(1, 12)
+    Image.from_rgba(width, height, [t.draw<u8>() for _ in 0..width * height * 4])?
+}
+
+@tag("unit")
+test "any image equals itself, before and after a PNG" {
+    verify.property(name: "round trip", seed: 20_261_225, trials: 200) { mut t =>
+        let image = drawn_image(mut t) ?? return false
+        let again = (image.encode() ?? return false).decode() ?? return false
+        let strict = CompareOptions { threshold: 0.0 }
+        image.rgba().eq(again.rgba()) && compare(image, image, strict).equal && compare(image, again, strict).different_pixels == 0
+    }
+}
+
+@tag("unit")
+test "one changed pixel is counted as one, wherever it is" {
+    verify.property(name: "one pixel", seed: 20_261_226, trials: 200) { mut t =>
+        let width = t.uint_span(1, 40)
+        let height = t.uint_span(1, 12)
+        let x = t.uint_span(0, width - 1)
+        let y = t.uint_span(0, height - 1)
+        let black = plain_image(width, height, BLACK) ?? return false
+        let found = compare(black, with_pixel(black, x, y, WHITE) ?? return false)
+        let .Some(diff) = found.diff else { return false }
+        !found.equal && found.different_pixels == 1 && pixel(diff, x, y) == [255, 0, 0, 255]
+    }
+}
+
+@tag("unit")
+test "the count is the same both ways and never above the number of pixels" {
+    verify.property(name: "count", seed: 20_261_227, trials: 300) { mut t =>
+        let a = drawn_image(mut t) ?? return false
+        let b = drawn_image(mut t) ?? return false
+        let found = compare(a, b)
+        let total = std.num.max(a.width(), b.width()) * std.num.max(a.height(), b.height())
+        found.different_pixels <= total && found.ratio <= 1.0 && compare(b, a).different_pixels == found.different_pixels
+    }
+}

@@ -1,0 +1,323 @@
+namespace bloodwright
+
+// The files are in memory here: `std.sys.MemFs`.
+
+fn in_shots() -> SnapshotOptions { SnapshotOptions { dir: "/shots" } }
+
+/// What a file holds, or a word that no test expects when it is not there.
+fn text_of(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "(no such file)" }
+
+/// The sorted names of all files in `dir`, without its folders. None when there is no such folder.
+fn files_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? return []
+    let names = [e.name.clone() for e in entries if e.name != "failures"]
+    names.sort()
+    names
+}
+
+const UPDATE_HINT: str = "To accept the change, run with BLOODWRIGHT_UPDATE_SNAPSHOTS=1"
+
+// ---- Text and bytes --------------------------------------------------------------------------
+
+@tag("unit")
+test "a missing baseline is written and still fails, and the next run passes" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let r = try expect_snapshot("menu", "Home\nAbout\n", in_shots())
+        assert r.err() == .Some(.Snapshot { name: "menu", detail: "there was no baseline, so this run wrote /shots/menu.txt. Check it, keep it, and run again" })
+        assert text_of("/shots/menu.txt") == "Home\nAbout\n"
+        expect_snapshot("menu", "Home\nAbout\n", in_shots())?
+        // The ending may be written out, and it is the same file.
+        expect_snapshot("menu.txt", "Home\nAbout\n", in_shots())?
+        assert files_in("/shots") == ["menu.txt"]
+        assert files_in("/shots/failures").is_empty()
+    }
+}
+
+@tag("unit")
+test "a mismatch shows the lines, writes three files and keeps the baseline" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert (try expect_snapshot("menu", "Home\nAbout\nHelp", in_shots())).is_err()
+        let r = try expect_snapshot("menu", "Home\nAbout us\nHelp", in_shots())
+        assert message(move r) == "snapshot menu: 1 line differs from the baseline (- is expected, + is actual):\nline 2:\n- About\n+ About us\n  expected: /shots/failures/menu-expected.txt\n  actual: /shots/failures/menu-actual.txt\n  difference: /shots/failures/menu-diff.txt\n$UPDATE_HINT"
+        assert text_of("/shots/menu.txt") == "Home\nAbout\nHelp"
+        assert text_of("/shots/failures/menu-expected.txt") == "Home\nAbout\nHelp"
+        assert text_of("/shots/failures/menu-actual.txt") == "Home\nAbout us\nHelp"
+        assert text_of("/shots/failures/menu-diff.txt") == "line 2:\n- About\n+ About us\n"
+    }
+}
+
+@tag("unit")
+test "update mode writes what is missing or different, and never fails" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("BLOODWRIGHT_UPDATE_SNAPSHOTS", "1")
+        expect_snapshot("menu", "one", in_shots())?
+        assert text_of("/shots/menu.txt") == "one"
+        expect_snapshot("menu", "two", in_shots())?
+        assert text_of("/shots/menu.txt") == "two"
+        assert files_in("/shots/failures").is_empty()
+        // Off again: the variable is read by every call.
+        std.sys.Env.TestControl.set("BLOODWRIGHT_UPDATE_SNAPSHOTS", "0")
+        assert (try expect_snapshot("menu", "three", in_shots())).is_err()
+        assert text_of("/shots/menu.txt") == "two"
+        std.sys.Env.TestControl.set("BLOODWRIGHT_UPDATE_SNAPSHOTS", "yes")
+        assert message(try expect_snapshot("menu", "two", in_shots())) == "snapshot menu: BLOODWRIGHT_UPDATE_SNAPSHOTS must be 1 or 0, not \"yes\""
+    }
+}
+
+@tag("unit")
+test "the folders come from the options, then from the environment" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert message(try expect_snapshot("a", "x")) == "snapshot a: no snapshot folder; set SnapshotOptions.dir or BLOODWRIGHT_SNAPSHOT_DIR"
+        std.sys.Env.TestControl.set("BLOODWRIGHT_SNAPSHOT_DIR", "/env/deep")
+        assert (try expect_snapshot("a", "x")).is_err()
+        assert (try expect_snapshot("b", "x", in_shots())).is_err()
+        assert files_in("/env/deep") == ["a.txt"] && files_in("/shots") == ["b.txt"]
+        assert (try expect_snapshot("a", "y", SnapshotOptions { results_dir: "/out" })).is_err()
+        assert files_in("/out") == ["a-actual.txt", "a-diff.txt", "a-expected.txt"]
+        assert files_in("/env/deep/failures").is_empty()
+    }
+}
+
+@tag("unit")
+test "a name cannot leave the folder" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        for name in ["", ".", "..", "../up", "/etc/x", "a/b", "a\\b", ".hidden", "a\nb", ".txt"] {
+            assert message(try expect_snapshot(name, "x", in_shots())).contains("not a usable name")
+        }
+        assert files_in("/shots").is_empty()
+        for name in ["Été 2", "a.b-c_d"] { assert message(try expect_snapshot(name, "x", in_shots())).contains("there was no baseline") }
+    }
+}
+
+@tag("unit")
+test "bytes are compared exactly, and the message says where they part" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert (try expect_bytes_snapshot("blob", [1, 2, 3], in_shots())).is_err()
+        expect_bytes_snapshot("blob", [1, 2, 3], in_shots())?
+        let r = try expect_bytes_snapshot("blob", [1, 2, 4, 5], in_shots())
+        assert message(move r) == "snapshot blob: the bytes differ from the baseline from position 2 on (4 bytes, expected 3)\n  expected: /shots/failures/blob-expected.bin\n  actual: /shots/failures/blob-actual.bin\n$UPDATE_HINT"
+        assert message(try expect_bytes_snapshot("blob", [1, 2], in_shots())).contains("from position 2 on (2 bytes, expected 3)")
+        assert files_in("/shots/failures") == ["blob-actual.bin", "blob-expected.bin"]
+    }
+}
+
+@tag("unit")
+test "a file that cannot be read or written is named" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/shots/menu.txt")?
+        assert message(try expect_snapshot("menu", "x", in_shots())) == "snapshot menu: could not read /shots/menu.txt: Is a directory"
+        std.sys.Fs.write("/file", [1])?
+        let r = try expect_snapshot("menu", "x", SnapshotOptions { dir: "/file" })
+        assert r.err() is .Some(.Snapshot { .. })
+    }
+}
+
+fn diff_of(a: str, b: str) -> str { std.text.from_utf8_lossy(all_lines(diff_lines(a, b))) }
+
+@tag("unit")
+test "the line difference is the shortest one, and numbers the lines of the baseline" {
+    assert diff_of("a\nb\nc", "a\nb\nc") == ""
+    assert diff_of("a\nb\nc\nd\ne", "a\nc\nd\nx\ne") == "line 2:\n- b\nline 5:\n+ x\n"
+    assert diff_of("", "a") == "line 1:\n- \n+ a\n"
+    assert diff_of("a", "a\n") == "line 2:\n+ \n"
+    assert diff_of("a\r\nb", "a\nb") == "line 1:\n- a\\r\n+ a\n"
+    assert diff_of("x\na\ny", "a") == "line 1:\n- x\nline 3:\n- y\n"
+    assert diff_lines("a\nb\nc", "a\nx\ny").changed == 2
+}
+
+/// Rebuilds the second text from the first one and their difference.
+fn patched(a: str, diff: LineDiff) -> str {
+    let old = std.text.split(a, "\n")
+    let out: Vec<str> = []
+    let i: u64 = 0
+    for line in diff.lines {
+        let rest = line[2..line.len()].clone()
+        if line.starts_with("line ") {
+            let at = std.num.parse_u64(line[5..line.len() - 1]) ?? 0
+            while i + 1 < at { out.push(old[i].clone()); i += 1 }
+        } else if line.starts_with("- ") {
+            if old[i] != rest { return "a removed line that was not there" }
+            i += 1
+        } else { out.push(rest) }
+    }
+    while i < old.len() { out.push(old[i].clone()); i += 1 }
+    std.text.join(out, "\n")
+}
+
+@tag("unit")
+test "the line difference turns one text into the other" {
+    verify.property(name: "line diff", seed: 20_261_228, trials: 400) { mut t =>
+        let words = ["a", "b", "c", ""]
+        let a = std.text.join([words[t.pick(4)].clone() for _ in 0..t.uint_span(1, 9)], "\n")
+        let b = std.text.join([words[t.pick(4)].clone() for _ in 0..t.uint_span(1, 9)], "\n")
+        patched(a, diff_lines(a, b)) == b
+    }
+}
+
+@tag("unit")
+test "a long difference is cut in the message but whole in the file" {
+    let old = std.text.join(["old $i" for i in 0..3000u64], "\n")
+    let new = std.text.join(["new $i" for i in 0..3000u64], "\n")
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert (try expect_snapshot("long", old, in_shots())).is_err()
+        let said = message(try expect_snapshot("long", new, in_shots()))
+        assert said.starts_with("snapshot long: 3000 lines differ from the baseline (- is expected, + is actual):\nline 1:\n- old 0\n")
+        assert said.contains("- old 18\nand 5981 more lines\n  expected: ")
+        assert text_of("/shots/failures/long-diff.txt").ends_with("+ new 2999\n")
+    }
+}
+
+// ---- Images ----------------------------------------------------------------------------------
+
+fn plain_png(width: u64, height: u64, color: [u8; 4]) -> Png fails { Error } { plain_image(width, height, color)?.encode()? }
+
+@tag("unit")
+test "an image within the limits passes, and one beyond them leaves three images" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let white = plain_image(100, 100, WHITE)?
+        let marked = with_pixel(white, 7, 3, BLACK)?.encode()?
+        assert message(try white.encode()?.expect_snapshot("home", in_shots())).contains("there was no baseline")
+        white.encode()?.expect_snapshot("home.png", in_shots())?
+        let r = try marked.expect_snapshot("home", in_shots())
+        assert message(move r) == "snapshot home: 1 of 10000 pixels (0.01%) differ from the baseline\n  expected: /shots/failures/home-expected.png\n  actual: /shots/failures/home-actual.png\n  difference: /shots/failures/home-diff.png\n$UPDATE_HINT"
+        assert std.sys.Fs.read("/shots/home.png")? == white.encode()?.bytes
+        assert std.sys.Fs.read("/shots/failures/home-expected.png")? == white.encode()?.bytes
+        assert std.sys.Fs.read("/shots/failures/home-actual.png")? == marked.bytes
+        let diff = Png { bytes: std.sys.Fs.read("/shots/failures/home-diff.png")? }.decode()?
+        assert pixel(diff, 7, 3) == [255, 0, 0, 255] && pixel(diff, 8, 3) == WHITE
+        marked.expect_snapshot("home", SnapshotOptions { dir: "/shots", compare: CompareOptions { max_diff_pixels: .Some(1) } })?
+    }
+}
+
+@tag("unit")
+test "an image of another size says both sizes" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert (try plain_png(4, 2, WHITE)?.expect_snapshot("home", in_shots())).is_err()
+        let options = SnapshotOptions { dir: "/shots", compare: CompareOptions { max_diff_pixel_ratio: .Some(1.0) } }
+        assert message(try plain_png(3, 3, WHITE)?.expect_snapshot("home", options)).starts_with("snapshot home: the image is 3x3 pixels, but the baseline is 4x2. On a canvas for both, 6 of 12 pixels (50.00%) differ from the baseline\n  expected: ")
+    }
+}
+
+@tag("unit")
+test "update mode replaces an image only when it is beyond the limits" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("BLOODWRIGHT_UPDATE_SNAPSHOTS", "1")
+        let first = plain_png(3, 3, GRAY)?
+        first.expect_snapshot("home", in_shots())?
+        plain_png(3, 3, [101, 100, 100, 255])?.expect_snapshot("home", in_shots())?
+        assert std.sys.Fs.read("/shots/home.png")? == first.bytes
+        plain_png(3, 3, BLACK)?.expect_snapshot("home", in_shots())?
+        assert std.sys.Fs.read("/shots/home.png")? == plain_png(3, 3, BLACK)?.bytes
+        assert files_in("/shots/failures").is_empty()
+    }
+}
+
+@tag("unit")
+test "a baseline that is no image is named, and update mode replaces it" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/shots")?
+        std.sys.Fs.write("/shots/home.png", [1, 2, 3])?
+        let white = plain_png(3, 3, WHITE)?
+        assert message(try white.expect_snapshot("home", in_shots())) == "snapshot home: the baseline /shots/home.png is not a readable PNG image. To replace it, run with BLOODWRIGHT_UPDATE_SNAPSHOTS=1"
+        std.sys.Env.TestControl.set("BLOODWRIGHT_UPDATE_SNAPSHOTS", "1")
+        white.expect_snapshot("home", in_shots())?
+        assert std.sys.Fs.read("/shots/home.png")? == white.bytes
+    }
+}
+
+@tag("unit")
+test "percent rounds down but never to nothing" {
+    let cases: Vec<(u64, u64, str)> = [(1, 1, "100.00%"), (1, 8, "12.50%"), (1, 10_000, "0.01%"), (1, 10_001, "under 0.01%"), (2999, 3000, "99.96%"), (0, 5, "0.00%")]
+    for (part, total, want) in cases { assert percent(part, total) == want }
+}
+
+// ---- Screenshots that settle -----------------------------------------------------------------
+
+/// A page that gives these screenshots in turn, with its fonts ready.
+fn shooting(shots: Vec<Png>) -> Vec<Canned> {
+    let script = values(["true" for _ in 0..shots.len() + 1])
+    for shot in shots {
+        script.push(Canned { method: "Page.captureScreenshot", events: [], result: "{\"data\":\"${std.enc.base64_str(shot.bytes, .Standard)}\"}" })
+    }
+    script
+}
+
+fn sent_count(part: str) -> u64 needs { Wire.FakeControl } {
+    let n: u64 = 0
+    for frame in Wire.FakeControl.sent() { if frame.contains(part) { n += 1 } }
+    n
+}
+
+@tag("unit")
+test "expect_screenshot waits for two equal screenshots, and only then compares" {
+    let white = plain_png(3, 3, WHITE)?
+    let gray = plain_png(3, 3, GRAY)?
+    let black = plain_png(3, 3, BLACK)?
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Env.Test, Wire.Fake(shooting([white.clone(), gray.clone(), black.clone(), black.clone()])), Browser.Live } {
+        assert message(try test_page().expect_screenshot("home", in_shots())).contains("there was no baseline")
+        assert std.sys.Fs.read("/shots/home.png")? == black.bytes
+        // 20 ms, 20 ms and 50 ms between them.
+        assert Browser.now_ms() == 90
+        assert sent_count("Page.captureScreenshot") == 4
+        // Four times still, and once let go.
+        assert sent_count("bloodwright.held") == 5
+        assert Wire.FakeControl.sent()[8].contains("held.endless) {")
+    }
+}
+
+@tag("unit")
+test "a page that keeps changing is a timeout and leaves no file" {
+    let shots = [plain_png(3, 3, [i.to_u8() * 40, 0, 0, 255])? for i in 0..5u64]
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Env.Test, Wire.Fake(shooting(shots)), Browser.Live } {
+        let r = try test_page().with_timeout(100).expect_screenshot("home", in_shots())
+        assert message(move r) == "expect_screenshot \"home\": timed out after 100ms; the page was still changing (checked 5 times)"
+        assert files_in("/shots").is_empty()
+        assert sent_count("bloodwright.held") == 6
+    }
+}
+
+@tag("unit")
+test "fonts that never come are a timeout, with no screenshot taken" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Env.Test, Wire.Fake(values(["false", "false", "false", "0"])), Browser.Live } {
+        let r = try test_page().with_timeout(40).expect_screenshot("home", in_shots())
+        assert message(move r) == "expect_screenshot \"home\": timed out after 40ms; the page's fonts were still loading (checked 3 times)"
+        assert sent_count("Page.captureScreenshot") == 0
+    }
+}
+
+@tag("unit")
+test "a navigation starts the count of equal screenshots again" {
+    let white = plain_png(3, 3, WHITE)?
+    // One screenshot of the old document, and then the third command is lost with it.
+    let script = values(["true"])
+    script.push(Canned { method: "Runtime.evaluate", events: [refused(3, "Inspected target navigated or closed")], result: "" })
+    for answer in move shooting([white.clone(), white.clone(), white]) { script.push(answer) }
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Env.Test, Wire.Fake(move script), Browser.Live } {
+        assert message(try test_page().expect_screenshot("home", in_shots())).contains("there was no baseline")
+        assert sent_count("Page.captureScreenshot") == 3
+        assert Browser.now_ms() == 90
+    }
+}
+
+@tag("unit")
+test "a bad name or folder is found before the browser does anything" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Env.Test, Wire.Fake([]), Browser.Live } {
+        assert (try test_page().expect_screenshot("a/b", in_shots())).err() is .Some(.Snapshot { .. })
+        assert (try test_page().expect_screenshot("home")).err() is .Some(.Snapshot { .. })
+        assert Wire.FakeControl.sent().is_empty()
+    }
+}
+
+@tag("unit")
+test "the options for motion and the caret reach the page" {
+    let white = plain_png(3, 3, WHITE)?
+    let options = SnapshotOptions { dir: "/shots", allow_motion: true, show_caret: true }
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Env.Test, Wire.Fake(shooting([white.clone(), white.clone()])), Browser.Live } {
+        assert (try test_page().expect_screenshot("home", options)).is_err()
+        assert sent_count("})(false, false, 250)") == 2
+    }
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Env.Test, Wire.Fake(shooting([white.clone(), white.clone()])), Browser.Live } {
+        assert (try test_page().expect_screenshot("home", in_shots())).is_err()
+        assert sent_count("})(true, true, 250)") == 2
+    }
+}
