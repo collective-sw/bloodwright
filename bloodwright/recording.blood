@@ -1,0 +1,502 @@
+// Recording what the pages of a context load into a HAR file, version 1.2, in the form in which
+// Playwright writes it. `route_from_har` and Playwright can both answer from it.
+//
+// A context that records has a log of its own, filled from the same events as that of each page, and
+// without its limit. Chrome keeps the bodies until the file is written.
+
+namespace bloodwright
+
+/// Where the bodies of a recording go.
+@derive(Copy, Eq, Show)
+pub enum HarContent {
+    /// Into the HAR file, those that are not text as base64.
+    Embed,
+    /// Into files beside the HAR file, named after what is in them.
+    Attach,
+    /// Nowhere.
+    Omit,
+}
+
+/// What `ContextOptions.record_har` records.
+@derive(Eq, Show)
+pub struct HarRecording {
+    /// The file that `Context.close_and_save` writes, in place of one that is there.
+    pub path: str,
+    /// The requests to record, as in `route`.
+    pub url: str = "**",
+    pub content: HarContent = .Embed,
+    /// Only what it takes to answer from the file: no cookies, times, sizes, addresses and pages.
+    pub minimal: bool = false,
+}
+
+/// One file to be written.
+@derive(Eq, Show)
+priv struct Recording {
+    path: str,
+    pattern: RequestPattern,
+    content: HarContent,
+    minimal: bool,
+    /// The only page that it is about, by its session. Empty: every page of the context.
+    only: str,
+    /// The number of the last request before it began.
+    after: u64 = 0,
+}
+
+/// What is known of a page that is closed.
+priv struct SeenPage { session: str, title: str, content_ms: f64, load_ms: f64 }
+
+/// What a context has recorded.
+priv struct Recorder { runs: Vec<Recording> = [], log: Traffic = Traffic { limit: MAX_RECORDED }, pages: Vec<SeenPage> = [], bodies: Vec<(u64, Vec<u8>)> = [] }
+
+/// So many requests are more than any test makes.
+priv const MAX_RECORDED: u64 = 1_000_000
+
+/// A change of a `Recorder`.
+priv enum RecorderChange {
+    Started(Recording),
+    PageClosing(SeenPage),
+    Body { number: u64, bytes: Vec<u8> },
+    Over,
+}
+
+priv fn change_recorder(mut r: Recorder, move change: RecorderChange) {
+    match move change {
+        .Started(run) => {
+            run.after = r.log.last_number
+            r.runs.push(run)
+        },
+        .PageClosing(page) => r.pages.push(page),
+        .Body { number, bytes } => r.bodies.push((number, bytes)),
+        .Over => { r = Recorder {} },
+    }
+}
+
+/// Takes news of the page at `i` into the log of its context, if that records.
+priv fn record_news(mut pages: Vec<PageState>, i: u64, news: News, now_ms: u64) {
+    if pages[i].joined.is_empty() { return }
+    let context = pages[i].joined.clone()
+    let session = pages[i].session.clone()
+    for owner in mut pages {
+        if owner.session != context { continue }
+        if owner.recorder.runs.is_empty() { return }
+        match news.clone() {
+            .RequestSent(sent) => {
+                request_sent(mut owner.recorder.log, move sent, now_ms)
+                let last = owner.recorder.log.exchanges.len() - 1
+                owner.recorder.log.exchanges[last].request.record.session = session
+            },
+            .RequestAnswered(answer) => request_answered(mut owner.recorder.log, move answer),
+            .RequestEnded { id, failure, raw } => request_over(mut owner.recorder.log, id, move failure, move raw, now_ms),
+            .HeadersTold { id, sent, raw } => headers_told(mut owner.recorder.log, id, sent, move raw),
+            _ => {},
+        }
+        return
+    }
+}
+
+// ---- Starting ------------------------------------------------------------------------------------
+
+/// Starts what `ContextOptions.record_har` asks for.
+priv fn record_context(c: Context, wanted: HarRecording) needs { Browser } fails { Error } {
+    start_recording("record_har", settings_key(c), "", wanted)?
+}
+
+/// `context` is the name of its settings.
+priv fn start_recording(call: str, context: str, only: str, wanted: HarRecording) needs { Browser } fails { Error } {
+    if wanted.path.is_empty() || wanted.path.ends_with("/") { fail .Protocol { method: call.clone(), detail: "the path ${json_string(wanted.path)} names no file" } }
+    if wanted.path.ends_with(".zip") { fail .Protocol { method: call.clone(), detail: "${json_string(wanted.path)}: a packed file cannot be written; name a .har file" } }
+    let run = Recording { path: wanted.path.clone(), pattern: read_pattern(call, wanted.url)?, content: wanted.content, minimal: wanted.minimal, only: only.clone() }
+    let owner = Browser.page_state(context)
+    Browser.change_page(context, .Recorder(.Started(run)))
+    // The pages that are open already do not keep their bodies yet. Later ones are told when they open.
+    if owner.recorder.runs.is_empty() { for session in owner.members { unless_gone(try cdp_keep_bodies(session))? } }
+}
+
+// ---- The end -------------------------------------------------------------------------------------
+
+/// Closes the context as `close` does, and first writes the files that it has recorded, for
+/// `ContextOptions.record_har` and for `HarOptions.update`.
+///
+/// The files have the cookies and passwords of the requests in them, unless `minimal` or `url` leaves
+/// them out, so only their owner can read them. The context is closed also when they cannot be written.
+pub fn Context.close_and_save(move c: Context) needs { Browser, std.sys.Fs } fails { Error } {
+    let saved = try save_recordings(c)
+    Browser.change_page(settings_key(c), .Recorder(.Over))
+    let closed = try c.close()
+    saved?
+    closed?
+}
+
+/// The files that a context still has to write. `Context.close` cannot, and says so.
+priv fn unsaved_recordings(c: Context) -> Vec<str> needs { Browser } { [run.path.clone() for run in Browser.page_state(settings_key(c)).recorder.runs] }
+
+priv fn not_saved(paths: Vec<str>) -> Error {
+    .Protocol { method: "context.close", detail: "the recording ${std.text.join([json_string(path) for path in paths], ", ")} was not written; close the context with close_and_save, which can write files" }
+}
+
+/// Keeps what would be gone when the page is closed. For a page whose context records nothing, that is
+/// nothing.
+priv fn before_page_closes(session: str) needs { Browser } fails { Error } {
+    let context = Browser.page_state(session).joined
+    if context.is_empty() { return }
+    if Browser.page_state(context).recorder.runs.is_empty() { return }
+    let page = look_or_nothing(session)
+    Browser.change_page(context, .Recorder(.PageClosing(page)))
+    let owner = Browser.page_state(context)
+    // Chrome keeps the bodies while one page of the context is left to ask. One that is closing is still
+    // a member until its last event is here.
+    if owner.members.any({ other => !owner.recorder.pages.any({ closing => closing.session == other }) }) { return }
+    for one in Browser.exchanges(context, .Recorded) {
+        if wants_body(owner.recorder.runs, one) && body_from([session.clone()], one)? is .Some(bytes) {
+            Browser.change_page(context, .Recorder(.Body { number: one.request.record.number, bytes }))
+        }
+    }
+}
+
+/// Whether one of the files is to have the body.
+priv fn wants_body(runs: Vec<Recording>, one: Exchange) -> bool { runs.any({ run => run.content != .Omit && is_recorded(run, one) }) }
+
+priv fn is_recorded(run: Recording, one: Exchange) -> bool {
+    let request = one.request
+    request.record.number > run.after && (run.only.is_empty() || run.only == request.record.session) && !request.url.starts_with("data:") && pattern_fits(run.pattern, request.method, request.url)
+}
+
+@derive(std.Json)
+priv struct PageLook { title: str, content: f64, load: f64 }
+
+/// The title of a page, and when its document was there. Reads all events of the page up to now.
+priv fn look_at_page(session: str) -> SeenPage needs { Browser } fails { Error } {
+    let json = cdp_evaluate(session, "({ title: document.title, content: performance.timing.domContentLoadedEventStart, load: performance.timing.loadEventStart })", COMMAND_TIMEOUT_MS)? ?? "null"
+    let look = try { std.json.decode<PageLook>(json)? } catch { bad => fail .Decode { detail: bad.format() } }
+    SeenPage { session: session.clone(), title: look.title, content_ms: look.content, load_ms: look.load }
+}
+
+/// The same. Of a page that was closed by itself, or that has a script without an end, nothing is known.
+priv fn look_or_nothing(session: str) -> SeenPage needs { Browser } {
+    look_at_page(session) ?? SeenPage { session: session.clone(), title: "", content_ms: 0.0, load_ms: 0.0 }
+}
+
+/// How long the end of an answer that has begun is waited for.
+priv const LAST_ANSWERS_MS: u64 = 1_000
+
+priv fn save_recordings(c: Context) needs { Browser, std.sys.Fs } fails { Error } {
+    let key = settings_key(c)
+    if Browser.page_state(key).recorder.runs.is_empty() { return }
+    let pages: Vec<SeenPage> = []
+    for session in Browser.page_state(key).members {
+        pages.push(look_or_nothing(session))
+    }
+    let deadline = Browser.now_ms().saturating_add(LAST_ANSWERS_MS)
+    while Browser.exchanges(key, .Recorded).any({ one => one.status.is_some() && one.end is .Running }) && Browser.now_ms() < deadline { Browser.pause(EVENT_WAIT_MS)? }
+    let owner = Browser.page_state(key)
+    let log = Browser.exchanges(key, .Recorded)
+    for page in owner.recorder.pages { pages.push(page.clone()) }
+    let bodies = owner.recorder.bodies.clone()
+    for one in log {
+        let number = one.request.record.number
+        if !wants_body(owner.recorder.runs, one) || bodies.any({ body => body.0 == number }) { continue }
+        if body_from(owner.members, one)? is .Some(bytes) { bodies.push((number, bytes)) }
+    }
+    let product = cdp_version()?
+    for run in owner.recorder.runs {
+        let (text, files) = write_har(run, log, pages, bodies, product)
+        save_private(run.path, std.bytes.of_str(text))?
+        let folder = std.path.parent(run.path) ?? "."
+        for (name, bytes) in files { save_private(std.path.join(folder, name), bytes)? }
+    }
+}
+
+/// The body of an answer, from the first page that can tell it. `None` when Chrome does not have it.
+priv fn body_from(sessions: Vec<str>, one: Exchange) -> Option<Vec<u8>> needs { Browser } fails { Error } {
+    if !(one.end is .Finished { .. }) || one.status.is_none() || led_on(one) { return .None }
+    for session in sessions {
+        let body = try cdp_response_body(session, one.id, one.request.url)
+        match move body {
+            .Ok(bytes) => return .Some(bytes.clone()),
+            .Err(.Protocol { .. }) => {},
+            .Err(e) => fail e,
+        }
+    }
+    .None
+}
+
+/// Whether the answer led to another request. Chrome tells it with that one.
+priv fn led_on(one: Exchange) -> bool { try { kept(one.answer)?.opt_field("redirectResponse")?.is_some() } catch { std.json.Bad { .. } => false } }
+
+priv fn save_private(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    try { write_private(path, bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail .Protocol { method: "close_and_save", detail: "could not write $path: ${kind.message()}" },
+    }
+}
+
+// ---- The file --------------------------------------------------------------------------------------
+
+/// The text of the file, and the files that go beside it.
+priv fn write_har(run: Recording, log: Vec<Exchange>, pages: Vec<SeenPage>, bodies: Vec<(u64, Vec<u8>)>, product: str) -> (str, Vec<(str, Vec<u8>)>) {
+    let files: Vec<(str, Vec<u8>)> = []
+    let entries: Vec<str> = []
+    let shown: Vec<str> = []
+    let starts: Vec<f64> = []
+    for i in 0..log.len() {
+        let one = log[i]
+        if !is_recorded(run, one) { continue }
+        let page = one.request.record.session
+        if !shown.contains(page) {
+            shown.push(page.clone())
+            starts.push(har_timing(one).start_ms)
+        }
+        let body: Option<Vec<u8>> = .None
+        for (number, bytes) in bodies { if number == one.request.record.number { body = .Some(bytes.clone()) } }
+        // The next step of a redirect says where it went.
+        let next = ""
+        if led_on(one) { for later in log { if later.id == one.id && later.hop == one.hop + 1 { next = later.request.url.clone() } } }
+        entries.push(har_entry_text(run, one, if run.minimal { "" } else { page_name(shown, page) }, body, next, mut files))
+    }
+    let head = "\"version\":\"1.2\",\"creator\":{\"name\":\"Bloodwright\",\"version\":\"0.4\"},\"browser\":{\"name\":\"chromium\",\"version\":${json_string(cut(product, "/").1)}}"
+    let rows: Vec<str> = []
+    for i in 0..shown.len() {
+        let title = ""
+        let (content, load): (f64, f64) = (-1.0, -1.0)
+        for page in pages {
+            if page.session != shown[i] { continue }
+            title = page.title.clone()
+            if page.content_ms > 0.0 { content = std.num.max(page.content_ms - starts[i], 0.0) }
+            if page.load_ms > 0.0 { load = std.num.max(page.load_ms - starts[i], 0.0) }
+        }
+        rows.push("{\"startedDateTime\":\"${iso_time(starts[i])}\",\"id\":\"${page_name(shown, shown[i])}\",\"title\":${json_string(title)},\"pageTimings\":{\"onContentLoad\":${thousandths(content)},\"onLoad\":${thousandths(load)}}}")
+    }
+    let listed = if run.minimal { "" } else { ",\"pages\":[${std.text.join(rows, ",\n")}]" }
+    ("{\"log\":{$head$listed,\"entries\":[\n${std.text.join(entries, ",\n")}\n]}}\n", files)
+}
+
+priv fn page_name(shown: Vec<str>, session: str) -> str {
+    for i in 0..shown.len() { if shown[i] == session { return "page_${i + 1}" } }
+    ""
+}
+
+priv fn har_entry_text(run: Recording, one: Exchange, page: str, body: Option<Vec<u8>>, next: str, mut files: Vec<(str, Vec<u8>)>) -> str {
+    let request = one.request
+    let sent = if one.sent_headers is .Got(raw) { network_headers(raw) } else { provisional(request) }
+    let answer = response_in("", 0, one)
+    let got = if one.answer_headers is .Got(raw) { network_headers(raw) } else { shown_headers(answer) }
+    let timing = har_timing(one)
+    let posted = posted_bytes(request)
+    let version = http_version(one)
+    let kind = value_of(got, "content-type") ?? "x-unknown"
+
+    // Playwright writes -1 for what it was told to leave out, and so does this.
+    let (head_size_sent, body_size_sent, head_size_got, body_size_got, whole): (i64, i64, i64, i64, i64) = (-1, -1, -1, -1, -1)
+    if !run.minimal {
+        head_size_sent = head_size("${request.method} ${path_of(request.url)} HTTP/1.1", sent).to_i64()
+        body_size_sent = if posted is .Some(bytes) { bytes.len().to_i64() } else { 0 }
+        if one.status.is_some() {
+            let raw = if one.answer_headers is .Got(raw) { kept_text(raw, "headersText") ?? "" } else { "" }
+            head_size_got = (if raw.is_empty() { head_size("HTTP/1.1 ${answer.status} ${answer.status_text()}", got) } else { raw.len() }).to_i64()
+            if one.end is .Finished { raw } && !raw.is_empty() {
+                whole = try { kept(raw)?.f64_or("encodedDataLength", 0.0)?.to_i64() } catch { std.json.Bad { .. } => -1 }
+                if whole >= 0 { body_size_got = std.num.max(whole - head_size_got, 0) }
+            }
+        }
+    }
+
+    let out = "{"
+    if !page.is_empty() { out.push("\"pageref\":\"$page\",") }
+    out.push("\"startedDateTime\":\"${iso_time(timing.start_ms)}\",\"time\":${if run.minimal { "-1" } else { thousandths(whole_time(timing)) }},\"request\":{")
+    out.push("\"method\":${json_string(request.method)},\"url\":${json_string(request.url)},\"httpVersion\":\"$version\",\"cookies\":${if run.minimal { "[]" } else { sent_cookies(sent) }},\"headers\":${har_rows(sent)},\"queryString\":${har_rows(query_of(request.url))},\"headersSize\":$head_size_sent,\"bodySize\":$body_size_sent")
+    if posted is .Some(bytes) { out.push(",\"postData\":${posted_text(run, value_of(sent, "content-type") ?? "application/octet-stream", bytes, mut files)}") }
+    out.push("},\"response\":{\"status\":${if one.status is .Some(status) { "$status" } else { "-1" }},\"statusText\":${json_string(answer.status_text())},\"httpVersion\":\"$version\",\"cookies\":${if run.minimal { "[]" } else { set_cookies(got) }},\"headers\":${har_rows(got)},\"content\":{")
+    let size: i64 = if run.minimal { -1 } else if body is .Some(bytes) { bytes.len().to_i64() } else { -1 }
+    out.push("\"size\":$size,\"mimeType\":${json_string(kind)}")
+    if size >= 0 && body_size_got >= 0 { out.push(",\"compression\":${std.num.max(size - body_size_got, 0)}") }
+    if body is .Some(bytes) { out.push(content_members(run.content, kind, bytes, mut files)) }
+    out.push("},\"headersSize\":$head_size_got,\"bodySize\":$body_size_got,\"redirectURL\":${json_string(next)}")
+    if !run.minimal { out.push(",\"_transferSize\":$whole") }
+    if one.end is .Failed { why } { out.push(",\"_failureText\":${json_string(why)}") }
+    out.push("},\"cache\":{},\"timings\":${if run.minimal { r#"{"send":-1,"wait":-1,"receive":-1}"# } else { har_timings(timing) }}")
+    if !run.minimal { out.push(server_members(one.answer) ?? "") }
+    out.push("}")
+    out
+}
+
+/// The members of `content` or `postData` that have the bytes, each with a comma before it.
+priv fn content_members(how: HarContent, kind: str, bytes: Vec<u8>, mut files: Vec<(str, Vec<u8>)>) -> str {
+    match how {
+        .Omit => "",
+        .Embed => {
+            if is_textual(kind) && as_text(bytes) is .Some(text) { return ",\"text\":${json_string(text)}" }
+            ",\"text\":\"${std.enc.base64_str(bytes, .Standard)}\",\"encoding\":\"base64\""
+        },
+        .Attach => {
+            let name = "${std.enc.hex_str(std.crypto.sha1(bytes))}.${file_ending(kind)}"
+            if !files.any({ file => file.0 == name }) { files.push((name.clone(), bytes.clone())) }
+            ",\"_file\":\"$name\""
+        },
+    }
+}
+
+priv fn posted_text(run: Recording, kind: str, bytes: Vec<u8>, mut files: Vec<(str, Vec<u8>)>) -> str {
+    let form = std.text.ascii_lower_str(kind).starts_with("application/x-www-form-urlencoded")
+    let fields: Vec<(str, str)> = if form { http.Form.parse(as_text(bytes) ?? "") } else { [] }
+    // What is text stays readable, whatever the page has called it.
+    let how = if as_text(bytes).is_some() { "text/plain" } else { kind.clone() }
+    let members = content_members(run.content, if run.content == .Embed { how } else { kind.clone() }, bytes, mut files)
+    let text = if members.contains("\"text\":") { "" } else { ",\"text\":\"\"" }
+    "{\"mimeType\":${json_string(kind)}$text$members,\"params\":${har_rows(fields)}}"
+}
+
+priv fn posted_bytes(r: Request) -> Option<Vec<u8>> {
+    let coded = try { posted_parts(kept(r.record.sent)?)? } catch { std.json.Bad { .. } => .None }
+    if coded is .Some(parts) {
+        return joined_parts(parts)
+    }
+    if r.post_data is .Some(text) { .Some(std.bytes.of_str(text)) } else { .None }
+}
+
+/// `None` when it is not UTF-8.
+priv fn as_text(bytes: Vec<u8>) -> Option<str> { .Some(std.text.from_utf8_slice(bytes) ?? return .None) }
+
+/// The bytes of parts in base64.
+priv fn joined_parts(parts: Vec<str>) -> Option<Vec<u8>> {
+    let all: Vec<u8> = []
+    for part in parts { all.append_move(std.enc.base64_decode_vec(part, .Standard) ?? return .None) }
+    .Some(all)
+}
+
+priv fn network_headers(raw: str) -> Vec<(str, str)> { try { header_rows(kept(raw)?.field("headers")?)? } catch { std.json.Bad { .. } => [] } }
+
+/// Names and values as HAR has them.
+priv fn har_rows(rows: Vec<(str, str)>) -> str {
+    let all = std.text.join(["{\"name\":${json_string(name)},\"value\":${json_string(value)}}" for (name, value) in rows], ",")
+    "[$all]"
+}
+
+priv fn query_of(url: str) -> Vec<(str, str)> {
+    let whole = cut(url, "#").0
+    if whole.contains("?") { http.Form.parse(cut(whole, "?").1) } else { [] }
+}
+
+priv fn sent_cookies(headers: Vec<(str, str)>) -> str {
+    let rows: Vec<(str, str)> = []
+    for header in values_of(headers, "cookie") { for pair in header.split(";") { rows.push(cookie_pair(pair)) } }
+    har_rows(rows)
+}
+
+/// A name and its value. Without a sign there is only a name, as in Playwright.
+priv fn cookie_pair(text: str) -> (str, str) { cut(text, "=") }
+
+priv fn set_cookies(headers: Vec<(str, str)>) -> str {
+    let all: Vec<str> = []
+    for header in values_of(headers, "set-cookie") {
+        let parts = header.split(";")
+        let (name, value) = cookie_pair(parts[0])
+        let one = "{\"name\":${json_string(name)},\"value\":${json_string(value)}"
+        for part in parts.slice(1, parts.len()) {
+            let (key, text) = cut(part, "=")
+            match std.text.ascii_lower_str(key) {
+                "domain" => one.push(",\"domain\":${json_string(text)}"),
+                "path" => one.push(",\"path\":${json_string(text)}"),
+                "expires" => { if http.parse_date(text) is .Some(end) { one.push(",\"expires\":\"${std.time.format_rfc3339(end)}\"") } },
+                "samesite" => one.push(",\"sameSite\":${json_string(text)}"),
+                "httponly" => one.push(",\"httpOnly\":true"),
+                "secure" => one.push(",\"secure\":true"),
+                _ => {},
+            }
+        }
+        all.push("$one}")
+    }
+    "[${std.text.join(all, ",")}]"
+}
+
+/// "HTTP/1.1" and the like, from Chrome's "http/1.1" or "h2".
+priv fn http_version(one: Exchange) -> str {
+    match protocol_word(one.answer) ?? "" { "http/1.0" => "HTTP/1.0", "h2" => "HTTP/2.0", "h3" => "HTTP/3.0", _ => "HTTP/1.1" }
+}
+
+priv fn protocol_word(raw: str) -> str fails { std.json.Bad } { answer_in(kept(raw)?)?.str_or("protocol", "")? }
+
+/// The address and the certificate of the server, each with a comma before it.
+priv fn server_members(raw: str) -> str fails { std.json.Bad } {
+    let answer = answer_in(kept(raw)?)?
+    let all = ""
+    let address = answer.str_or("remoteIPAddress", "")?
+    if !address.is_empty() { all.push(",\"serverIPAddress\":${json_string(address)},\"_serverPort\":${answer.u64_or("remotePort", 0)?}") }
+    if answer.opt_field("securityDetails")? is .Some(shown) {
+        all.push(",\"_securityDetails\":{\"protocol\":${json_string(shown.str_or("protocol", "")?)},\"subjectName\":${json_string(shown.str_or("subjectName", "")?)},\"issuer\":${json_string(shown.str_or("issuer", "")?)},\"validFrom\":${shown.f64_or("validFrom", 0.0)?},\"validTo\":${shown.f64_or("validTo", 0.0)?}}")
+    }
+    all
+}
+
+/// As `Request.timing`, from what the log has.
+priv fn har_timing(one: Exchange) -> Timing {
+    let (wall, sent_at): (f64, f64) = try { let params = kept(one.request.record.sent)?; (params.f64_or("wallTime", 0.0)?, params.f64_or("timestamp", 0.0)?) } catch { std.json.Bad { .. } => (0.0, 0.0) }
+    let ended = if one.end is .Finished { raw } { try { kept(raw)?.f64_or("timestamp", 0.0)? } catch { std.json.Bad { .. } => 0.0 } } else { 0.0 }
+    let since = try { answer_in(kept(one.answer)?)?.field("timing")?.f64_or("requestTime", sent_at)? } catch { std.json.Bad { .. } => sent_at }
+    let parts = try { read_timing(answer_in(kept(one.answer)?)?.field("timing")?)? } catch { std.json.Bad { .. } => Timing {} }
+    let end = if ended > 0.0 { std.num.max((ended - since) * 1000.0, parts.response_start) } else { -1.0 }
+    Timing { start_ms: wall * 1000.0, response_end: end, ..parts }
+}
+
+/// From one moment to another, or -1 when one of them is not known.
+priv fn span(from: f64, to: f64) -> f64 { if from < 0.0 || to < 0.0 { -1.0 } else { std.num.max(to - from, 0.0) } }
+
+/// dns, connect, ssl, wait and receive.
+priv fn spans(t: Timing) -> Vec<f64> {
+    [span(t.domain_lookup_start, t.domain_lookup_end), span(t.connect_start, t.connect_end), span(t.secure_connection_start, t.connect_end), span(t.request_start, t.response_start), span(t.response_start, t.response_end)]
+}
+
+/// The time to connect has that for the certificate in it.
+priv fn whole_time(t: Timing) -> f64 {
+    let all = spans(t)
+    let sum: f64 = 0.0
+    for i in [0u64, 1, 3, 4] { if all[i] > 0.0 { sum += all[i] } }
+    sum
+}
+
+priv fn har_timings(t: Timing) -> str {
+    let all = [thousandths(one) for one in spans(t)]
+    "{\"dns\":${all[0]},\"connect\":${all[1]},\"ssl\":${all[2]},\"send\":0,\"wait\":${all[3]},\"receive\":${all[4]}}"
+}
+
+priv fn thousandths(ms: f64) -> str { if ms < 0.0 { "-1" } else { std.json.encode((ms * 1000.0).to_u64().to_f64() / 1000.0) } }
+
+/// Milliseconds since 1970 as "2026-01-31T12:00:00.123Z".
+priv fn iso_time(ms: f64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: std.num.max(ms, 0.0).to_i64() * 1_000_000 }) }
+
+/// Whether a body of this type is text, by the rule of Playwright.
+priv fn is_textual(kind: str) -> bool {
+    let name = cut(std.text.ascii_lower_str(kind), ";").0
+    if name.starts_with("text/") || name.starts_with("application/xml") || name == "image/svg" || name == "image/svg+xml" { return true }
+    if name.starts_with("application/") && (name.ends_with("+json") || name.ends_with("+xml")) { return true }
+    let known: Vec<str> = ["application/json", "application/javascript", "application/x-javascript", "application/ecmascript", "application/graphql", "application/x-www-form-urlencoded"]
+    known.contains(name)
+}
+
+priv fn file_ending(kind: str) -> str {
+    match cut(std.text.ascii_lower_str(kind), ";").0 {
+        "text/html" => "html",
+        "text/css" => "css",
+        "text/javascript" | "application/javascript" | "application/x-javascript" => "js",
+        "application/json" => "json",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "application/xml" | "text/xml" => "xml",
+        "image/png" => "png",
+        "image/jpeg" => "jpeg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/avif" => "avif",
+        "image/svg+xml" => "svg",
+        "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
+        "font/woff" => "woff",
+        "font/woff2" => "woff2",
+        "font/ttf" => "ttf",
+        "audio/mpeg" => "mp3",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "application/pdf" => "pdf",
+        "application/wasm" => "wasm",
+        "application/zip" => "zip",
+        "application/x-www-form-urlencoded" => "txt",
+        _ => "dat",
+    }
+}

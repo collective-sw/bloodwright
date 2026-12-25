@@ -412,4 +412,7 @@ pub fn Page.screenshot(p: Page, options: ShotOptions = ShotOptions {}) -> Png ne
 /// A PNG of the whole page, also of what is below the visible part.
 pub fn Page.screenshot_full(p: Page) -> Png needs { Browser } fails { Error } { Png { bytes: cdp_full_screenshot(p.session)? } }
 
-pub fn Page.close(move p: Page) needs { Browser } fails { Error } { cdp_close_target(p.target)? }
+pub fn Page.close(move p: Page) needs { Browser } fails { Error } {
+    before_page_closes(p.session)?
+    cdp_close_target(p.target)?
+}

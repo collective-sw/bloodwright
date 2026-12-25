@@ -122,18 +122,21 @@ pub fn read_storage_state(json: str) -> StorageState fails { Error } {
 
 /// Writes the state to a file that only its owner can read, in place of one that is there.
 pub fn StorageState.save(s: StorageState, path: str) needs { std.sys.Fs } fails { Error } {
-    try {
-        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
-        let file = std.sys.AtomicFile.create(path, OWNER_ONLY)?
-        let written = try file.write_all(s.to_json())
-        if written is .Err(e) {
-            std.sys.AtomicFile.abort(move file)
-            fail e.clone()
-        }
-        std.sys.AtomicFile.commit(move file)?
-    } catch {
+    try { write_private(path, std.bytes.of_str(s.to_json()))? } catch {
         std.sys.IoError { kind, .. } => fail .Protocol { method: "save", detail: "could not write $path: ${kind.message()}" },
     }
+}
+
+/// Writes a file that only its owner can read, and the folders it is in, in place of one that is there.
+priv fn write_private(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let file = std.sys.AtomicFile.create(path, OWNER_ONLY)?
+    let written = try file.write_all(bytes)
+    if written is .Err(e) {
+        std.sys.AtomicFile.abort(move file)
+        fail e.clone()
+    }
+    std.sys.AtomicFile.commit(move file)?
 }
 
 /// Reading and writing for the owner, in the way of `chmod 600`.

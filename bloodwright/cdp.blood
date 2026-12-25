@@ -1132,7 +1132,7 @@ priv fn cdp_is_setup(method: str) -> bool {
     if method.starts_with("Input.") || method == "Runtime.evaluate" { return false }
     if method.ends_with(".enable") || method.ends_with(".disable") { return true }
     if method.starts_with("Emulation.set") || method.starts_with("Network.set") || method.starts_with("Network.emulate") || cdp_adds_up(method) { return true }
-    method == "Page.setLifecycleEventsEnabled" || method == "Page.setBypassCSP" || method == "Page.setInterceptFileChooserDialog" || method == "Target.setAutoAttach"
+    method == "Page.setLifecycleEventsEnabled" || method == "Page.setBypassCSP" || method == "Network.configureDurableMessages" || method == "Page.setInterceptFileChooserDialog" || method == "Target.setAutoAttach"
 }
 
 /// Whether a set up command of this kind is about the requests of a page. A context makes these for
@@ -1725,4 +1725,21 @@ priv fn cdp_picture(session: str, part: Option<(Rect, f64)>, beyond: bool, quali
 priv fn cdp_clear_background(session: str, on: bool, timeout_ms: u64) needs { Browser } fails { Error } {
     let params = if on { r#"{"color":{"r":0,"g":0,"b":0,"a":0}}"# } else { "{}" }
     let _ = cdp_call(session, "Emulation.setDefaultBackgroundColorOverride", params, timeout_ms)?
+}
+
+/// Where the document of `frame` starts, in the window of the session that has its `<iframe>`.
+priv fn cdp_frame_corner(session: str, frame: str, timeout_ms: u64) -> (f64, f64) needs { Browser } fails { Error } {
+    let ask = cdp_frame_owner_command(session, frame)
+    let owner = cdp_call(ask.session, ask.method, ask.params, timeout_ms)?
+    let box = try { cdp_owner_box_command(session, owner)? } catch { bad => fail unexpected_reply("DOM.getFrameOwner", bad) }
+    let reply = cdp_call(box.session, box.method, box.params, timeout_ms)?
+    try { cdp_box_corner(reply)? } catch { bad => fail unexpected_reply("DOM.getBoxModel", bad) }
+}
+
+// ---- Recording (0.4) ---------------------------------------------------------------------------
+
+/// Chrome keeps the bodies of all answers from now on, up to 100 MB each and 500 MB together, also when
+/// the page goes elsewhere.
+priv fn cdp_keep_bodies(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Network.configureDurableMessages", r#"{"maxTotalBufferSize":500000000,"maxResourceBufferSize":100000000}"#, COMMAND_TIMEOUT_MS)?
 }

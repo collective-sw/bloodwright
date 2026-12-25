@@ -189,15 +189,7 @@ priv fn in_window(l: Locator, seen: Probe, timeout_ms: u64) -> Probe needs { Bro
     while !inner.is_empty() && inner != main {
         // The process that has the `<iframe>` counts from the outermost frame that is its own.
         let holder = frame_above(frames, inner)
-        let ask = cdp_frame_owner_command(frame_name(page, holder, main), inner)
-        let owner = cdp_call(ask.session, ask.method, ask.params, timeout_ms)?
-        let (dx, dy) = try {
-            let box = cdp_owner_box_command(ask.session, owner)?
-            cdp_box_corner(cdp_call(box.session, box.method, box.params, timeout_ms)?)?
-        } catch {
-            std.json.Bad { at, field, expected, found } => fail unexpected_reply("DOM.getBoxModel", std.json.Bad { at, field, expected, found }),
-            other => fail other,
-        }
+        let (dx, dy) = cdp_frame_corner(frame_name(page, holder, main), inner, timeout_ms)?
         x += dx
         y += dy
         let process = home_of(page, holder, main)

@@ -19,11 +19,22 @@ pub struct HarOptions {
     /// The requests that it is for, as in `route`. `unroute` takes the same text.
     pub url: str = "**",
     pub not_found: WhenMissing = .Abort,
+    /// Answers nothing from the file. The servers answer, and `Context.close_and_save` writes the file
+    /// anew with what they said.
+    pub update: bool = false,
+    /// Where `update` puts the bodies.
+    pub update_content: HarContent = .Attach,
+    /// Whether `update` leaves out what is not needed to answer. See `HarRecording.minimal`.
+    pub update_minimal: bool = true,
 }
 
 /// One request of the file, with its answer.
 @derive(Eq, Show)
-priv struct Recorded { method: str, url: str, headers: Vec<(str, str)>, post_data: Option<str>, answer: Fulfillment }
+priv struct Recorded { method: str, url: str, headers: Vec<(str, str)>, post_data: Option<Vec<u8>>, answer: Fulfillment }
+
+/// The files that have the bodies of an entry, or nothing.
+@derive(Eq, Show)
+priv struct BodyFiles { answer: str, posted: str }
 
 @derive(Eq, Show)
 priv struct Archive { entries: Vec<Recorded>, not_found: WhenMissing }
@@ -34,16 +45,25 @@ priv struct Archive { entries: Vec<Recorded>, not_found: WhenMissing }
 /// body if there is one. Of several, the one counts whose headers are most like those of the request.
 /// Bodies can be in the file or in files beside it. A `.zip` must be unpacked first.
 pub fn Page.route_from_har(p: Page, path: str, options: HarOptions = HarOptions {}) needs { Browser, std.sys.Fs } fails { Error } {
+    if options.update {
+        if p.context.is_empty() { fail bad_har(path, "update needs a page of a context, because Context.close_and_save writes the file") }
+        return start_recording("route_from_har", "$CONTEXT_KEY${p.context}", split_session(p.session).0, updated_har(path, options))?
+    }
     Browser.change_page(p.session, .Route(har_route(path, options)?))
     refresh_stops(p.session)?
 }
 
 /// The same for every page of the context, also for those to come.
 pub fn Context.route_from_har(c: Context, path: str, options: HarOptions = HarOptions {}) needs { Browser, std.sys.Fs } fails { Error } {
+    if options.update { return start_recording("route_from_har", settings_key(c), "", updated_har(path, options))? }
     let route = har_route(path, options)?
     let key = settings_key(c)
     Browser.change_page(key, .Route(route))
     change_settings(c, Browser.page_state(key).settings.clone(), .Stops)?
+}
+
+priv fn updated_har(path: str, options: HarOptions) -> HarRecording {
+    HarRecording { path: path.clone(), url: options.url.clone(), content: options.update_content, minimal: options.update_minimal }
 }
 
 priv fn har_route(path: str, options: HarOptions) -> Route needs { std.sys.Fs } fails { Error } {
@@ -55,16 +75,19 @@ priv fn har_route(path: str, options: HarOptions) -> Route needs { std.sys.Fs } 
         std.Malformed { .. } => fail bad_har(path, "a body in it is not base64"),
     }
     let entries: Vec<Recorded> = []
-    for (entry, file) in move found {
-        if !file.is_empty() {
-            // The file may name what lies beside it, and nothing else.
-            if file.starts_with("/") || file.split("/").contains("..") { fail bad_har(path, "the body ${json_string(file)} is not in the folder of the file") }
-            entry.answer.body = har_file(path, std.path.join(std.path.parent(path) ?? ".", file))?
-        }
+    for (entry, files) in move found {
+        if !files.answer.is_empty() { entry.answer.body = har_body(path, files.answer)? }
+        if !files.posted.is_empty() { entry.post_data = .Some(har_body(path, files.posted)?) }
         entries.push(entry)
     }
     // What it says is in `archive`. `.Fallback` makes it go on top of a route with the same pattern.
     Route { pattern, reply: .Fallback, archive: .Some(Archive { entries, not_found: options.not_found }) }
+}
+
+/// The file may name what lies beside it, and nothing else.
+priv fn har_body(har: str, file: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if file.starts_with("/") || file.split("/").contains("..") { fail bad_har(har, "the body ${json_string(file)} is not in the folder of the file") }
+    har_file(har, std.path.join(std.path.parent(har) ?? ".", file))?
 }
 
 priv fn bad_har(path: str, why: str) -> Error { .Protocol { method: "route_from_har", detail: "${json_string(path)}: $why" } }
@@ -73,9 +96,9 @@ priv fn har_file(har: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Er
     try { std.sys.Fs.read(path)? } catch { e => fail bad_har(har, "cannot read ${if path == har { "it" } else { json_string(path) }}: ${std.text.ascii_lower_str(e.kind.message())}") }
 }
 
-/// The entries of a HAR file, each with the name of the file that has its body, or nothing.
-priv fn read_har(text: str) -> Vec<(Recorded, str)> fails { std.json.Bad, std.Malformed } {
-    let found: Vec<(Recorded, str)> = []
+/// The entries of a HAR file, each with the names of the files that have its bodies.
+priv fn read_har(text: str) -> Vec<(Recorded, BodyFiles)> fails { std.json.Bad, std.Malformed } {
+    let found: Vec<(Recorded, BodyFiles)> = []
     let entries = std.json.Cursor.new(text).field("log")?.field("entries")?
     while entries.next_elem()? is .Some(entry) {
         let request = entry.field("request")?
@@ -94,13 +117,22 @@ priv fn read_har(text: str) -> Vec<(Recorded, str)> fails { std.json.Bad, std.Ma
         if response.opt_field("content")? is .Some(content) {
             let body = content.str_or("text", "")?
             file = content.str_or("_file", "")?
-            if content.str_or("encoding", "")? == "base64" { answer.body = std.enc.base64_decode_vec(body, .Standard)? } else { answer.body = std.bytes.of_str(body) }
+            answer.body = har_bytes(content, body)?
             if value_of(answer.headers, "content-type").is_none() { answer.content_type = content.str_or("mimeType", "")? }
         }
-        let post_data: Option<str> = if request.opt_field("postData")? is .Some(posted) { posted.opt_str("text")? } else { .None }
-        found.push((Recorded { method: request.field("method")?.as_str()?, url: request.field("url")?.as_str()?, headers: har_headers(request)?, post_data, answer }, file))
+        let posted_file = ""
+        let post_data: Option<Vec<u8>> = .None
+        if request.opt_field("postData")? is .Some(posted) {
+            posted_file = posted.str_or("_file", "")?
+            if posted.opt_str("text")? is .Some(body) { post_data = .Some(har_bytes(posted, body)?) }
+        }
+        found.push((Recorded { method: request.field("method")?.as_str()?, url: request.field("url")?.as_str()?, headers: har_headers(request)?, post_data, answer }, BodyFiles { answer: file, posted: posted_file }))
     }
     found
+}
+
+priv fn har_bytes(content: std.json.Cursor, text: str) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
+    if content.str_or("encoding", "")? == "base64" { std.enc.base64_decode_vec(text, .Standard)? } else { std.bytes.of_str(text) }
 }
 
 /// The headers of one side. HTTP/2 has some that begin with a colon and that nobody can send.
@@ -120,13 +152,13 @@ priv fn har_headers(side: std.json.Cursor) -> Vec<(str, str)> fails { std.json.B
 
 /// What the file says about the request. `None`: it is up to others.
 priv fn from_archive(archive: Archive, case: Case) -> Option<Verdict> {
-    let wanted: Option<str> = if case.changes.post_data is .Some(body) { .Some(std.text.from_utf8_slice(body) ?? "") } else { paused_body(case.paused.raw) }
+    let wanted: Option<Vec<u8>> = if case.changes.post_data is .Some(body) { .Some(body.clone()) } else { paused_bytes(case.paused.raw) }
     let headers = changed_headers(case) ?? paused_headers(case.paused.raw)
     let best: Option<Recorded> = .None
     let most: u64 = 0
     for entry in archive.entries {
         if entry.method != case_method(case) || entry.url != case_url(case) { continue }
-        if entry.method == "POST" && case.paused.asks_for.is_none() && wanted.is_some() && entry.post_data.is_some() && entry.post_data != wanted { continue }
+        if entry.method == "POST" && case.paused.asks_for.is_none() && !same_body(entry, wanted, headers) { continue }
         let same = 1 + same_headers(entry.headers, headers)
         if same > most {
             most = same
@@ -143,7 +175,45 @@ priv fn same_headers(recorded: Vec<(str, str)>, headers: Vec<(str, str)>) -> u64
     same
 }
 
+/// Whether the recorded body and that of the request are the same, or one of them has none.
+priv fn same_body(entry: Recorded, wanted: Option<Vec<u8>>, headers: Vec<(str, str)>) -> bool {
+    let .Some(old) = entry.post_data else { return true }
+    let .Some(new) = wanted else { return true }
+    if old == new { return true }
+    // A form with files has a mark between its parts that the browser makes up each time.
+    let (old_mark, new_mark) = (form_mark(entry.headers), form_mark(headers))
+    if old_mark.is_empty() || new_mark.is_empty() || old_mark.len() != new_mark.len() || old.len() != new.len() { return false }
+    let (from, to) = (std.bytes.of_str(old_mark), std.bytes.of_str(new_mark))
+    let at: u64 = 0
+    while at < old.len() {
+        if starts_at(old, from, at) && starts_at(new, to, at) { at += from.len() } else {
+            if old[at] != new[at] { return false }
+            at += 1
+        }
+    }
+    true
+}
+
+priv fn starts_at(bytes: Vec<u8>, part: Vec<u8>, at: u64) -> bool {
+    if at + part.len() > bytes.len() { return false }
+    for i in 0..part.len() { if bytes[at + i] != part[i] { return false } }
+    true
+}
+
+/// The mark between the parts of a form, from its `Content-Type`. Empty when it is none.
+priv fn form_mark(headers: Vec<(str, str)>) -> str {
+    let kind = value_of(headers, "content-type") ?? ""
+    if kind.contains("multipart/form-data") { cut(cut(kind, "boundary=").1, ";").0 } else { "" }
+}
+
 priv fn paused_body(raw: str) -> Option<str> { try { kept(raw)?.field("request")?.opt_str("postData")? } catch { std.json.Bad { .. } => .None } }
+
+/// The body of a stopped request: its bytes, or its text when Chrome tells only that.
+priv fn paused_bytes(raw: str) -> Option<Vec<u8>> {
+    let coded = try { posted_parts(kept(raw)?)? } catch { std.json.Bad { .. } => .None }
+    if coded is .Some(parts) { return joined_parts(parts) }
+    if paused_body(raw) is .Some(body) { .Some(std.bytes.of_str(body)) } else { .None }
+}
 
 /// A request that a redirect of a HAR file has led to belongs to that file as well.
 priv fn note_redirect(mut s: PageState, case: Case, verdict: Verdict) {

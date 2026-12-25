@@ -94,7 +94,7 @@ priv const MAX_EARLY: u64 = 100
 priv struct Flight { id: str, frame: str, loader: str, what: str }
 
 /// What the browser connection remembers of the requests of one page.
-priv struct Traffic { exchanges: Vec<Exchange> = [], flights: Vec<Flight> = [], changed_ms: u64 = 0, last_number: u64 = 0, early: Vec<Early> = [] }
+priv struct Traffic { exchanges: Vec<Exchange> = [], flights: Vec<Flight> = [], changed_ms: u64 = 0, last_number: u64 = 0, early: Vec<Early> = [], limit: u64 = MAX_EXCHANGES }
 
 /// A question about the remembered requests of a page.
 pub enum TrafficQuery {
@@ -112,6 +112,8 @@ pub enum TrafficQuery {
     Steps(str),
     /// As `NextRequest`, among those that came to a good end (`true`) or to a bad one.
     NextEnded(RequestPattern, bool),
+    /// All that a context has recorded for a HAR file, oldest first.
+    Recorded,
 }
 
 priv fn find_exchanges(mut t: Traffic, query: TrafficQuery) -> Vec<Exchange> {
@@ -152,6 +154,8 @@ priv fn find_exchanges(mut t: Traffic, query: TrafficQuery) -> Vec<Exchange> {
                 return [t.exchanges[i].clone()]
             }
         },
+        // `mux_exchanges` sees to this one.
+        .Recorded => {},
     }
     found
 }
@@ -168,7 +172,7 @@ priv fn request_sent(mut t: Traffic, move sent: Sent, now_ms: u64) {
     request_ended(mut t, sent.id, now_ms)
     let what = "${sent.request.method} ${sent.request.url}"
     if sent.counts { t.flights.push(Flight { id: sent.id.clone(), frame: sent.frame.clone(), loader: sent.loader.clone(), what }) }
-    if t.exchanges.len() >= MAX_EXCHANGES {
+    if t.exchanges.len() >= t.limit {
         // The documents stay, for `goto_status`.
         let oldest: u64 = 0
         for i in 0..t.exchanges.len() { if !t.exchanges[i].navigation { oldest = i; break } }
