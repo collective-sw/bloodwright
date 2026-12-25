@@ -74,27 +74,27 @@ priv fn read_globs(glob: str) -> Vec<Vec<Piece>> fails { BadGlob } {
         i += 1
         match byte {
             '\\' if i < glob.len() => {
-                extend(mut current, .Byte(glob.byte(i)))
+                add_piece(mut current, .Byte(glob.byte(i)))
                 i += 1
             },
             '*' => {
                 while i < glob.len() && glob.byte(i) == '*' { i += 1 }
-                if i - here == 1 { extend(mut current, .Run) }
+                if i - here == 1 { add_piece(mut current, .Run) }
                 else if i < glob.len() && glob.byte(i) == '/' {
                     // "**/" also stands for nothing at all, when a slash is before it.
                     let whole_part = here > 0 && glob.byte(here - 1) == '/'
                     i += 1
                     if whole_part {
                         let without = current.clone()
-                        extend(mut current, .One)
-                        extend(mut current, .Any)
-                        extend(mut current, .Byte('/'))
+                        add_piece(mut current, .One)
+                        add_piece(mut current, .Any)
+                        add_piece(mut current, .Byte('/'))
                         for one in move without { current.push(one) }
                     } else {
-                        extend(mut current, .Any)
-                        extend(mut current, .Byte('/'))
+                        add_piece(mut current, .Any)
+                        add_piece(mut current, .Byte('/'))
                     }
-                } else { extend(mut current, .Any) }
+                } else { add_piece(mut current, .Any) }
             },
             '{' => {
                 if in_braces { fail BadGlob { why: "braces in braces are not supported" } }
@@ -116,7 +116,7 @@ priv fn read_globs(glob: str) -> Vec<Vec<Piece>> fails { BadGlob } {
                 before = [[]]
                 inside = []
             },
-            _ => extend(mut current, .Byte(byte)),
+            _ => add_piece(mut current, .Byte(byte)),
         }
         if current.len() > MAX_GLOBS { fail BadGlob { why: "it stands for more than $MAX_GLOBS patterns" } }
     }
@@ -125,7 +125,7 @@ priv fn read_globs(glob: str) -> Vec<Vec<Piece>> fails { BadGlob } {
 }
 
 /// Puts `piece` at the end of each of `globs`.
-priv fn extend(mut globs: Vec<Vec<Piece>>, piece: Piece) {
+priv fn add_piece(mut globs: Vec<Vec<Piece>>, piece: Piece) {
     for glob in mut globs { glob.push(piece) }
 }
 
