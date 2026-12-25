@@ -23,6 +23,10 @@ pub enum Error {
     Protocol { method: str, detail: str },
     /// A snapshot differs from its baseline, or there was no usable baseline to compare it with.
     Snapshot { name: str, detail: str },
+    /// A check of a value does not hold, such as `expect_equal`, or a check of a test's own.
+    Check { detail: str },
+    /// `skip` has ended the test here. `run_test` and `page_test` make a skipped test of it.
+    Skipped { reason: str },
 }
 
 /// The longest piece of page content a message quotes, in characters.
@@ -59,6 +63,8 @@ pub fn Error.message(e: Error) -> str {
         .Decode { detail } => "JavaScript result has the wrong shape: ${quoted(detail)}",
         .Protocol { method, detail } => "$method failed: $detail",
         .Snapshot { name, detail } => "snapshot $name: $detail",
+        .Check { detail } => detail.clone(),
+        .Skipped { reason } => if reason.is_empty() { "the test was skipped" } else { "the test was skipped: $reason" },
     }
 }
 
