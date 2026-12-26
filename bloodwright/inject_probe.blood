@@ -1,0 +1,537 @@
+// JavaScript for the page: the probe that finds the elements of a locator, and the wait around it.
+// `inject.blood` says how they are used.
+
+namespace bloodwright
+
+/// Runs the probe `look`. When its answer is one that a wait asks for again, this waits in the page for
+/// as long as the wait would pause before its next look: `slice` ms, and not beyond the `until` ms that
+/// are left of it. It looks again when the document has changed, so the wait ends when the page is ready
+/// and not at the first look after that. The answer is the last one, with the time it waited.
+///
+/// Only changes of the document itself are seen, and not those in a frame or behind a shadow root, a
+/// value that was typed or a style that an animation changed. For those, the wait looks as often as
+/// it does without this.
+///
+/// A look that took long is not repeated soon, so that a page that changes all the time is not kept
+/// from its work. Timers wait for up to a second in a page that nobody sees and in a frame of another
+/// site, so there the wait pauses by itself.
+priv const PATIENT_JS: str = r#"(async (look, slice, until) => {
+  // The time of an event is real, also when the clock of the page stands still.
+  const now = () => new Event("now").timeStamp, begun = now();
+  let answer = await look(), seen = now(), cost = seen - begun;
+  const over = () => ["ready", "invalid", "ambiguous", "unusable", "no kit", "no engine", "another site"].includes(answer?.state);
+  const first = seen, end = Math.min(first + slice, begun + until);
+  if (!answer || over() || end - first < 1 || self !== top || document.visibilityState !== "visible") return answer;
+  let changed = false, wake = null;
+  const observer = new MutationObserver(() => { changed = true; wake?.(); });
+  observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  // Not `setTimeout`, which a page can replace and which its clock holds back.
+  const task = (delay, early) => new Promise(done => {
+    if (early) wake = done;
+    scheduler.postTask(done, { delay: Math.max(0, Math.ceil(delay)), priority: "user-blocking" });
+  });
+  try {
+    for (;;) {
+      if (!changed) await task(end - now(), true);
+      wake = null;
+      const next = seen + Math.max(4, 4 * cost);
+      if (!changed || next >= end) break;
+      // A look gets a task of its own, as one from outside has.
+      await task(next - now(), false);
+      const start = now();
+      answer = await look();
+      seen = now();
+      cost = seen - start;
+      // What the look itself changed is no news.
+      observer.takeRecords();
+      changed = false;
+      if (over() || seen >= end) break;
+    }
+  } finally { observer.disconnect(); }
+  return { ...answer, waited: Math.round(now() - first) };
+})"#
+
+/// Finds elements and hands them to `look(it, arg, tools)`: the one element that is meant, or all
+/// of them as an array when `every` is true. `look` may be async, and what it returns is added to
+/// the answer.
+///
+/// When a step leads into a frame of another site, no script here can follow. The frame is kept for
+/// `KEPT_FRAME_JS`, and the answer is `another site` with the number of the steps that are done. `by` is
+/// then `steps from 2` in the document of that frame, and `want` is still all of the steps.
+///
+/// `by`, `want` and `index` are one step, or `by` is `steps` and `want` an array of them. The first
+/// step searches the document, and each further one searches what the step before it found, or
+/// filters that. A step of the kind `frame` goes on in the documents of the frames it found.
+/// Steps that ask for a role, a name or a label need `ROLES_JS` as `roles`.
+///
+/// `text` and `words` read what the document says and not what the page shows, as Playwright does: CSS
+/// changes nothing about it, and hidden text counts. They end at the smallest elements.
+///
+/// Every search but XPath goes into open shadow roots. What a page with none of them pays for that
+/// is one look at each of its elements.
+priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) => {
+  class Stop { constructor(answer) { this.answer = answer; } }
+  const stop = answer => { throw new Stop(answer); };
+  const cut = (text, max) => Array.from(text.slice(0, 2 * max)).slice(0, max).join("");
+  // Without the characters that nobody sees: a soft hyphen and a space of no width.
+  const squeeze = text => text.replace(/[\u200b\u00ad]/g, "").trim().replace(/\s+/g, " ");
+  // Open shadow roots. An element in one has no parent there, only a host around it.
+  const shadowed = new Map();
+  const hasShadows = doc => {
+    if (!shadowed.has(doc)) shadowed.set(doc, [...doc.querySelectorAll("*")].some(el => el.shadowRoot));
+    return shadowed.get(doc);
+  };
+  // `scope` and every shadow root in it.
+  const rootsKnown = new Map();
+  const rootsOf = scope => {
+    if (!hasShadows(scope.ownerDocument ?? scope)) return [scope];
+    if (!rootsKnown.has(scope)) rootsKnown.set(scope, findRoots(scope));
+    return rootsKnown.get(scope);
+  };
+  const findRoots = scope => {
+    const roots = [scope];
+    if (scope.shadowRoot) roots.push(...rootsOf(scope.shadowRoot));
+    for (const el of scope.querySelectorAll("*")) if (el.shadowRoot) roots.push(...rootsOf(el.shadowRoot));
+    return roots;
+  };
+  const above = el => el.parentElement ?? el.getRootNode().host ?? null;
+  // The same as the page is drawn: what fills a slot is in the slot.
+  const around = el => el.assignedSlot ?? above(el);
+  const within = (outer, inner) => {
+    if (outer.contains(inner)) return true;
+    for (let at = inner; at; at = around(at)) if (at === outer) return true;
+    return false;
+  };
+  // Whether a shadow root is on `el` or anywhere in it.
+  const holders = new Map();
+  const holdsRoot = el => {
+    const doc = el.ownerDocument;
+    if (!holders.has(doc)) {
+      const all = new Set();
+      for (const { host } of rootsOf(doc)) for (let at = host; at && !all.has(at); at = above(at)) all.add(at);
+      holders.set(doc, all);
+    }
+    return holders.get(doc).has(el);
+  };
+  const nearest = (el, css) => {
+    for (let at = el; at; at = at.getRootNode().host) { const found = at.closest(css); if (found) return found; }
+    return null;
+  };
+  const focusedIn = el => el.getRootNode().activeElement;
+  // Whether `a` comes before `b`, with a host before what is in it, and that before its children.
+  const inOrder = (a, b) => {
+    const pathOf = el => { const path = [el]; for (let host = el; (host = host.getRootNode().host);) path.unshift(host); return path; };
+    if (a.getRootNode() !== b.getRootNode()) {
+      const [left, right] = [pathOf(a), pathOf(b)], end = Math.min(left.length, right.length) - 1;
+      let i = 0;
+      while (i < end && left[i] === right[i]) i++;
+      [a, b] = [left[i], right[i]];
+      if (a === b) return left.length - right.length;
+    }
+    return a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+  };
+  const sorted = found => [...new Set(found)].sort(inOrder);
+  // `innerText` leaves out what is in shadow roots, so there the text is put together by hand.
+  const drawnText = el => {
+    if (el.localName === "br") return "\n";
+    if (el.localName !== "slot" && !holdsRoot(el)) return el.innerText ?? el.textContent;
+    const nodes = el.shadowRoot ? el.shadowRoot.childNodes : el.localName === "slot" && el.assignedNodes().length ? el.assignedNodes() : el.childNodes;
+    let text = "";
+    for (const node of nodes) {
+      if (node.nodeType === Node.TEXT_NODE) text += node.data.replace(/\s+/g, " ");
+      if (node.nodeType !== Node.ELEMENT_NODE || ["script", "style", "template"].includes(node.localName)) continue;
+      const { display } = getComputedStyle(node);
+      if (display !== "none") text += display.startsWith("inline") || display === "contents" ? drawnText(node) : `\n${drawnText(node)}\n`;
+    }
+    return text;
+  };
+  const textOf = el => {
+    if (holdsRoot(el) || el.localName === "slot") return drawnText(el).replace(/[ \t]*\n\s*/g, "\n").replace(/ +/g, " ").trim();
+    if (el.innerText !== undefined) return el.innerText.trim();
+    const copy = el.cloneNode(true);
+    for (const unseen of copy.querySelectorAll("script, style, title, desc, metadata")) unseen.remove();
+    return copy.textContent.trim();
+  };
+  // Scripts, styles and the head are no text, and the text of a button is its value.
+  const unread = el => ["script", "noscript", "style", "head"].includes(el.localName) || el.ownerDocument.head?.contains(el);
+  const isButton = el => el.localName === "input" && ["submit", "button"].includes(el.type);
+  // Every element whose `textContent` is something else, for what is somewhere in it.
+  const mixed = new Map();
+  const isMixed = el => {
+    const doc = el.ownerDocument;
+    if (!mixed.has(doc)) {
+      const all = new Set(), mark = el => { for (let at = el; at && !all.has(at); at = above(at)) all.add(at); };
+      for (const root of rootsOf(doc)) {
+        if (root.host) mark(root.host);
+        for (const el of root.querySelectorAll("script, noscript, style, head, input[type=submit], input[type=button]")) mark(el);
+      }
+      mixed.set(doc, all);
+    }
+    return mixed.get(doc).has(el);
+  };
+  // All the text in an element, seen or not, and after it the text in its shadow root.
+  const textsKnown = new Map();
+  const fullText = el => {
+    if (!isMixed(el)) return el.textContent;
+    if (!textsKnown.has(el)) textsKnown.set(el, unread(el) ? "" : isButton(el) ? el.value : joined(el) + (el.shadowRoot ? joined(el.shadowRoot) : ""));
+    return textsKnown.get(el);
+  };
+  const joined = parent => [...parent.childNodes].map(node => node.nodeType === Node.TEXT_NODE ? node.data : node.nodeType === Node.ELEMENT_NODE ? fullText(node) : "").join("");
+  // The texts that are directly in an element, between the elements in it.
+  const ownTexts = el => {
+    const texts = [""];
+    if (isButton(el)) return [el.value];
+    for (const node of el.childNodes) if (node.nodeType === Node.TEXT_NODE) texts[texts.length - 1] += node.data; else if (node.nodeType === Node.ELEMENT_NODE) texts.push("");
+    return texts;
+  };
+  const nameOf = el => {
+    const id = el.getAttribute("id"), first = el.classList[0];
+    return cut(`<${el.localName}${id ? `#${id}` : first ? `.${first}` : ""}`, 59) + ">";
+  };
+  const frameOf = el => el.ownerDocument.defaultView?.frameElement ?? null;
+  const hiddenWhy = el => {
+    const box = el.getBoundingClientRect(), { visibility } = getComputedStyle(el), frame = frameOf(el);
+    if (el.getClientRects().length === 0) return "is not displayed";
+    if (box.width === 0 || box.height === 0) return "has an empty box";
+    if (visibility !== "visible") return `has visibility: ${visibility}`;
+    const why = frame && hiddenWhy(frame);
+    return why ? `is in a frame that ${why}` : "";
+  };
+  // A disabled button does not pass clicks on to what is in it. A disabled fieldset disables its
+  // controls, which then say so themselves, and nothing else.
+  const isDisabled = el => nearest(el, ":disabled:not(fieldset), [aria-disabled=true]") !== null;
+  // The element and the frames it is in, the outermost first. The document of each starts at `x`, `y`
+  // of the window, and one of its pixels is `sx` wide and `sy` high there.
+  const placesOf = el => {
+    const nodes = [];
+    for (let node = el; node; node = frameOf(node)) nodes.unshift(node);
+    let at = { x: 0, y: 0, sx: 1, sy: 1 };
+    return nodes.map(node => {
+      const place = { node, ...at };
+      if (node !== el) {
+        const box = node.getBoundingClientRect(), style = getComputedStyle(node);
+        const sx = box.width / node.offsetWidth || 1, sy = box.height / node.offsetHeight || 1;
+        at = {
+          x: at.x + at.sx * (box.x + sx * (node.clientLeft + parseFloat(style.paddingLeft))),
+          y: at.y + at.sy * (box.y + sy * (node.clientTop + parseFloat(style.paddingTop))),
+          sx: at.sx * sx, sy: at.sy * sy,
+        };
+      }
+      return place;
+    });
+  };
+  const boxOf = el => {
+    const { x, y, sx, sy } = placesOf(el).at(-1), box = el.getBoundingClientRect();
+    return { x: x + sx * box.x, y: y + sy * box.y, width: sx * box.width, height: sy * box.height };
+  };
+  // How much of the element is in the window, from 0 to 1, without what a scrolled box cuts off.
+  const ratioOf = el => new Promise(done => {
+    const observer = new (el.ownerDocument.defaultView.IntersectionObserver)(seen => {
+      observer.disconnect();
+      done(seen.at(-1).intersectionRatio);
+    });
+    observer.observe(el);
+  });
+  // The outermost window around the element that a script here can look into: that of the page, or
+  // that of a frame of another site.
+  const outermost = el => {
+    let view = el.ownerDocument.defaultView;
+    while (view?.frameElement) view = view.parent;
+    return view;
+  };
+  // Whether the element is in a frame of another site, or in a frame in one.
+  const inFarFrame = el => {
+    const view = outermost(el);
+    return !!view && view !== view.parent;
+  };
+  // Whether a frame of another site is somewhere in `view`. A page cannot give its window a number
+  // as a name, and no script gets the document of another site.
+  const holdsFarFrame = view => {
+    for (let i = 0, kid; (kid = view[i]); i++) {
+      try { void kid.document; } catch { return true; }
+      if (holdsFarFrame(kid)) return true;
+    }
+    return false;
+  };
+  // Waits until the browser draws the document of the element. False when that does not happen.
+  //
+  // Outside the window of the page, Chrome draws no frame of another site, and such a frame cannot see
+  // that it is there. So this scrolls to the element until it is drawn, also what is around the frame.
+  const drawn = el => new Promise(done => {
+    let over = false;
+    // The time of an event is real, also when the clock of the page stands still.
+    const now = () => new Event("now").timeStamp, begun = now();
+    const end = good => { over = true; done(good); };
+    (globalThis.__bloodwrightClock?.frame ?? requestAnimationFrame)(() => end(true));
+    if (!inFarFrame(el)) return;
+    const show = () => {
+      if (over) return;
+      // Chrome can let the timers there wait for a second.
+      if (now() - begun > 400) return end(false);
+      el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      scheduler.postTask(show, { delay: 100 });
+    };
+    show();
+  });
+  // An animation that began after the first look has not shown yet that it moves the element. On a
+  // busy machine, one that is new can stand at its start for some frames.
+  const beganAfter = thens => thens.some(({ node, then }) => node.ownerDocument.getAnimations().some(a =>
+    a.playState === "running" && a.timeline === node.ownerDocument.timeline && a.effect?.target?.contains(node) &&
+    (a.startTime === null || a.startTime > then - 1)));
+  // Why the element does not stay where it is, or nothing when it does. With `force` it only has to be
+  // drawn once.
+  //
+  // What moves with the frames stands still between two of them: an animation, a transition, a callback
+  // of `requestAnimationFrame`. So the place at the first look is the place of the last frame, and the
+  // next frame tells whether the element moves. One that did move gets a second look, from that frame to
+  // the one after it: a page may put a menu in its place only in the first frame after it has made it.
+  const atRest = async (el, force = false) => {
+    const box = () => Object.values(boxOf(el)).join(" ");
+    // With a frame of another site in the window, Chrome itself decides which of them gets the mouse
+    // or a finger, and it goes by what it has drawn. So what the page is like now is drawn first.
+    // Without that a click on a button that was just made, or just scrolled to, lands in the frame
+    // that was there before.
+    const view = outermost(el);
+    if (view && (view !== view.parent || holdsFarFrame(view)) && !await drawn(el)) return "outside the window";
+    for (const last of [false, true]) {
+      const before = box(), then = document.timeline.currentTime;
+      const thens = placesOf(el).map(({ node }) => ({ node, then: node.ownerDocument.timeline.currentTime }));
+      // In a frame of the same moment nothing has moved. A page that drew nothing for a while gets such a
+      // frame at once, and a browser that has just started can run two of them.
+      do if (!await drawn(el)) return "outside the window"; while (document.timeline.currentTime < then + 1);
+      if (!el.isConnected || !el.ownerDocument.defaultView) return "removed";
+      if (force || (box() === before && !beganAfter(thens))) return "";
+      if (last) return "moving";
+    }
+  };
+  // Whether a text is the one that `how` and `want` ask for.
+  const matcher = ([how, want, flags]) => {
+    const wanted = squeeze(want);
+    if (how === "same" && !flags) return text => text === want;
+    if (flags && how !== "pattern") {
+      const test = matcher([how, want.toLowerCase()]);
+      return text => test(text.toLowerCase());
+    }
+    if (how === "exact") return text => squeeze(text) === wanted;
+    if (how === "has") return text => squeeze(text).includes(wanted);
+    if (how === "part") return text => squeeze(text).toLowerCase().includes(wanted.toLowerCase());
+    let pattern;
+    try { pattern = new RegExp(want, flags); } catch (e) { stop({ state: "invalid", detail: `not a valid pattern: ${e.message}` }); }
+    return text => squeeze(text).search(pattern) >= 0;
+  };
+  // The smallest elements whose text passes `test`, the scopes themselves among them. Nothing in an
+  // element whose text does not pass `leads` can pass `test`.
+  const byText = (scopes, test, leads = test) => {
+    const found = [];
+    const visit = el => {
+      const text = unread(el) ? null : fullText(el), place = found.length;
+      if (text === null || !leads(text)) return false;
+      let deeper = false;
+      for (const child of [...el.shadowRoot?.children ?? [], ...el.children]) if (visit(child)) deeper = true;
+      // A slot has no box, so the text in it belongs to the element around it.
+      if (el.localName === "slot") return deeper;
+      const passes = test(text);
+      if (passes && !deeper) found.splice(place, 0, el);
+      return passes;
+    };
+    // A document has no element yet while it is replaced by the next one.
+    for (const scope of scopes) { const top = scope.nodeType === Node.DOCUMENT_NODE ? scope.documentElement : scope; if (top) visit(top); }
+    return found;
+  };
+  // What `text="Save"` finds: every element with this text directly in it.
+  const byOwnText = (scopes, want) => {
+    const wanted = squeeze(want);
+    const has = el => !unread(el) && ownTexts(el).some(text => squeeze(text) === wanted);
+    return [...scopes.filter(scope => scope.nodeType === Node.ELEMENT_NODE && has(scope)), ...byCss(scopes, "*", has)];
+  };
+  const ONLY_PLAYWRIGHT = "uses selector syntax that only Playwright has; chain calls such as filter_text, nth and by_role instead";
+  // A selector as lists of `[combinator, compound]`, one list for each part between commas.
+  const partsOf = css => {
+    const lists = [[]];
+    let text = "", joint = "", depth = 0, quote = "";
+    const flush = () => { if (text) { lists.at(-1).push([joint, text]); text = ""; joint = " "; } };
+    for (let i = 0; i < css.length; i++) {
+      const c = css[i];
+      if (c === "\\") text += c + css[++i];
+      else if (quote) { text += c; if (c === quote) quote = ""; }
+      else if (c === '"' || c === "'") { text += c; quote = c; }
+      else if (depth > 0 || !/[\s>+~,]/.test(c)) { text += c; if ("([".includes(c)) depth++; if (")]".includes(c)) depth--; }
+      else {
+        flush();
+        if (c === ",") { lists.push([]); joint = ""; } else if (c.trim()) joint = c;
+      }
+    }
+    flush();
+    return lists;
+  };
+  const fits = (el, parts, i = parts.length - 1) => {
+    if (!el.matches(parts[i][1])) return false;
+    if (i === 0) return true;
+    const joint = parts[i][0], next = joint === " " || joint === ">" ? above : el => el.previousElementSibling;
+    for (let at = next(el); at; at = next(at)) {
+      if (fits(at, parts, i - 1)) return true;
+      if (joint === ">" || joint === "+") return false;
+    }
+    return false;
+  };
+  // Those that pass `keep`, which comes before putting them in order, because that is slow for many.
+  const byCss = (scopes, css, keep = () => true) => {
+    try {
+      const found = scopes.flatMap(scope => rootsOf(scope).flatMap(root => [...root.querySelectorAll(css)])).filter(keep);
+      if (!scopes.some(scope => rootsOf(scope).length > 1 || scope.getRootNode().host)) return found;
+      // One root at a time finds nothing for `article .name` when only `.name` is in a shadow root.
+      const wide = partsOf(css).filter(parts => parts.length > 1);
+      const all = wide.length ? scopes.flatMap(scope => rootsOf(scope).flatMap(root => [...root.querySelectorAll("*")])) : [];
+      return sorted([...found, ...all.filter(el => wide.some(parts => fits(el, parts)) && keep(el))]);
+    } catch (e) {
+      if (e instanceof Stop) throw e;
+      const own = /^\w+=|>>|:has-text\(|:text(-\w+)?\(|:visible\b|:nth-match\(/.test(css);
+      const why = own ? ONLY_PLAYWRIGHT : "is not a valid CSS selector";
+      return stop({ state: "invalid", detail: own || deep ? `${JSON.stringify(css)} ${why}` : "" });
+    }
+  };
+  const byPath = (scopes, path) => {
+    const found = [];
+    for (const scope of scopes) {
+      const inside = path.startsWith("/") && scope.nodeType !== Node.DOCUMENT_NODE ? `.${path}` : path;
+      let nodes;
+      try { nodes = (scope.ownerDocument ?? scope).evaluate(inside, scope, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE); }
+      catch { stop({ state: "invalid", detail: `${JSON.stringify(path)} is not a valid XPath that finds elements` }); }
+      for (let i = 0; i < nodes.snapshotLength; i++) if (nodes.snapshotItem(i).nodeType === Node.ELEMENT_NODE) found.push(nodes.snapshotItem(i));
+    }
+    return found;
+  };
+  // What `text=` is followed by: a part of the text, a whole text in quotes, or `/a pattern/i`.
+  const byTextSelector = (scopes, text) => {
+    const [, source, flags] = /^\/(.*)\/([a-z]*)$/s.exec(text) ?? [];
+    if (source !== undefined) return byWords(scopes, ["pattern", source, flags]);
+    return text.length > 1 && /^["']/.test(text) && text.endsWith(text[0]) ? byOwnText(scopes, text.slice(1, -1)) : byWords(scopes, ["part", text]);
+  };
+  const byWords = (scopes, words) => {
+    const test = matcher(words);
+    return byText(scopes, test, words[0] === "exact" ? matcher(["has", words[1]]) : words[0] === "part" ? test : () => true);
+  };
+  const bySelector = (scopes, selector) => {
+    const text = selector.trim();
+    if (/^(\(*\/\/|\.\.)/.test(text)) return byPath(scopes, text);
+    if (text.startsWith("xpath=")) return byPath(scopes, text.slice(6).trim());
+    if (text.startsWith("text=")) return byTextSelector(scopes, text.slice(5).trim());
+    const [, name, body] = /^([\w-]+)=(.*)$/s.exec(text) ?? [];
+    if (name && name !== "css") return byEngine(scopes, text, name, body);
+    return byCss(scopes, text.startsWith("css=") ? text.slice(4) : selector);
+  };
+  // An engine of `register_selector`. The library brings it when this document has none of the name.
+  const byEngine = (scopes, text, name, body) => {
+    const engine = globalThis[Symbol.for("bloodwright.engines")]?.get(name);
+    if (!engine) stop({ state: "no engine", what: name, detail: `${JSON.stringify(text)} ${ONLY_PLAYWRIGHT}` });
+    try {
+      const found = scopes.flatMap(scope => engine.queryAll ? [...engine.queryAll(scope, body)] : [engine.query(scope, body)]);
+      return [...new Set(found)].filter(el => el?.nodeType === Node.ELEMENT_NODE);
+    } catch (e) { return stop({ state: "invalid", detail: `the selector engine ${JSON.stringify(name)} failed: ${e?.message ?? e}` }); }
+  };
+  // `done` is how many steps lead here, or 0 for a locator inside another.
+  const enter = (frame, done) => {
+    const no = detail => stop({ state: "unusable", element: nameOf(frame), detail });
+    if (frame.contentDocument === undefined) no("is not a frame");
+    if (frame.contentDocument === null) {
+      if (!done) no("is a frame from another site, and a locator inside another cannot look into it");
+      window[Symbol.for("bloodwright.frame")] = frame;
+      stop({ state: "another site", element: nameOf(frame), detail: String(done) });
+    }
+    return frame.contentDocument.documentElement;
+  };
+  const byRole = (scopes, name, hidden) => {
+    const role = about.known(name);
+    if (!role) stop({ state: "invalid", detail: `${JSON.stringify(name)} is not an ARIA role` });
+    return byCss(scopes, "*", el => about.roleOf(el) === role && (hidden || about.inTree(el)));
+  };
+  const FIND = {
+    "css": bySelector,
+    "test id": (scopes, id) => byCss(scopes, `[${globalThis.__bloodwrightTestId ?? "data-testid"}="${CSS.escape(id)}"]`),
+    "text": (scopes, text) => byWords(scopes, ["part", text]),
+    "words": byWords,
+    "label": (scopes, words) => {
+      const test = matcher(words);
+      return byCss(scopes, `[aria-label], [aria-labelledby], ${about.LABELABLE}`, el => about.labelsOf(el, fullText).some(test));
+    },
+    "attribute": (scopes, [name, words]) => { const test = matcher(words); return byCss(scopes, `[${name}]`, el => test(el.getAttribute(name))); },
+    "role": (scopes, name) => byRole(scopes, name, false),
+    "any role": (scopes, name) => byRole(scopes, name, true),
+    "frame": bySelector,
+    // The element that a handle keeps, whatever has become of it. `attached` asks that it is in a page.
+    "kept": (_, [key, attached]) => {
+      const el = globalThis[Symbol.for("bloodwright.kept")]?.things.get(key);
+      if (!el) stop({ state: "invalid", detail: "the element is gone: its handle was disposed, or the page has gone to another document" });
+      if (attached && !(el.isConnected && el.ownerDocument.defaultView)) stop({ state: "invalid", detail: "the element is not attached to the document any more" });
+      return [el];
+    },
+  };
+  const keepText = (found, words, want) => { const test = matcher(words); return found.filter(el => test(fullText(el)) === want); };
+  // A locator in a locator is searched in the documents where we are, unless it goes into frames.
+  const others = (inner, docs) => {
+    if (!inner.some(([kind]) => kind === "frame" || kind === "enter")) return resolve(inner, docs).found;
+    if (!from) return resolve(inner, [document]).found;
+    // The way to this document cannot be gone again from here. It must be the same one.
+    if (JSON.stringify(inner.slice(0, from)) !== JSON.stringify(steps.slice(0, from))) stop({ state: "invalid", detail: "the locator given to and() or or() leads into another frame" });
+    return resolve(inner, start(), from).found;
+  };
+  const FILTER = {
+    "has text": (found, words) => keepText(found, words, true),
+    "has no text": (found, words) => keepText(found, words, false),
+    "has": (found, steps) => found.filter(el => resolve(steps, [el]).found.length > 0),
+    "has not": (found, steps) => found.filter(el => resolve(steps, [el]).found.length === 0),
+    "and": (found, steps, docs) => { const other = new Set(others(steps, docs)); return found.filter(el => other.has(el)); },
+    "or": (found, steps, docs) => sorted([...found, ...others(steps, docs)]),
+    "visible": (found, want) => found.filter(el => !hiddenWhy(el) === want),
+    "state": (found, [name, want]) => found.filter(el => about.stateOf(el, name) === want),
+    "name": (found, words) => { const test = matcher(words); return found.filter(el => test(about.nameOf(el))); },
+    "level": (found, level) => found.filter(el => about.levelOf(el) === level),
+    "parent": found => [...new Set(found.map(above).filter(Boolean))],
+    "last": found => found.slice(-1),
+    "enter": found => found,
+    "owner": found => {
+      const lost = found.find(el => !frameOf(el) && el.ownerDocument.defaultView?.parent !== el.ownerDocument.defaultView);
+      if (lost) stop({ state: "unusable", element: nameOf(lost), detail: "is in a frame of another site; call owner() on the locator of the frame" });
+      return [...new Set(found.map(frameOf).filter(Boolean))];
+    },
+    "foreign": (_, call) => stop({ state: "invalid", detail: `the locator given to ${call} belongs to another page` }),
+  };
+  // Takes `steps` one after the other, from the documents or elements in `found` on. The first `from`
+  // of them are done. `top` for the steps of the locator itself, and not of one inside it.
+  const resolve = (steps, found, from = 0, top = false) => {
+    let count = from ? found.length : 0, nothingAt = 0, docs = found.map(scope => scope.ownerDocument ?? scope);
+    for (const [i, [kind, want, index]] of steps.entries()) {
+      if (i < from) continue;
+      const last = i === steps.length - 1, search = FIND[kind], inFrame = ["frame", "enter"].includes(steps[i - 1]?.[0]);
+      const scopes = search && inFrame ? found.map(root => root.ownerDocument) : found;
+      found = (search ?? FILTER[kind])(scopes, want, docs);
+      // Of two scopes, one can be in the other.
+      if (scopes.length > 1) found = sorted(found);
+      count = found.length;
+      if (index !== null) found = found.slice(index, index + 1);
+      if (kind === "frame" || kind === "enter") {
+        if (found.length > 1 && (!last || found.some(frame => frame.contentDocument === null))) stop({ state: "unusable", element: want ? JSON.stringify(want) : "content_frame()", detail: `matched ${count} frames; add .nth(i) or a narrower selector` });
+        found = found.map(frame => enter(frame, top ? i + 1 : 0)).filter(Boolean);
+        docs = found.map(root => root.ownerDocument);
+      }
+      if (found.length === 0 && !last) nothingAt ||= i + 1;
+    }
+    return { found, count, nothingAt };
+  };
+  const chain = by.startsWith("steps"), from = chain ? Number(by.slice(11)) : 0;
+  const steps = chain ? want : [[by, want, index]], about = roles?.(), deep = steps.length > 1;
+  const start = () => from ? [document.documentElement].filter(Boolean) : [document];
+  let count = 0;
+  try {
+    const done = resolve(steps, start(), from, true), { found, nothingAt } = done;
+    count = done.count;
+    const tools = { cut, squeeze, textOf, fullText, nameOf, hiddenWhy, isDisabled, placesOf, boxOf, ratioOf, drawn, atRest, matcher, within, around, focusedIn, stop, about, resolve };
+    if (every) return { count, state: "ready", ...await look(found, arg, tools) };
+    if (found.length === 0) return { count, state: "missing", detail: nothingAt ? `nothing matched step ${nothingAt} of ${steps.length}` : "" };
+    if (found.length > 1) return { count, state: "ambiguous" };
+    return { count, state: "ready", element: nameOf(found[0]), ...await look(found[0], arg, tools) };
+  } catch (e) {
+    if (e instanceof Stop) return { count, ...e.answer };
+    throw e;
+  }
+})"#

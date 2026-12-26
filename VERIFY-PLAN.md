@@ -28,7 +28,7 @@ All of this passes on the headless shell, re-run by hand after every milestone [
 | Soak | `tools/soak.sh 20` | 20 of 20 | no flaky test, nothing left running |
 | Leaks | `tools/leak-check.sh` | 4 exit paths | Chrome and its profile always go away |
 | Speed budgets | `tools/bench.sh` | 12 budget rows | each step stays under its budget |
-| CDP isolation | `tools/check-cdp-strings.sh` | 1 rule | protocol names only in `cdp.blood` |
+| CDP isolation | `tools/check-cdp-strings.sh` | 1 rule | protocol names only in `cdp.blood` and `cdp_*.blood` |
 | Shared browser | `tools/start-browser.sh`, `BLOODWRIGHT_ENDPOINT`, `tools/stop-browser.sh` | same Chrome suite | one browser for a whole run |
 | Playwright timing | `node tools/compare/run.mjs <work folder> 12` | 1 login test, 12 runs | first data point only (section 4.0) |
 

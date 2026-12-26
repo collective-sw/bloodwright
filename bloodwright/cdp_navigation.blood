@@ -1,0 +1,181 @@
+// CDP: documents, how a page gets to them, and the scripts that they start with. See `cdp.blood`.
+
+namespace bloodwright
+
+// ---- Navigations ----
+
+priv fn cdp_enable_page_events(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.enable", "{}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#, COMMAND_TIMEOUT_MS)?
+}
+
+/// `loaderId` names the document being loaded. Without one, the navigation stays in the current
+/// document, as a change of `#fragment` does.
+@derive(std.Json)
+priv struct Navigation { frameId: str, loaderId: Option<str>, errorText: Option<str> }
+
+/// Starts a navigation. Returns once the server has answered, before the document is loaded.
+priv fn cdp_navigate(session: str, url: str, timeout_ms: u64) -> Navigation needs { Browser } fails { Error } {
+    navigate_with(session, url, [], timeout_ms)?
+}
+
+/// `Page.navigate` to `url`. `more` is the rest of its parameters, as `str_field` and its like write them.
+priv fn navigate_with(session: str, url: str, more: Vec<str>, timeout_ms: u64) -> Navigation needs { Browser } fails { Error } {
+    let fields: Vec<str> = [str_field("url", url)]
+    fields.append_cloned(more)
+    try { cdp_command<Navigation>(session, "Page.navigate", json_object(fields), timeout_ms)? } catch {
+        Error.Protocol { detail: "Cannot navigate to invalid URL", .. } => fail .Navigation { url: url.clone(), detail: "not a valid URL" },
+        e => fail e,
+    }
+}
+
+/// Starts a navigation of `frame`. An empty `referer` sends none.
+priv fn cdp_navigate_frame(session: str, frame: str, url: str, referer: Option<str>, timeout_ms: u64) -> Navigation
+    needs { Browser } fails { Error }
+{
+    navigate_with(session, url, [str_field("frameId", frame), opt_str_field("referrer", referer)], timeout_ms)?
+}
+
+@derive(std.Json)
+priv struct MainFrame { id: str, loaderId: str }
+
+@derive(std.Json)
+priv struct FrameTree { frame: MainFrame }
+
+@derive(std.Json)
+priv struct FrameTreeReply { frameTree: FrameTree }
+
+priv fn cdp_main_frame(session: str, timeout_ms: u64) -> MainFrame needs { Browser } fails { Error } {
+    cdp_command<FrameTreeReply>(session, "Page.getFrameTree", "{}", timeout_ms)?.frameTree.frame
+}
+
+/// Gives up on what the page is still loading. Its scripts keep running.
+priv fn cdp_stop_loading(session: str, timeout_ms: u64) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.stopLoading", "{}", timeout_ms)?
+}
+
+/// Writes `html` over the document in `frame`. Returns when it is parsed, maybe before it is loaded.
+priv fn cdp_set_document(session: str, frame: str, html: str, timeout_ms: u64) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.setDocumentContent", json_object([str_field("frameId", frame), str_field("html", html)]), timeout_ms)?
+}
+
+/// Starts loading the page again. Returns before that is done.
+priv fn cdp_reload(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.reload", "{}", COMMAND_TIMEOUT_MS)?
+}
+
+// ---- The history ----
+
+@derive(std.Json)
+priv struct HistoryEntry { id: i64, url: str }
+
+@derive(std.Json)
+priv struct History { currentIndex: u64, entries: Vec<HistoryEntry> }
+
+priv fn cdp_history(session: str) -> History needs { Browser } fails { Error } {
+    cdp_command<History>(session, "Page.getNavigationHistory", "{}", COMMAND_TIMEOUT_MS)?
+}
+
+/// Starts going to an entry of the history. Returns before the page is there.
+priv fn cdp_go_to_entry(session: str, entry: i64) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.navigateToHistoryEntry", json_object([num_field("entryId", entry)]), COMMAND_TIMEOUT_MS)?
+}
+
+// ---- What events say of a navigation ----
+
+@derive(Eq, Show)
+priv enum PageEvent {
+    /// `frame` now shows the new document `loader`.
+    Committed { frame: str, loader: str },
+    /// The document in `frame` is being written anew, by `cdp_set_document` or by a script.
+    Reopened { frame: str },
+    /// The `load` event of document `loader` has fired.
+    Loaded { frame: str, loader: str },
+    /// `frame` went to another place in the same document.
+    Moved { frame: str },
+    /// `frame` shows a document again that Chrome had kept whole. It does not load a second time.
+    Restored { frame: str },
+    Crashed,
+    Closed,
+    Other,
+}
+
+@derive(std.Json)
+priv struct EventFrame { id: str, loaderId: str }
+
+/// The members, over all the events we read, that say which document an event is about.
+@derive(std.Json)
+priv struct PageEventParams { frame: Option<EventFrame>, frameId: Option<str>, loaderId: Option<str>, name: Option<str> }
+
+@derive(std.Json)
+priv struct PageEventFrame { method: str, params: PageEventParams }
+
+priv fn cdp_page_event(event: str) -> PageEvent {
+    let method = std.json.Cursor.new(event).str_or("method", "") ?? return .Other
+    if method == "Inspector.targetCrashed" { return .Crashed }
+    if method == "Target.detachedFromTarget" { return .Closed }
+    let known: Vec<str> = ["Page.frameNavigated", "Page.documentOpened", "Page.lifecycleEvent", "Page.navigatedWithinDocument"]
+    if !known.contains(method) { return .Other }
+    if method == "Page.frameNavigated" && restored_frame(event) is .Some(frame) { return .Restored { frame } }
+    let PageEventParams { frame, frameId, loaderId, name } = (std.json.decode<PageEventFrame>(event) ?? return .Other).params
+    if move frame is .Some(shown) {
+        return if method == "Page.frameNavigated" {
+            .Committed { frame: shown.id, loader: shown.loaderId }
+        } else {
+            .Reopened { frame: shown.id }
+        }
+    }
+    let .Some(id) = frameId else { return .Other }
+    if method == "Page.navigatedWithinDocument" { return .Moved { frame: id } }
+    let .Some(loader) = loaderId else { return .Other }
+    if name == .Some("load") { .Loaded { frame: id, loader } } else { .Other }
+}
+
+/// The frame of a `Page.frameNavigated` that brought back a document from Chrome's back and forward
+/// cache.
+priv fn restored_frame(event: str) -> Option<str> {
+    try {
+        let params = std.json.Cursor.new(event).field("params")?
+        if params.str_or("type", "")? != "BackForwardCacheRestore" { return .None }
+        .Some(params.field("frame")?.field("id")?.as_str()?)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+// ---- Scripts for every new document ----
+
+/// Runs `script` before any script of each document that the page opens from now on.
+priv fn cdp_add_init_script(session: str, script: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.addScriptToEvaluateOnNewDocument", json_object([str_field("source", script)]), COMMAND_TIMEOUT_MS)?
+}
+
+/// Runs `script` in the document that is there and before any script of those to come.
+priv fn cdp_add_script_now(session: str, script: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(
+        session,
+        "Page.addScriptToEvaluateOnNewDocument",
+        json_object([str_field("source", script), bool_field("runImmediately", true)]),
+        COMMAND_TIMEOUT_MS
+    )?
+}
+
+@derive(std.Json)
+priv struct ScriptReply { identifier: str }
+
+/// As `cdp_add_init_script`. Returns the name that `cdp_remove_init_script` takes.
+priv fn cdp_add_replaceable_script(session: str, script: str) -> str needs { Browser } fails { Error } {
+    cdp_command<ScriptReply>(
+        session,
+        "Page.addScriptToEvaluateOnNewDocument",
+        json_object([str_field("source", script)]),
+        COMMAND_TIMEOUT_MS
+    )?.identifier
+}
+
+priv fn cdp_remove_init_script(session: str, name: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.removeScriptToEvaluateOnNewDocument", json_object([str_field("identifier", name)]), COMMAND_TIMEOUT_MS)?
+}
+
+/// Adds a script for every new document of a session that is still to be named.
+priv fn cdp_init_command(script: str) -> Command {
+    Command { session: "", method: "Page.addScriptToEvaluateOnNewDocument", params: json_object([str_field("source", script)]) }
+}

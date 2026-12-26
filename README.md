@@ -402,7 +402,7 @@ Run everything from the root of the repository. The library is in `bloodwright/`
 | `tools/soak.sh 20` | Runs the Chrome tests 20 times and lists every test that failed even once |
 | `tools/leak-check.sh` | Checks that no Chrome process and no temporary profile is left after a normal exit, a failure, a trap or `kill -9` |
 | `tools/bench.sh` | Measures single actions, and fails when one is over its budget |
-| `tools/check-cdp-strings.sh` | Checks that only `bloodwright/cdp.blood` names Chrome DevTools Protocol methods |
+| `tools/check-cdp-strings.sh` | Checks that only `bloodwright/cdp.blood` and the `bloodwright/cdp_*.blood` files beside it name Chrome DevTools Protocol methods (`cdp_session.blood`, the public `CDPSession`, may not) |
 | `tools/check-test-helpers.sh` | Runs tests that fail on purpose and checks what they print and leave behind |
 | `tools/runner-check.sh` | Builds `bloodwright-test` and runs it in every way that its guide names. Needs python3 |
 | `tools/reports-check.sh` | Builds `bloodwright-test` and checks reporters that are programs, `show-report` and UI mode. Needs python3 |

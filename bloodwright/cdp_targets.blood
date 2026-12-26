@@ -1,0 +1,187 @@
+// CDP: contexts, tabs, the sessions that commands to them name, and windows. See `cdp.blood`.
+
+namespace bloodwright
+
+// ---- Contexts ----
+
+@derive(std.Json)
+priv struct ContextReply { browserContextId: str }
+
+/// A new context's id. Chrome also closes the context when our connection ends, so a run that
+/// dies leaves nothing behind in a shared browser.
+priv fn cdp_create_context() -> str needs { Browser } fails { Error } {
+    cdp_command<ContextReply>("", "Target.createBrowserContext", r#"{"disposeOnDetach":true}"#, COMMAND_TIMEOUT_MS)?.browserContextId
+}
+
+priv fn cdp_create_context_with_proxy(server: str, bypass: str) -> str needs { Browser } fails { Error } {
+    let params = json_object([bool_field("disposeOnDetach", true), str_field("proxyServer", server), str_field("proxyBypassList", bypass)])
+    cdp_command<ContextReply>("", "Target.createBrowserContext", params, COMMAND_TIMEOUT_MS)?.browserContextId
+}
+
+priv fn cdp_dispose_context(context: str) needs { Browser } fails { Error } {
+    let _ = cdp_call("", "Target.disposeBrowserContext", json_object([str_field("browserContextId", context)]), COMMAND_TIMEOUT_MS)?
+}
+
+@derive(std.Json)
+priv struct DefaultContextReply { defaultBrowserContextId: Option<str> }
+
+priv fn cdp_default_context() -> str needs { Browser } fails { Error } {
+    cdp_command<DefaultContextReply>("", "Target.getBrowserContexts", "{}", COMMAND_TIMEOUT_MS)?.defaultBrowserContextId
+        ?? fail .Protocol { method: "Target.getBrowserContexts", detail: "this Chrome is too old: it does not name its default context" }
+}
+
+/// The member that names a context. The default one has none.
+priv fn context_field(context: str) -> str { if context.is_empty() { NO_FIELD } else { str_field("browserContextId", context) } }
+
+@derive(std.Json)
+priv struct TargetRow { url: str, browserContextId: Option<str> }
+
+@derive(std.Json)
+priv struct TargetsReply { targetInfos: Vec<TargetRow> }
+
+priv fn cdp_context_urls(context: str) -> Vec<str> needs { Browser } fails { Error } {
+    let reply = cdp_command<TargetsReply>("", "Target.getTargets", "{}", COMMAND_TIMEOUT_MS)?
+    [row.url.clone() for row in reply.targetInfos if row.browserContextId == .Some(context.clone())]
+}
+
+// ---- Tabs and their sessions ----
+
+@derive(std.Json)
+priv struct TargetReply { targetId: str }
+
+/// Opens an empty tab in `context`, or in the default context when that is empty. Each tab has a
+/// window of its own. In a shared window only the newest tab is visible: Chrome slows down the
+/// timers of the others and never runs their animation frames.
+priv fn cdp_create_target(context: str) -> str needs { Browser } fails { Error } {
+    let params = json_object([str_field("url", "about:blank"), bool_field("newWindow", true), context_field(context)])
+    cdp_command<TargetReply>("", "Target.createTarget", params, COMMAND_TIMEOUT_MS)?.targetId
+}
+
+/// Opens an empty page that no window shows, also in a browser that has windows.
+priv fn cdp_create_hidden_target(context: str) -> str needs { Browser } fails { Error } {
+    let params = json_object([str_field("url", "about:blank"), bool_field("hidden", true), str_field("browserContextId", context)])
+    cdp_command<TargetReply>("", "Target.createTarget", params, COMMAND_TIMEOUT_MS)?.targetId
+}
+
+@derive(std.Json)
+priv struct SessionReply { sessionId: str }
+
+/// The session that commands to the tab `target` must name.
+priv fn cdp_attach(target: str) -> str needs { Browser } fails { Error } {
+    cdp_command<SessionReply>(
+        "",
+        "Target.attachToTarget",
+        json_object([str_field("targetId", target), bool_field("flatten", true)]),
+        COMMAND_TIMEOUT_MS
+    )?.sessionId
+}
+
+priv fn cdp_attach_browser() -> str needs { Browser } fails { Error } {
+    cdp_command<SessionReply>("", "Target.attachToBrowserTarget", "{}", COMMAND_TIMEOUT_MS)?.sessionId
+}
+
+priv fn cdp_detach(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call("", "Target.detachFromTarget", json_object([str_field("sessionId", session)]), COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_close_target(target: str) needs { Browser } fails { Error } {
+    let _ = cdp_call("", "Target.closeTarget", json_object([str_field("targetId", target)]), COMMAND_TIMEOUT_MS)?
+}
+
+/// Closes the page of `session` without asking it.
+priv fn cdp_close_page(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.close", "{}", COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_bring_to_front(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.bringToFront", "{}", COMMAND_TIMEOUT_MS)?
+}
+
+// ---- New pages and workers ----
+
+priv const WATCHED: str = r#"[{"type":"page"},{"type":"service_worker"}]"#
+
+/// Asks for every new page and service worker of the browser. Those of a browser of our own are held
+/// until they are set up. In a shared browser that would also hold the pages of the others.
+priv fn cdp_watch_command(own_browser: bool) -> Command {
+    if own_browser {
+        return Command {
+            session: "",
+            method: "Target.setAutoAttach",
+            params: json_object([
+                bool_field("autoAttach", true),
+                bool_field("waitForDebuggerOnStart", true),
+                bool_field("flatten", true),
+                json_field("filter", WATCHED),
+            ])
+        }
+    }
+    Command {
+        session: "",
+        method: "Target.setDiscoverTargets",
+        params: json_object([bool_field("discover", true), json_field("filter", WATCHED)])
+    }
+}
+
+priv fn cdp_attach_command(target: str) -> Command {
+    Command { session: "", method: "Target.attachToTarget", params: json_object([str_field("targetId", target), bool_field("flatten", true)]) }
+}
+
+/// Lets a target run that was held at its start.
+priv fn cdp_start_command(session: str) -> Command {
+    Command { session: session.clone(), method: "Runtime.runIfWaitingForDebugger", params: "{}" }
+}
+
+/// Gives up a session. Its target goes on.
+priv fn cdp_detach_command(session: str) -> Command {
+    Command { session: "", method: "Target.detachFromTarget", params: json_object([str_field("sessionId", session)]) }
+}
+
+priv fn cdp_listen_command(session: str) -> Command { Command { session: session.clone(), method: "Runtime.enable", params: "{}" } }
+
+/// Turns on the events about scripts, messages, frames with a process of their own and workers. None
+/// of these can fail, and `new_page` is faster without their replies.
+priv fn cdp_enable_life(session: str) needs { Browser } fails { Error } {
+    Browser.tell(session, "Runtime.enable", "{}")?
+    Browser.tell(session, "Log.enable", "{}")?
+    Browser.tell(session, "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"}]}"#)?
+}
+
+priv struct SessionEnd { session: str, why: str }
+
+/// The session that event `method`, sent by session `from`, says is over. Chrome sends no reply
+/// to a command that is running when its page goes away.
+priv fn session_end(from: str, method: str, event: str) -> Option<SessionEnd> {
+    if method == "Inspector.targetCrashed" { return .Some(SessionEnd { session: from.clone(), why: PAGE_CRASHED }) }
+    if method != "Target.detachedFromTarget" { return .None }
+    let session = try { std.json.Cursor.new(event).field("params")?.field("sessionId")?.as_str()? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(SessionEnd { session, why: PAGE_CLOSED })
+}
+
+// ---- Windows ----
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct WindowBounds { left: i64 = 0, top: i64 = 0, width: i64 = 0, height: i64 = 0 }
+
+@derive(Copy, std.Json)
+priv struct WindowReply { windowId: u64, bounds: WindowBounds }
+
+/// The window that shows `target`: its number, and where it is.
+priv fn cdp_window_of(target: str) -> (u64, WindowBounds) needs { Browser } fails { Error } {
+    let found = cdp_command<WindowReply>("", "Browser.getWindowForTarget", json_object([str_field("targetId", target)]), COMMAND_TIMEOUT_MS)?
+    (found.windowId, found.bounds)
+}
+
+priv fn cdp_place_window(window: u64, bounds: WindowBounds) needs { Browser } fails { Error } {
+    let placed = json_object([
+        num_field("left", bounds.left),
+        num_field("top", bounds.top),
+        num_field("width", bounds.width),
+        num_field("height", bounds.height),
+        str_field("windowState", "normal"),
+    ])
+    let params = json_object([num_field("windowId", window), json_field("bounds", placed)])
+    let _ = cdp_call("", "Browser.setWindowBounds", params, COMMAND_TIMEOUT_MS)?
+}

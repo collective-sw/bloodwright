@@ -1,0 +1,335 @@
+// JavaScript for the page: the `LOOK_*` functions, which say what a probe does with the elements it
+// found, and the other small scripts of waits and checks. `inject.blood` says how they are used.
+
+namespace bloodwright
+
+// ---- Reads ----
+
+priv const LOOK_TEXT: str = "(el, _, { textOf }) => ({ value: textOf(el) })"
+
+/// `null` for a missing attribute, which decodes as `None`.
+priv const LOOK_ATTR: str = "(el, name) => ({ value: el.getAttribute(name) })"
+
+/// The value of an `li` is a number and that of a `div` does not exist. Neither is a form control.
+priv const LOOK_VALUE: str = r#"el => typeof el.value === "string" ? { value: el.value } : { state: "unusable", detail: "is not a form control and has no value" }"#
+
+priv const LOOK_VISIBLE: str = r#"(el, _, { hiddenWhy }) => {
+  const detail = hiddenWhy(el);
+  return detail ? { state: "hidden", detail } : {};
+}"#
+
+/// One character more than a message quotes, so that `quoted` can tell that there was more.
+priv const LOOK_FOR_TEXT: str = r#"(el, want, { fullText, squeeze, cut }) => {
+  const text = squeeze(fullText(el));
+  return text.includes(squeeze(want)) ? {} : { state: "other text", detail: cut(text, 201), value: want };
+}"#
+
+/// For all matches: only `count` is wanted.
+priv const LOOK_NO_FURTHER: str = "() => ({})"
+
+/// For all matches.
+priv const LOOK_TEXTS: str = "(found, _, { textOf }) => ({ texts: found.map(textOf) })"
+
+/// Ready once nothing matches or the one match is hidden. For all matches, so that none is no problem.
+priv const LOOK_HIDDEN: str = r#"(found, _, { hiddenWhy, nameOf }) => {
+  if (found.length > 1) return { state: "ambiguous" };
+  return found.length === 0 || hiddenWhy(found[0]) ? {} : { state: "visible", element: nameOf(found[0]) };
+}"#
+
+priv const LOOK_BOX: str = r#"(el, _, { boxOf, hiddenWhy }) => {
+  const detail = hiddenWhy(el);
+  return detail.endsWith("is not displayed") ? { state: "hidden", detail } : { rect: boxOf(el) };
+}"#
+
+// ---- Actions ----
+
+/// Whether the element is ready for the mouse, which takes a frame. `act` says for what: `click` sets
+/// a guard, `look` only tells where the element is, and so does `point`, which also takes a disabled one.
+///
+/// The guard sees the next press and release of the mouse before the page does. When one of them
+/// lands on another element, the guard keeps it and the rest of the click from the page.
+/// `PRESSED_JS` and `RELEASED_JS` ask the guard about it. A page may answer the press by moving the
+/// element or covering it, as a menu does. That is no accident, so then the release may land
+/// anywhere.
+///
+/// The point to click is the middle of the element. When its text runs over several lines, that
+/// can be beside it, so there it is the middle of its largest part.
+priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisabled, placesOf, atRest, within, around }) => {
+  const plan = act.startsWith("{") ? JSON.parse(act) : { act };
+  const unready = () => {
+    const detail = hiddenWhy(el);
+    return detail ? { state: "hidden", detail } : isDisabled(el) && !plan.force && plan.act !== "point" ? { state: "disabled" } : null;
+  };
+  const middle = () => {
+    if (plan.at) {
+      const box = el.getBoundingClientRect(), { x, y, sx, sy } = placesOf(el).at(-1);
+      return [x + sx * (box.x + el.clientLeft + plan.at[0]), y + sy * (box.y + el.clientTop + plan.at[1])];
+    }
+    let best = { width: 0, height: 0 };
+    for (const part of el.getClientRects()) if (part.width * part.height > best.width * best.height) best = part;
+    const { x, y, sx, sy } = placesOf(el).at(-1);
+    return [x + sx * (best.x + best.width / 2), y + sy * (best.y + best.height / 2)];
+  };
+  // The largest thing that `inner` belongs to and `node` does not: a whole dialog, not a word in it.
+  const nameOfOther = (inner, node) => {
+    for (let next; (next = around(inner)) && !within(next, node);) inner = next;
+    return nameOf(inner);
+  };
+  // What is at a point of the window instead of the element: empty when it is the element, `null`
+  // when it is nothing. Each frame the element is in must be at that point too.
+  const otherAt = ([left, top]) => {
+    for (const { node, x, y, sx, sy } of placesOf(el)) {
+      const point = [(left - x) / sx, (top - y) / sy];
+      let hit = node.ownerDocument.elementFromPoint(...point);
+      if (!hit) return null;
+      // Each root tells only what is in itself, and a host for what is in a deeper one.
+      for (let next; (next = hit.shadowRoot?.elementFromPoint(...point)) && next !== hit && hit.shadowRoot.contains(next);) hit = next;
+      if (!within(node, hit)) return nameOfOther(hit, node);
+    }
+    return "";
+  };
+
+  const early = unready();
+  if (early) return early;
+  if (otherAt(middle()) !== "") el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  // Of an element that is larger than the window, the middle says nothing about the point.
+  if (plan.at && otherAt(middle()) === null) {
+    const [x, y] = middle();
+    scrollBy({ left: x - innerWidth / 2, top: y - innerHeight / 2, behavior: "instant" });
+  }
+  const state = await atRest(el, plan.force);
+  if (state && state !== "moving") return { state };
+  const late = unready();
+  if (late) return late;
+  if (state) return { state };
+  if (!plan.force) {
+    const other = otherAt(middle());
+    if (other === null) return { state: "outside the window" };
+    if (other) return { state: "covered", detail: other };
+  }
+
+  const [x, y] = middle();
+  const answer = { x, y, what: /Mac/.test(navigator.platform) ? "mac" : "" };
+  if (plan.act !== "click" || plan.force) return answer;
+  const steps = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "contextmenu"];
+  // Every window that could get the click has its guard: the one of the element, and those around it.
+  const watched = placesOf(el).map(({ node }) => ({ node, view: node.ownerDocument.defaultView }));
+  const inTheWay = () => el.ownerDocument.defaultView ? otherAt([x, y]) ?? "nothing" : "another page";
+  let landed, stays = false, reached = false;
+  const arrive = event => { if (event.isTrusted) reached = true; };
+  const retire = () => { for (const { view } of watched) for (const step of steps) view.removeEventListener(step, guard, true); };
+  const guard = event => {
+    if (!event.isTrusted) return;
+    if (event.type.endsWith("down") && landed === undefined) {
+      const { node } = watched.find(({ view }) => view === event.currentTarget);
+      landed = event.composedPath().includes(el) ? "" : nameOfOther(event.composedPath()[0], node);
+      if (!landed) scheduler.postTask(() => { stays = !inTheWay(); }, { priority: "user-blocking" });
+    }
+    else if (event.type === "pointerdown") return retire();
+    else if (event.type.endsWith("up") && !landed) {
+      if (landed === "" && stays) landed = inTheWay();
+      if (!landed) return retire();
+    }
+    if (!landed) return;
+    event.stopImmediatePropagation();
+    // Without its default action, a mousedown does not move the focus either.
+    if (!event.type.startsWith("pointer")) event.preventDefault();
+    if (event.type === "click" || event.type === "auxclick") retire();
+  };
+  for (const { view } of watched) for (const step of steps) view.addEventListener(step, guard, true);
+  for (const { view } of watched) view.addEventListener("pointermove", arrive, { capture: true, once: true });
+  // Without any event the page itself hides them from us, or a frame took them.
+  window[Symbol.for("bloodwright.guard")] = { reached: () => reached, pressed: () => landed ?? inTheWay(), released: () => landed ?? "" };
+  return answer;
+}"#
+
+/// Whether the mouse has come to the document of the guard. `true` without a guard, which has nothing to say.
+priv const REACHED_JS: str = r#"window[Symbol.for("bloodwright.guard")]?.reached() ?? true"#
+
+/// Where the mouse was pressed: empty for the element that was meant, or what was there instead.
+///
+/// A document without a guard has replaced the one that was looked at. The press was not meant for
+/// it, so here the rest of the click is kept from the page.
+priv const PRESSED_JS: str = r#"(() => {
+  const guard = window[Symbol.for("bloodwright.guard")];
+  if (guard) return guard.pressed();
+  const steps = ["pointerdown", "pointerup", "mouseup", "click"];
+  const stop = event => {
+    if (event.type !== "pointerdown") { event.stopImmediatePropagation(); event.preventDefault(); }
+    if (event.type === "click" || event.type === "pointerdown") for (const step of steps) removeEventListener(step, stop, true);
+  };
+  for (const step of steps) addEventListener(step, stop, true);
+  return "another page";
+})()"#
+
+/// The same for the release, after a press that was right. In a document without a guard the click
+/// has led to another page, so it did arrive.
+priv const RELEASED_JS: str = r#"(() => {
+  const key = Symbol.for("bloodwright.guard"), guard = window[key];
+  delete window[key];
+  return guard ? guard.released() : "";
+})()"#
+
+/// Whether the element can be typed into. Then it takes the focus and selects all that is in it, so
+/// that the text typed next replaces that.
+priv const LOOK_EDITABLE: str = r#"(el, text, { hiddenWhy, isDisabled, within, focusedIn, force }) => {
+  const unusable = detail => ({ state: "unusable", detail });
+  const view = el.ownerDocument.defaultView;
+  const input = el instanceof view.HTMLInputElement, field = input || el instanceof view.HTMLTextAreaElement;
+  if (input && !["text", "email", "password", "search", "number", "tel", "url"].includes(el.type)) return unusable(`of type ${el.type} cannot be filled`);
+  if (!field && !el.isContentEditable) return unusable("cannot be filled");
+  if (el.type === "number" && Number.isNaN(Number(text))) return unusable("takes only a number");
+  const detail = hiddenWhy(el);
+  if (detail) return { state: "hidden", detail };
+  if (isDisabled(el)) return { state: "disabled" };
+  const readonly = field ? el.readOnly : el.hasAttribute("role") && el.getAttribute("aria-readonly") === "true";
+  if (readonly && !force) return { state: "readonly" };
+  el.focus();
+  const focused = focusedIn(el);
+  if (focused !== el && (field || !focused || !within(focused, el))) return { state: "not taking the focus" };
+  if (field) el.select(); else view.getSelection().selectAllChildren(el);
+  return {};
+}"#
+
+priv const LOOK_FOCUS: str = r#"(el, _, { within, focusedIn }) => {
+  // An element that had the focus when it was turned off keeps it until Chrome draws the page again.
+  if (el.matches(":disabled")) return { state: "not taking the focus" };
+  el.focus();
+  return within(el, focusedIn(el)) ? {} : { state: "not taking the focus" };
+}"#
+
+/// Gives the element the focus for a key. One that does not take it can still do so once it is visible
+/// and enabled. If it is both, it never will.
+priv const LOOK_PRESS: str = r#"(el, _, { hiddenWhy, isDisabled, within, focusedIn }) => {
+  el.focus();
+  if (within(el, focusedIn(el))) return {};
+  const detail = hiddenWhy(el);
+  if (detail) return { state: "hidden", detail };
+  return isDisabled(el) ? { state: "disabled" } : { state: "unusable", detail: "cannot take the focus" };
+}"#
+
+/// Scrolls only when a part of the element is outside the window, and then to the middle. The element
+/// must be at rest and have a place in the page. Nobody needs to see it.
+priv const LOOK_SCROLL: str = r#"async (el, _, { ratioOf, atRest }) => {
+  if (el.getClientRects().length === 0) return { state: "hidden", detail: "is not displayed" };
+  const state = await atRest(el);
+  if (state) return { state };
+  if (await ratioOf(el) < 1) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  return {};
+}"#
+
+/// Picks options of a `select` that is visible and enabled, and tells the page as a choice by a person
+/// does. The argument is JSON: whether to `force`, and the choices as `[by, what]`. One that
+/// is by `either` is the option with this value, or else the one with this label.
+priv const LOOK_SELECT: str = r#"(el, arg, { hiddenWhy, isDisabled, squeeze }) => {
+  const { force, choices } = JSON.parse(arg);
+  if (el.localName !== "select") return { state: "unusable", detail: "is not a <select>" };
+  if (choices.length > 1 && !el.multiple) return { state: "unusable", detail: "takes only one option, because it is not a <select multiple>" };
+  const detail = force ? "" : hiddenWhy(el);
+  if (detail) return { state: "hidden", detail };
+  if (isDisabled(el) && !force) return { state: "disabled" };
+  const options = [...el.options], picked = new Set();
+  for (const [by, want] of choices) {
+    const label = squeeze(String(want)), value = by === "either" ? want : `${by} ${want}`;
+    const byValue = option => option.value === want, byLabel = option => squeeze(option.label) === label;
+    const option = by === "index" ? options[want] : by === "value" ? options.find(byValue) : by === "label" ? options.find(byLabel) : options.find(byValue) ?? options.find(byLabel);
+    if (!option) return { state: "no option", value };
+    if ((option.disabled || option.closest("optgroup")?.disabled) && !force) return { state: "option disabled", value };
+    picked.add(option);
+  }
+  el.focus();
+  if (choices.length === 0 && !el.multiple) el.selectedIndex = -1;
+  else for (const each of options) each.selected = picked.has(each);
+  const { Event } = el.ownerDocument.defaultView;
+  el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+  return { texts: [...el.selectedOptions].map(option => option.value) };
+}"#
+
+/// Whether a checkbox, radio button or switch is checked, or `undefined` for anything else. A label
+/// stands for its control.
+priv const CHECKED_JS: str = r#"(el => {
+  const checkable = el => ["checkbox", "radio"].includes(el.localName === "input" ? el.type : "") ||
+    ["checkbox", "menuitemcheckbox", "menuitemradio", "radio", "switch"].includes(el.getAttribute("role"));
+  if (!checkable(el)) el = el.closest("label")?.control ?? el;
+  if (!checkable(el)) return {};
+  const native = el.localName === "input";
+  return { mixed: native ? el.indeterminate : el.getAttribute("aria-checked") === "mixed", checked: native ? el.checked : el.getAttribute("aria-checked") === "true", radio: native ? el.type === "radio" : el.getAttribute("role").endsWith("radio") };
+})"#
+
+priv const CHECK_JS: str = r#"((stateOf, ready) => async (el, arg, tools) => {
+  const want = JSON.parse(arg).want, { checked, radio } = stateOf(el);
+  if (checked === undefined) return { state: "unusable", detail: "is not a checkbox, a radio button or a switch" };
+  if (checked === want) return { value: "done" };
+  if (radio && !want) return { state: "unusable", detail: "is a radio button, which cannot be unchecked" };
+  return await ready(el, arg, tools);
+})"#
+
+// ---- Checks ----
+
+// A look that is ready also says what it saw, as `what` and `detail`, for the message of the opposite
+// check. `plain` means that the detail is not a text of the page and gets no quotes.
+
+/// For all matches.
+priv const LOOK_COUNT: str = r#"(found, want) => found.length === Number(want) ? { what: "count", detail: want, plain: true } : { state: "other count", detail: String(found.length), value: want }"#
+
+/// The argument is what `words_js` gives. A fourth member `shown` asks for the text that the page shows,
+/// and not for all that is in the element.
+priv const LOOK_FOR_WORDS: str = r#"(el, words, { textOf, fullText, squeeze, cut, matcher }) => {
+  const [how, want, flags = "", source] = JSON.parse(words), text = source === "shown" ? textOf(el) : fullText(el);
+  const what = "element text", detail = cut(squeeze(text), 201);
+  if (matcher([how, want, flags])(text)) return { what, detail };
+  if (how === "pattern") return { state: "no match", detail, value: `/${want}/${flags}` };
+  return how === "has" ? { state: "no part of", what, detail, value: squeeze(want) } : { state: "other text", detail, value: squeeze(want) };
+}"#
+
+/// The argument is the name and the value, as a JSON array.
+priv const LOOK_FOR_ATTR: str = r#"(el, arg, { cut }) => {
+  const [name, want] = JSON.parse(arg), value = el.getAttribute(name), what = `attribute ${JSON.stringify(name)}`;
+  if (value === null) return { state: "without it", what };
+  return value === want ? { what, detail: cut(value, 201) } : { state: "other value", what, detail: cut(value, 201), value: want };
+}"#
+
+priv const LOOK_FOR_VALUE: str = r#"(el, want, { cut }) => {
+  if (typeof el.value !== "string") return { state: "unusable", detail: "is not a form control and has no value" };
+  const what = "value", detail = cut(el.value, 201);
+  return el.value === want ? { what, detail } : { state: "other value", what, detail, value: want };
+}"#
+
+/// The argument is the name and the value, as a JSON array. Both sides are written by the page, so
+/// that `1` and `1.0` are the same.
+priv const LOOK_FOR_PROPERTY: str = r#"(el, arg, { cut }) => {
+  const [name, value] = JSON.parse(arg), want = JSON.stringify(value), now = JSON.stringify(el[name]) ?? "undefined";
+  const what = `property ${JSON.stringify(name)}`, detail = cut(now, 201);
+  return now === want ? { what, detail, plain: true } : { state: "other json", what, detail, value: want };
+}"#
+
+/// The argument is the least part that must be in the window, or `none`.
+priv const LOOK_IN_VIEWPORT: str = r#"async (el, least, { ratioOf }) => {
+  const ratio = await ratioOf(el), now = ratio === 0 ? "outside the viewport" : `${Math.round(100 * ratio)}% inside the viewport`;
+  if (least === "none" ? ratio === 0 : ratio > 0 && ratio > Number(least) - 1e-6) return { what: "element", detail: now, plain: true };
+  return { state: now };
+}"#
+
+/// Hands `value` to a wait that is over when it is truthy.
+priv const JUDGE_JS: str = r#"(value => {
+  if (typeof value === "function") return { state: "invalid", detail: "the JavaScript gives a function and not a value; write only its body" };
+  return value ? { state: "ready" } : { state: "other result", detail: value === "" ? '""' : String(value) };
+})"#
+
+// ---- The address and the title ----
+
+/// A document that is still being parsed is not ready, because the next read could miss a part.
+priv const URL_JS: str = r#"(part => ({
+  state: !location.href.includes(part) ? "elsewhere" : document.readyState === "loading" ? "loading" : "ready",
+  detail: location.href.slice(0, 201),
+}))"#
+
+/// The same for a pattern, and for the title of the page.
+priv const MATCHING_JS: str = r#"((what, [, want, flags]) => {
+  const now = what === "URL" ? location.href : document.title;
+  let pattern;
+  try { pattern = new RegExp(want, flags); } catch (e) { return { state: "invalid", detail: `not a valid pattern: ${e.message}` }; }
+  if (now.search(pattern) < 0) return what === "URL" ? { state: "elsewhere", detail: now.slice(0, 201) } : { state: "other title", detail: now.slice(0, 201) };
+  return { state: document.readyState === "loading" ? "loading" : "ready" };
+})"#

@@ -1,0 +1,159 @@
+// CDP: what a page is told about the device it runs on, where it is, what the person prefers and
+// what the site may do. See `cdp.blood`.
+
+namespace bloodwright
+
+// ---- The window and the device ----
+
+priv fn cdp_set_viewport(session: str, size: Viewport) needs { Browser } fails { Error } {
+    // A scale factor of 0 leaves that of the browser.
+    let params = json_object([
+        num_field("width", size.width),
+        num_field("height", size.height),
+        json_field("deviceScaleFactor", "0"),
+        bool_field("mobile", false),
+    ])
+    let _ = cdp_call(session, "Emulation.setDeviceMetricsOverride", params, COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_set_device(session: str, device: Device) needs { Browser } fails { Error } {
+    let Device { size, screen, scale, mobile } = device
+    // Only a mobile page is told how the device is held. Chrome would say "landscape" of every one.
+    let held = if !mobile { NO_FIELD }
+        else if size.width > size.height { json_field("screenOrientation", r#"{"type":"landscapePrimary","angle":90}"#) }
+        else { json_field("screenOrientation", r#"{"type":"portraitPrimary","angle":0}"#) }
+    let params = json_object([
+        num_field("width", size.width),
+        num_field("height", size.height),
+        num_field("deviceScaleFactor", scale),
+        bool_field("mobile", mobile),
+        num_field("screenWidth", screen.width),
+        num_field("screenHeight", screen.height),
+        held,
+    ])
+    let _ = cdp_call(session, "Emulation.setDeviceMetricsOverride", params, COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_emulate_touch(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true,"maxTouchPoints":1}"#, COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_set_touch(session: str, on: bool) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Emulation.setTouchEmulationEnabled", json_object([bool_field("enabled", on)]), COMMAND_TIMEOUT_MS)?
+}
+
+/// Sets the user agent and the language that requests ask for. An empty one stays that of the
+/// browser.
+priv fn cdp_set_user_agent(session: str, user_agent: str, language: str, mobile: bool) needs { Browser } fails { Error } {
+    let accept = if language.is_empty() { NO_FIELD } else { str_field("acceptLanguage", language) }
+    // Chrome on Android says in further headers what it runs on. Other user agents have no such thing.
+    let more = if index_of(user_agent, "Android ") is .Some(at) {
+        let about = user_agent[at + 8..user_agent.len()].clone()
+        let parts = about[0..about.find(")") ?? about.len()].clone().split("; ")
+        let model = if parts.len() > 1 { parts[1].clone() } else { "" }
+        json_field("userAgentMetadata", json_object([
+            str_field("platform", "Android"),
+            str_field("platformVersion", parts[0]),
+            str_field("architecture", ""),
+            str_field("model", model),
+            bool_field("mobile", mobile),
+        ]))
+    } else { NO_FIELD }
+    let params = json_object([str_field("userAgent", user_agent), accept, more])
+    let _ = cdp_call(session, "Emulation.setUserAgentOverride", params, COMMAND_TIMEOUT_MS)?
+}
+
+/// Whether a page without a background of its own is transparent, and not white.
+priv fn cdp_clear_background(session: str, on: bool, timeout_ms: u64) needs { Browser } fails { Error } {
+    let params = if on { r#"{"color":{"r":0,"g":0,"b":0,"a":0}}"# } else { "{}" }
+    let _ = cdp_call(session, "Emulation.setDefaultBackgroundColorOverride", params, timeout_ms)?
+}
+
+// ---- Place and language ----
+
+priv fn cdp_set_locale(session: str, locale: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Emulation.setLocaleOverride", json_object([str_field("locale", locale)]), COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_set_timezone(session: str, zone: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Emulation.setTimezoneOverride", json_object([str_field("timezoneId", zone)]), COMMAND_TIMEOUT_MS)?
+}
+
+/// `None`: the place cannot be found out.
+priv fn cdp_set_geolocation(session: str, place: Option<Geolocation>) needs { Browser } fails { Error } {
+    let params = if place is .Some(known) {
+        json_object([num_field("latitude", known.latitude), num_field("longitude", known.longitude), num_field("accuracy", known.accuracy)])
+    } else { "{}" }
+    let _ = cdp_call(session, "Emulation.setGeolocationOverride", params, COMMAND_TIMEOUT_MS)?
+}
+
+// ---- Media ----
+
+/// Sets both preferences. An empty value leaves that of the machine.
+priv fn cdp_set_media(session: str, media: Media) needs { Browser } fails { Error } {
+    let motion = match media.reduced_motion { .Some(true) => "reduce", .Some(false) => "no-preference", .None => "" }
+    let scheme = match media.color_scheme { .Some(.Dark) => "dark", .Some(.Light) => "light", .None => "" }
+    let features = json_array([media_feature("prefers-reduced-motion", motion), media_feature("prefers-color-scheme", scheme)])
+    let _ = cdp_call(session, "Emulation.setEmulatedMedia", json_object([json_field("features", features)]), COMMAND_TIMEOUT_MS)?
+}
+
+/// Sets every wish and the kind of media. An empty value leaves that of the machine.
+priv fn cdp_set_all_media(session: str, media: Media) needs { Browser } fails { Error } {
+    let kind = match media.media_type { .Some(.Print) => "print", .Some(.Screen) => "screen", .None => "" }
+    let motion = match media.reduced_motion { .Some(true) => "reduce", .Some(false) => "no-preference", .None => "" }
+    let scheme = match media.color_scheme { .Some(.Dark) => "dark", .Some(.Light) => "light", .None => "" }
+    let forced = match media.forced_colors { .Some(true) => "active", .Some(false) => "none", .None => "" }
+    let contrast = match media.more_contrast { .Some(true) => "more", .Some(false) => "no-preference", .None => "" }
+    let wishes: Vec<(str, str)> = [
+        ("prefers-reduced-motion", motion),
+        ("prefers-color-scheme", scheme),
+        ("forced-colors", forced),
+        ("prefers-contrast", contrast)
+    ]
+    let features = json_array([media_feature(name, value) for (name, value) in wishes])
+    let params = json_object([str_field("media", kind), json_field("features", features)])
+    let _ = cdp_call(session, "Emulation.setEmulatedMedia", params, COMMAND_TIMEOUT_MS)?
+}
+
+/// One wish of `Emulation.setEmulatedMedia`.
+priv fn media_feature(name: str, value: str) -> str { json_object([str_field("name", name), str_field("value", value)]) }
+
+// ---- Permissions and scripts ----
+
+priv fn permission_name(permission: Permission) -> str {
+    match permission {
+        .Geolocation => "geolocation",
+        .Notifications => "notifications",
+        .Camera => "videoCapture",
+        .Microphone => "audioCapture",
+        .Clipboard => "clipboardReadWrite",
+        .Midi => "midi",
+        .MidiSysex => "midiSysex",
+        .BackgroundSync => "backgroundSync",
+        .Sensors => "sensors",
+        .LocalFonts => "localFonts",
+        .PaymentHandler => "paymentHandler",
+        .StorageAccess => "storageAccess",
+        .LocalNetwork => "localNetworkAccess",
+    }
+}
+
+/// Grants exactly `permissions` to `origin` in `context`, and denies the others. An empty `origin` is
+/// every site.
+priv fn cdp_grant_permissions(context: str, origin: str, permissions: Vec<Permission>) needs { Browser } fails { Error } {
+    let params = json_object([
+        str_field("browserContextId", context),
+        if origin.is_empty() { NO_FIELD } else { str_field("origin", origin) },
+        json_field("permissions", json_array([json_string(permission_name(permission)) for permission in permissions])),
+    ])
+    let _ = cdp_call("", "Browser.grantPermissions", params, COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_reset_permissions(context: str) needs { Browser } fails { Error } {
+    let _ = cdp_call("", "Browser.resetPermissions", json_object([str_field("browserContextId", context)]), COMMAND_TIMEOUT_MS)?
+}
+
+/// Runs no script of the page from the next document on. Ours still run.
+priv fn cdp_disable_scripts(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Emulation.setScriptExecutionDisabled", r#"{"value":true}"#, COMMAND_TIMEOUT_MS)?
+}

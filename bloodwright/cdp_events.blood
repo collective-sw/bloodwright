@@ -1,0 +1,138 @@
+// CDP: what events say of the life of a page, for `Life`. See `cdp.blood`.
+
+namespace bloodwright
+
+/// What `event`, of type `method`, says for `Life`. One that cannot be read says nothing.
+priv fn cdp_seen(method: str, event: str) -> Seen {
+    // Most events are about requests, and say nothing here.
+    if method.starts_with("Network.") && !method.starts_with("Network.webSocket") { return .Nothing }
+    try { read_seen(method, std.json.Cursor.new(event))? } catch { std.json.Bad { .. } => .Nothing }
+}
+
+priv fn read_seen(method: str, event: std.json.Cursor) -> Seen fails { std.json.Bad } {
+    let .Some(params) = event.opt_field("params")? else { return .Nothing }
+    match method {
+        "Runtime.executionContextCreated" => {
+            let made = params.field("context")?
+            let .Some(data) = made.opt_field("auxData")? else { return .Nothing }
+            if !data.bool_or("isDefault", false)? { return .Nothing }
+            .ScopeMade { frame: data.str_or("frameId", "")?, id: made.field("id")?.as_u64()? }
+        },
+        "Runtime.executionContextDestroyed" => .ScopeGone { id: params.field("executionContextId")?.as_u64()? },
+        "Runtime.executionContextsCleared" => .ScopesGone,
+        "Page.frameAttached" => .FrameAttached { id: params.field("frameId")?.as_str()?, parent: params.str_or("parentFrameId", "")? },
+        "Page.frameNavigated" => {
+            let frame = params.field("frame")?
+            let url = "${frame.str_or("url", "")?}${frame.str_or("urlFragment", "")?}"
+            .FrameNavigated {
+                id: frame.field("id")?.as_str()?,
+                parent: frame.str_or("parentId", "")?,
+                name: frame.str_or("name", "")?,
+                url,
+                loader: frame.str_or("loaderId", "")?,
+                failed: frame.str_or("unreachableUrl", "")?,
+                restored: params.str_or("type", "")? == "BackForwardCacheRestore"
+            }
+        },
+        "Page.navigatedWithinDocument" => .FrameMoved { id: params.field("frameId")?.as_str()?, url: params.str_or("url", "")? },
+        // With "swap" the frame goes on in another process.
+        "Page.frameDetached" => if params.str_or("reason", "remove")? == "swap" {
+            .Nothing
+        } else {
+            .FrameDetached { id: params.field("frameId")?.as_str()? }
+        },
+        "Page.lifecycleEvent" => {
+            let frame = params.str_or("frameId", "")?
+            let loader = params.str_or("loaderId", "")?
+            match params.str_or("name", "")? {
+                "DOMContentLoaded" => .DocumentReady { frame, loader },
+                "load" => .DocumentLoaded { frame, loader },
+                _ => .Nothing,
+            }
+        },
+        "Runtime.consoleAPICalled" => {
+            let values: Vec<RemoteValue> = []
+            let all = params.field("args")?
+            while all.next_elem()? is .Some(one) { values.push(read_remote(one)?) }
+            let text = std.text.join([value.text.clone() for value in values], " ")
+            .Said(Saying { kind: params.str_or("type", "log")?, text, location: stack_top(params)?, values })
+        },
+        "Log.entryAdded" => {
+            let entry = params.field("entry")?
+            // The worker tells this itself.
+            if entry.str_or("source", "")? == "worker" { return .Nothing }
+            let location = Location { url: entry.str_or("url", "")?, line: entry.u64_or("lineNumber", 0)?, column: 0 }
+            .Said(Saying { kind: entry.str_or("level", "")?, text: entry.str_or("text", "")?, location, values: [] })
+        },
+        "Runtime.exceptionThrown" => read_thrown(params.field("exceptionDetails")?)?,
+        "Target.targetCreated" => .TargetMade(read_target(params.field("targetInfo")?)?),
+        "Target.attachedToTarget" => .TargetAttached {
+            session: params.field("sessionId")?.as_str()?,
+            target: read_target(params.field("targetInfo")?)?,
+            waits: params.bool_or("waitingForDebugger", false)?,
+        },
+        "Target.detachedFromTarget" => .SessionGone { session: params.field("sessionId")?.as_str()? },
+        "Inspector.targetCrashed" => .Crashed,
+        "Page.windowOpen" => .WindowAsked { url: params.str_or("url", "")? },
+        "Page.javascriptDialogOpening" => .Asked {
+            kind: params.str_or("type", "")?,
+            message: params.str_or("message", "")?,
+            default_value: params.str_or("defaultPrompt", "")?
+        },
+        "Network.webSocketCreated" => .SocketMade { id: params.field("requestId")?.as_str()?, url: params.str_or("url", "")? },
+        "Network.webSocketFrameSent" | "Network.webSocketFrameReceived" => {
+            let frame = params.field("response")?
+            let code = frame.f64_or("opcode", 1.0)?
+            // 1 is text and 2 is bytes. The others are not the business of the page.
+            if code != 1.0 && code != 2.0 { return .Nothing }
+            .SocketSaid {
+                id: params.field("requestId")?.as_str()?,
+                sent: method.ends_with("Sent"),
+                text: code == 1.0,
+                payload: frame.str_or("payloadData", "")?
+            }
+        },
+        "Network.webSocketFrameError" => .SocketFailed {
+            id: params.field("requestId")?.as_str()?,
+            why: params.str_or("errorMessage", "")?
+        },
+        "Network.webSocketClosed" => .SocketGone { id: params.field("requestId")?.as_str()? },
+        "Runtime.bindingCalled" => {
+            if params.str_or("name", "")? != CALL_BINDING { return .Nothing }
+            .Called { payload: params.str_or("payload", "")?, scope: params.field("executionContextId")?.as_u64()? }
+        },
+        "Page.fileChooserOpened" => .FilesAsked {
+            node: params.field("backendNodeId")?.as_u64()?,
+            several: params.str_or("mode", "")? == "selectMultiple"
+        },
+        _ => .Nothing,
+    }
+}
+
+priv fn read_target(info: std.json.Cursor) -> Target fails { std.json.Bad } {
+    Target {
+        id: info.field("targetId")?.as_str()?,
+        kind: info.str_or("type", "")?,
+        url: info.str_or("url", "")?,
+        opener: info.str_or("openerId", "")?,
+        context: info.str_or("browserContextId", "")?,
+    }
+}
+
+priv fn stack_top(params: std.json.Cursor) -> Location fails { std.json.Bad } {
+    let nowhere = Location { url: "", line: 0, column: 0 }
+    let .Some(stack) = params.opt_field("stackTrace")? else { return nowhere }
+    let calls = stack.field("callFrames")?
+    let .Some(top) = calls.next_elem()? else { return nowhere }
+    Location { url: top.str_or("url", "")?, line: top.u64_or("lineNumber", 0)?, column: top.u64_or("columnNumber", 0)? }
+}
+
+/// `Runtime.exceptionThrown`. An `Error` is described as "Name: message" and its stack below.
+priv fn read_thrown(details: std.json.Cursor) -> Seen fails { std.json.Bad } {
+    let plain = thrown_text(details)?
+    let .Some(exception) = details.opt_field("exception")? else { return .Threw { message: plain, name: "", stack: "" } }
+    if exception.str_or("subtype", "")? != "error" { return .Threw { message: plain, name: "", stack: "" } }
+    let stack = exception.str_or("description", "")?
+    let .Some(end) = index_of(plain, ": ") else { return .Threw { message: "", name: plain, stack } }
+    .Threw { name: plain[0..end].clone(), message: plain[end + 2..plain.len()].clone(), stack }
+}

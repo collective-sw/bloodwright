@@ -415,12 +415,12 @@ One workspace: `bloodwright` (library) and `e2e` (examples and Chrome tests that
 | `launch.blood` | Find Chrome, flags, watchdog command, parse the DevTools line. Only file that names `std.sys.Process` |
 | `wire.blood` | `Wire` service; `Wire.Launch`, `Wire.Connect`, `Wire.Auto`, `Wire.Fake`. Only file that names `http` |
 | `browser.blood` | `Browser` service and `Browser.Live`: runs `mux` over `Wire` and the clock |
-| `cdp.blood` | **Every CDP method name, parameter and reply shape**, as typed functions over `Browser.call` |
-| `inject.blood` | JavaScript sent to pages: lookup and readiness probe |
+| `cdp.blood`, `cdp_*.blood` (but not `cdp_session.blood`) | **Every CDP method name, parameter and reply shape**, as typed functions over `Browser.call`, one file for each subject |
+| `inject.blood`, `inject_probe.blood`, `inject_looks.blood` | JavaScript sent to pages: how a probe is put together, the lookup itself, and the readiness checks |
 | `wait.blood`, `keys.blood` | Retry schedule; key table |
 | `context.blood`, `page.blood`, `locator.blood` | Public API; they call `cdp`, never `Browser.call` |
 
-A unit test greps for CDP method strings outside `cdp.blood` and fails if it finds one.
+`tools/check-cdp-strings.sh` greps for CDP method strings outside `cdp.blood` and `cdp_*.blood`, and fails if it finds one.
 
 ```text
 locator.click() -> wait loop -> cdp.probe(js) -> Browser.call(session, method, params)
