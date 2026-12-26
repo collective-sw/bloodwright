@@ -251,6 +251,10 @@ test "what a locator cannot do with a frame of another site is told" {
 }
 
 // Chrome draws no frame of another site that is outside the window, and gives it no animation frames.
+/// Ends when Chrome has drawn nothing of the document for 600 ms. The time of an event is real, also
+/// when the clock of the page stands still.
+const NOT_DRAWN_JS: str = "new Promise(done => { const now = () => new Event('now').timeStamp; let last = now(); const drew = () => { last = now(); requestAnimationFrame(drew) }; requestAnimationFrame(drew); const look = () => now() - last > 600 ? done() : setTimeout(look, 100); look() })"
+
 fn below_across(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
     let page = nest_page(port, "<body style='margin:0'><div style='height:3000px'>tall</div><iframe name=kid src='FAR/hello' style='width:300px; height:200px'></iframe>")?
     let hello = page.frame_locator("iframe").locator("button")
@@ -273,7 +277,10 @@ fn below_across(port: u16) needs { bloodwright.Browser } fails { bloodwright.Err
     // One that is never drawn ends in time, also when the clock of the page stands still.
     frame_of(page, "kid")?.run("performance.now = () => 0")?
     page.run("document.querySelector('iframe').style.cssText = 'position:fixed; left:-900px; width:300px; height:200px'")?
-    assert before_count(refusal(try hello.with_timeout(1_500).click())) == "click frame_locator(\"iframe\").locator(\"button\"): timed out after 1500ms; element was outside the window"
+    // Chrome goes on drawing the frame for a moment, longer on a slow machine. Until it stops, the frame
+    // looks drawn to its own scripts, and the click gives another reason.
+    frame_of(page, "kid")?.run(NOT_DRAWN_JS)?
+    assert refusal(try hello.with_timeout(1_500).click()).starts_with("click frame_locator(\"iframe\").locator(\"button\"): timed out after 1500ms; element was outside the window")
 }
 
 @tag("chrome")
