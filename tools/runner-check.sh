@@ -49,10 +49,11 @@ part() {
     if [ -z "$only" ] || [ "$named" -ne "$leave_out" ]; then echo "== $1"; return 0; fi
     return 1
 }
-alive() { kill -0 "$1" 2>/dev/null; }
+# A process that has ended stays in the list until its parent takes note. `kill -0` still finds it, so ask for its state.
+alive() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in "" | Z*) return 1 ;; esac; }
 gone() {
     for _ in $(seq 100); do alive "$1" || break; sleep 0.1; done
-    if alive "$1"; then wrong "$2 (process $1 is still there)"; kill -9 "$1"; else ok "$2"; fi
+    if alive "$1"; then wrong "$2 (process $1 is still there: $(ps -o ppid=,stat=,args= -p "$1"))"; kill -9 "$1"; else ok "$2"; fi
 }
 
 if part "run"; then
