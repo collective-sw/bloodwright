@@ -15,7 +15,7 @@ The same tests in the same Chrome, Bloodwright against Playwright with its defau
 | 175 tests of a real web app, whole command, 10 core Mac | **9.4 s** | 11.5 s | 18% less time |
 
 - **A click takes 17 ms,** and that includes watching that the button is at rest. An action goes on about 3 ms after its element is ready.
-- **One browser serves the whole run.** The rows for 20 and 175 tests use a shared browser that was already running. Starting it takes about 0.1 s, once.
+- **One browser serves the whole run.** The rows for 20 and 175 tests use a shared browser that was already running. Starting it takes about 0.1 s, once. The row for 175 tests is from an earlier version, before clicks got faster.
 - **Where Playwright is faster:** one test after an edit, 1.4 s against 2.0 s, because `blood test` builds a program first. The first build takes about 11 s on that Linux machine.
 
 [Speed](#speed) has all the numbers, how they were measured, and a script to repeat the login test on your machine.
