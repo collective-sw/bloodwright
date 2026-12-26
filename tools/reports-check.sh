@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds bloodwright-test and tests what docs/0.6-reports-ui.md says on a copy of
+# Builds bloodwright-test and tests its reports and its UI on a copy of
 # tools/runner-fixture: reporters that are programs, show-report and UI mode. Prints one line for
 # each check and exits with 1 unless all are right and nothing is left running. It never opens a
 # browser window. Needs python3 for JSON and the requests. A word as argument runs only the parts
