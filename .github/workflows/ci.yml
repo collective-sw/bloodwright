@@ -79,11 +79,15 @@ jobs:
 
       # Each test starts a browser of its own, and a browser is several programs. With a test for each
       # core the runner has more to do than it can, and tests that watch the time fail. So two at a time.
+      #
+      # The longest test takes 10 seconds on a laptop, and a runner is several times slower. `blood test`
+      # ends a test after 30 seconds if nothing else is said, which is too near.
       - name: Tests in Chrome
         id: tests
         continue-on-error: true
         env:
           BLOOD_JOBS: '2'
+          BLOOD_TEST_TIMEOUT_MS: '90000'
         run: blood test --tag chrome 2>&1 | tee "$RUNNER_TEMP/chrome-tests.log"
         shell: bash -eo pipefail {0}
       # A test that failed runs once more, without the others. If it passes then, it is named in a
@@ -97,6 +101,7 @@ jobs:
         timeout-minutes: 10
         env:
           BLOOD_JOBS: '1'
+          BLOOD_TEST_TIMEOUT_MS: '90000'
           BLOODWRIGHT_OUTPUT: ${{ runner.temp }}/test-results
         run: |
           failed=$(sed -n "s/^  rerun: blood test '\(.*\)' --engine.*/\1/p" "$RUNNER_TEMP/chrome-tests.log")

@@ -98,7 +98,7 @@ test "every step of a redirect is a request of its own, tied to the ones beside 
     provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
         let context = bloodwright.new_context()?
         let page = context.new_page()?
-        with_site() { port =>
+        with_site() { port => telling(try {
             let base = "http://127.0.0.1:$port"
             let .Some(answer) = page.goto_response("$base/hop")? else { assert "an answer" == ""; return }
             assert answer.url == "$base/data" && answer.status == 200 && answer.json<Count>()? == Count { n: 7 }
@@ -115,7 +115,7 @@ test "every step of a redirect is a request of its own, tied to the ones beside 
             assert refusal(try moved.body()) == "response.body failed: $base/hop answered 302, a redirect, and Chrome keeps no body of those"
             assert [r.url.clone() for r in page.responses("**")?] == ["$base/hop", "$base/hop2", "$base/data"]
             assert page.goto_response("about:blank")?.is_none()
-        }?
+        })? }?
         context.close()?
     }
 }
@@ -174,6 +174,8 @@ test "requests that finish and requests that fail can be waited for" {
             assert refusal(try impatient.wait_for_request_finished("**/never")).starts_with("wait_for_request_finished \"**/never\": timed out after 60ms; no request fits; the last one was GET $base/gone")
 
             page.run("fetch('http://127.0.0.1:$nobody/never').catch(() => {}); undefined")?
+            // It is in the log before the short time begins.
+            let _ = bloodwright.poll({ n => n > 0u64 }) { page.requests("**/never")?.len() }?
             let waiting = impatient.wait_for_request("**/never")?
             assert refusal(try waiting.response()) == "request.response GET http://127.0.0.1:$nobody/never: timed out after 60ms; there was no answer yet"
             assert refusal(try waiting.sizes()) == "request.sizes GET http://127.0.0.1:$nobody/never: timed out after 60ms; the request was still running"

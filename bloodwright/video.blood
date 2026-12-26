@@ -43,8 +43,11 @@ priv struct Reel {
     session: str,
     target: str,
     frames: Vec<FilmFrame> = [],
-    /// When the last picture came, on our clock in milliseconds.
+    /// The moment of the last picture on our clock, in milliseconds.
     heard: f64 = 0.0,
+    /// How far our clock is ahead of the one that Chrome puts on its pictures: the least that a picture of
+    /// this page has taken to come. On a machine with much to do, most take longer than that.
+    ahead: f64 = 0.0,
     /// When the page was closed. 0: it is open.
     over: f64 = 0.0,
     /// Nobody wants it.
@@ -216,7 +219,11 @@ priv fn film_reel(mut s: Studio, owner: str, move picture: FilmFrame, now: f64) 
     for reel in mut s.reels {
         if reel.owner != owner || reel.target != picture.target { continue }
         if reel.dropped { return }
-        reel.heard = now
+        // The end of a video is counted from here. A picture that came late would make the video shorter
+        // than the time that went by, so the moment is that of the picture and not that of its coming.
+        let took = now - picture.at * 1000.0
+        reel.ahead = if reel.frames.is_empty() { took } else { std.num.min(reel.ahead, took) }
+        reel.heard = picture.at * 1000.0 + reel.ahead
         keep_picture(mut reel.frames, move picture)
         return
     }

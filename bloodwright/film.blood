@@ -41,6 +41,23 @@ priv fn rest_film(c: Context) needs { Browser } fails { Error } {
     for session in owner.members { cdp_stop_film(session)? }
 }
 
+/// For how long pictures that do not have the shape of their page are left out. If they still come after
+/// that, it is the shape in which Chrome shows this page.
+priv const ODD_PICTURES_MS: f64 = 2_000.0
+
+/// Whether a picture has the shape of the page as Chrome says it is. Chrome fits what it has drawn into
+/// the room that the size of the page gets. Just after a new size, what it has drawn still has the old
+/// one, so the picture shows the page as it was, smaller and with other sides.
+priv fn picture_fits(picture: FilmFrame) -> bool {
+    if picture.width == 0 || picture.height == 0 { return true }
+    // The size of a JPEG is among its first bytes.
+    let start = picture.data[0..std.num.min(picture.data.len(), 1024)]
+    let .Some((width, height)) = jpeg_size(std.enc.base64_decode_vec(start, .Standard) ?? []) else { return true }
+    // Each side is a whole number of pixels, so two of them are allowed for.
+    let (one, other) = (width * picture.height, height * picture.width)
+    std.num.max(one, other) - std.num.min(one, other) <= 2 * (picture.width + picture.height)
+}
+
 /// Takes in a picture of `session`. Returns what Chrome must hear before it sends the next one, or
 /// `None` when nobody of ours has asked for it.
 priv fn mux_films(mut m: Mux, session: str, frame: str, now: f64) -> Option<Command> {
@@ -49,6 +66,11 @@ priv fn mux_films(mut m: Mux, session: str, frame: str, now: f64) -> Option<Comm
     let owner = page_index(mut m, context)
     if film_plan(m.pages[owner]).is_none() { return .None }
     let .Some((picture, number)) = cdp_read_picture(frame) else { return .None }
+    let at = page_index(mut m, session)
+    if picture_fits(picture) { m.pages[at].odd_pictures_since = 0.0 } else {
+        if m.pages[at].odd_pictures_since == 0.0 { m.pages[at].odd_pictures_since = now }
+        if now - m.pages[at].odd_pictures_since < ODD_PICTURES_MS { return .Some(cdp_seen_picture_command(session, number)) }
+    }
     if life_page(m.life, session) is .Some(at) {
         let picture = FilmFrame { target: m.life.pages[at].page.target.clone(), ..picture }
         if tape_of(m.studio, m.life.pages[at].context) is .Some(i) && m.studio.tapes[i].options.screenshots { keep_picture(mut m.studio.tapes[i].film, picture.clone()) }

@@ -138,9 +138,11 @@ test "a drag that cannot end names the target and lets go of the button" {
         let context = bloodwright.new_context()?
         let page = context.new_page()?
         page.set_content(BOARD)?
-        let ball = page.locator("#ball").with_timeout(60)
-        assert before_count(message(try ball.drag_to(page.locator("#none")))) == "drag_to, dropping on locator(\"#none\"): timed out after 60ms; element was missing"
-        assert before_count(message(try ball.drag_to(page.locator("#lid")))) == "drag_to, dropping on locator(\"#lid\"): timed out after 60ms; element was covered by <div#cover>"
+        let ball = page.locator("#ball")
+        // The short time is only for what must run out of it.
+        let quick = ball.clone().with_timeout(60)
+        assert before_count(message(try quick.drag_to(page.locator("#none")))) == "drag_to, dropping on locator(\"#none\"): timed out after 60ms; element was missing"
+        assert before_count(message(try quick.drag_to(page.locator("#lid")))) == "drag_to, dropping on locator(\"#lid\"): timed out after 60ms; element was covered by <div#cover>"
         page.run("window.held = -1; onmousemove = e => { held = e.buttons }")?
         page.locator("#go").hover()?
         assert page.eval<i64>("held")? == 0

@@ -266,13 +266,14 @@ test "the states right now wait only for the element" {
         let context = bloodwright.new_context()?
         let page = context.new_page()?
         page.set_content(CHECKED_PAGE)?
-        let page = page.with_timeout(60)
+        // The short time is only for what must run out of it.
+        let quick = page.clone().with_timeout(60)
         assert page.locator("#yes").is_checked()? && !page.locator("#no").is_checked()?
         assert page.locator("#off").is_disabled()? && !page.locator("#on").is_disabled()?
         assert page.locator("#on").is_enabled()? && !page.locator("#off").is_enabled()?
         assert page.locator("#name").is_editable()? && !page.locator("#fixed").is_editable()?
         assert message(try page.locator("#text").is_editable()) == "locator(\"#text\"): <p#text> is nothing that can be edited"
-        assert before_count(message(try page.locator("#none").is_checked())) == "is_checked locator(\"#none\"): timed out after 60ms; element was missing"
+        assert before_count(message(try quick.locator("#none").is_checked())) == "is_checked locator(\"#none\"): timed out after 60ms; element was missing"
         assert message(try page.locator("#text").is_checked()) == "locator(\"#text\"): <p#text> is not a checkbox, a radio button or a switch"
         page.run("setTimeout(() => document.body.insertAdjacentHTML('beforeend', '<input id=late disabled>'), 100)")?
         assert page.with_timeout(5000).locator("#late").is_disabled()?

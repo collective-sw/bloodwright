@@ -190,11 +190,14 @@ test "the caret is hidden only while shooting, even when the page allows no styl
         // The fonts are the last thing it asks for before the screenshot.
         page.run("{ window.carets = []; Object.defineProperty(document, 'fonts', { get() { carets.push(getComputedStyle(field).caretColor); return { ready: Promise.resolve() } } }) }")?
         assert message(try page.expect_screenshot("caret", options)).contains("there was no baseline")
-        assert page.eval<Vec<str>>("carets")? == ["rgba(0, 0, 0, 0)", "rgba(0, 0, 0, 0)"]
+        // How many screenshots it takes until two are the same depends on the machine.
+        let hidden = page.eval<Vec<str>>("carets")?
+        assert hidden.len() >= 2 && hidden.all({ one => one == "rgba(0, 0, 0, 0)" })
         assert page.eval<str>("getComputedStyle(field).caretColor")? == caret
         page.run("carets.length = 0")?
         page.expect_screenshot("caret", bloodwright.SnapshotOptions { show_caret: true, compare: bloodwright.CompareOptions { max_diff_pixels: .Some(100) }, ..options })?
-        assert page.eval<Vec<str>>("carets")? == [caret.clone(), caret]
+        let shown = page.eval<Vec<str>>("carets")?
+        assert !shown.is_empty() && shown.all({ one => one == caret })
         context.close()?
     }
 }
