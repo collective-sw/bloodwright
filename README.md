@@ -4,7 +4,22 @@ Bloodwright is a browser automation library for the [Blood](https://github.com/a
 
 Releases are Git tags, listed with their notes on the [releases page](https://github.com/collective-sw/bloodwright/releases).
 
-It has 473 of the 530 members of Playwright's API for Chrome, and 37 more in part. It also has helpers for writing tests, a runner with workers, retries, projects, shards, reports and a UI mode, trace files, videos, and a code recorder. This page explains the base of the library. The guides for the rest are not published yet.
+## How much of Playwright it covers
+
+Counted against Playwright for Chrome. Firefox and WebKit are out of scope. [COVERAGE.md](COVERAGE.md) lists every feature of Playwright Test and every member of the library, with the Bloodwright call for each and what is missing.
+
+| Part of Playwright | Total | Done | In part | Not built |
+|---|---|---|---|---|
+| Library API (`Page`, `Locator`, `BrowserContext` and the rest) | 530 | 473 (89%) | 37 | 20 |
+| Writing tests (`test`, `expect`, `TestInfo`) | 71 | 61 (86%) | 9 | 1 |
+| Test runner (config, command line, reporters) | 96 | 83 (86%) | 7 | 6 |
+| All of it | 697 | 617 (89%) | 53 | 27 |
+
+- The 20 library members that are not built are calls that remove or reorder event listeners (`off`, `removeListener`, `removeAllListeners`, `prependListener`). Bloodwright reads events from a log and has no listeners to remove.
+- The 7 rows of Playwright Test that are not built belong to JavaScript and TypeScript only, or to other browsers.
+- Of the 61 rows done for writing tests, 8 are done by Blood itself or by `blood test`, not by a call of the same name.
+
+Next to the library there is a runner with workers, retries, projects, shards, reports and a UI mode, and there are trace files for Playwright's trace viewer, videos, and a code recorder. This page explains the base of the library. The guides for the rest are not published yet.
 
 ## Requirements
 
