@@ -24,7 +24,6 @@ pub enum SocketReply {
 /// A WebSocket of a page that a route is for.
 pub struct WebSocketRoute { priv page: Page, priv id: str, priv url: str, priv session: str, priv scope: u64 }
 
-/// How a side has closed a WebSocket.
 @derive(Eq, Show)
 pub struct SocketClosed { pub code: u64, pub reason: str }
 
@@ -73,7 +72,11 @@ priv fn pattern_regex(pattern: RequestPattern) -> str {
                 .Byte(b) => {
                     let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
                     // A URL has only ASCII in it.
-                    if plain { text.push(std.text.from_utf8_slice([b]) ?? "") } else { text.push("\\u00${hex_digit(b / 16)}${hex_digit(b % 16)}") }
+                    if plain {
+                        text.push(std.text.from_utf8_slice([b]) ?? "")
+                    } else {
+                        text.push("\\u00${hex_digit(b / 16)}${hex_digit(b % 16)}")
+                    }
                 },
                 .One => text.push("."),
                 .Run => text.push("[^/]*"),
@@ -118,7 +121,9 @@ priv fn read_message(call: BindingCall) -> SocketData fails { Error } {
 }
 
 /// Sends a message to the page, as if the server had sent it.
-pub fn WebSocketRoute.send(r: WebSocketRoute, data: SocketData) needs { Browser } fails { Error } { route_do(r, "send", "\"toPage\", ${message_js(data)}")? }
+pub fn WebSocketRoute.send(r: WebSocketRoute, data: SocketData) needs { Browser } fails { Error } {
+    route_do(r, "send", "\"toPage\", ${message_js(data)}")?
+}
 
 /// Sends a message to the server, as if the page had sent it. A `.Mock` has no server.
 pub fn WebSocketRoute.send_to_server(r: WebSocketRoute, data: SocketData) needs { Browser } fails { Error } {
@@ -152,11 +157,15 @@ pub fn WebSocketRoute.connect_to_server(r: WebSocketRoute, pass: SocketPass = So
 }
 
 /// Closes the WebSocket for the page alone. A page expects 1000, or a code from 3000 to 4999.
-pub fn WebSocketRoute.close_page(r: WebSocketRoute, code: u64, reason: str) needs { Browser } fails { Error } { route_do(r, "close_page", "\"endPage\", $code, ${json_string(reason)}")? }
+pub fn WebSocketRoute.close_page(r: WebSocketRoute, code: u64, reason: str) needs { Browser } fails { Error } {
+    route_do(r, "close_page", "\"endPage\", $code, ${json_string(reason)}")?
+}
 
 /// Closes the connection to the server alone, with 1000 or a code from 3000 to 4999. When closes pass, the
 /// page is told what the server answers to that.
-pub fn WebSocketRoute.close_server(r: WebSocketRoute, code: u64, reason: str) needs { Browser } fails { Error } { route_do(r, "close_server", "\"endServer\", $code, ${json_string(reason)}")? }
+pub fn WebSocketRoute.close_server(r: WebSocketRoute, code: u64, reason: str) needs { Browser } fails { Error } {
+    route_do(r, "close_server", "\"endServer\", $code, ${json_string(reason)}")?
+}
 
 /// Waits until the server has closed the WebSocket, for one that is connected with `closes: false`.
 /// There, `wait_for_close` tells of the page alone.
@@ -167,7 +176,9 @@ pub fn WebSocketRoute.wait_for_server_close(r: WebSocketRoute) -> SocketClosed n
 
 /// Closes the WebSocket for the page, and for the server if there is one. A page expects 1000, or a
 /// code from 3000 to 4999.
-pub fn WebSocketRoute.close(r: WebSocketRoute, code: u64, reason: str) needs { Browser } fails { Error } { route_do(r, "close", "\"end\", $code, ${json_string(reason)}")? }
+pub fn WebSocketRoute.close(r: WebSocketRoute, code: u64, reason: str) needs { Browser } fails { Error } {
+    route_do(r, "close", "\"end\", $code, ${json_string(reason)}")?
+}
 
 /// Waits until the page or the server has closed the WebSocket. The code is 1005 when that side gave
 /// none.
@@ -181,10 +192,21 @@ priv fn route_do(r: WebSocketRoute, action: str, what: str) needs { Browser } fa
     match try cdp_run_in(r.session, r.scope, "__bloodwright_sockets.act(${json_string(r.id)}, $what)") {
         .Ok(_) => {},
         .Err(.Script { detail }) => {
-            let why = if detail.contains("no server") { "a mocked WebSocket has no server" } else if detail.contains("not open") { "the WebSocket is not open" } else if detail.contains("already decided") { "what becomes of the WebSocket is decided already" } else { detail.clone() }
+            let why = if detail.contains("no server") {
+                "a mocked WebSocket has no server"
+            } else if detail.contains("not open") {
+                "the WebSocket is not open"
+            } else if detail.contains("already decided") {
+                "what becomes of the WebSocket is decided already"
+            } else {
+                detail.clone()
+            }
             fail .Protocol { method: action.clone(), detail: why }
         },
-        .Err(.Protocol { .. }) => fail .Protocol { method: action.clone(), detail: "the page that opened the WebSocket has gone to another document" },
+        .Err(.Protocol { .. }) => fail .Protocol {
+            method: action.clone(),
+            detail: "the page that opened the WebSocket has gone to another document"
+        },
         .Err(e) => fail e,
     }
 }

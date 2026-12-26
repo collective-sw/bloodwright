@@ -1,5 +1,3 @@
-// The browser as a whole, and its contexts.
-
 namespace bloodwright
 
 /// "Chrome/158.0.8127.18", as the browser reports it.
@@ -41,7 +39,6 @@ pub struct ContextOptions {
     /// Whether the `viewport`, which it needs, is that of a phone or tablet: `<meta name="viewport">`
     /// counts, and scroll bars take no room.
     pub is_mobile: bool = false,
-    /// Whether the page finds a touch screen.
     pub has_touch: bool = false,
     /// Empty: that of the browser.
     pub user_agent: str = "",
@@ -70,7 +67,6 @@ pub struct ContextOptions {
     /// The folder for the files of `accept_downloads`, from the root on. They stay there, under the
     /// names that `Download.path` has. Empty: the browser's temporary profile.
     pub downloads_dir: str = "",
-    /// How long the pages of the context may take for a navigation.
     pub navigation_timeout_ms: u64 = 30_000,
     /// As `Context.set_extra_http_headers`.
     pub extra_http_headers: Vec<(str, str)> = [],
@@ -97,7 +93,6 @@ pub struct ContextOptions {
 /// connection to the browser ends.
 pub fn new_context() -> Context needs { Browser } fails { Error } { new_context_with(ContextOptions {})? }
 
-/// Opens a context as `new_context` does, set up by `options`.
 pub fn new_context_with(options: ContextOptions) -> Context needs { Browser } fails { Error } {
     let context = open_context(options)?
     errdefer dispose_quietly(context.id)
@@ -108,7 +103,11 @@ pub fn new_context_with(options: ContextOptions) -> Context needs { Browser } fa
 /// A context of which no test has been told.
 priv fn open_context(options: ContextOptions) -> Context needs { Browser } fails { Error } {
     check_options(options)?
-    let id = if options.proxy is .Some(proxy) { cdp_create_context_with_proxy(proxy.server, bypass_list(proxy))? } else { cdp_create_context()? }
+    let id = if options.proxy is .Some(proxy) {
+        cdp_create_context_with_proxy(proxy.server, bypass_list(proxy))?
+    } else {
+        cdp_create_context()?
+    }
     errdefer dispose_quietly(id)
     let context = Context { id: id.clone(), timeout_ms: DEFAULT_TIMEOUT_MS, options: options.clone() }
     set_up_context(context, options)?
@@ -123,7 +122,9 @@ priv fn open_context(options: ContextOptions) -> Context needs { Browser } fails
 /// such as permissions, counts for all who use the same browser.
 pub fn default_context(options: ContextOptions = ContextOptions {}) -> Context needs { Browser } fails { Error } {
     check_options(options)?
-    if options.proxy.is_some() { fail .Protocol { method: "default_context", detail: "the browser has its proxy already; set it in LaunchOptions" } }
+    if options.proxy.is_some() {
+        fail .Protocol { method: "default_context", detail: "the browser has its proxy already; set it in LaunchOptions" }
+    }
     let context = Context { id: cdp_default_context()?, timeout_ms: DEFAULT_TIMEOUT_MS, options: options.clone(), lasting: true }
     set_up_context(context, options)?
     context
@@ -134,16 +135,21 @@ pub fn default_context(options: ContextOptions = ContextOptions {}) -> Context n
 ///
 /// It needs `Wire.Launch`. A browser that others use too is not closed, so there this fails.
 pub fn persistent_context(options: ContextOptions = ContextOptions {}) -> Context needs { Browser } fails { Error } {
-    if !Browser.owns_browser() { fail .Protocol { method: "persistent_context", detail: "the browser was not started by this connection; use default_context" } }
+    if !Browser.owns_browser() {
+        fail .Protocol { method: "persistent_context", detail: "the browser was not started by this connection; use default_context" }
+    }
     Context { ends: true, ..default_context(options)? }
 }
 
-/// The settings that belong to a whole context.
 priv fn set_up_context(context: Context, options: ContextOptions) needs { Browser } fails { Error } {
     let proxy = if options.proxy.is_some() { options.proxy.clone() } else { Browser.launch_proxy() }
     if proxy.is_some() { Browser.change_page(settings_key(context), .Settings(Settings { proxy })) }
     if options.accept_downloads {
-        if options.downloads_dir.is_empty() { accept_downloads(context.id)? } else { cdp_accept_downloads(context.id, options.downloads_dir)? }
+        if options.downloads_dir.is_empty() {
+            accept_downloads(context.id)?
+        } else {
+            cdp_accept_downloads(context.id, options.downloads_dir)?
+        }
     }
     if !options.permissions.is_empty() { context.grant_permissions(options.permissions)? }
     if options.storage_state is .Some(state) { restore_storage(context, state)? }

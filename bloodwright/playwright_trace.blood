@@ -26,7 +26,6 @@ pub struct TraceRecording {
 @derive(Eq, Show)
 pub struct SourcePlace { pub file: str, pub line: u64, pub column: u64 = 1 }
 
-/// The recording of a context for the trace viewer.
 pub struct Tracing { priv context: Context }
 
 /// Records the context for Playwright's trace viewer. `start_tracing` is for Chrome's own Performance
@@ -62,11 +61,17 @@ pub fn Tracing.start_chunk(t: Tracing, title: str = "", name: str = "") needs { 
     check_trace_name("tracing.start_chunk", name)?
     if state.chunk { fail .Protocol { method: "tracing.start_chunk", detail: "the last chunk has not ended; call stop_chunk first" } }
     Browser.change_page(key, .Taped(.Some(TapeState { chunk: true, ..state.clone() })))
-    Browser.tape(.Cleared { context: t.context.id.clone(), title: if title.is_empty() { state.options.title.clone() } else { title.clone() }, name: if name.is_empty() { state.options.name.clone() } else { name.clone() } })
+    Browser.tape(.Cleared {
+        context: t.context.id.clone(),
+        title: if title.is_empty() { state.options.title.clone() } else { title.clone() },
+        name: if name.is_empty() { state.options.name.clone() } else { name.clone() }
+    })
 }
 
 priv fn check_trace_name(call: str, name: str) fails { Error } {
-    if name.contains("/") || name.contains("\\") { fail .Protocol { method: call.clone(), detail: "the name ${json_string(name)} has a slash in it" } }
+    if name.contains("/") || name.contains("\\") {
+        fail .Protocol { method: call.clone(), detail: "the name ${json_string(name)} has a slash in it" }
+    }
 }
 
 priv fn not_recorded(call: str) -> Error { .Protocol { method: "tracing.$call", detail: "the context is not recorded; call start first" } }
@@ -75,7 +80,9 @@ priv fn not_recorded(call: str) -> Error { .Protocol { method: "tracing.$call", 
 /// path the chunk is dropped.
 ///
 /// The file has the passwords, cookies and texts of the test in it, so only its owner can read it.
-pub fn Tracing.stop_chunk(t: Tracing, path: str = "") needs { Browser, std.sys.Fs } fails { Error } { end_chunk(t.context, "stop_chunk", path)? }
+pub fn Tracing.stop_chunk(t: Tracing, path: str = "") needs { Browser, std.sys.Fs } fails { Error } {
+    end_chunk(t.context, "stop_chunk", path)?
+}
 
 /// Ends the recording and writes its last chunk to `path`, as `stop_chunk` does.
 ///
@@ -97,7 +104,17 @@ pub fn Tracing.stop(t: Tracing, path: str = "") needs { Browser, std.sys.Fs } fa
 /// a library where it was called, so a step by itself has no place.
 pub fn Tracing.group(t: Tracing, name: str, place: Option<SourcePlace> = .None) needs { Browser } fails { Error } {
     check_chunk(t.context, "group")?
-    Browser.tape(.Group { context: t.context.id.clone(), step: TapeStep { call: viewer_call("group", .Context), title: name.clone(), params: [("name", json_string(name))], context: t.context.id.clone(), place: place.clone(), fresh: false } })
+    Browser.tape(.Group {
+        context: t.context.id.clone(),
+        step: TapeStep {
+            call: viewer_call("group", .Context),
+            title: name.clone(),
+            params: [("name", json_string(name))],
+            context: t.context.id.clone(),
+            place: place.clone(),
+            fresh: false
+        }
+    })
 }
 
 /// Ends the innermost group. Without one, this does nothing.
@@ -109,7 +126,9 @@ pub fn Tracing.group_end(t: Tracing) needs { Browser } fails { Error } {
 priv fn check_chunk(c: Context, call: str) needs { Browser } fails { Error } {
     let state = Browser.page_state(settings_key(c)).taped
     if state.is_none() { fail not_recorded(call) }
-    if state is .Some(TapeState { chunk: false, .. }) { fail .Protocol { method: "tracing.$call", detail: "no chunk is recorded; call start_chunk first" } }
+    if state is .Some(TapeState { chunk: false, .. }) {
+        fail .Protocol { method: "tracing.$call", detail: "no chunk is recorded; call start_chunk first" }
+    }
 }
 
 priv fn end_chunk(c: Context, call: str, path: str) needs { Browser, std.sys.Fs } fails { Error } {
@@ -119,7 +138,9 @@ priv fn end_chunk(c: Context, call: str, path: str) needs { Browser, std.sys.Fs 
     Browser.tape(.Cut)
     if !path.is_empty() { look_at_pages(c)? }
     let taken = Browser.take_tape(c.id)
-    if Browser.page_state(key).taped is .Some(state) { Browser.change_page(key, .Taped(.Some(TapeState { chunk: false, ..state.clone() }))) }
+    if Browser.page_state(key).taped is .Some(state) {
+        Browser.change_page(key, .Taped(.Some(TapeState { chunk: false, ..state.clone() })))
+    }
     let .Some(tape) = taken else { return }
     if path.is_empty() { return }
     let known = c.clone()
@@ -138,8 +159,6 @@ priv fn look_at_pages(c: Context) needs { Browser } fails { Error } {
     }
 }
 
-// ---- The file --------------------------------------------------------------------------------------
-
 /// The lines about requests, and the bodies that go with them.
 priv struct TapeTraffic { lines: Vec<str> = [], files: Vec<(str, Vec<u8>)> = [] }
 
@@ -149,8 +168,17 @@ priv fn pack_trace(c: Context, tape: Tape, traffic: TapeTraffic) -> Vec<u8> need
     try {
         zip.Archive.put(mut archive, "$name.trace", std.bytes.of_str(trace_text(c, tape)), .Deflated)?
         zip.Archive.put(mut archive, "$name.network", std.bytes.of_str(lines_text(traffic.lines)), .Deflated)?
-        for (file, bytes) in traffic.files { zip.Archive.put(mut archive, "resources/$file", bytes, if is_packed(file) { .Stored } else { .Deflated })? }
-        for picture in tape.film { zip.Archive.put(mut archive, "resources/${picture_name(picture)}", std.enc.base64_decode_vec(picture.data, .Standard) ?? [], .Stored)? }
+        for (file, bytes) in traffic.files {
+            zip.Archive.put(mut archive, "resources/$file", bytes, if is_packed(file) { .Stored } else { .Deflated })?
+        }
+        for picture in tape.film {
+            zip.Archive.put(
+                mut archive,
+                "resources/${picture_name(picture)}",
+                std.enc.base64_decode_vec(picture.data, .Standard) ?? [],
+                .Stored
+            )?
+        }
         if tape.options.sources {
             for file in source_files(tape) {
                 // One that is not there, or not here, is not shown.
@@ -164,7 +192,9 @@ priv fn pack_trace(c: Context, tape: Tape, traffic: TapeTraffic) -> Vec<u8> need
 
 /// Whether a file of this name is small already.
 priv fn is_packed(name: str) -> bool {
-    for ending in [".jpeg", ".png", ".gif", ".webp", ".avif", ".woff", ".woff2", ".mp3", ".mp4", ".webm", ".zip"] { if name.ends_with(ending) { return true } }
+    for ending in [".jpeg", ".png", ".gif", ".webp", ".avif", ".woff", ".woff2", ".mp3", ".mp4", ".webm", ".zip"] {
+        if name.ends_with(ending) { return true }
+    }
     false
 }
 
@@ -241,8 +271,6 @@ priv fn film_line(tape: Tape, p: FilmFrame) -> str {
     let wall = p.at * 1000.0
     "{\"type\":\"screencast-frame\",\"pageId\":\"page@${p.target}\",\"sha1\":\"${picture_name(p)}\",\"width\":${p.width},\"height\":${p.height},\"timestamp\":${thousandths(on_clock(tape, wall))},\"frameSwapWallTime\":${thousandths(wall)}}"
 }
-
-// ---- How a page looks ------------------------------------------------------------------------------
 
 /// What to ask the document of `frame`, or that of the page when it is empty.
 priv fn look_js(target: str, frame: str) -> str { "$LOOK_AT_PAGE_JS(${json_string(target)}, ${json_string(frame)})" }

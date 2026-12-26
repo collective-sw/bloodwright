@@ -28,7 +28,9 @@ priv fn read_blobs(folder: str) -> Report needs { std.sys.Fs } fails { Trouble }
     let parts: Vec<Report> = []
     for name in names {
         let text = std.sys.Fs.read_text("$folder/$name") ?? ""
-        let part = try { std.json.decode<Report>(text)? } catch { e => fail Trouble { message: "$folder/$name is not a blob report: ${e.format()}" } }
+        let part = try { std.json.decode<Report>(text)? } catch { e =>
+            fail Trouble { message: "$folder/$name is not a blob report: ${e.format()}" }
+        }
         for c in mut part.cases {
             for a in mut c.attempts { for x in mut a.attachments { x.path = std.path.join(folder, x.path) } }
         }

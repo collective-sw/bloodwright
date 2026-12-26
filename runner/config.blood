@@ -69,7 +69,6 @@ pub struct ReporterSpec {
     pub options: std.json.Value = std.json.Value.Null,
 }
 
-/// A server that the tests need.
 pub struct ServerConfig {
     pub command: str,
     /// Relative to the config file. Empty: its folder.
@@ -142,7 +141,9 @@ pub fn parse_config(text: str, shown: str) -> Config fails { Trouble } {
         global_teardown: top.texts("globalTeardown")?,
     }
     if config.preserve_output is .Some(mode) {
-        if mode != "always" && mode != "never" && mode != "failures-only" { fail top.wrong("preserveOutput", "\"always\", \"never\" or \"failures-only\"") }
+        if mode != "always" && mode != "never" && mode != "failures-only" {
+            fail top.wrong("preserveOutput", "\"always\", \"never\" or \"failures-only\"")
+        }
     }
     if top.text("updateSnapshots")? is .Some(mode) { config.update_snapshots = .Some(snapshot_mode(mode)?) }
     if top.get("shard") is .Some(v) {
@@ -169,7 +170,9 @@ pub fn parse_config(text: str, shown: str) -> Config fails { Trouble } {
     for f in top.objects("projects", false)? {
         config.projects.push(f.project()?)
         for earlier in 0..i {
-            if config.projects[earlier].name == config.projects[i].name { fail Trouble { message: "${top.place}two projects have the name \"${config.projects[i].name}\"" } }
+            if config.projects[earlier].name == config.projects[i].name {
+                fail Trouble { message: "${top.place}two projects have the name \"${config.projects[i].name}\"" }
+            }
         }
         i += 1
     }
@@ -201,7 +204,9 @@ priv fn Fields.only(f: Fields, lists: Vec<Vec<str>>) fails { Trouble } {
         let known = false
         for list in lists { if list.contains(key) { known = true } }
         if known { continue }
-        if FOREIGN_KEYS.contains(key) { fail Trouble { message: "${f.place}$key is an option of Playwright that this runner does not have" } }
+        if FOREIGN_KEYS.contains(key) {
+            fail Trouble { message: "${f.place}$key is an option of Playwright that this runner does not have" }
+        }
         fail Trouble { message: "${f.place}$key is not an option" }
     }
 }
@@ -271,7 +276,13 @@ priv fn Fields.passed_on(f: Fields) -> std.json.Value fails { Trouble } {
 priv fn Fields.selection(f: Fields) -> Selection fails { Trouble } {
     let workers: Option<str> = .None
     if f.get("workers") is .Some(v) {
-        if v.as_u64() is .Some(n) { workers = .Some("$n") } else if v.as_str() is .Some(s) { workers = .Some(s) } else { fail f.wrong("workers", "a number or a text such as \"50%\"") }
+        if v.as_u64() is .Some(n) {
+            workers = .Some("$n")
+        } else if v.as_str() is .Some(s) {
+            workers = .Some(s)
+        } else {
+            fail f.wrong("workers", "a number or a text such as \"50%\"")
+        }
     }
     let repeat_each = f.number("repeatEach")?
     if repeat_each == .Some(0) { fail f.wrong("repeatEach", "1 or more") }

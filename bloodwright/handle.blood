@@ -1,6 +1,3 @@
-// Objects that stay in the page, for JavaScript that needs more than one step. Those that are elements
-// have more in `element_handle.blood`.
-
 namespace bloodwright
 
 /// A JavaScript value that lives in the page.
@@ -20,7 +17,6 @@ pub fn Page.eval_handle(p: Page, expression: str) -> JsHandle needs { Browser } 
     JsHandle { session: p.session.clone(), value: cdp_evaluate_remote(p.session, expression)?, page: .Some(p.clone()) }
 }
 
-/// Runs a JavaScript expression in the worker and keeps its value there.
 pub fn Worker.eval_handle(w: Worker, expression: str) -> JsHandle needs { Browser } fails { Error } {
     let value = try { cdp_evaluate_remote(w.session, expression)? } catch { e => fail of_worker(e) }
     JsHandle { session: w.session.clone(), value }
@@ -42,7 +38,11 @@ pub fn JsHandle.eval_handle(h: JsHandle, function: str) -> JsHandle needs { Brow
 priv fn handle_call(h: JsHandle, function: str, by_value: bool) -> RemoteValue needs { Browser } fails { Error } {
     tape_step(h.session, if by_value { "handle_eval(expression)" } else { "handle_eval_handle(expression)" }, function)
     if h.value.object.is_empty() {
-        let plain = if h.value.kind == "undefined" || h.value.kind == "number" || h.value.kind == "bigint" { h.value.text.clone() } else { h.value.json.clone() ?? "null" }
+        let plain = if h.value.kind == "undefined" || h.value.kind == "number" || h.value.kind == "bigint" {
+            h.value.text.clone()
+        } else {
+            h.value.json.clone() ?? "null"
+        }
         let code = "($function)($plain)"
         if !by_value { return cdp_evaluate_remote(h.session, code)? }
         return RemoteValue { json: cdp_evaluate(h.session, code, COMMAND_TIMEOUT_MS)?, object: "", kind: "", text: "" }
@@ -59,18 +59,21 @@ priv fn handle_gone(e: Error) -> Error {
     e.clone()
 }
 
-/// The value as JSON, decoded.
 pub fn JsHandle.json<T: std.Json>(h: JsHandle) -> T needs { Browser } fails { Error } { h.eval<T>("it => it")? }
 
 /// One property of the value. It is `undefined` when there is no such property.
-pub fn JsHandle.property(h: JsHandle, name: str) -> JsHandle needs { Browser } fails { Error } { h.eval_handle("it => it[${json_string(name)}]")? }
+pub fn JsHandle.property(h: JsHandle, name: str) -> JsHandle needs { Browser } fails { Error } {
+    h.eval_handle("it => it[${json_string(name)}]")?
+}
 
 /// The own properties of an object that can be listed, by name.
 pub fn JsHandle.properties(h: JsHandle) -> Vec<(str, JsHandle)> needs { Browser } fails { Error } {
     if h.value.object.is_empty() { return [] }
     let found = try { cdp_properties(h.session, h.value.object)? } catch { e => fail handle_gone(e) }
     let all: Vec<(str, JsHandle)> = []
-    for (name, value) in found { all.push((name.clone(), JsHandle { session: h.session.clone(), value: value.clone(), page: h.page.clone() })) }
+    for (name, value) in found {
+        all.push((name.clone(), JsHandle { session: h.session.clone(), value: value.clone(), page: h.page.clone() }))
+    }
     all
 }
 

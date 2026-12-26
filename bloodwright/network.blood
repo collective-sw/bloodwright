@@ -6,7 +6,7 @@
 
 namespace bloodwright
 
-// ---- What the page has sent ----------------------------------------------------------------------
+// ---- What the page has sent ----
 
 /// A request that the page has sent.
 ///
@@ -42,7 +42,6 @@ pub struct Response {
 /// How many requests of one page are remembered. When one more is sent, the oldest is forgotten.
 priv const MAX_EXCHANGES: u64 = 1_000
 
-/// A request and what became of it.
 @derive(Eq, Show)
 pub struct Exchange {
     priv id: str,
@@ -91,12 +90,17 @@ priv struct Early { id: str, sent: bool, raw: str }
 /// How many of those are kept. They wait for a moment only.
 priv const MAX_EARLY: u64 = 100
 
-/// A request that is still running.
 @derive(Eq, Show)
 priv struct Flight { id: str, frame: str, loader: str, what: str }
 
-/// What the browser connection remembers of the requests of one page.
-priv struct Traffic { exchanges: Vec<Exchange> = [], flights: Vec<Flight> = [], changed_ms: u64 = 0, last_number: u64 = 0, early: Vec<Early> = [], limit: u64 = MAX_EXCHANGES }
+priv struct Traffic {
+    exchanges: Vec<Exchange> = [],
+    flights: Vec<Flight> = [],
+    changed_ms: u64 = 0,
+    last_number: u64 = 0,
+    early: Vec<Early> = [],
+    limit: u64 = MAX_EXCHANGES
+}
 
 /// A question about the remembered requests of a page.
 pub enum TrafficQuery {
@@ -123,11 +127,9 @@ pub enum TrafficQuery {
     Tell { news: TrafficNews, of_context: bool, number: u64 },
 }
 
-/// What waits of the context have returned of a request.
 @derive(Copy, Eq, Show)
 priv struct ContextTold { sent: bool = false, answered: bool = false, ended: bool = false }
 
-/// What can be waited for of a request.
 @derive(Copy, Eq, Show)
 pub enum TrafficNews { Sent, Answered, Finished, Failed }
 
@@ -139,14 +141,18 @@ priv fn find_exchanges(mut t: Traffic, query: TrafficQuery) -> Vec<Exchange> {
         },
         .NextRequest(pattern) => {
             for i in 0..t.exchanges.len() {
-                if t.exchanges[i].request_told || !pattern_fits(pattern, t.exchanges[i].request.method, t.exchanges[i].request.url) { continue }
+                if t.exchanges[i].request_told || !pattern_fits(pattern, t.exchanges[i].request.method, t.exchanges[i].request.url) {
+                    continue
+                }
                 t.exchanges[i].request_told = true
                 return [t.exchanges[i].clone()]
             }
         },
         .NextResponse(pattern) => {
             for i in 0..t.exchanges.len() {
-                if t.exchanges[i].response_told || t.exchanges[i].status.is_none() || !pattern_fits(pattern, t.exchanges[i].request.method, t.exchanges[i].request.url) { continue }
+                if t.exchanges[i].response_told || t.exchanges[i].status.is_none() || !pattern_fits(pattern, t.exchanges[i].request.method, t.exchanges[i].request.url) {
+                    continue
+                }
                 t.exchanges[i].response_told = true
                 return [t.exchanges[i].clone()]
             }
@@ -164,7 +170,9 @@ priv fn find_exchanges(mut t: Traffic, query: TrafficQuery) -> Vec<Exchange> {
         .NextEnded(pattern, good) => {
             for i in 0..t.exchanges.len() {
                 let fits_end = match t.exchanges[i].end { .Running => false, .Finished { .. } => good, .Failed { .. } => !good }
-                if t.exchanges[i].end_told || !fits_end || !pattern_fits(pattern, t.exchanges[i].request.method, t.exchanges[i].request.url) { continue }
+                if t.exchanges[i].end_told || !fits_end || !pattern_fits(pattern, t.exchanges[i].request.method, t.exchanges[i].request.url) {
+                    continue
+                }
                 t.exchanges[i].end_told = true
                 return [t.exchanges[i].clone()]
             }
@@ -188,7 +196,11 @@ priv fn find_exchanges(mut t: Traffic, query: TrafficQuery) -> Vec<Exchange> {
                 match news {
                     .Sent => if of_context { t.exchanges[i].context_told.sent = true } else { t.exchanges[i].request_told = true },
                     .Answered => if of_context { t.exchanges[i].context_told.answered = true } else { t.exchanges[i].response_told = true },
-                    .Finished | .Failed => if of_context { t.exchanges[i].context_told.ended = true } else { t.exchanges[i].end_told = true },
+                    .Finished | .Failed => if of_context {
+                        t.exchanges[i].context_told.ended = true
+                    } else {
+                        t.exchanges[i].end_told = true
+                    },
                 }
             }
         },
@@ -196,7 +208,6 @@ priv fn find_exchanges(mut t: Traffic, query: TrafficQuery) -> Vec<Exchange> {
     found
 }
 
-/// Notes a request.
 priv fn request_sent(mut t: Traffic, move sent: Sent, now_ms: u64) {
     let hop: u64 = 0
     // The same id again: the server answered with a redirect.
@@ -261,7 +272,6 @@ priv fn headers_told(mut t: Traffic, id: str, sent: bool, move raw: str) {
     } else if t.early.len() < MAX_EARLY { t.early.push(Early { id: id.clone(), sent, raw }) }
 }
 
-/// Notes that a request is over, and how.
 priv fn request_over(mut t: Traffic, id: str, move failure: Option<str>, move raw: str, now_ms: u64) {
     request_ended(mut t, id, now_ms)
     let .Some(i) = last_step(t, id) else { return }
@@ -309,7 +319,14 @@ pub fn Page.wait_for_request(p: Page, pattern: str) -> Request needs { Browser }
     let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         if first_of(Browser.exchanges(p.session, .NextRequest(wanted.clone()))) is .Some(one) { return request_of(p, one) }
-        if Browser.now_ms() >= deadline { fail tape_failed(Error.Timeout { action: "wait_for_request", target: json_string(pattern), waited_ms: page_time(p), last: seen_requests(p, wanted) }) }
+        if Browser.now_ms() >= deadline {
+            fail tape_failed(Error.Timeout {
+                action: "wait_for_request",
+                target: json_string(pattern),
+                waited_ms: page_time(p),
+                last: seen_requests(p, wanted)
+            })
+        }
         Browser.pause(EVENT_WAIT_MS)?
     }
 }
@@ -324,7 +341,14 @@ pub fn Page.wait_for_response(p: Page, pattern: str) -> Response needs { Browser
     let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         if first_of(Browser.exchanges(p.session, .NextResponse(wanted.clone()))) is .Some(one) { return response_of(p, one) }
-        if Browser.now_ms() >= deadline { fail tape_failed(Error.Timeout { action: "wait_for_response", target: json_string(pattern), waited_ms: page_time(p), last: seen_requests(p, wanted) }) }
+        if Browser.now_ms() >= deadline {
+            fail tape_failed(Error.Timeout {
+                action: "wait_for_response",
+                target: json_string(pattern),
+                waited_ms: page_time(p),
+                last: seen_requests(p, wanted)
+            })
+        }
         Browser.pause(EVENT_WAIT_MS)?
     }
 }
@@ -342,12 +366,15 @@ priv fn seen_requests(p: Page, wanted: RequestPattern) -> str needs { Browser } 
         return "no request fits; the last one was ${last.request.method} ${quoted(last.request.url)}"
     }
     let open = fitting.count({ one => one.status.is_none() })
-    if open > 0 { "$open of ${fitting.len()} fitting requests had no answer" } else { "all ${fitting.len()} fitting requests were returned before" }
+    if open > 0 {
+        "$open of ${fitting.len()} fitting requests had no answer"
+    } else {
+        "all ${fitting.len()} fitting requests were returned before"
+    }
 }
 
-// ---- Whether the page is quiet -------------------------------------------------------------------
+// ---- Whether the page is quiet ----
 
-/// How far a page has come.
 @derive(Copy, Eq, Show)
 pub enum LoadState {
     /// The document is there in full. Images and other late parts may be missing.
@@ -397,9 +424,8 @@ priv fn wait_idle(wait: Wait, p: Page) needs { Browser } fails { Error } {
     }
 }
 
-// ---- Downloads -----------------------------------------------------------------------------------
+// ---- Downloads ----
 
-/// A file that the page has made the browser download.
 pub struct Download {
     /// The name that the page or the server gave it. It is their text: do not use it as a path.
     pub suggested_name: str,
@@ -469,9 +495,8 @@ priv fn profile_folder(line: str) -> Option<str> {
     if path.starts_with("/") && name.starts_with("bloodwright-") { .Some(path) } else { .None }
 }
 
-// ---- Requests of the test's own -------------------------------------------------------------------
+// ---- Requests of the test's own ----
 
-/// A request that a test sends from inside a page.
 @derive(Eq, Show)
 pub struct Fetch {
     /// Taken from the URL of the page if it is relative, such as "/api/events".

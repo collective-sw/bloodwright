@@ -45,17 +45,26 @@ pub struct Fulfillment {
 }
 
 /// Status 200 with this text.
-pub fn Fulfillment.text(text: str) -> Fulfillment { Fulfillment { content_type: "text/plain; charset=utf-8", body: std.bytes.of_str(text) } }
+pub fn Fulfillment.text(text: str) -> Fulfillment {
+    Fulfillment { content_type: "text/plain; charset=utf-8", body: std.bytes.of_str(text) }
+}
 
 /// Status 200 with this HTML.
 pub fn Fulfillment.html(html: str) -> Fulfillment { Fulfillment { content_type: "text/html; charset=utf-8", body: std.bytes.of_str(html) } }
 
 /// Status 200 with `value` as JSON.
-pub fn Fulfillment.json<T: std.Json>(value: T) -> Fulfillment { Fulfillment { content_type: "application/json", body: std.bytes.of_str(std.json.encode(value)) } }
+pub fn Fulfillment.json<T: std.Json>(value: T) -> Fulfillment {
+    Fulfillment { content_type: "application/json", body: std.bytes.of_str(std.json.encode(value)) }
+}
 
 /// Status 200 with the bytes of a file, and the content type that its name stands for.
 pub fn Fulfillment.file(path: str) -> Fulfillment needs { std.sys.Fs } fails { Error } {
-    let body = try { std.sys.Fs.read(path)? } catch { e => fail .Protocol { method: "fulfillment.file", detail: "cannot read ${json_string(path)}: ${std.text.ascii_lower_str(e.kind.message())}" } }
+    let body = try { std.sys.Fs.read(path)? } catch { e =>
+        fail .Protocol {
+            method: "fulfillment.file",
+            detail: "cannot read ${json_string(path)}: ${std.text.ascii_lower_str(e.kind.message())}"
+        }
+    }
     Fulfillment { content_type: std.mime.from_path(path) ?? "application/octet-stream", body }
 }
 
@@ -90,7 +99,6 @@ pub struct Overrides {
     pub post_data: Option<Vec<u8>> = .None,
 }
 
-/// How a route is set.
 @derive(Copy, Eq, Show)
 pub struct RouteOptions {
     /// For how many requests it is. After that, the page is as if it was not there. `None`: for all.
@@ -105,7 +113,6 @@ pub service RouteHandler {
     fn answer(request: Request) -> Reply
 }
 
-/// One rule of a page, or of a context.
 @derive(Eq, Show)
 priv struct Route {
     pattern: RequestPattern,
@@ -147,7 +154,9 @@ priv const NO_HANDLER: str = "nobody is there to ask; provide a RouteHandler and
 /// Stops every request that fits `pattern` until the test has answered it: `next_route` gives it.
 ///
 /// A request that is not answered within the time of the page (`with_timeout`) fails.
-pub fn Page.route_manual(p: Page, pattern: str, options: RouteOptions = RouteOptions {}) needs { Browser } fails { Error } { p.route(pattern, .Hold, options)? }
+pub fn Page.route_manual(p: Page, pattern: str, options: RouteOptions = RouteOptions {}) needs { Browser } fails { Error } {
+    p.route(pattern, .Hold, options)?
+}
 
 priv fn new_route(call: str, pattern: str, reply: Reply, options: RouteOptions, hold_ms: u64) -> Route fails { Error } {
     let route = Route { pattern: read_pattern(call, pattern)?, reply: reply.clone(), left: options.times, hold_ms }
@@ -176,11 +185,15 @@ pub fn Page.unroute_all(p: Page) needs { Browser } fails { Error } {
 priv fn check_known(call: str, owner: str, routes: Vec<Route>, pattern: str) fails { Error } {
     let known = [route.pattern.text.clone() for route in routes]
     if known.contains(pattern) { return }
-    let have = if known.is_empty() { "$owner has no routes" } else { "$owner has routes for ${std.text.join([json_string(text) for text in known], ", ")}" }
+    let have = if known.is_empty() {
+        "$owner has no routes"
+    } else {
+        "$owner has routes for ${std.text.join([json_string(text) for text in known], ", ")}"
+    }
     fail bad_pattern(call, pattern, "no such route; $have")
 }
 
-// ---- What cannot be sent --------------------------------------------------------------------------
+// ---- What cannot be sent ----
 
 /// What Chrome would refuse only once a request waits for it, or a page would stumble over.
 priv fn reply_fault(reply: Reply) -> Option<str> {
@@ -201,7 +214,9 @@ priv fn handler_fault(reply: Reply) -> Option<str> {
 priv fn answer_fault(status: u64, content_type: str, headers: Vec<(str, str)>) -> Option<str> {
     if status < 200 || status > 599 { return .Some("the status $status is not between 200 and 599") }
     for i in 0..content_type.len() {
-        if content_type.byte(i) < ' ' || content_type.byte(i) > '~' { return .Some("the content type ${json_string(content_type)} has characters that a header cannot have") }
+        if content_type.byte(i) < ' ' || content_type.byte(i) > '~' {
+            return .Some("the content type ${json_string(content_type)} has characters that a header cannot have")
+        }
     }
     headers_fault(headers)
 }
@@ -210,7 +225,9 @@ priv fn headers_fault(headers: Vec<(str, str)>) -> Option<str> {
     for (name, value) in headers {
         if !is_token(name) { return .Some("${json_string(name)} is not the name of a header") }
         for i in 0..value.len() {
-            if value.byte(i) < ' ' && value.byte(i) != '\t' { return .Some("the header $name has the value ${json_string(value)}, with characters that a header cannot have") }
+            if value.byte(i) < ' ' && value.byte(i) != '\t' {
+                return .Some("the header $name has the value ${json_string(value)}, with characters that a header cannot have")
+            }
         }
     }
     .None
@@ -228,7 +245,9 @@ priv fn is_token(word: str) -> bool {
 }
 
 priv fn changes_fault(changes: Overrides) -> Option<str> {
-    if changes.url is .Some(url) && (!url.contains("://") || url.contains(" ")) { return .Some("the new URL ${json_string(url)} is not a whole one, with its scheme and site") }
+    if changes.url is .Some(url) && (!url.contains("://") || url.contains(" ")) {
+        return .Some("the new URL ${json_string(url)} is not a whole one, with its scheme and site")
+    }
     if changes.method is .Some(method) && !is_token(method) { return .Some("${json_string(method)} is not a method") }
     if changes.headers is .Some(all) && headers_fault(all) is .Some(why) { return .Some(why.clone()) }
     headers_fault(changes.set_headers)
@@ -246,7 +265,7 @@ priv fn route_globs(routes: Vec<Route>) -> Vec<str> {
     all
 }
 
-// ---- The decision ------------------------------------------------------------------------------------
+// ---- The decision ----
 
 /// A request that stands still until it is answered.
 @derive(Eq, Show)
@@ -295,9 +314,7 @@ priv enum Verdict {
     Pass { url: Option<str>, method: Option<str>, headers: Option<Vec<(str, str)>>, body: Option<Vec<u8>>, stop_again: bool },
     Refuse(AbortReason),
     Give { status: u64, headers: Vec<(str, str)>, body: Vec<u8> },
-    /// It waits for the test.
     Hold,
-    /// The `RouteHandler` says.
     Ask,
 }
 
@@ -313,7 +330,9 @@ priv fn judge(mut routes: Vec<Route>, mut case: Case) -> Option<Verdict> {
     let i = routes.len()
     while i > 0 {
         i -= 1
-        if routes[i].serial >= case.below || routes[i].left == .Some(0) || !pattern_fits(routes[i].pattern, case_method(case), case_url(case)) { continue }
+        if routes[i].serial >= case.below || routes[i].left == .Some(0) || !pattern_fits(routes[i].pattern, case_method(case), case_url(case)) {
+            continue
+        }
         // The question whether another site may be asked comes before the request that is counted.
         if case.paused.asks_for.is_none() && routes[i].left is .Some(left) { routes[i].left = .Some(left - 1) }
         case.below = routes[i].serial
@@ -346,7 +365,10 @@ priv fn decide(reply: Reply, mut case: Case) -> Option<Verdict> {
         .Abort => .Some(.Refuse(.Failed)),
         .AbortWith(reason) => .Some(.Refuse(reason)),
         .Json(text) => .Some(give(case.paused, Fulfillment { content_type: "application/json", body: std.bytes.of_str(text) })),
-        .Fulfill { status, content_type, body } => .Some(give(case.paused, Fulfillment { status, content_type: content_type.clone(), body: std.bytes.of_str(body) })),
+        .Fulfill { status, content_type, body } => .Some(give(
+            case.paused,
+            Fulfillment { status, content_type: content_type.clone(), body: std.bytes.of_str(body) }
+        )),
         .Respond(answer) => .Some(give(case.paused, answer)),
         // The browser's own question never comes to the test. The answer is yes, as it is for the other
         // replies that a page is to see.
@@ -391,14 +413,23 @@ priv fn with_header(headers: Vec<(str, str)>, name: str, value: str) -> Vec<(str
 /// Those that Chrome refuses in a changed request, all of it.
 priv fn is_connection_header(name: str) -> bool {
     let small = std.text.ascii_lower_str(name)
-    let own: Vec<str> = ["host", "content-length", "connection", "transfer-encoding", "te", "trailer", "upgrade", "keep-alive", "cookie2", "set-cookie"]
+    let own: Vec<str> = [
+        "host", "content-length", "connection", "transfer-encoding", "te", "trailer", "upgrade", "keep-alive",
+        "cookie2", "set-cookie"
+    ]
     own.contains(small) || small.starts_with("proxy-")
 }
 
 priv fn pass(case: Case, stop_again: bool) -> Verdict {
     // The browser's own question goes out as it is.
     if case.paused.asks_for.is_some() { return .Pass { url: .None, method: .None, headers: .None, body: .None, stop_again: false } }
-    .Pass { url: case.changes.url.clone(), method: case.changes.method.clone(), headers: changed_headers(case), body: case.changes.post_data.clone(), stop_again }
+    .Pass {
+        url: case.changes.url.clone(),
+        method: case.changes.method.clone(),
+        headers: changed_headers(case),
+        body: case.changes.post_data.clone(),
+        stop_again
+    }
 }
 
 priv fn give(request: Paused, answer: Fulfillment) -> Verdict {
@@ -417,7 +448,9 @@ priv fn give(request: Paused, answer: Fulfillment) -> Verdict {
         return .Give { status: 204, headers, body: [] }
     }
     for (name, value) in answer.headers {
-        if answer.content_type.is_empty() || std.text.ascii_lower_str(name) != "content-type" { headers.push((name.clone(), value.clone())) }
+        if answer.content_type.is_empty() || std.text.ascii_lower_str(name) != "content-type" {
+            headers.push((name.clone(), value.clone()))
+        }
     }
     if !answer.content_type.is_empty() { headers.push(("Content-Type", answer.content_type.clone())) }
     .Give { status: answer.status, headers, body: answer.body.clone() }
@@ -426,7 +459,9 @@ priv fn give(request: Paused, answer: Fulfillment) -> Verdict {
 /// Takes `case` through the routes of its page and then those of its context.
 priv fn mux_rule(mut m: Mux, session: str, move case: Case, now_ms: u64) -> Option<Answer> {
     // A route is for what the page asks for, not for where the server sends it on to.
-    if case.paused.redirected && !m.pages[page_index(mut m, session)].archived.contains(case.paused.redirected_from) { return .Some(.Request { id: case.paused.id.clone(), verdict: pass(case, false) }) }
+    if case.paused.redirected && !m.pages[page_index(mut m, session)].archived.contains(case.paused.redirected_from) {
+        return .Some(.Request { id: case.paused.id.clone(), verdict: pass(case, false) })
+    }
     let at = page_index(mut m, session)
     let verdict: Option<Verdict> = .None
     if !case.past_page {
@@ -464,12 +499,21 @@ priv fn mux_carry_out(mut m: Mux, at: u64, case: Case, verdict: Verdict, now_ms:
 /// What the `RouteHandler` has said about `case`.
 priv fn mux_said(mut m: Mux, session: str, move case: Case, reply: Reply, now_ms: u64) -> Option<Answer> {
     let at = page_index(mut m, session)
-    if decide(reply, mut case) is .Some(verdict) { mux_carry_out(mut m, at, case, verdict, now_ms) } else { mux_rule(mut m, session, case, now_ms) }
+    if decide(reply, mut case) is .Some(verdict) {
+        mux_carry_out(mut m, at, case, verdict, now_ms)
+    } else {
+        mux_rule(mut m, session, case, now_ms)
+    }
 }
 
 /// The request as the routes so far have left it.
 priv fn case_request(state: PageState, case: Case) -> Request {
-    let request = Request { url: "", method: "", post_data: .None, record: Record { id: case.paused.network.clone(), sent: case.paused.raw.clone() } }
+    let request = Request {
+        url: "",
+        method: "",
+        post_data: .None,
+        record: Record { id: case.paused.network.clone(), sent: case.paused.raw.clone() }
+    }
     if last_step(state.traffic, case.paused.network) is .Some(i) { request = state.traffic.exchanges[i].request.clone() }
     else { request.post_data = paused_body(case.paused.raw) }
     request.url = case_url(case)
@@ -481,9 +525,8 @@ priv fn case_request(state: PageState, case: Case) -> Request {
     request
 }
 
-// ---- Requests that wait for the test -----------------------------------------------------------------
+// ---- Requests that wait for the test ----
 
-/// A request that a route holds.
 @derive(Eq, Show)
 priv struct Held {
     case: Case,
@@ -514,7 +557,10 @@ priv fn mux_due(mut m: Mux, now_ms: u64) -> Due {
             hold_noted(mut page.traffic, held.case.paused.network, false)
             page.expired_ids.push(held.case.paused.id.clone())
             page.expired_urls.push(held.case.paused.url.clone())
-            due.answers.push((told_by(held.case.paused.raw, page.session), .Request { id: held.case.paused.id.clone(), verdict: .Refuse(.TimedOut) }))
+            due.answers.push((
+                told_by(held.case.paused.raw, page.session),
+                .Request { id: held.case.paused.id.clone(), verdict: .Refuse(.TimedOut) }
+            ))
         }
     }
     for (session, case) in move again {
@@ -565,7 +611,13 @@ pub fn Page.next_route(p: Page) -> PausedRoute needs { Browser } fails { Error }
         if state.next_held is .Some(request) {
             let home = p.session.clone()
             for held in state.paused { if held.case.paused.id == state.next_held_id { home = told_by(held.case.paused.raw, home) } }
-            return PausedRoute { id: state.next_held_id.clone(), session: p.session.clone(), home, timeout_ms: page_time(p), request: request.clone() }
+            return PausedRoute {
+                id: state.next_held_id.clone(),
+                session: p.session.clone(),
+                home,
+                timeout_ms: page_time(p),
+                request: request.clone()
+            }
         }
         if Browser.now_ms() >= deadline {
             let all = state.routes.clone()
@@ -609,7 +661,11 @@ priv fn still_held(r: PausedRoute, call: str) -> Held needs { Browser } fails { 
     let state = Browser.page_state(r.session)
     for held in state.paused { if held.case.paused.id == r.id { return held.clone() } }
     let what = "${r.request.method} ${quoted(r.request.url)}"
-    let why = if state.expired_ids.contains(r.id) { "nobody answered $what in time, so it has failed" } else { "$what was answered before, or let go with its route" }
+    let why = if state.expired_ids.contains(r.id) {
+        "nobody answered $what in time, so it has failed"
+    } else {
+        "$what was answered before, or let go with its route"
+    }
     fail .Protocol { method: call.clone(), detail: why }
 }
 
@@ -628,18 +684,26 @@ pub fn PausedRoute.continue_with(r: PausedRoute, changes: Overrides = Overrides 
     let held = still_held(r, "route.continue_with")?
     check_changes("route.continue_with", held, changes)?
     held.case.changes = merged(held.case.changes, changes)
-    settle_paused(r, if held.answer.is_empty() { pass(held.case, false) } else { .Pass { url: .None, method: .None, headers: .None, body: .None, stop_again: false } })?
+    settle_paused(
+        r,
+        if held.answer.is_empty() {
+            pass(held.case, false)
+        } else {
+            .Pass { url: .None, method: .None, headers: .None, body: .None, stop_again: false }
+        }
+    )?
 }
 
 priv fn check_changes(call: str, held: Held, changes: Overrides) fails { Error } {
-    if !held.answer.is_empty() && changes != (Overrides {}) { fail .Protocol { method: call.clone(), detail: "the server has answered already, so the request can no longer be changed" } }
+    if !held.answer.is_empty() && changes != (Overrides {}) {
+        fail .Protocol { method: call.clone(), detail: "the server has answered already, so the request can no longer be changed" }
+    }
     if changes_fault(changes) is .Some(why) { fail .Protocol { method: call.clone(), detail: why.clone() } }
     if changes.url is .Some(url) && url.split("://")[0] != held.case.paused.url.split("://")[0] {
         fail .Protocol { method: call.clone(), detail: "the new URL $url must keep the scheme of ${held.case.paused.url}" }
     }
 }
 
-/// Lets it fail.
 pub fn PausedRoute.abort(r: PausedRoute, reason: AbortReason = AbortReason.Failed) needs { Browser } fails { Error } {
     if was_hushed(r) { return }
     let _ = still_held(r, "route.abort")?
@@ -650,7 +714,9 @@ pub fn PausedRoute.abort(r: PausedRoute, reason: AbortReason = AbortReason.Faile
 pub fn PausedRoute.fallback(r: PausedRoute, changes: Overrides = Overrides {}) needs { Browser } fails { Error } {
     if was_hushed(r) { return }
     let held = still_held(r, "route.fallback")?
-    if !held.answer.is_empty() { fail .Protocol { method: "route.fallback", detail: "the server has answered already; use fulfill or continue_with" } }
+    if !held.answer.is_empty() {
+        fail .Protocol { method: "route.fallback", detail: "the server has answered already; use fulfill or continue_with" }
+    }
     check_changes("route.fallback", held, changes)?
     Browser.change_page(r.session, .Again { id: r.id.clone(), changes: changes.clone() })
     Browser.pause(0)?
@@ -671,11 +737,20 @@ pub fn PausedRoute.fetch(r: PausedRoute, changes: Overrides = Overrides {}) -> F
         cdp_answer_request(r.home, r.id, pass(held.case, true))?
     }
     while held.answer.is_empty() {
-        if Browser.now_ms() >= deadline { fail .Timeout { action: "route.fetch", target: "${r.request.method} ${quoted(r.request.url)}", waited_ms: r.timeout_ms, last: "there was no answer yet" } }
+        if Browser.now_ms() >= deadline {
+            fail .Timeout {
+                action: "route.fetch",
+                target: "${r.request.method} ${quoted(r.request.url)}",
+                waited_ms: r.timeout_ms,
+                last: "there was no answer yet"
+            }
+        }
         Browser.pause(EVENT_WAIT_MS)?
         held = still_held(r, "route.fetch")?
     }
-    let answer = try { read_answer(held.answer)? } catch { std.json.Bad { .. } => fail .Protocol { method: "route.fetch", detail: "Chrome sent an answer that cannot be read" } }
+    let answer = try { read_answer(held.answer)? } catch {
+        std.json.Bad { .. } => fail .Protocol { method: "route.fetch", detail: "Chrome sent an answer that cannot be read" }
+    }
     if answer.status == 0 { fail .Protocol { method: "route.fetch", detail: "${r.request.method} ${quoted(r.request.url)} got no answer: ${kept_text(held.answer, "responseErrorReason") ?? "Failed"}" } }
     // Chrome has no body of a redirect.
     if answer.status < 300 || answer.status > 399 { answer.body = cdp_paused_body(r.home, r.id)? }
@@ -692,20 +767,28 @@ priv fn read_answer(raw: str) -> Fulfillment fails { std.json.Bad } {
         let name = row.field("name")?.as_str()?
         let value = row.field("value")?.as_str()?
         let small = std.text.ascii_lower_str(name)
-        if small == "content-type" { answer.content_type = value } else if small != "content-encoding" && small != "content-length" && small != "transfer-encoding" { answer.headers.push((name, value)) }
+        if small == "content-type" {
+            answer.content_type = value
+        } else if small != "content-encoding" && small != "content-length" && small != "transfer-encoding" {
+            answer.headers.push((name, value))
+        }
     }
     answer
 }
 
 /// Tells Chrome what becomes of the request. When Chrome refuses that, the request still waits.
 priv fn settle_paused(r: PausedRoute, verdict: Verdict) needs { Browser } fails { Error } {
-    tape_step(r.session, match verdict { .Give { .. } => "fulfill(url)", .Refuse(_) => "abort(url)", _ => "continue_with(url)" }, r.request.url)
+    tape_step(
+        r.session,
+        match verdict { .Give { .. } => "fulfill(url)", .Refuse(_) => "abort(url)", _ => "continue_with(url)" },
+        r.request.url
+    )
     note_given(r, verdict)
     cdp_answer_request(r.home, r.id, verdict)?
     Browser.change_page(r.session, .LetGo(r.id.clone()))
 }
 
-// ---- With a RouteHandler -------------------------------------------------------------------------------
+// ---- With a RouteHandler ----
 
 /// `Browser.Live` for tests with a `RouteHandler`: routes with the reply `.Ask` ask that one.
 ///
@@ -793,5 +876,7 @@ pub layer Browser.Answering: Browser needs { Wire, std.sys.Clock, RouteHandler }
         std.sync.Shared.with_mutex(mux) { mut m => reels_of(mut m.studio, owner, target, keep, now) }
     }
     fn reel_names(owner: str) -> Vec<str> { std.sync.Shared.with_mutex(mux) { mut m => reel_names(m.studio, owner) } }
-    fn lacks_picture(owner: str, target: str) -> bool { std.sync.Shared.with_mutex(mux) { mut m => lacks_picture(m.studio, owner, target) } }
+    fn lacks_picture(owner: str, target: str) -> bool {
+        std.sync.Shared.with_mutex(mux) { mut m => lacks_picture(m.studio, owner, target) }
+    }
 }

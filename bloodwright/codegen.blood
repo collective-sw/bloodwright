@@ -3,16 +3,13 @@
 
 namespace bloodwright
 
-/// How the recorded test is written.
 @derive(Eq, Show)
 pub struct CodeOptions {
-    /// The name of the test.
     pub name: str = "recorded",
     /// The package that the file is for.
     pub package: str = "recorded",
     /// A device by its name in `device_names`. What `context` has in common with it is not written again.
     pub device: str = "",
-    /// The options of the context that was recorded.
     pub context: ContextOptions = ContextOptions {},
     /// The file that the storage of the context comes from.
     pub storage_path: str = "",
@@ -130,7 +127,6 @@ priv fn select_code(choices: Vec<OptionChoice>, several: bool) -> str {
     "select_options([${std.text.join(all, ", ")}])"
 }
 
-/// A text as a literal in Blood.
 priv fn blood_string(text: str) -> str {
     let parts: Vec<str> = ["\""]
     let start: u64 = 0
@@ -162,7 +158,11 @@ priv fn hex_of(c: u8) -> str {
 }
 
 priv fn launch_code(options: CodeOptions) -> str {
-    if options.channel.is_empty() { "bloodwright.LaunchOptions {}" } else { "bloodwright.LaunchOptions { channel: ${blood_string(options.channel)} }" }
+    if options.channel.is_empty() {
+        "bloodwright.LaunchOptions {}"
+    } else {
+        "bloodwright.LaunchOptions { channel: ${blood_string(options.channel)} }"
+    }
 }
 
 /// The call that opens the context: only with what is not so by itself.
@@ -170,7 +170,9 @@ priv fn context_code(actions: Vec<RecordedAction>, options: CodeOptions) -> str 
     let known = device_named(options.device) ?? ContextOptions {}
     let c = options.context
     let set: Vec<str> = []
-    if c.viewport != known.viewport && c.viewport is .Some(size) { set.push("viewport: .Some(bloodwright.Viewport { width: ${size.width}, height: ${size.height} })") }
+    if c.viewport != known.viewport && c.viewport is .Some(size) {
+        set.push("viewport: .Some(bloodwright.Viewport { width: ${size.width}, height: ${size.height} })")
+    }
     if actions.any({ one => one.kind is .Download }) { set.push("accept_downloads: true") }
     if c.user_agent != known.user_agent { set.push("user_agent: ${blood_string(c.user_agent)}") }
     if !c.locale.is_empty() { set.push("locale: ${blood_string(c.locale)}") }
@@ -189,8 +191,6 @@ priv fn context_code(actions: Vec<RecordedAction>, options: CodeOptions) -> str 
     if !device.is_empty() { set.push("..$device") }
     "bloodwright.new_context_with(bloodwright.ContextOptions { ${std.text.join(set, ", ")} })"
 }
-
-// ---- Devices by name ---------------------------------------------------------------------------
 
 /// The names that `device_named` knows. Each of them can have " landscape" after it.
 pub fn device_names() -> Vec<str> { ["iPhone 13", "Pixel 7", "iPad (gen 10)", "Desktop Chrome"] }

@@ -1,6 +1,3 @@
-// Aria snapshots: the page as assistive technology sees it, written as a list in the YAML of
-// Playwright. `ARIA_JS` builds the tree, writes it, reads a template and compares the two.
-
 namespace bloodwright
 
 /// The element and what is in it as a tree of roles and names.
@@ -15,7 +12,6 @@ pub fn Locator.aria_snapshot(l: Locator) -> str needs { Browser } fails { Error 
     wait_ready(mut wait, l.session, chain_with_roles_js(l, .One, "$ARIA_JS.look", "", true))?.value ?? ""
 }
 
-/// The whole page as `Locator.aria_snapshot` writes it.
 pub fn Page.aria_snapshot(p: Page) -> str needs { Browser } fails { Error } { p.locator("body").aria_snapshot()? }
 
 /// `look` gives the tree as text. `check` compares it with the template in the argument.

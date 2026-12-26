@@ -99,7 +99,9 @@ priv const CLOSE_TIMEOUT_MS: u64 = 500
 
 /// Opens the WebSocket at `endpoint`, on this machine only. With no trust roots and no name
 /// server, this can never do TLS or DNS.
-priv fn dial(endpoint: str, timeout_ms: u64 = 10_000) -> http.WsConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn dial(endpoint: str, timeout_ms: u64 = 10_000) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error }
+{
     let url = loopback_endpoint(endpoint)?
     let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: timeout_ms }
     config.client.max_message_bytes = MAX_MESSAGE_BYTES
@@ -125,7 +127,9 @@ priv fn ws_send(mut ws: http.WsConn, frame: str) needs { std.sys.Net, std.sys.Po
 }
 
 /// The next text frame, or `None` once `deadline_ns` has passed.
-priv fn ws_recv(mut ws: http.WsConn, deadline_ns: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn ws_recv(mut ws: http.WsConn, deadline_ns: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error }
+{
     loop {
         let event = try { ws.next_event(deadline_ns)? } catch {
             http.WsConnError.Transport(.Timeout) => return .None,
@@ -155,7 +159,9 @@ priv fn connect(endpoint: str, options: ConnectOptions) -> std.sync.Shared<std.s
     std.sync.Shared.new_mutex(move ws)
 }
 
-priv fn disconnect(move cell: std.sync.Shared<std.sync.Mutex<http.WsConn>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn disconnect(move cell: std.sync.Shared<std.sync.Mutex<http.WsConn>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
     std.sync.Shared.release_mutex_with(move cell) { move ws => http.WsConn.close(move ws, http.WsClose.normal(), CLOSE_TIMEOUT_MS) }
 }
 
@@ -176,7 +182,6 @@ pub layer Wire.Connect(move endpoint: str): Wire
     }
 }
 
-/// How `Wire.ConnectWith` connects.
 @derive(Copy)
 pub struct ConnectOptions {
     /// How long the browser may take to accept the connection.

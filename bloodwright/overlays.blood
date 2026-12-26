@@ -3,7 +3,6 @@
 
 namespace bloodwright
 
-/// What to do when an overlay is there.
 pub enum OverlayAction {
     /// Click this element, which can be the overlay itself.
     Click(Locator),
@@ -13,7 +12,6 @@ pub enum OverlayAction {
     Run(str),
 }
 
-/// How a handler of `add_locator_handler` goes about it.
 @derive(Copy)
 pub struct HandlerOptions {
     /// Go on when the action is done, and do not wait until the overlay is hidden.
@@ -35,13 +33,24 @@ pub struct Overlay { priv id: u64, priv locator: Locator, priv action: OverlayAc
 ///
 /// Several handlers run one after the other, in the order in which they were added, and never one inside
 /// another. They stay over navigations. The action moves the mouse and the focus.
-pub fn Page.add_locator_handler(p: Page, overlay: Locator, action: OverlayAction, options: HandlerOptions = HandlerOptions {}) needs { Browser } fails { Error } {
+pub fn Page.add_locator_handler(p: Page, overlay: Locator, action: OverlayAction, options: HandlerOptions = HandlerOptions {})
+    needs { Browser } fails { Error }
+{
     let foreign = "is a locator of another page"
     if !same_page(p, overlay) { fail .Selector { target: locator_target(overlay), detail: foreign } }
     if action is .Click(target) && !same_page(p, target) { fail .Selector { target: locator_target(target), detail: foreign } }
     if action is .Press(key) { let _ = find_chord(key)? }
     if options.times == .Some(0) { return }
-    Browser.change_page(p.session, .OverlayAdded(Overlay { id: 0, locator: overlay.clone(), action: action.clone(), no_wait_after: options.no_wait_after, left: options.times }))
+    Browser.change_page(
+        p.session,
+        .OverlayAdded(Overlay {
+            id: 0,
+            locator: overlay.clone(),
+            action: action.clone(),
+            no_wait_after: options.no_wait_after,
+            left: options.times
+        })
+    )
 }
 
 /// Ends every handler for this locator: one that was made by the same calls.
@@ -56,7 +65,6 @@ priv fn same_page(p: Page, l: Locator) -> bool { split_session(p.session).0 == s
 
 priv fn overlay_key(l: Locator) -> str { "${l.session} ${locator_target(l)}" }
 
-/// Takes in a change that the calls above make.
 priv fn overlay_added(mut s: PageState, move overlay: Overlay) {
     s.last_overlay += 1
     overlay.id = s.last_overlay
@@ -71,7 +79,10 @@ priv fn overlay_used(mut s: PageState, id: u64) {
 }
 
 /// The calls of a locator that only read or run a script. They do not care what is on top.
-priv const PLAIN_READS: [str; 11] = ["text", "attr", "value", "eval", "run", "text_content", "inner_html", "bounding_box", "wait_for_function", "dispatch_event", "scroll_into_view"]
+priv const PLAIN_READS: [str; 11] = [
+    "text", "attr", "value", "eval", "run", "text_content", "inner_html", "bounding_box", "wait_for_function",
+    "dispatch_event", "scroll_into_view"
+]
 
 /// Whether the wait of `action` must look for overlays: when the page has a handler, and none runs.
 priv fn heeds_overlays(session: str, action: str) -> bool needs { Browser } {

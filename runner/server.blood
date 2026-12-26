@@ -13,7 +13,13 @@ priv fn parse_url(url: str) -> Address fails { Trouble } {
     let rest: view str = url[from..url.len()]
     let end = std.num.min(rest.find("/") ?? rest.len(), rest.find("?") ?? rest.len())
     let authority: view str = rest[0..end]
-    let path = if end == rest.len() { "/" } else if rest.byte(end) == '?' { "/${rest[end..rest.len()]}" } else { rest[end..rest.len()].clone() }
+    let path = if end == rest.len() {
+        "/"
+    } else if rest.byte(end) == '?' {
+        "/${rest[end..rest.len()]}"
+    } else {
+        rest[end..rest.len()].clone()
+    }
     for host in ["localhost", "127.0.0.1", "[::1]"] {
         if !authority.starts_with(host) { continue }
         let tail: view str = authority[host.len()..authority.len()]
@@ -36,7 +42,6 @@ priv fn sockets_of(host: str, port: u16) -> Vec<std.sys.SocketAddr> {
     }
 }
 
-/// Whether something listens on the port.
 priv fn port_is_open(port: u16) -> bool needs { std.sys.Net } {
     for socket in sockets_of("localhost", port) {
         if (try std.sys.Net.connect(socket, .Some(std.os.Timespec { sec: 1, nsec: 0 }))) is .Ok(fd) {
@@ -51,7 +56,9 @@ priv fn port_is_open(port: u16) -> bool needs { std.sys.Net } {
 /// Playwright has it.
 priv fn url_answers(at: Address, any_certificate: bool) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let status = status_at(at, any_certificate)
-    if status == 404 && at.path == "/" { status = status_at(Address { host: at.host.clone(), port: at.port, path: "/index.html", secure: at.secure }, any_certificate) }
+    if status == 404 && at.path == "/" {
+        status = status_at(Address { host: at.host.clone(), port: at.port, path: "/index.html", secure: at.secure }, any_certificate)
+    }
     status >= 200 && status < 404
 }
 
@@ -139,7 +146,14 @@ priv fn start_server(s: ServerConfig, root: str, env: Vec<(str, str)>, watch: Wa
     all.push(("BLOODWRIGHT_GUARD_TRIES", "${s.stop_timeout_ms / 100}"))
     all.push(("BLOODWRIGHT_GUARD_OUT", if s.show_stdout { "1" } else { "0" }))
     all.push(("BLOODWRIGHT_GUARD_ERR", if s.show_stderr { "1" } else { "0" }))
-    let guard = start_guard("the web server", SERVER_GUARD, [s.command.clone()], if s.cwd.is_empty() { root.clone() } else { below(root, s.cwd) }, all, s.stop_timeout_ms + 3_000)?
+    let guard = start_guard(
+        "the web server",
+        SERVER_GUARD,
+        [s.command.clone()],
+        if s.cwd.is_empty() { root.clone() } else { below(root, s.cwd) },
+        all,
+        s.stop_timeout_ms + 3_000
+    )?
     if !waits { return .Running { guard: move guard } }
     let heard = std.bytes.Bytes.new()
     let deadline = std.sys.Clock.now() + s.timeout_ms * 1_000_000
@@ -147,7 +161,9 @@ priv fn start_server(s: ServerConfig, root: str, env: Vec<(str, str)>, watch: Wa
     let halt: Option<Halt> = .None
     loop {
         for line in guard_said(mut guard, mut heard) {
-            if line.starts_with("exited ") { verdict = .Some(Trouble { message: "the web server \"${s.command}\" ended before it was ready, with exit code ${line[7..line.len()]}" }) }
+            if line.starts_with("exited ") {
+                verdict = .Some(Trouble { message: "the web server \"${s.command}\" ended before it was ready, with exit code ${line[7..line.len()]}" })
+            }
             if line == "refused" { verdict = .Some(Trouble { message: "cannot put the web server in a process group of its own" }) }
         }
         if verdict.is_some() { break }

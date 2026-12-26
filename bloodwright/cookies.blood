@@ -1,5 +1,3 @@
-// The cookies of a context.
-
 namespace bloodwright
 
 /// Which requests from other sites a cookie goes along with.
@@ -35,7 +33,10 @@ pub fn Context.add_cookies(c: Context, cookies: Vec<Cookie>) needs { Browser } f
         // Chrome takes such a cookie without a word and does not keep it.
         if cookie.same_site == .Some(.None) && !cookie.secure { fail refused_cookie(cookie, "same_site .None needs secure: true") }
         try { cdp_set_cookie(c.id, cookie)? } catch {
-            Error.Protocol { detail, .. } => fail refused_cookie(cookie, if detail == "Invalid cookie fields" { COOKIE_RULES.clone() } else { detail }),
+            Error.Protocol { detail, .. } => fail refused_cookie(
+                cookie,
+                if detail == "Invalid cookie fields" { COOKIE_RULES.clone() } else { detail }
+            ),
             e => fail e,
         }
     }
@@ -90,24 +91,34 @@ pub struct CookieFilter {
 }
 
 /// Whether `text` has something in it that `pattern` fits. An empty one fits everything.
-priv fn cookie_fits(pattern: Option<regex.PcreMatcher>, text: str) -> bool { if pattern is .Some(own) { own.find(text).is_some() } else { true } }
+priv fn cookie_fits(pattern: Option<regex.PcreMatcher>, text: str) -> bool {
+    if pattern is .Some(own) { own.find(text).is_some() } else { true }
+}
 
 priv fn cookie_pattern(pattern: str) -> Option<regex.PcreMatcher> fails { Error } {
     if pattern.is_empty() { return .None }
     let ready = try { regex.compile_pcre(pattern)? } catch {
-        regex.Refused { why, .. } => fail .Protocol { method: "clear_cookies_where", detail: "${json_string(quoted(pattern))} is not a pattern: $why" },
+        regex.Refused { why, .. } => fail .Protocol {
+            method: "clear_cookies_where",
+            detail: "${json_string(quoted(pattern))} is not a pattern: $why"
+        },
     }
     .Some(ready)
 }
 
-/// Deletes the cookies of the context that fit `filter`, and leaves the others alone.
 pub fn Context.clear_cookies_where(c: Context, filter: CookieFilter) needs { Browser } fails { Error } {
-    let (name, domain, path) = (cookie_pattern(filter.name_pattern)?, cookie_pattern(filter.domain_pattern)?, cookie_pattern(filter.path_pattern)?)
+    let (name, domain, path) = (
+        cookie_pattern(filter.name_pattern)?,
+        cookie_pattern(filter.domain_pattern)?,
+        cookie_pattern(filter.path_pattern)?
+    )
     tape_context_call(c.id, "clear_cookies")
     tape_over(try {
         for cookie in c.cookies()? {
             let fits = (filter.name ?? cookie.name) == cookie.name && (filter.domain ?? cookie.domain) == cookie.domain && (filter.path ?? cookie.path) == cookie.path
-            if fits && cookie_fits(name, cookie.name) && cookie_fits(domain, cookie.domain) && cookie_fits(path, cookie.path) { cdp_expire_cookie(c.id, cookie)? }
+            if fits && cookie_fits(name, cookie.name) && cookie_fits(domain, cookie.domain) && cookie_fits(path, cookie.path) {
+                cdp_expire_cookie(c.id, cookie)?
+            }
         }
     })?
 }
@@ -116,7 +127,9 @@ pub fn Context.clear_cookies_where(c: Context, filter: CookieFilter) needs { Bro
 priv struct CookiePlace { secure: bool, host: str, path: str }
 
 priv fn read_place(call: str, url: str) -> CookiePlace fails { Error } {
-    let .Some(site) = storage_site(url) else { fail .Protocol { method: call.clone(), detail: "${json_string(quoted(url))} is not an http or https address" } }
+    let .Some(site) = storage_site(url) else {
+        fail .Protocol { method: call.clone(), detail: "${json_string(quoted(url))} is not an http or https address" }
+    }
     let secure = site.starts_with("https://")
     let from: u64 = if secure { 8 } else { 7 }
     // A name and a password can stand before the host.

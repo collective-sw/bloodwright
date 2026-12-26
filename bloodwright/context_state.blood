@@ -16,11 +16,9 @@ priv struct ContextState {
     clock: ClockMemory = ClockMemory {},
 }
 
-/// The permissions of one site.
 @derive(Eq, Show)
 priv struct Grant { origin: str, permissions: Vec<Permission> }
 
-/// One change of a `ContextState`, made by a call of the library.
 priv enum ContextChange {
     PageOpened(str),
     Geolocation(Option<Geolocation>),
@@ -42,7 +40,9 @@ priv fn change_context(mut c: ContextState, move change: ContextChange) {
         .Granted(grant) => {
             for i in 0..c.granted.len() {
                 if c.granted[i].origin != grant.origin { continue }
-                for permission in grant.permissions { if !c.granted[i].permissions.contains(permission) { c.granted[i].permissions.push(permission) } }
+                for permission in grant.permissions {
+                    if !c.granted[i].permissions.contains(permission) { c.granted[i].permissions.push(permission) }
+                }
                 return
             }
             c.granted.push(grant)
@@ -66,7 +66,6 @@ priv fn note_visit(mut pages: Vec<PageState>, session: str, url: str) {
     }
 }
 
-/// What is remembered of the context `id`.
 priv fn memory_of(id: str) -> ContextState needs { Browser } { Browser.page_state(id).context.clone() }
 
 priv fn note_in_context(id: str, move change: ContextChange) needs { Browser } { Browser.change_page(id, .Context(move change)) }

@@ -78,14 +78,23 @@ priv fn read_settings(json: str) -> ProjectSettings fails { Error, std.json.Bad 
             "acceptdownloads" => { s.context.accept_downloads = v.as_bool()? },
             "javascriptenabled" | "javascript" => { s.context.java_script = v.as_bool()? },
             "navigationtimeout" | "navigationtimeoutms" => { s.context.navigation_timeout_ms = v.as_u64()? },
-            "geolocation" => { s.context.geolocation = .Some(Geolocation { latitude: v.field("latitude")?.as_f64()?, longitude: v.field("longitude")?.as_f64()?, accuracy: v.f64_or("accuracy", 0.0)? }) },
+            "geolocation" => {
+                s.context.geolocation = .Some(Geolocation {
+                    latitude: v.field("latitude")?.as_f64()?,
+                    longitude: v.field("longitude")?.as_f64()?,
+                    accuracy: v.f64_or("accuracy", 0.0)?
+                })
+            },
             "permissions" => {
                 s.context.permissions = []
                 while v.next_elem()? is .Some(one) { s.context.permissions.push(permission_named(one.as_str()?)?) }
             },
             "proxy" => {
                 let bypass = v.str_or("bypass", "")?
-                s.context.proxy = .Some(Proxy { server: v.field("server")?.as_str()?, bypass: [host.trim().clone() for host in bypass.split(",") if !host.trim().is_empty()] })
+                s.context.proxy = .Some(Proxy {
+                    server: v.field("server")?.as_str()?,
+                    bypass: [host.trim().clone() for host in bypass.split(",") if !host.trim().is_empty()]
+                })
             },
             "colorscheme" => {
                 s.context.media.color_scheme = match v.as_str()? {
@@ -98,10 +107,17 @@ priv fn read_settings(json: str) -> ProjectSettings fails { Error, std.json.Bad 
             },
             "storagestate" => { s.state_file = v.as_str()? },
             "extrahttpheaders" => {
-                while v.next_field()? is .Some(header) { s.headers.push((std.text.from_utf8_lossy(header.key_raw), header.value.as_str()?)) }
+                while v.next_field()? is .Some(header) {
+                    s.headers.push((std.text.from_utf8_lossy(header.key_raw), header.value.as_str()?))
+                }
             },
             "httpcredentials" => {
-                s.credentials = .Some(HttpCredentials { username: v.field("username")?.as_str()?, password: v.field("password")?.as_str()?, origin: v.opt_str("origin")?, always: v.str_or("send", "")? == "always" })
+                s.credentials = .Some(HttpCredentials {
+                    username: v.field("username")?.as_str()?,
+                    password: v.field("password")?.as_str()?,
+                    origin: v.opt_str("origin")?,
+                    always: v.str_or("send", "")? == "always"
+                })
             },
             "offline" => { s.offline = v.as_bool()? },
             "ignorehttpserrors" => { s.any_certificate = v.as_bool()? },
@@ -160,7 +176,9 @@ priv fn read_settings(json: str) -> ProjectSettings fails { Error, std.json.Bad 
     s
 }
 
-priv fn read_size(v: std.json.Cursor) -> Viewport fails { std.json.Bad } { Viewport { width: v.field("width")?.as_u64()?, height: v.field("height")?.as_u64()? } }
+priv fn read_size(v: std.json.Cursor) -> Viewport fails { std.json.Bad } {
+    Viewport { width: v.field("width")?.as_u64()?, height: v.field("height")?.as_u64()? }
+}
 
 priv fn mode_named(name: str) -> ArtifactMode fails { Error } {
     match name {
@@ -245,7 +263,6 @@ priv fn laid_over(base: ContextOptions, top: ContextOptions) -> ContextOptions {
     c
 }
 
-/// A context with all of these settings.
 priv fn open_test_context(s: ProjectSettings) -> Context needs { Browser, std.sys.Fs } fails { Error } {
     let options = s.context.clone()
     if !s.state_file.is_empty() { options.storage_state = .Some(load_storage_state(s.state_file)?) }

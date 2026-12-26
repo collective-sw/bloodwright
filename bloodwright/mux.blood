@@ -13,7 +13,17 @@ priv struct BufferedEvent { session: str, frame: str }
 /// sessions of open pages that have crashed, what is remembered of each page, the life around the
 /// pages, which is the matter of `life.blood`, the events of the user's own sessions, and what must
 /// be answered.
-priv struct Mux { last_id: u64, last_told_id: u64 = 1_000_000_000, events: Vec<BufferedEvent>, crashed: Vec<str>, pages: Vec<PageState>, raw: Vec<RawEvents> = [], life: Life = Life {}, answers: Vec<(str, Answer)> = [], studio: Studio = Studio {} }
+priv struct Mux {
+    last_id: u64,
+    last_told_id: u64 = 1_000_000_000,
+    events: Vec<BufferedEvent>,
+    crashed: Vec<str>,
+    pages: Vec<PageState>,
+    raw: Vec<RawEvents> = [],
+    life: Life = Life {},
+    answers: Vec<(str, Answer)> = [],
+    studio: Studio = Studio {}
+}
 
 /// The unread events of a session that belongs to the user, as in `CdpSession`.
 ///
@@ -41,7 +51,6 @@ priv enum Incoming {
 
 priv fn mux_new() -> Mux { Mux { last_id: 0, events: [], crashed: [], pages: [] } }
 
-/// A fresh command id: 1, 2, 3 and so on.
 priv fn mux_next_id(mut m: Mux) -> u64 {
     m.last_id += 1
     m.last_id
@@ -54,7 +63,6 @@ priv fn mux_next_told_id(mut m: Mux) -> u64 {
     m.last_told_id
 }
 
-/// Stores an event frame until its session asks for it.
 priv fn mux_keep_event(mut m: Mux, move session: str, move frame: str) {
     if m.events.len() >= MAX_EVENTS { let _ = m.events.remove(0) ?? return }
     m.events.push(BufferedEvent { session: move session, frame: move frame })
@@ -208,7 +216,10 @@ priv fn mux_hear(mut m: Mux, session: str, move news: News, now_ms: u64) -> Opti
     let i = page_index(mut m, session)
     if news is .AnswerPaused { id, raw } {
         if answer_noted(mut m.pages[i], id, raw, now_ms) { return .None }
-        return .Some(.Request { id: id.clone(), verdict: .Pass { url: .None, method: .None, headers: .None, body: .None, stop_again: false } })
+        return .Some(.Request {
+            id: id.clone(),
+            verdict: .Pass { url: .None, method: .None, headers: .None, body: .None, stop_again: false }
+        })
     }
     record_news(mut m.pages, i, news, now_ms)
     hear(mut m.pages[i], move news, now_ms)

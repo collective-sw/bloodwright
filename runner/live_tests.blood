@@ -62,7 +62,11 @@ test "who sat where is read for one round only" {
 
 test "the time of a group is told to blood test in seconds and to the helpers in milliseconds" {
     assert whole_seconds(1) == 1 && whole_seconds(1_000) == 1 && whole_seconds(1_001) == 2 && whole_seconds(0) == 86_400
-    let cases: Vec<Case> = [Case { id: "1", project: "", name: "s.a", title: "a", helper: "g > a", group_timeout_ms: .Some(1_500) }, Case { id: "2", project: "", name: "s.b", title: "b" }, Case { id: "3", project: "", name: "s.c", title: "c", group_timeout_ms: .Some(3_000) }]
+    let cases: Vec<Case> = [
+        Case { id: "1", project: "", name: "s.a", title: "a", helper: "g > a", group_timeout_ms: .Some(1_500) },
+        Case { id: "2", project: "", name: "s.b", title: "b" },
+        Case { id: "3", project: "", name: "s.c", title: "c", group_timeout_ms: .Some(3_000) }
+    ]
     assert own_timeouts(cases, [0, 1, 2]) == "{\"g > a\":2000,\"c\":3000}"
     assert own_timeouts(cases, [1]) == ""
 }

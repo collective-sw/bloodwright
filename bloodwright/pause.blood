@@ -3,7 +3,6 @@
 
 namespace bloodwright
 
-/// How `Page.pause` goes about it.
 @derive(Eq, Show)
 pub struct PauseOptions {
     /// Pauses also when the browser has no window, where nobody can press a button.
@@ -22,7 +21,9 @@ priv const PAUSE_LOOK_MS: u64 = 20
 /// The time that an action has starts after the pause.
 ///
 /// As in Playwright, this needs a browser with a window. Without one, as on a server, it returns at once.
-pub fn Page.pause(p: Page, options: PauseOptions = PauseOptions {}) needs { Browser } fails { Error } { pause_at(p, options, "page.pause()")? }
+pub fn Page.pause(p: Page, options: PauseOptions = PauseOptions {}) needs { Browser } fails { Error } {
+    pause_at(p, options, "page.pause()")?
+}
 
 /// The same, with these words for what the test is waiting at.
 priv fn pause_at(p: Page, options: PauseOptions, waiting: str) needs { Browser } fails { Error } {

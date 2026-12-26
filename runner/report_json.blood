@@ -114,7 +114,9 @@ priv fn put_attempt(mut w: std.json.Writer, report: Report, c: Case, a: Attempt)
         w.field_str("startTime", iso_time(a.started_ms))
         put_annotations(mut w, a.annotations)
         put_attachments(mut w, a.attachments)
-        if !a.errors.is_empty() { if error_place(a.errors[0], c) is .Some(place) { put_location(mut w, "errorLocation", "${report.root}/${place.0}", place.1) } }
+        if !a.errors.is_empty() {
+            if error_place(a.errors[0], c) is .Some(place) { put_location(mut w, "errorLocation", "${report.root}/${place.0}", place.1) }
+        }
     }
 }
 

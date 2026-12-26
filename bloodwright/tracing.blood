@@ -2,7 +2,6 @@
 
 namespace bloodwright
 
-/// What `start_tracing` records.
 pub struct TracingOptions {
     /// Whether pictures of the pages are in it.
     pub screenshots: bool = false,
@@ -13,7 +12,6 @@ pub struct TracingOptions {
     pub page: Option<Page> = .None,
 }
 
-/// A trace that is being recorded.
 pub struct Trace { priv session: str }
 
 /// Starts to record what the whole browser does. Only one trace can run in a browser.
@@ -41,7 +39,9 @@ priv fn finish_trace(session: str) -> str needs { Browser } fails { Error } {
         for frame in Browser.take_events(session) {
             if cdp_trace_stream(frame) is .Some(stream) { return cdp_read_stream(session, stream)? }
         }
-        if Browser.now_ms() >= deadline { fail .Timeout { action: "stop", target: "", waited_ms: COMMAND_TIMEOUT_MS, last: "Chrome has not finished the trace" } }
+        if Browser.now_ms() >= deadline {
+            fail .Timeout { action: "stop", target: "", waited_ms: COMMAND_TIMEOUT_MS, last: "Chrome has not finished the trace" }
+        }
         Browser.pause(EVENT_WAIT_MS)?
     }
 }

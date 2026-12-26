@@ -15,7 +15,11 @@ test "times and durations as text" {
 
 @tag("unit")
 test "a clock without a page waits for the first one, and then starts each new document" {
-    let script = answers([("Runtime.evaluate", r#"{"result":{"type":"string","value":"{\"n\":1}"}}"#), ("Page.addScriptToEvaluateOnNewDocument", r#"{"identifier":"7"}"#), ("Runtime.evaluate", r#"{"result":{"type":"string","value":"{}"}}"#)])
+    let script = answers([
+        ("Runtime.evaluate", r#"{"result":{"type":"string","value":"{\"n\":1}"}}"#),
+        ("Page.addScriptToEvaluateOnNewDocument", r#"{"identifier":"7"}"#),
+        ("Runtime.evaluate", r#"{"result":{"type":"string","value":"{}"}}"#)
+    ])
     provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
         test_context().clock().set_fixed_time(-5)?
         assert Wire.FakeControl.sent().is_empty()
@@ -41,7 +45,9 @@ test "a call whose page keeps moving on is made three times" {
 test "after each call one script is left for new documents" {
     let script: Vec<Canned> = []
     for id in ["7", "8"] {
-        for answer in move answers([("Runtime.evaluate", r#"{"result":{"type":"string","value":"{\"n\":1}"}}"#), ("Page.addScriptToEvaluateOnNewDocument", "{\"identifier\":\"$id\"}"), ("Page.removeScriptToEvaluateOnNewDocument", "{}"), ("Runtime.evaluate", r#"{"result":{"type":"string","value":"{}"}}"#)]) { script.push(answer) }
+        for answer in move answers([("Runtime.evaluate", r#"{"result":{"type":"string","value":"{\"n\":1}"}}"#), ("Page.addScriptToEvaluateOnNewDocument", "{\"identifier\":\"$id\"}"), ("Page.removeScriptToEvaluateOnNewDocument", "{}"), ("Runtime.evaluate", r#"{"result":{"type":"string","value":"{}"}}"#)]) {
+            script.push(answer)
+        }
     }
     provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
         note_in_context("C1", .PageOpened("S1"))

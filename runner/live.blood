@@ -24,7 +24,9 @@ priv struct Live {
 priv const NOT_OVER: str = "the process ended before the test was over"
 
 /// Whether a `result.json` is the one that a test writes at its end.
-priv fn is_final(f: TestFile) -> bool { (f.duration_ms ?? 0) > 0 || f.status != "failed" || !(f.error.is_empty() || f.error.starts_with(NOT_OVER)) }
+priv fn is_final(f: TestFile) -> bool {
+    (f.duration_ms ?? 0) > 0 || f.status != "failed" || !(f.error.is_empty() || f.error.starts_with(NOT_OVER))
+}
 
 /// The result of the test at `i`: the one with the name in its source, or else the one that its title finds.
 priv fn own_result(results: Vec<TestFile>, cases: Vec<Case>, i: u64, index_of: Map<str, u64>) -> Option<TestFile> {
@@ -65,5 +67,14 @@ priv fn look_for_results(mut live: Live, cases: Vec<Case>) -> (Vec<u64>, Vec<(u6
 /// What a test wrote about itself, as an attempt. Only `blood test` knows what it printed.
 priv fn live_attempt(f: TestFile, limit_ms: u64) -> Attempt {
     let stop = if f.status == "failed" { "Failed" } else { "Complete" }
-    read_attempt(Choice { name: f.name.clone(), limit_ms, refusal: "", observation: .Some(Observation { stop, detail: "", stdout: "", stderr: "" }) }, .Some(f.clone()), 0)
+    read_attempt(
+        Choice {
+            name: f.name.clone(),
+            limit_ms,
+            refusal: "",
+            observation: .Some(Observation { stop, detail: "", stdout: "", stderr: "" })
+        },
+        .Some(f.clone()),
+        0
+    )
 }

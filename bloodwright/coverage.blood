@@ -1,8 +1,5 @@
-// Which JavaScript and CSS of a page has been used.
-
 namespace bloodwright
 
-/// How `start_js_coverage` counts.
 @derive(Copy)
 pub struct JsCoverageOptions {
     /// Whether scripts without an address count too, such as those that `eval` runs.
@@ -12,14 +9,12 @@ pub struct JsCoverageOptions {
     pub reset_on_navigation: bool = true,
 }
 
-/// How `start_css_coverage` counts.
 @derive(Copy, Eq, Show)
 pub struct CssCoverageOptions {
     /// As in `JsCoverageOptions`.
     pub reset_on_navigation: bool = true,
 }
 
-/// The use of one script.
 @derive(Eq, Show)
 pub struct JsCoverage {
     /// Empty for a script without an address.
@@ -36,7 +31,6 @@ pub struct CoveredFunction { pub name: str, pub ranges: Vec<CoveredRange> }
 @derive(Copy, Eq, Show)
 pub struct CoveredRange { pub start: u64, pub end: u64, pub count: u64 }
 
-/// The use of one style sheet.
 @derive(Eq, Show)
 pub struct CssCoverage {
     /// That of the page, for a sheet inside it.
@@ -70,7 +64,11 @@ pub fn Page.stop_js_coverage(p: Page) -> Vec<JsCoverage> needs { Browser } fails
                 url: row.url.clone(),
                 functions: [CoveredFunction {
                     name: f.functionName.clone(),
-                    ranges: [CoveredRange { start: place_of(places, range.startOffset), end: place_of(places, range.endOffset), count: range.count } for range in f.ranges],
+                    ranges: [CoveredRange {
+                        start: place_of(places, range.startOffset),
+                        end: place_of(places, range.endOffset),
+                        count: range.count
+                    } for range in f.ranges],
                 } for f in row.functions],
                 source,
             })
@@ -109,10 +107,18 @@ pub fn Page.stop_css_coverage(p: Page) -> Vec<CssCoverage> needs { Browser } fai
         let found: Vec<CssCoverage> = []
         for sheet in sheets {
             if sheet.sourceURL.is_empty() { continue }
-            let text = if run.follows { value_of(texts, sheet.styleSheetId) ?? continue } else { cdp_sheet_text(session, sheet.styleSheetId)? }
+            let text = if run.follows {
+                value_of(texts, sheet.styleSheetId) ?? continue
+            } else {
+                cdp_sheet_text(session, sheet.styleSheetId)?
+            }
             let places = byte_places(text)
             let used: Vec<(u64, u64)> = [(rule.startOffset.to_u64(), rule.endOffset.to_u64()) for rule in rules if rule.used && rule.styleSheetId == sheet.styleSheetId]
-            found.push(CssCoverage { url: sheet.sourceURL.clone(), text, used: [(place_of(places, from), place_of(places, to)) for (from, to) in merged_parts(used)] })
+            found.push(CssCoverage {
+                url: sheet.sourceURL.clone(),
+                text,
+                used: [(place_of(places, from), place_of(places, to)) for (from, to) in merged_parts(used)]
+            })
         }
         found
     }
@@ -184,7 +190,11 @@ priv fn add_counts(mut all: Vec<(ScriptRow, str)>, row: ScriptRow) -> bool {
                 let old = all[i].0.functions[n].ranges[0]
                 if old.startOffset == f.ranges[0].startOffset && old.endOffset == f.ranges[0].endOffset { break .Some(n) }
             } else { .None }
-            if known is .Some(n) { all[i].0.functions[n].ranges = added_ranges(all[i].0.functions[n].ranges, f.ranges) } else { all[i].0.functions.push(f.clone()) }
+            if known is .Some(n) {
+                all[i].0.functions[n].ranges = added_ranges(all[i].0.functions[n].ranges, f.ranges)
+            } else {
+                all[i].0.functions.push(f.clone())
+            }
         }
         return true
     }
@@ -205,7 +215,11 @@ priv fn added_ranges(one: Vec<RangeRow>, two: Vec<RangeRow>) -> Vec<RangeRow> {
         let count = count_at(one, start) + count_at(two, start)
         let n = all.len() - 1
         if count == whole.count { continue }
-        if n > 0 && all[n].endOffset == start && all[n].count == count { all[n].endOffset = end } else { all.push(RangeRow { startOffset: start, endOffset: end, count }) }
+        if n > 0 && all[n].endOffset == start && all[n].count == count {
+            all[n].endOffset = end
+        } else {
+            all.push(RangeRow { startOffset: start, endOffset: end, count })
+        }
     }
     all
 }

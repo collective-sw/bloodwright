@@ -57,6 +57,8 @@ priv fn write_trace_script(path: str, folder: str, name: str) -> str needs { std
     let bytes = std.sys.Fs.read(path) ?? return ""
     let model = trace_model(std.bytes.Bytes.from_vec(move bytes)) ?? return ""
     let script = "$name.js"
-    try { std.sys.write_text("$folder/$script", "bloodwrightTrace(\"$script\", $model)\n")? } catch { e => fail io_trouble("cannot write the view of the trace $path", e) }
+    try { std.sys.write_text("$folder/$script", "bloodwrightTrace(\"$script\", $model)\n")? } catch { e =>
+        fail io_trouble("cannot write the view of the trace $path", e)
+    }
     script
 }

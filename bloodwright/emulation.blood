@@ -7,7 +7,6 @@ namespace bloodwright
 @derive(Copy, Eq, Show)
 pub struct Geolocation { pub latitude: f64, pub longitude: f64, pub accuracy: f64 = 0.0 }
 
-/// What a site has to ask its reader for.
 @derive(Copy, Eq, Show)
 pub enum Permission {
     Geolocation,
@@ -49,22 +48,30 @@ priv fn check_options(options: ContextOptions) fails { Error } {
     if options.viewport.is_none() && (options.device_scale_factor.is_some() || options.screen.is_some() || options.is_mobile) {
         fail .Protocol { method: call, detail: "device_scale_factor, screen and is_mobile need a viewport" }
     }
-    if options.device_scale_factor is .Some(scale) && !(scale > 0.0) { fail .Protocol { method: call, detail: "a device_scale_factor of $scale is not above 0" } }
+    if options.device_scale_factor is .Some(scale) && !(scale > 0.0) {
+        fail .Protocol { method: call, detail: "a device_scale_factor of $scale is not above 0" }
+    }
     if options.geolocation is .Some(place) { check_place(call, place)? }
     if !options.base_url.is_empty() { check_base(options.base_url)? }
     if options.proxy is .Some(proxy) {
         if proxy_mistake(proxy) is .Some(why) { fail .Protocol { method: call, detail: why } }
     }
     check_attribute(call, options.test_id_attribute)?
-    if !options.downloads_dir.is_empty() && !options.accept_downloads { fail .Protocol { method: call, detail: "downloads_dir needs accept_downloads: true" } }
-    if !options.downloads_dir.is_empty() && !options.downloads_dir.starts_with("/") { fail .Protocol { method: call, detail: "the downloads_dir ${json_string(options.downloads_dir)} must start at the root, with /" } }
+    if !options.downloads_dir.is_empty() && !options.accept_downloads {
+        fail .Protocol { method: call, detail: "downloads_dir needs accept_downloads: true" }
+    }
+    if !options.downloads_dir.is_empty() && !options.downloads_dir.starts_with("/") {
+        fail .Protocol { method: call, detail: "the downloads_dir ${json_string(options.downloads_dir)} must start at the root, with /" }
+    }
 }
 
 priv fn check_attribute(call: str, name: str) fails { Error } {
     for i in 0..name.len() {
         let c = name.byte(i)
         let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-        if !letter && (i == 0 || !((c >= '0' && c <= '9') || c == '-')) { fail .Protocol { method: call.clone(), detail: "the test_id_attribute ${json_string(quoted(name))} is not the name of an attribute" } }
+        if !letter && (i == 0 || !((c >= '0' && c <= '9') || c == '-')) {
+            fail .Protocol { method: call.clone(), detail: "the test_id_attribute ${json_string(quoted(name))} is not the name of an attribute" }
+        }
     }
 }
 
@@ -85,7 +92,9 @@ priv fn set_up_page(session: str, context: str, options: ContextOptions) needs {
         cdp_set_device(session, device)?
     } else if options.viewport is .Some(size) { cdp_set_viewport(session, size)? }
     if options.has_touch { cdp_emulate_touch(session)? }
-    if !options.user_agent.is_empty() || !options.locale.is_empty() { cdp_set_user_agent(session, options.user_agent, options.locale, options.is_mobile)? }
+    if !options.user_agent.is_empty() || !options.locale.is_empty() {
+        cdp_set_user_agent(session, options.user_agent, options.locale, options.is_mobile)?
+    }
     if !options.locale.is_empty() { set_locale(session, options.locale)? }
     if !options.timezone.is_empty() { set_timezone(session, options.timezone)? }
     if options.media != (Media {}) { set_media(session, options.media)? }
@@ -98,14 +107,21 @@ priv fn set_up_page(session: str, context: str, options: ContextOptions) needs {
         return
     }
     let state = memory_of(context)
-    if state.geolocation is .Some(place) { cdp_set_geolocation(session, place)? } else if options.geolocation is .Some(first) { cdp_set_geolocation(session, .Some(first))? }
+    if state.geolocation is .Some(place) {
+        cdp_set_geolocation(session, place)?
+    } else if options.geolocation is .Some(first) {
+        cdp_set_geolocation(session, .Some(first))?
+    }
     if !state.clock.state.is_empty() || !state.clock.waiting.is_empty() { start_clock(session, context, state.clock)? }
     note_in_context(context, .PageOpened(session.clone()))
 }
 
 priv fn set_locale(session: str, locale: str) needs { Browser } fails { Error } {
     try { cdp_set_locale(session, locale)? } catch {
-        Error.Protocol { detail: "Invalid locale name", .. } => fail .Protocol { method: "new_page", detail: "${json_string(locale)} is not a locale; use a name such as \"de-DE\"" },
+        Error.Protocol { detail: "Invalid locale name", .. } => fail .Protocol {
+            method: "new_page",
+            detail: "${json_string(locale)} is not a locale; use a name such as \"de-DE\""
+        },
         e => fail e,
     }
 }
@@ -113,15 +129,21 @@ priv fn set_locale(session: str, locale: str) needs { Browser } fails { Error } 
 priv fn set_timezone(session: str, zone: str) needs { Browser } fails { Error } {
     // Chrome takes any name, and then goes by UTC.
     try { cdp_run(session, "new Intl.DateTimeFormat('en', { timeZone: ${json_string(zone)} }), undefined", COMMAND_TIMEOUT_MS)? } catch {
-        Error.Script { .. } => fail .Protocol { method: "new_page", detail: "${json_string(zone)} is not a time zone; use a name such as \"Europe/Berlin\"" },
+        Error.Script { .. } => fail .Protocol {
+            method: "new_page",
+            detail: "${json_string(zone)} is not a time zone; use a name such as \"Europe/Berlin\""
+        },
         e => fail e,
     }
     cdp_set_timezone(session, zone)?
 }
 
-/// Sets every wish of `media`.
 priv fn set_media(session: str, media: Media) needs { Browser } fails { Error } {
-    if media.media_type.is_none() && media.forced_colors.is_none() && media.more_contrast.is_none() { cdp_set_media(session, media)? } else { cdp_set_all_media(session, media)? }
+    if media.media_type.is_none() && media.forced_colors.is_none() && media.more_contrast.is_none() {
+        cdp_set_media(session, media)?
+    } else {
+        cdp_set_all_media(session, media)?
+    }
 }
 
 /// Sets the size of the page and leaves the rest of its device as it is.
@@ -156,7 +178,10 @@ pub fn Context.grant_permissions(c: Context, permissions: Vec<Permission>, origi
     for grant in memory_of(c.id).granted {
         if grant.origin != origin { continue }
         try { cdp_grant_permissions(c.id, origin, grant.permissions)? } catch {
-            Error.Protocol { detail, .. } if !origin.is_empty() && detail.contains("origin") => fail .Protocol { method: "grant_permissions", detail: "${json_string(origin)} is not a site; write it as in \"https://shop.test\"" },
+            Error.Protocol { detail, .. } if !origin.is_empty() && detail.contains("origin") => fail .Protocol {
+                method: "grant_permissions",
+                detail: "${json_string(origin)} is not a site; write it as in \"https://shop.test\""
+            },
             e => fail e,
         }
     }

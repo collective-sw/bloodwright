@@ -17,88 +17,116 @@ pub struct StrictOptions {
     pub strict: bool = false,
 }
 
-priv fn one_of(p: Page, selector: str, strict: bool) -> Locator { if strict || p.strict { p.locator(selector) } else { p.locator(selector).first() } }
+priv fn one_of(p: Page, selector: str, strict: bool) -> Locator {
+    if strict || p.strict { p.locator(selector) } else { p.locator(selector).first() }
+}
 
-/// `Locator.click` on what `selector` finds.
-pub fn Page.click(p: Page, selector: str, options: ClickOptions = ClickOptions {}) needs { Browser } fails { Error } { one_of(p, selector, options.strict).click(options)? }
+pub fn Page.click(p: Page, selector: str, options: ClickOptions = ClickOptions {}) needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).click(options)?
+}
 
-/// `Locator.dblclick` on what `selector` finds.
-pub fn Page.dblclick(p: Page, selector: str, options: ClickOptions = ClickOptions {}) needs { Browser } fails { Error } { one_of(p, selector, options.strict).dblclick(options)? }
+pub fn Page.dblclick(p: Page, selector: str, options: ClickOptions = ClickOptions {}) needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).dblclick(options)?
+}
 
-/// `Locator.hover` on what `selector` finds.
-pub fn Page.hover(p: Page, selector: str, options: HoverOptions = HoverOptions {}) needs { Browser } fails { Error } { one_of(p, selector, options.strict).hover(options)? }
+pub fn Page.hover(p: Page, selector: str, options: HoverOptions = HoverOptions {}) needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).hover(options)?
+}
 
-/// `Locator.tap` on what `selector` finds.
-pub fn Page.tap(p: Page, selector: str, options: TapOptions = TapOptions {}) needs { Browser } fails { Error } { one_of(p, selector, options.strict).tap(options)? }
+pub fn Page.tap(p: Page, selector: str, options: TapOptions = TapOptions {}) needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).tap(options)?
+}
 
-/// `Locator.fill` on what `selector` finds.
-pub fn Page.fill(p: Page, selector: str, text: str, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } { one_of(p, selector, options.strict).fill(text, options)? }
+pub fn Page.fill(p: Page, selector: str, text: str, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).fill(text, options)?
+}
 
-/// `Locator.clear` on what `selector` finds.
-pub fn Page.clear(p: Page, selector: str, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } { one_of(p, selector, options.strict).clear(options)? }
+pub fn Page.clear(p: Page, selector: str, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).clear(options)?
+}
 
-/// `Locator.check` on what `selector` finds.
-pub fn Page.check(p: Page, selector: str, options: CheckOptions = CheckOptions {}) needs { Browser } fails { Error } { one_of(p, selector, options.strict).check(options)? }
+pub fn Page.check(p: Page, selector: str, options: CheckOptions = CheckOptions {}) needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).check(options)?
+}
 
-/// `Locator.uncheck` on what `selector` finds.
-pub fn Page.uncheck(p: Page, selector: str, options: CheckOptions = CheckOptions {}) needs { Browser } fails { Error } { one_of(p, selector, options.strict).uncheck(options)? }
+pub fn Page.uncheck(p: Page, selector: str, options: CheckOptions = CheckOptions {}) needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).uncheck(options)?
+}
 
-/// `Locator.set_checked` on what `selector` finds.
-pub fn Page.set_checked(p: Page, selector: str, checked: bool, options: CheckOptions = CheckOptions {}) needs { Browser } fails { Error } { one_of(p, selector, options.strict).set_checked(checked, options)? }
+pub fn Page.set_checked(p: Page, selector: str, checked: bool, options: CheckOptions = CheckOptions {}) needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).set_checked(checked, options)?
+}
 
-/// `Locator.select_option` on what `selector` finds.
-pub fn Page.select_option(p: Page, selector: str, value: str, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } { one_of(p, selector, options.strict).select_option(value, options)? }
+pub fn Page.select_option(p: Page, selector: str, value: str, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).select_option(value, options)?
+}
 
-/// `Locator.select_options` on what `selector` finds.
-pub fn Page.select_options(p: Page, selector: str, choices: Vec<OptionChoice>, options: ForceOptions = ForceOptions {}) -> Vec<str> needs { Browser } fails { Error } { one_of(p, selector, options.strict).select_options(choices, options)? }
+pub fn Page.select_options(p: Page, selector: str, choices: Vec<OptionChoice>, options: ForceOptions = ForceOptions {}) -> Vec<str>
+    needs { Browser } fails { Error }
+{ one_of(p, selector, options.strict).select_options(choices, options)? }
 
-/// `Locator.set_input_files` on what `selector` finds.
-pub fn Page.set_input_files(p: Page, selector: str, paths: Vec<str>, options: StrictOptions = StrictOptions {}) needs { Browser, std.sys.Fs } fails { Error } { one_of(p, selector, options.strict).set_input_files(paths)? }
+pub fn Page.set_input_files(p: Page, selector: str, paths: Vec<str>, options: StrictOptions = StrictOptions {})
+    needs { Browser, std.sys.Fs } fails { Error }
+{ one_of(p, selector, options.strict).set_input_files(paths)? }
 
-/// `Locator.focus` on what `selector` finds.
-pub fn Page.focus(p: Page, selector: str, options: StrictOptions = StrictOptions {}) needs { Browser } fails { Error } { one_of(p, selector, options.strict).focus()? }
+pub fn Page.focus(p: Page, selector: str, options: StrictOptions = StrictOptions {}) needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).focus()?
+}
 
-/// `Locator.dispatch_event` on what `selector` finds.
-pub fn Page.dispatch_event(p: Page, selector: str, kind: str, init: str = "{}", options: StrictOptions = StrictOptions {}) needs { Browser } fails { Error } { one_of(p, selector, options.strict).dispatch_event(kind, init)? }
+pub fn Page.dispatch_event(p: Page, selector: str, kind: str, init: str = "{}", options: StrictOptions = StrictOptions {})
+    needs { Browser } fails { Error }
+{ one_of(p, selector, options.strict).dispatch_event(kind, init)? }
 
-/// `Locator.text` on what `selector` finds.
-pub fn Page.text(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> str needs { Browser } fails { Error } { one_of(p, selector, options.strict).text()? }
+pub fn Page.text(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> str needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).text()?
+}
 
-/// `Locator.text_content` on what `selector` finds.
-pub fn Page.text_content(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> str needs { Browser } fails { Error } { one_of(p, selector, options.strict).text_content()? }
+pub fn Page.text_content(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> str needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).text_content()?
+}
 
-/// `Locator.inner_html` on what `selector` finds.
-pub fn Page.inner_html(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> str needs { Browser } fails { Error } { one_of(p, selector, options.strict).inner_html()? }
+pub fn Page.inner_html(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> str needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).inner_html()?
+}
 
-/// `Locator.value` on what `selector` finds.
-pub fn Page.value(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> str needs { Browser } fails { Error } { one_of(p, selector, options.strict).value()? }
+pub fn Page.value(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> str needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).value()?
+}
 
-/// `Locator.attr` on what `selector` finds.
-pub fn Page.attr(p: Page, selector: str, name: str, options: StrictOptions = StrictOptions {}) -> Option<str> needs { Browser } fails { Error } { one_of(p, selector, options.strict).attr(name)? }
+pub fn Page.attr(p: Page, selector: str, name: str, options: StrictOptions = StrictOptions {}) -> Option<str>
+    needs { Browser } fails { Error }
+{ one_of(p, selector, options.strict).attr(name)? }
 
-/// `Locator.count` on what `selector` finds.
 pub fn Page.count(p: Page, selector: str) -> u64 needs { Browser } fails { Error } { p.locator(selector).count()? }
 
-/// `Locator.is_visible` on what `selector` finds.
-pub fn Page.is_visible(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> bool needs { Browser } fails { Error } { one_of(p, selector, options.strict).is_visible()? }
+pub fn Page.is_visible(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> bool needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).is_visible()?
+}
 
-/// `Locator.is_hidden` on what `selector` finds.
-pub fn Page.is_hidden(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> bool needs { Browser } fails { Error } { one_of(p, selector, options.strict).is_hidden()? }
+pub fn Page.is_hidden(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> bool needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).is_hidden()?
+}
 
-/// `Locator.is_enabled` on what `selector` finds.
-pub fn Page.is_enabled(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> bool needs { Browser } fails { Error } { one_of(p, selector, options.strict).is_enabled()? }
+pub fn Page.is_enabled(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> bool needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).is_enabled()?
+}
 
-/// `Locator.is_disabled` on what `selector` finds.
-pub fn Page.is_disabled(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> bool needs { Browser } fails { Error } { one_of(p, selector, options.strict).is_disabled()? }
+pub fn Page.is_disabled(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> bool needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).is_disabled()?
+}
 
-/// `Locator.is_editable` on what `selector` finds.
-pub fn Page.is_editable(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> bool needs { Browser } fails { Error } { one_of(p, selector, options.strict).is_editable()? }
+pub fn Page.is_editable(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> bool needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).is_editable()?
+}
 
-/// `Locator.is_checked` on what `selector` finds.
-pub fn Page.is_checked(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> bool needs { Browser } fails { Error } { one_of(p, selector, options.strict).is_checked()? }
+pub fn Page.is_checked(p: Page, selector: str, options: StrictOptions = StrictOptions {}) -> bool needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).is_checked()?
+}
 
 /// `Locator.press` on what `selector` finds. `Page.press` is for the element that has the focus.
-pub fn Page.press_on(p: Page, selector: str, key: str, options: PressOptions = PressOptions {}) needs { Browser } fails { Error } { one_of(p, selector, options.strict).press(key, options)? }
+pub fn Page.press_on(p: Page, selector: str, key: str, options: PressOptions = PressOptions {}) needs { Browser } fails { Error } {
+    one_of(p, selector, options.strict).press(key, options)?
+}
 
 /// `Locator.drag_to` from what `source` finds to what `target` finds.
 pub fn Page.drag_and_drop(p: Page, source: str, target: str, options: DragOptions = DragOptions {}) needs { Browser } fails { Error } {

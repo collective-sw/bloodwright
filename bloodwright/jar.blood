@@ -25,7 +25,9 @@ priv fn site_of(url: str) -> Site {
 }
 
 /// Browsers treat such a host like one with https.
-priv fn is_this_machine(host: str) -> bool { host == "localhost" || host.ends_with(".localhost") || (host.starts_with("127.") && is_address(host)) || host == "[::1]" }
+priv fn is_this_machine(host: str) -> bool {
+    host == "localhost" || host.ends_with(".localhost") || (host.starts_with("127.") && is_address(host)) || host == "[::1]"
+}
 
 /// Whether it is an IP address, which has no subdomains.
 priv fn is_address(host: str) -> bool {
@@ -51,14 +53,20 @@ priv fn cookies_for(jar: Vec<Cookie>, url: str, now_s: u64) -> Option<str> {
     let fitting: Vec<Cookie> = []
     let longest: u64 = 0
     for cookie in jar {
-        if !domain_fits(cookie.domain, site.host) || !path_fits(cookie.path, site.path) || (cookie.secure && !site.secure) || is_over(cookie, now_s) { continue }
+        if !domain_fits(cookie.domain, site.host) || !path_fits(cookie.path, site.path) || (cookie.secure && !site.secure) || is_over(cookie, now_s) {
+            continue
+        }
         longest = std.num.max(longest, cookie.path.len())
         fitting.push(cookie.clone())
     }
     if fitting.is_empty() { return .None }
     let pairs: Vec<str> = []
     for step in 0..longest + 1 {
-        for one in fitting { if one.path.len() == longest - step { pairs.push(if one.name.is_empty() { one.value.clone() } else { "${one.name}=${one.value}" }) } }
+        for one in fitting {
+            if one.path.len() == longest - step {
+                pairs.push(if one.name.is_empty() { one.value.clone() } else { "${one.name}=${one.value}" })
+            }
+        }
     }
     .Some(std.text.join(pairs, "; "))
 }
@@ -95,10 +103,19 @@ priv fn read_set_cookie(header: str, url: str, now_s: u64) -> Option<Cookie> {
             "secure" => { cookie.secure = true },
             "httponly" => { cookie.http_only = true },
             "samesite" => {
-                cookie.same_site = match std.text.ascii_lower_str(text) { "strict" => .Some(.Strict), "lax" => .Some(.Lax), "none" => .Some(.None), _ => .None }
+                cookie.same_site = match std.text.ascii_lower_str(text) {
+                    "strict" => .Some(.Strict),
+                    "lax" => .Some(.Lax),
+                    "none" => .Some(.None),
+                    _ => .None
+                }
             },
             "max-age" => { max_age = .Some(text.clone()) },
-            "expires" => { if http.parse_date(text) is .Some(end) { cookie.expires = .Some(if end.ns < 0 { 0 } else { end.ns.to_u64() / 1_000_000_000 }) } },
+            "expires" => {
+                if http.parse_date(text) is .Some(end) {
+                    cookie.expires = .Some(if end.ns < 0 { 0 } else { end.ns.to_u64() / 1_000_000_000 })
+                }
+            },
             _ => {},
         }
     }
@@ -106,7 +123,10 @@ priv fn read_set_cookie(header: str, url: str, now_s: u64) -> Option<Cookie> {
         if text.starts_with("-") { cookie.expires = .Some(0) } else {
             // Text that is no number counts for nothing, and longer than a year is as good as a year.
             let year: u64 = 365 * 24 * 3600
-            let seconds: Option<u64> = try { .Some(std.num.min(text.parse_u64()?, year)) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .Some(year) }
+            let seconds: Option<u64> = try { .Some(std.num.min(text.parse_u64()?, year)) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .Some(year)
+            }
             if seconds is .Some(more) { cookie.expires = .Some(if more == 0 { 0 } else { now_s.saturating_add(more) }) }
         }
     }

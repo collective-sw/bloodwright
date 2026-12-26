@@ -162,7 +162,9 @@ pub fn parse_args(words: Vec<str>) -> Args fails { Trouble } {
             "--timeout" => { args.timeout = .Some(number_of(name, own, words, mut i)?); taken = true },
             "--global-timeout" => { args.global_timeout = .Some(number_of(name, own, words, mut i)?); taken = true },
             "--reporter" => {
-                for part in value_of(name, own, words, mut i)?.split(",") { if !part.trim().is_empty() { args.reporters.push(part.trim()) } }
+                for part in value_of(name, own, words, mut i)?.split(",") {
+                    if !part.trim().is_empty() { args.reporters.push(part.trim()) }
+                }
                 taken = true
             },
             "--output" => { args.output = .Some(value_of(name, own, words, mut i)?); taken = true },
@@ -172,12 +174,22 @@ pub fn parse_args(words: Vec<str>) -> Args fails { Trouble } {
             "--test-list-invert" => { args.test_list_invert = .Some(value_of(name, own, words, mut i)?); taken = true },
             "-u" | "--update-snapshots" => {
                 let mode = "changed"
-                if own is .Some(text) { mode = text.clone() } else if i < words.len() && SNAPSHOT_MODES.contains(words[i]) { mode = words[i].clone(); i += 1 }
+                if own is .Some(text) {
+                    mode = text.clone()
+                } else if i < words.len() && SNAPSHOT_MODES.contains(words[i]) {
+                    mode = words[i].clone(); i += 1
+                }
                 args.update_snapshots = .Some(snapshot_mode(mode)?)
                 taken = true
             },
             "--only-changed" => {
-                if own is .Some(text) { args.only_changed = .Some(text.clone()) } else if i < words.len() && !words[i].starts_with("-") { args.only_changed = .Some(words[i].clone()); i += 1 } else { args.only_changed = .Some("") }
+                if own is .Some(text) {
+                    args.only_changed = .Some(text.clone())
+                } else if i < words.len() && !words[i].starts_with("-") {
+                    args.only_changed = .Some(words[i].clone()); i += 1
+                } else {
+                    args.only_changed = .Some("")
+                }
                 taken = true
             },
             "--host" => { args.host = .Some(value_of(name, own, words, mut i)?); taken = true },
@@ -214,7 +226,9 @@ pub fn parse_args(words: Vec<str>) -> Args fails { Trouble } {
             let _ = rest.remove(0) ?? ""
         } else if rest[0] == "test" { let _ = rest.remove(0) ?? "" }
     }
-    if !(args.command is .ShowReport) && (args.host.is_some() || args.port.is_some()) { fail Trouble { message: "--host and --port are for show-report; for UI mode there are --ui-host and --ui-port" } }
+    if !(args.command is .ShowReport) && (args.host.is_some() || args.port.is_some()) {
+        fail Trouble { message: "--host and --port are for show-report; for UI mode there are --ui-host and --ui-port" }
+    }
     if args.debug {
         args.headed = true
         if args.timeout.is_none() { args.timeout = .Some(0) }

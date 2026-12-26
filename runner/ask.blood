@@ -114,7 +114,9 @@ priv fn ask_blood(root: str, words: Vec<str>, env: Vec<(str, str)>, watch: Watch
         return match halt { .Some(why) => .Stopped { why }, .None => .Enough }
     }
     let output = try { std.sys.IoChild.close(move child)? } catch { e => fail io_trouble("cannot read the answer of blood test", e) }
-    if output.status == (std.sys.Exit.Code { code: 127 }) { fail Trouble { message: "cannot start $program; it must be in PATH, or BLOOD must name it" } }
+    if output.status == (std.sys.Exit.Code { code: 127 }) {
+        fail Trouble { message: "cannot start $program; it must be in PATH, or BLOOD must name it" }
+    }
     let verdict = try { std.json.decode<Verdict>(output.stdout.trim())? } catch {
         e => fail Trouble { message: "blood test did not answer with JSON (${e.format()}): ${first_lines(if output.stdout.is_empty() { output.stderr } else { output.stdout }, 20)}" },
     }

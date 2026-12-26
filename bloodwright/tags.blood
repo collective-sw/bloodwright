@@ -1,5 +1,3 @@
-// Script and style tags that can be read back, or that come from a file.
-
 namespace bloodwright
 
 /// Adds a `<script>` as `add_script_tag` does, and returns the element.
@@ -21,7 +19,13 @@ pub fn Page.insert_style_tag(p: Page, tag: StyleTag) -> JsHandle needs { Browser
 ///
 /// Errors in it name the file. As a `module` it runs a moment later.
 pub fn Page.add_script_file(p: Page, path: str, module: bool = false) -> JsHandle needs { Browser, std.sys.Fs } fails { Error } {
-    insert_tag(p, "script", "${tag_file("add_script_file", path)?}\n//# sourceURL=${one_line(path)}", false, if module { "module" } else { "" })?
+    insert_tag(
+        p,
+        "script",
+        "${tag_file("add_script_file", path)?}\n//# sourceURL=${one_line(path)}",
+        false,
+        if module { "module" } else { "" }
+    )?
 }
 
 /// Adds the CSS of the file at `path` to the page, and returns its `<style>`.

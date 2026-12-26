@@ -56,12 +56,11 @@ priv fn response_in(session: str, timeout_ms: u64, one: Exchange) -> Response {
     Response { url: one.request.url.clone(), status: one.status ?? 0, record }
 }
 
-// ---- Reading the kept events ---------------------------------------------------------------------
+// ---- Reading the kept events ----
 
 /// What a kept event says. An event that is missing is `Bad`, as is one that cannot be read.
 priv fn kept(raw: str) -> std.json.Cursor fails { std.json.Bad } { std.json.Cursor.new(raw).field("params")? }
 
-/// A text member of a kept event.
 priv fn kept_text(raw: str, member: str) -> str fails { std.json.Bad } { kept(raw)?.field(member)?.as_str()? }
 
 priv fn kept_method(raw: str) -> str fails { std.json.Bad } { kept(raw)?.field("request")?.field("method")?.as_str()? }
@@ -133,19 +132,26 @@ priv fn settle_session(session: str) needs { Browser } fails { Error } {
 /// The exchange once `ready` says so of it, or `None` when it was forgotten. Fails after the time of
 /// the page.
 @inline
-priv fn exchange_when(record: Record, action: str, last: str, ready: Exchange -> bool) -> Option<Exchange> needs { Browser } fails { Error } {
+priv fn exchange_when(record: Record, action: str, last: str, ready: Exchange -> bool) -> Option<Exchange>
+    needs { Browser } fails { Error }
+{
     let deadline = Browser.now_ms().saturating_add(record.timeout_ms)
     loop {
         let .Some(one) = exchange_now(record) else { return .None }
         if ready(one) { return .Some(one) }
         if Browser.now_ms() >= deadline {
-            fail .Timeout { action: action.clone(), target: "${one.request.method} ${quoted(one.request.url)}", waited_ms: record.timeout_ms, last: last.clone() }
+            fail .Timeout {
+                action: action.clone(),
+                target: "${one.request.method} ${quoted(one.request.url)}",
+                waited_ms: record.timeout_ms,
+                last: last.clone()
+            }
         }
         Browser.pause(EVENT_WAIT_MS)?
     }
 }
 
-// ---- Requests --------------------------------------------------------------------------------------
+// ---- Requests ----
 
 /// The headers that the page has set or that Chrome says at once, with names in small letters.
 ///
@@ -171,7 +177,9 @@ pub fn Request.headers_array(r: Request) -> Vec<(str, str)> needs { Browser } fa
     let one = exchange_when(r.record, "request.all_headers", "the network headers were not told") { one =>
         !(one.sent_headers is .Awaited) || one.status.is_some() || !(one.end is .Running) || one.held
     }?
-    if one is .Some(Exchange { sent_headers: .Got(raw), .. }) { return try { let params = kept(raw)?; header_rows(params.field("headers")?)? } catch { std.json.Bad { .. } => [] } }
+    if one is .Some(Exchange { sent_headers: .Got(raw), .. }) {
+        return try { let params = kept(raw)?; header_rows(params.field("headers")?)? } catch { std.json.Bad { .. } => [] }
+    }
     provisional(r)
 }
 
@@ -188,7 +196,9 @@ pub fn Request.post_data_bytes(r: Request) -> Option<Vec<u8>> needs { Browser } 
         for part in parts { all.push_bytes(decode_base64("request.post_data_bytes", part)?) }
         return .Some(all)
     }
-    let has = try { let params = kept(r.record.sent)?; params.field("request")?.bool_or("hasPostData", false)? } catch { std.json.Bad { .. } => false }
+    let has = try { let params = kept(r.record.sent)?; params.field("request")?.bool_or("hasPostData", false)? } catch {
+        std.json.Bad { .. } => false
+    }
     if has { return cdp_request_body(told_by(r.record.sent, r.record.session), r.record.id)? }
     if r.post_data is .Some(text) { .Some(std.bytes.of_str(text)) } else { .None }
 }
@@ -217,13 +227,20 @@ pub fn Request.form(r: Request) -> Vec<(str, str)> {
 /// "texttrack", "xhr", "fetch", "eventsource", "websocket", "manifest" or "other".
 pub fn Request.resource_type(r: Request) -> str {
     let kind = std.text.ascii_lower_str(kept_text(r.record.sent, "type") ?? "")
-    let known: Vec<str> = ["document", "stylesheet", "image", "media", "font", "script", "texttrack", "xhr", "fetch", "eventsource", "websocket", "manifest"]
+    let known: Vec<str> = [
+        "document", "stylesheet", "image", "media", "font", "script", "texttrack", "xhr", "fetch", "eventsource",
+        "websocket", "manifest"
+    ]
     if known.contains(kind) { kind } else { "other" }
 }
 
 /// Whether it asks for a new document, of the page or of a frame in it.
 pub fn Request.is_navigation(r: Request) -> bool {
-    try { let params = kept(r.record.sent)?; params.str_or("type", "")? == "Document" && params.str_or("loaderId", "")? == params.str_or("requestId", "-")? } catch { std.json.Bad { .. } => false }
+    try {
+        let params = kept(r.record.sent)?; params.str_or("type", "")? == "Document" && params.str_or("loaderId", "")? == params.str_or("requestId", "-")?
+    } catch {
+        std.json.Bad { .. } => false
+    }
 }
 
 /// Chrome's id of the frame that sent it. Empty when it has none.
@@ -233,7 +250,9 @@ pub fn Request.frame_id(r: Request) -> str { kept_text(r.record.sent, "frameId")
 ///
 /// When the frame is gone by now, `is_detached` of it is true. Fails for a request of a service
 /// worker, which has no frame, and once the page is closed.
-pub fn Request.frame(r: Request) -> Frame needs { Browser } fails { Error } { frame_of_record(r.record, "request.frame", "${r.method} ${r.url}")? }
+pub fn Request.frame(r: Request) -> Frame needs { Browser } fails { Error } {
+    frame_of_record(r.record, "request.frame", "${r.method} ${r.url}")?
+}
 
 /// The service worker that sent it. `None` for a request of a page.
 pub fn Request.service_worker(r: Request) -> Option<Worker> needs { Browser } { service_worker_of(r.record) }
@@ -258,7 +277,14 @@ priv fn frame_of_record(record: Record, call: str, what: str) -> Frame needs { B
         for state in Browser.frames(session) { if state.id == id { return frame_value(main.page, state) } }
         return Frame { id, ..main }
     }
-    fail .Protocol { method: call.clone(), detail: if service_worker_of(record).is_some() { "$what was sent by a service worker, which has no frame" } else { "the page that sent $what is closed" } }
+    fail .Protocol {
+        method: call.clone(),
+        detail: if service_worker_of(record).is_some() {
+            "$what was sent by a service worker, which has no frame"
+        } else {
+            "the page that sent $what is closed"
+        }
+    }
 }
 
 /// The session that an event came from. A frame of another site has its own, and Chrome answers
@@ -272,7 +298,9 @@ pub fn Context.service_worker_requests(c: Context, pattern: str) -> Vec<Request>
     let found: Vec<Request> = []
     for worker in c.service_workers()? {
         settle_session(worker.session)?
-        for one in Browser.exchanges(worker.session, .Every(wanted.clone())) { found.push(request_in(worker.session, context_time(c), one)) }
+        for one in Browser.exchanges(worker.session, .Every(wanted.clone())) {
+            found.push(request_in(worker.session, context_time(c), one))
+        }
     }
     found
 }
@@ -340,11 +368,19 @@ pub struct Timing {
 /// `wait_for_request_finished` to have them all.
 pub fn Request.timing(r: Request) -> Timing needs { Browser } fails { Error } {
     settle_known(r.record)?
-    let (wall, sent_at): (f64, f64) = try { let params = kept(r.record.sent)?; (params.f64_or("wallTime", 0.0)?, params.f64_or("timestamp", 0.0)?) } catch { std.json.Bad { .. } => (0.0, 0.0) }
+    let (wall, sent_at): (f64, f64) = try {
+        let params = kept(r.record.sent)?; (params.f64_or("wallTime", 0.0)?, params.f64_or("timestamp", 0.0)?)
+    } catch {
+        std.json.Bad { .. } => (0.0, 0.0)
+    }
     if wall == 0.0 { return Timing {} }
     let .Some(one) = exchange_now(r.record) else { return Timing { start_ms: wall * 1000.0 } }
-    let ended = if one.end is .Finished { raw } { try { let params = kept(raw)?; params.f64_or("timestamp", 0.0)? } catch { std.json.Bad { .. } => 0.0 } } else { 0.0 }
-    let since = try { answer_in(kept(one.answer)?)?.field("timing")?.f64_or("requestTime", sent_at)? } catch { std.json.Bad { .. } => sent_at }
+    let ended = if one.end is .Finished { raw } {
+        try { let params = kept(raw)?; params.f64_or("timestamp", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+    } else { 0.0 }
+    let since = try { answer_in(kept(one.answer)?)?.field("timing")?.f64_or("requestTime", sent_at)? } catch {
+        std.json.Bad { .. } => sent_at
+    }
     let parts = try { read_timing(answer_in(kept(one.answer)?)?.field("timing")?)? } catch { std.json.Bad { .. } => Timing {} }
     let end = if ended > 0.0 { (ended - since) * 1000.0 } else { -1.0 }
     // Chrome takes this time in another process, so it can seem to be before the first byte.
@@ -380,9 +416,17 @@ pub fn Request.sizes(r: Request) -> Sizes needs { Browser } fails { Error } {
     let path = path_of(r.url)
     let answer = response_in(r.record.session, r.record.timeout_ms, one)
     let head = if one.answer_headers is .Got(raw) { kept_text(raw, "headersText") ?? "" } else { "" }
-    let response_headers = if head.is_empty() { head_size("HTTP/1.1 ${answer.status} ${answer.status_text()}", answer.headers_array()?) } else { head.len() }
+    let response_headers = if head.is_empty() {
+        head_size("HTTP/1.1 ${answer.status} ${answer.status_text()}", answer.headers_array()?)
+    } else {
+        head.len()
+    }
     let (all, coded): (u64, i64) = if one.end is .Finished { raw } {
-        try { let params = kept(raw)?; (params.f64_or("encodedDataLength", 0.0)?.to_u64(), params.i64_or("encodedBodyLength", -1)?) } catch { std.json.Bad { .. } => (0, 0) }
+        try {
+            let params = kept(raw)?; (params.f64_or("encodedDataLength", 0.0)?.to_u64(), params.i64_or("encodedBodyLength", -1)?)
+        } catch {
+            std.json.Bad { .. } => (0, 0)
+        }
     } else { (0, 0) }
     Sizes {
         request_body,
@@ -408,12 +452,11 @@ priv fn head_size(line: str, headers: Vec<(str, str)>) -> u64 {
     size
 }
 
-// ---- Responses --------------------------------------------------------------------------------------
+// ---- Responses ----
 
 /// The words after the status, such as "OK". Empty when the server sent none, as with HTTP/2.
 pub fn Response.status_text(r: Response) -> str { status_words(r.record.answer) ?? "" }
 
-/// Whether the status is from 200 to 299.
 pub fn Response.ok(r: Response) -> bool { r.status >= 200 && r.status <= 299 }
 
 /// The headers of the answer without those about cookies, with names in small letters.
@@ -428,8 +471,14 @@ pub fn Response.all_headers(r: Response) -> Vec<(str, str)> needs { Browser } fa
 
 /// Every header of the answer, spelled as the server did. A name can be there several times.
 pub fn Response.headers_array(r: Response) -> Vec<(str, str)> needs { Browser } fails { Error } {
-    let one = exchange_when(r.record, "response.all_headers", "the network headers were not told") { one => !(one.answer_headers is .Awaited) }?
-    if one is .Some(Exchange { answer_headers: .Got(raw), .. }) { return try { let params = kept(raw)?; header_rows(params.field("headers")?)? } catch { std.json.Bad { .. } => [] } }
+    let one = exchange_when(
+        r.record,
+        "response.all_headers",
+        "the network headers were not told"
+    ) { one => !(one.answer_headers is .Awaited) }?
+    if one is .Some(Exchange { answer_headers: .Got(raw), .. }) {
+        return try { let params = kept(raw)?; header_rows(params.field("headers")?)? } catch { std.json.Bad { .. } => [] }
+    }
     shown_headers(r)
 }
 
@@ -458,7 +507,11 @@ pub fn Response.body(r: Response) -> Vec<u8> needs { Browser } fails { Error } {
     }
     if r.finished()? is .Some(why) { fail .Protocol { method: "response.body", detail: "the answer from ${r.url} broke off: $why" } }
     // The document of a frame of another site begins in the process around it and ends in its own.
-    let ended = if exchange_now(r.record) is .Some(Exchange { end: .Finished { raw }, .. }) && !raw.is_empty() { raw.clone() } else { r.record.answer.clone() }
+    let ended = if exchange_now(r.record) is .Some(Exchange { end: .Finished { raw }, .. }) && !raw.is_empty() {
+        raw.clone()
+    } else {
+        r.record.answer.clone()
+    }
     cdp_response_body(told_by(ended, r.record.session), r.record.id, r.url)?
 }
 
@@ -475,7 +528,6 @@ pub fn Response.json<T: std.Json>(r: Response) -> T needs { Browser } fails { Er
     try { std.json.decode<T>(body)? } catch { bad => fail .Decode { detail: "the body of ${r.url}: ${bad.format()}" } }
 }
 
-/// The request that this answers.
 pub fn Response.request(r: Response) -> Request {
     let sent = r.record.sent.clone()
     let method = kept_method(sent) ?? ""
@@ -484,13 +536,19 @@ pub fn Response.request(r: Response) -> Request {
 }
 
 /// Whether the service worker of the page gave the answer.
-pub fn Response.from_service_worker(r: Response) -> bool { try { let params = kept(r.record.answer)?; answer_in(params)?.bool_or("fromServiceWorker", false)? } catch { std.json.Bad { .. } => false } }
+pub fn Response.from_service_worker(r: Response) -> bool {
+    try { let params = kept(r.record.answer)?; answer_in(params)?.bool_or("fromServiceWorker", false)? } catch {
+        std.json.Bad { .. } => false
+    }
+}
 
 /// Chrome's id of the frame that asked for it. Empty when it has none.
 pub fn Response.frame_id(r: Response) -> str { kept_text(r.record.sent, "frameId") ?? "" }
 
 /// The frame that asked for it, as `Request.frame`.
-pub fn Response.frame(r: Response) -> Frame needs { Browser } fails { Error } { frame_of_record(r.record, "response.frame", "the request for ${r.url}")? }
+pub fn Response.frame(r: Response) -> Frame needs { Browser } fails { Error } {
+    frame_of_record(r.record, "response.frame", "the request for ${r.url}")?
+}
 
 /// The certificate of an https answer, and the protocol. Times are in seconds since 1970.
 @derive(Eq, Show)
@@ -525,7 +583,7 @@ pub fn Response.server_addr(r: Response) -> Option<ServerAddr> {
     } catch { std.json.Bad { .. } => .None }
 }
 
-// ---- The log, for the ends of requests --------------------------------------------------------------
+// ---- The log, for the ends of requests ----
 
 /// Every answer that the page has had so far to a request that fits `pattern`, oldest request first.
 /// Does not wait for more.
@@ -546,12 +604,16 @@ pub fn Page.failed_requests(p: Page, pattern: str) -> Vec<Request> needs { Brows
 ///
 /// As `wait_for_request`: call it after the action, and each call gives another. An answer with a status
 /// such as 404 is a good end. A redirect is one too.
-pub fn Page.wait_for_request_finished(p: Page, pattern: str) -> Request needs { Browser } fails { Error } { wait_for_end(p, "wait_for_request_finished", pattern, true)? }
+pub fn Page.wait_for_request_finished(p: Page, pattern: str) -> Request needs { Browser } fails { Error } {
+    wait_for_end(p, "wait_for_request_finished", pattern, true)?
+}
 
 /// The next request that fits `pattern` and has failed: no answer came, or it broke off. Waits for it.
 ///
 /// `failure` says why. Each call gives another.
-pub fn Page.wait_for_request_failed(p: Page, pattern: str) -> Request needs { Browser } fails { Error } { wait_for_end(p, "wait_for_request_failed", pattern, false)? }
+pub fn Page.wait_for_request_failed(p: Page, pattern: str) -> Request needs { Browser } fails { Error } {
+    wait_for_end(p, "wait_for_request_failed", pattern, false)?
+}
 
 priv fn wait_for_end(p: Page, action: str, pattern: str, good: bool) -> Request needs { Browser } fails { Error } {
     tape_step(p.session, "$action(url)", pattern)
@@ -559,7 +621,14 @@ priv fn wait_for_end(p: Page, action: str, pattern: str, good: bool) -> Request 
     let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         if first_of(Browser.exchanges(p.session, .NextEnded(wanted.clone(), good))) is .Some(one) { return request_of(p, one) }
-        if Browser.now_ms() >= deadline { fail tape_failed(Error.Timeout { action: action.clone(), target: json_string(pattern), waited_ms: page_time(p), last: seen_ends(p, wanted) }) }
+        if Browser.now_ms() >= deadline {
+            fail tape_failed(Error.Timeout {
+                action: action.clone(),
+                target: json_string(pattern),
+                waited_ms: page_time(p),
+                last: seen_ends(p, wanted)
+            })
+        }
         Browser.pause(EVENT_WAIT_MS)?
     }
 }

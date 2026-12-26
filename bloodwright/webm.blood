@@ -55,7 +55,9 @@ priv fn webm_steps(times: Vec<u64>) -> Vec<WebmStep> {
             at += WEBM_REST_MS
         }
         // Some players stop at the last picture, however long that is to be shown.
-        if i + 1 == times.len() && end - steps[steps.len() - 1].at > WEBM_LAST_MS { steps.push(WebmStep { at: end - WEBM_LAST_MS, key: false, from: .None }) }
+        if i + 1 == times.len() && end - steps[steps.len() - 1].at > WEBM_LAST_MS {
+            steps.push(WebmStep { at: end - WEBM_LAST_MS, key: false, from: .None })
+        }
         start = end
     }
     steps
@@ -71,12 +73,20 @@ priv fn webm_size(shapes: Vec<(u64, u64)>) -> (u64, u64) {
     (std.num.max(width / 2 * 2, 2), std.num.max(height / 2 * 2, 2))
 }
 
-/// Opens the page that encodes.
 priv fn open_encoder() -> Encoder needs { Browser } fails { Error } {
     let context = cdp_create_context()?
     errdefer dispose_quietly(context)
     let session = cdp_attach(cdp_create_hidden_target(context)?)?
-    Browser.change_page(session, .Route(new_route("video", ENCODER_URL, .Fulfill { status: 200, content_type: "text/html", body: "<!DOCTYPE html>" }, RouteOptions {}, COMMAND_TIMEOUT_MS)?))
+    Browser.change_page(
+        session,
+        .Route(new_route(
+            "video",
+            ENCODER_URL,
+            .Fulfill { status: 200, content_type: "text/html", body: "<!DOCTYPE html>" },
+            RouteOptions {},
+            COMMAND_TIMEOUT_MS
+        )?)
+    )
     refresh_stops(session)?
     let _ = cdp_navigate(session, ENCODER_URL, COMMAND_TIMEOUT_MS)?
     let deadline = Browser.now_ms().saturating_add(COMMAND_TIMEOUT_MS)
@@ -98,13 +108,17 @@ priv fn close_encoder(e: Encoder) needs { Browser } {
     dispose_quietly(e.context)
 }
 
-priv fn no_encoder(why: str) -> Error { .Protocol { method: "video", detail: "the browser could not make a WebM file: $why; VideoFormat.MotionJpeg does without" } }
+priv fn no_encoder(why: str) -> Error {
+    .Protocol { method: "video", detail: "the browser could not make a WebM file: $why; VideoFormat.MotionJpeg does without" }
+}
 
 /// The bytes of the film, or `None` when it has no pictures. `data` are JPEGs in base64.
 priv fn encode_webm(e: Encoder, data: Vec<str>, times: Vec<u64>) -> Option<Vec<u8>> needs { Browser } fails { Error } {
     if data.is_empty() { return .None }
     let shapes: Vec<(u64, u64)> = []
-    for one in data { shapes.push(jpeg_size(std.enc.base64_decode_vec(one, .Standard) ?? []) ?? fail no_encoder("a picture is not a JPEG")) }
+    for one in data {
+        shapes.push(jpeg_size(std.enc.base64_decode_vec(one, .Standard) ?? []) ?? fail no_encoder("a picture is not a JPEG"))
+    }
     let (width, height) = webm_size(shapes)
     let _ = ask_encoder(e, "$ENCODER_JS($width, $height)")?
     let steps = webm_steps(times)
@@ -195,8 +209,6 @@ priv const ENCODER_JS: str = r#"(async (width, height) => {
   return [];
 })"#
 
-// ---- The file --------------------------------------------------------------------------------------
-
 /// `length` is in milliseconds. The first picture must be a key.
 priv fn webm_file(width: u64, height: u64, pictures: Vec<WebmPicture>, length: u64) -> Vec<u8> {
     // Each key begins a new part.
@@ -216,7 +228,10 @@ priv fn webm_file(width: u64, height: u64, pictures: Vec<WebmPicture>, length: u
             // The last one says how long it is shown.
             head.push(0)
             let before: Vec<u8> = if one.key || i == 0 { [] } else { webm_signed([0xFB], pictures[i - 1].at, one.at) }
-            parts[n].1.append_copy(webm_box([0xA0], [webm_box([0xA1], [head, bytes]), webm_number([0x9B], std.num.max(length.saturating_sub(one.at), 1)), before]))
+            parts[n].1.append_copy(webm_box(
+                [0xA0],
+                [webm_box([0xA1], [head, bytes]), webm_number([0x9B], std.num.max(length.saturating_sub(one.at), 1)), before]
+            ))
         }
     }
     let info = webm_box([0x15, 0x49, 0xA9, 0x66], [
@@ -224,7 +239,10 @@ priv fn webm_file(width: u64, height: u64, pictures: Vec<WebmPicture>, length: u
         webm_box([0x4D, 0x80], [std.bytes.of_str("Bloodwright")]), webm_box([0x57, 0x41], [std.bytes.of_str("Bloodwright")]),
     ])
     // The colors are those of a screen: sRGB, with the whole range of numbers.
-    let color = webm_box([0x55, 0xB0], [webm_number([0x55, 0xB1], 1), webm_number([0x55, 0xB9], 2), webm_number([0x55, 0xBA], 13), webm_number([0x55, 0xBB], 1)])
+    let color = webm_box(
+        [0x55, 0xB0],
+        [webm_number([0x55, 0xB1], 1), webm_number([0x55, 0xB9], 2), webm_number([0x55, 0xBA], 13), webm_number([0x55, 0xBB], 1)]
+    )
     let track = webm_box([0xAE], [
         webm_number([0xD7], 1), webm_number([0x73, 0xC5], 1), webm_number([0x83], 1), webm_number([0x9C], 0), webm_box([0x86], [std.bytes.of_str("V_VP9")]),
         webm_box([0xE0], [webm_number([0xB0], width), webm_number([0xBA], height), color]),
@@ -248,7 +266,10 @@ priv fn webm_index(parts: Vec<(u64, Vec<u8>)>, clusters: Vec<Vec<u8>>, first: u6
     let points: Vec<Vec<u8>> = []
     let place = first
     for i in 0..parts.len() {
-        points.push(webm_box([0xBB], [webm_number([0xB3], parts[i].0), webm_box([0xB7], [webm_number([0xF7], 1), webm_number([0xF1], place)])]))
+        points.push(webm_box(
+            [0xBB],
+            [webm_number([0xB3], parts[i].0), webm_box([0xB7], [webm_number([0xF7], 1), webm_number([0xF1], place)])]
+        ))
         place += clusters[i].len()
     }
     webm_box([0x1C, 0x53, 0xBB, 0x6B], points)

@@ -26,7 +26,6 @@ priv struct Narrowing {
     left_out: Vec<str> = [],
     /// The names of tests that use a changed file.
     reached: Vec<str> = [],
-    /// Files that git ignores.
     ignored: Vec<str> = [],
 }
 
@@ -49,7 +48,9 @@ priv fn pick_cases(plan: Plan, tests: Vec<Listed>, places: Map<str, Place>, narr
                 again.repeat = repeat
                 again.id = case_id(project.name, t.name, repeat)
                 if c.after { afters.push(again); continue }
-                if !c.block.is_empty() && narrow.failed_ids is .Some(ids) { if ids.contains(again.id) { broken.insert("$repeat ${c.block}") } }
+                if !c.block.is_empty() && narrow.failed_ids is .Some(ids) {
+                    if ids.contains(again.id) { broken.insert("$repeat ${c.block}") }
+                }
                 cases.push(again)
             }
         }
@@ -105,7 +106,9 @@ priv fn pick_cases(plan: Plan, tests: Vec<Listed>, places: Map<str, Place>, narr
 
 /// Whether one of `cases` is in the group that `a` cleans up for, and is not left out.
 priv fn has_group(cases: Vec<Case>, a: Case) -> bool {
-    for c in cases { if c.repeat == a.repeat && c.file == a.file && is_within(c.groups, a.groups) && c.skip_reason.is_empty() { return true } }
+    for c in cases {
+        if c.repeat == a.repeat && c.file == a.file && is_within(c.groups, a.groups) && c.skip_reason.is_empty() { return true }
+    }
     false
 }
 
@@ -201,7 +204,6 @@ priv fn read_test_list(path: str) -> Vec<str> needs { std.sys.Fs } fails { Troub
     [line.trim() for line in text.lines() if !line.trim().is_empty() && !line.trim().starts_with("#")]
 }
 
-/// The files of tests that git ignores.
 priv fn ignored_files(root: str) -> Vec<str> needs { std.sys.Process } fails { Trouble } {
     git_lines("respectGitIgnore", root, ["ls-files", "--others", "--ignored", "--exclude-standard", "--", "*.blood"])?
 }
@@ -209,7 +211,11 @@ priv fn ignored_files(root: str) -> Vec<str> needs { std.sys.Process } fails { T
 /// The files that git sees as changed since `since`, new ones included.
 priv fn changed_files(root: str, since: str) -> Vec<str> needs { std.sys.Process } fails { Trouble } {
     if since.starts_with("-") { fail Trouble { message: "--only-changed: \"$since\" is not a git revision" } }
-    let files = git_lines("--only-changed", root, ["diff", "--name-only", "--relative", if since.is_empty() { "HEAD" } else { since.clone() }, "--"])?
+    let files = git_lines(
+        "--only-changed",
+        root,
+        ["diff", "--name-only", "--relative", if since.is_empty() { "HEAD" } else { since.clone() }, "--"]
+    )?
     for f in move git_lines("--only-changed", root, ["ls-files", "--others", "--exclude-standard"])? { files.push(f) }
     files
 }

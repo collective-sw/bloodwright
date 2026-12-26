@@ -176,7 +176,9 @@ priv fn answer_reader(shop: Shop, request: Request, waited: bool) -> Option<Repl
 }
 
 /// The answer to a request, or `.None` when it has to wait for events.
-priv fn answer(mut shop: Shop, mut jobs: Vec<Job>, request: Request, busy: bool, waited: bool) -> Option<Reply> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn answer(mut shop: Shop, mut jobs: Vec<Job>, request: Request, busy: bool, waited: bool) -> Option<Reply>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+{
     if request.method == "GET" || request.method == "HEAD" { return answer_reader(shop, request, waited) }
     match request.path {
         "/" | "/events" | "/file" | "/trace" => {},
@@ -251,11 +253,15 @@ priv fn known_file(shop: Shop, request: Request) -> Reply needs { std.sys.Fs } {
     let path = value_for(request.query, "path")
     let .Some(kind) = shop.files.get_view(path) else { return refusal(404, "No test has attached this file.") }
     let plain = kind.starts_with("image/") || kind.starts_with("video/") || kind.starts_with("audio/")
-    for i in 0..kind.len() { let c = kind.byte(i); plain = plain && ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '+' || c == '-' || c == '.') }
+    for i in 0..kind.len() {
+        let c = kind.byte(i); plain = plain && ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '+' || c == '-' || c == '.')
+    }
     let served: str = kind_of_file(path)
     if plain { served = kind.to_owned() }
     let reply = file_reply(path, served, request)
-    if !value_for(request.query, "save").is_empty() { reply.headers.push(("Content-Disposition", "attachment; filename=\"${safe_name(path[path_start(path)..path.len()].clone())}\"")) }
+    if !value_for(request.query, "save").is_empty() {
+        reply.headers.push(("Content-Disposition", "attachment; filename=\"${safe_name(path[path_start(path)..path.len()].clone())}\""))
+    }
     reply
 }
 
@@ -318,7 +324,18 @@ priv fn start_next(mut shop: Shop, mut jobs: Vec<Job>) needs { std.sys.Process, 
     cmd.cwd = shop.cwd.clone()
     cmd.env = .Some(child_env([]))
     match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
-        .Ok(child) => std.Vec.push_linear(mut jobs, Job { child: move child, lists, out: Heard { bytes: std.bytes.Bytes.new(), seen: 0 }, err: Heard { bytes: std.bytes.Bytes.new(), seen: 0 }, told: "", listed: false, stop_by: 0 }),
+        .Ok(child) => std.Vec.push_linear(
+            mut jobs,
+            Job {
+                child: move child,
+                lists,
+                out: Heard { bytes: std.bytes.Bytes.new(), seen: 0 },
+                err: Heard { bytes: std.bytes.Bytes.new(), seen: 0 },
+                told: "",
+                listed: false,
+                stop_by: 0
+            }
+        ),
         .Err(e) => publish(mut shop, log_event(io_trouble("cannot start the runner", e).message)),
     }
 }

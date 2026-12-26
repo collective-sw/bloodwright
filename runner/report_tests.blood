@@ -102,7 +102,14 @@ test "the list reporter can show the steps" {
 }
 
 test "the json report has the config of the run" {
-    let plan = make_plan(parse_args(["--max-failures", "3", "-g", "a b"])?, parse_config(r#"{"reporter": [["json", {"outputFile": "x"}]], "testMatch": "*_tests.blood", "webServer": {"command": "./serve", "port": 3000}}"#, "c")?, "/w", 1, true, false)?
+    let plan = make_plan(
+        parse_args(["--max-failures", "3", "-g", "a b"])?,
+        parse_config(r#"{"reporter": [["json", {"outputFile": "x"}]], "testMatch": "*_tests.blood", "webServer": {"command": "./serve", "port": 3000}}"#, "c")?,
+        "/w",
+        1,
+        true,
+        false
+    )?
     let v = json_of(settings_json(plan))
     assert whole_ms(v, "maxFailures") == .Some(3) && said(v, ["grep"]) == "a b"
     assert (v.get("reporter") ?? std.json.Value.Null).encode() == r#"[["json",{"outputFile":"x"}],["dot"]]"#

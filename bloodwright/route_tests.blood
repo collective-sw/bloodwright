@@ -26,13 +26,28 @@ test "replies with bytes, headers, reasons and changes: the exact commands" {
     let headers = r#""X-Old":"1","Accept":"*/*""#
     let origin = r#""Origin":"http://b""#
     let cases: Vec<(Reply, str, str, str)> = [
-        (.Respond(Fulfillment { status: 201, headers: [("X-A", "1"), ("Content-Type", "a/b")], body: [0, 255] }), headers.clone(), "Fetch.fulfillRequest", r#"{"requestId":"R","responseCode":201,"responseHeaders":[{"name":"X-A","value":"1"},{"name":"Content-Type","value":"a/b"}],"body":"AP8="}"#),
-        (.Respond(Fulfillment { headers: [("content-type", "a/b")], content_type: "c/d" }), headers.clone(), "Fetch.fulfillRequest", r#"{"requestId":"R","responseCode":200,"responseHeaders":[{"name":"Content-Type","value":"c/d"}],"body":""}"#),
+        (
+            .Respond(Fulfillment { status: 201, headers: [("X-A", "1"), ("Content-Type", "a/b")], body: [0, 255] }),
+            headers.clone(),
+            "Fetch.fulfillRequest",
+            r#"{"requestId":"R","responseCode":201,"responseHeaders":[{"name":"X-A","value":"1"},{"name":"Content-Type","value":"a/b"}],"body":"AP8="}"#
+        ),
+        (
+            .Respond(Fulfillment { headers: [("content-type", "a/b")], content_type: "c/d" }),
+            headers.clone(),
+            "Fetch.fulfillRequest",
+            r#"{"requestId":"R","responseCode":200,"responseHeaders":[{"name":"Content-Type","value":"c/d"}],"body":""}"#
+        ),
         // Its own word about other sites counts, and none is added.
         (.Respond(Fulfillment { headers: [("access-control-allow-origin", "*")] }), origin, "Fetch.fulfillRequest", r#"{"requestId":"R","responseCode":200,"responseHeaders":[{"name":"access-control-allow-origin","value":"*"}],"body":""}"#),
         (.AbortWith(.NameNotResolved), headers.clone(), "Fetch.failRequest", r#"{"requestId":"R","errorReason":"NameNotResolved"}"#),
         (.ContinueWith(Overrides { url: .Some("http://h/b"), method: .Some("PUT"), post_data: .Some([104, 105]) }), headers.clone(), "Fetch.continueRequest", r#"{"requestId":"R","url":"http://h/b","method":"PUT","postData":"aGk="}"#),
-        (.ContinueWith(Overrides { set_headers: [("x-old", "2"), ("X-New", "3")] }), headers.clone(), "Fetch.continueRequest", r#"{"requestId":"R","headers":[{"name":"Accept","value":"*/*"},{"name":"x-old","value":"2"},{"name":"X-New","value":"3"}]}"#),
+        (
+            .ContinueWith(Overrides { set_headers: [("x-old", "2"), ("X-New", "3")] }),
+            headers.clone(),
+            "Fetch.continueRequest",
+            r#"{"requestId":"R","headers":[{"name":"Accept","value":"*/*"},{"name":"x-old","value":"2"},{"name":"X-New","value":"3"}]}"#
+        ),
         (.ContinueWith(Overrides { headers: .Some([("Host", "x"), ("X-Only", "1"), ("Proxy-A", "b")]) }), headers.clone(), "Fetch.continueRequest", r#"{"requestId":"R","headers":[{"name":"X-Only","value":"1"}]}"#),
         // Nobody else is there to ask.
         (.Fallback, headers.clone(), "Fetch.continueRequest", r#"{"requestId":"R"}"#),

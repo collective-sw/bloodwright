@@ -1,12 +1,8 @@
-// Downloads beyond waiting for one: while it runs, and what to do with the file.
-
 namespace bloodwright
 
-/// A download that has begun and may still run.
 pub struct Downloading {
     priv page: Page,
     priv id: str,
-    /// As in `Download`.
     pub suggested_name: str,
     pub url: str,
 }
@@ -30,7 +26,6 @@ pub fn Page.wait_for_download_start(p: Page) -> Downloading needs { Browser } fa
     }
 }
 
-/// The page that the download came from.
 pub fn Downloading.page(d: Downloading) -> Page { d.page.clone() }
 
 /// Waits until all of the file is there. Fails when the download was broken off.
@@ -62,7 +57,12 @@ priv fn download_end(d: Downloading, call: str) -> Option<str> needs { Browser }
             if known.id == d.id && known.end is .Some(end) { return end.clone() }
         }
         if Browser.now_ms() >= deadline {
-            fail tape_failed(Error.Timeout { action: call.clone(), target: "", waited_ms: page_time(p), last: "${json_string(quoted(d.suggested_name))} was still loading" })
+            fail tape_failed(Error.Timeout {
+                action: call.clone(),
+                target: "",
+                waited_ms: page_time(p),
+                last: "${json_string(quoted(d.suggested_name))} was still loading"
+            })
         }
         Browser.pause(EVENT_WAIT_MS)?
     }
@@ -74,14 +74,19 @@ pub fn Download.save_as(d: Download, path: str) needs { std.sys.Fs } fails { Err
         std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
         let _ = std.sys.Fs.copy_file_with(d.path, path, std.sys.CopyOptions {})?
     } catch {
-        std.sys.IoError { kind, .. } => fail .Protocol { method: "save_as", detail: "could not copy ${json_string(quoted(d.suggested_name))} to $path: ${kind.message()}" },
+        std.sys.IoError { kind, .. } => fail .Protocol {
+            method: "save_as",
+            detail: "could not copy ${json_string(quoted(d.suggested_name))} to $path: ${kind.message()}"
+        },
     }
 }
 
-/// The bytes of the file.
 pub fn Download.read(d: Download) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     try { std.sys.Fs.read(d.path)? } catch {
-        std.sys.IoError { kind, .. } => fail .Protocol { method: "read", detail: "could not read the download ${json_string(quoted(d.suggested_name))}: ${kind.message()}" },
+        std.sys.IoError { kind, .. } => fail .Protocol {
+            method: "read",
+            detail: "could not read the download ${json_string(quoted(d.suggested_name))}: ${kind.message()}"
+        },
     }
 }
 
@@ -104,11 +109,13 @@ pub fn Download.read_part(d: Download, at: u64, count: u64) -> Vec<u8> needs { s
         while part.len() < count && std.sys.Fs.read_at(file, at + part.len(), count - part.len(), mut part)? > 0 {}
         part.into_vec()
     } catch {
-        std.sys.IoError { kind, .. } => fail .Protocol { method: "read_part", detail: "could not read the download ${json_string(quoted(d.suggested_name))}: ${kind.message()}" },
+        std.sys.IoError { kind, .. } => fail .Protocol {
+            method: "read_part",
+            detail: "could not read the download ${json_string(quoted(d.suggested_name))}: ${kind.message()}"
+        },
     }
 }
 
-/// The page that it came from.
 pub fn Download.page(d: Download) -> Page fails { Error } {
     d.from.clone() ?? fail .Protocol { method: "download.page", detail: "the browser has not given this download, so it has no page" }
 }
@@ -116,11 +123,16 @@ pub fn Download.page(d: Download) -> Page fails { Error } {
 /// Deletes the file before the browser does. What `save_as` has made stays.
 pub fn Download.delete(d: Download) needs { std.sys.Fs } fails { Error } {
     try { std.sys.Fs.remove(d.path)? } catch {
-        std.sys.IoError { kind, .. } => fail .Protocol { method: "delete", detail: "could not delete the download ${json_string(quoted(d.suggested_name))}: ${kind.message()}" },
+        std.sys.IoError { kind, .. } => fail .Protocol {
+            method: "delete",
+            detail: "could not delete the download ${json_string(quoted(d.suggested_name))}: ${kind.message()}"
+        },
     }
 }
 
-priv fn broken_off(call: str, name: str) -> Error { .Protocol { method: call.clone(), detail: "the download of ${json_string(quoted(name))} was broken off" } }
+priv fn broken_off(call: str, name: str) -> Error {
+    .Protocol { method: call.clone(), detail: "the download of ${json_string(quoted(name))} was broken off" }
+}
 
 priv fn no_download(p: Page) -> str {
     if p.downloads { "no download has begun" }

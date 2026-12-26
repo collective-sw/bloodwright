@@ -1,8 +1,5 @@
-// The IndexedDB databases of a site, as Playwright keeps them in a storage state.
-
 namespace bloodwright
 
-/// What `Context.storage_state` reads.
 @derive(Copy, Eq, Show)
 pub struct StorageOptions {
     /// Whether the IndexedDB databases of the sites are part of it. Some logins are kept there, such as
@@ -13,16 +10,21 @@ pub struct StorageOptions {
 /// The databases of the site that `page` shows, as a JSON list. Empty when it has none.
 priv fn read_databases(page: Page) -> str needs { Browser } fails { Error } {
     let found = try { page.eval<str>("($DATABASES_JS).read().then(JSON.stringify)")? } catch {
-        Error.Script { detail } => fail .Protocol { method: "storage_state", detail: "could not read the IndexedDB of ${page.url()?}: $detail" },
+        Error.Script { detail } => fail .Protocol {
+            method: "storage_state",
+            detail: "could not read the IndexedDB of ${page.url()?}: $detail"
+        },
         e => fail e,
     }
     if found == "[]" { "" } else { found }
 }
 
-/// Makes the databases of `list` for the site that `page` shows.
 priv fn write_databases(page: Page, list: str) needs { Browser } fails { Error } {
     try { page.run("($DATABASES_JS).write(JSON.parse(${json_string(list)}))")? } catch {
-        Error.Script { detail } => fail .Protocol { method: "storage_state", detail: "could not write the IndexedDB of ${page.url()?}: $detail" },
+        Error.Script { detail } => fail .Protocol {
+            method: "storage_state",
+            detail: "could not write the IndexedDB of ${page.url()?}: $detail"
+        },
         e => fail e,
     }
 }

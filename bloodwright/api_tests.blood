@@ -162,7 +162,14 @@ test "a password goes to a server that asks, to its own site alone" {
 
 @tag("unit")
 test "a broken connection is tried again as often as asked, and the time is for the whole call" {
-    let script: Vec<Result<HttpAnswer, HttpFailure>> = [.Err(.Broken { detail: "reset" }), .Err(.Broken { detail: "reset" }), answer(200, [], ""), .Err(.Broken { detail: "reset" }), .Err(.Refused { detail: "nobody there" }), .Err(.TimedOut)]
+    let script: Vec<Result<HttpAnswer, HttpFailure>> = [
+        .Err(.Broken { detail: "reset" }),
+        .Err(.Broken { detail: "reset" }),
+        answer(200, [], ""),
+        .Err(.Broken { detail: "reset" }),
+        .Err(.Refused { detail: "nobody there" }),
+        .Err(.TimedOut)
+    ]
     provide { std.sys.Clock.Test, Http.Fake(move script) } {
         let api = new_api_context()?
         assert api.get("http://h/", ApiCall { max_retries: 2 })?.ok()
@@ -207,7 +214,19 @@ test "what cannot be asked" {
 
 @tag("unit")
 test "the storage state goes out and in again" {
-    let jar: Vec<Cookie> = [Cookie { name: "a\"", value: "1", domain: ".h", path: "/p", http_only: true, secure: true, same_site: .Some(.None), expires: .Some(9_000_000_000) }, Cookie { name: "b", value: "2", domain: "h", same_site: .Some(.Lax) }]
+    let jar: Vec<Cookie> = [
+        Cookie {
+            name: "a\"",
+            value: "1",
+            domain: ".h",
+            path: "/p",
+            http_only: true,
+            secure: true,
+            same_site: .Some(.None),
+            expires: .Some(9_000_000_000)
+        },
+        Cookie { name: "b", value: "2", domain: "h", same_site: .Some(.Lax) }
+    ]
     let state = new_api_context(ApiOptions { cookies: jar.clone() })?.storage_state()
     assert state == r#"{"cookies":[{"name":"a\"","value":"1","domain":".h","path":"/p","expires":9000000000,"httpOnly":true,"secure":true,"sameSite":"None"},{"name":"b","value":"2","domain":"h","path":"/","expires":-1,"httpOnly":false,"secure":false,"sameSite":"Lax"}],"origins":[]}"#
     assert new_api_context(ApiOptions { storage_state: state })?.cookies() == jar

@@ -3,7 +3,6 @@
 
 namespace bloodwright
 
-/// How to start Chrome.
 pub struct LaunchOptions {
     /// Path of the Chrome binary. Empty: `$BLOODWRIGHT_CHROME`, then the usual install paths.
     pub executable: str = "",
@@ -31,7 +30,6 @@ pub struct LaunchOptions {
     pub devtools: bool = false,
 }
 
-/// A proxy server.
 @derive(Eq)
 pub struct Proxy {
     /// Such as "http://127.0.0.1:3128", "socks5://127.0.0.1:1080" or "127.0.0.1:3128".
@@ -57,7 +55,9 @@ priv fn proxy_mistake(proxy: Proxy) -> Option<str> {
     }
     if proxy.server.contains("@") { return .Some("a proxy server with a name and a password in it is not supported; use the fields username and password") }
     for host in proxy.bypass {
-        if host.is_empty() || host.contains(",") || host.contains(";") { return .Some("${json_string(quoted(host))} in the bypass of a proxy is not one host") }
+        if host.is_empty() || host.contains(",") || host.contains(";") {
+            return .Some("${json_string(quoted(host))} in the bypass of a proxy is not one host")
+        }
     }
     .None
 }
@@ -71,7 +71,9 @@ priv fn bypass_list(proxy: Proxy) -> str {
 }
 
 /// The program that a launch with these options starts. Fails when there is none.
-pub fn chrome_path(options: LaunchOptions = LaunchOptions {}) -> str needs { std.sys.Process, std.sys.Env } fails { Error } { find_chrome(options)? }
+pub fn chrome_path(options: LaunchOptions = LaunchOptions {}) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    find_chrome(options)?
+}
 
 /// The browser that Bloodwright drives: "chromium".
 pub fn browser_name() -> str { "chromium" }
@@ -169,7 +171,11 @@ priv fn find_chrome_from(options: LaunchOptions, named: Option<str>) -> str need
     if !options.executable.is_empty() { return options.executable.clone() }
     if options.channel.is_empty() && named is .Some(path) { return path.clone() }
     let home = std.sys.Env.var("HOME") ?? ""
-    let names = if options.channel.is_empty() { chrome_candidates(home, options.headless) } else { channel_candidates(home, options.channel)? }
+    let names = if options.channel.is_empty() {
+        chrome_candidates(home, options.headless)
+    } else {
+        channel_candidates(home, options.channel)?
+    }
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", FIND_PROGRAM, "sh"]
     for name in move names { cmd.args.push(name) }
@@ -214,7 +220,13 @@ priv fn channel_candidates(home: str, channel: str) -> Vec<str> fails { Error } 
 }
 
 /// The flags that `ignore_default_args` must not leave out.
-priv const KEPT_FLAGS: Vec<str> = ["user-data-dir", "remote-debugging-address", "remote-debugging-port", "use-mock-keychain", "password-store"]
+priv const KEPT_FLAGS: Vec<str> = [
+    "user-data-dir",
+    "remote-debugging-address",
+    "remote-debugging-port",
+    "use-mock-keychain",
+    "password-store"
+]
 
 /// The name of a flag: "lang" for "--lang=de". Chrome takes one dash for two.
 priv fn flag_name(flag: str) -> str {
@@ -235,7 +247,9 @@ priv fn check_launch(options: LaunchOptions) fails { Error } {
         }
     }
     for (name, _) in options.env {
-        if name.is_empty() || name.contains("=") || name == TEMP_PROFILE_VAR { fail .Launch { detail: "${json_string(quoted(name))} cannot be a name in env" } }
+        if name.is_empty() || name.contains("=") || name == TEMP_PROFILE_VAR {
+            fail .Launch { detail: "${json_string(quoted(name))} cannot be a name in env" }
+        }
     }
     if options.devtools && options.headless { fail .Launch { detail: "devtools needs a window; set headless: false" } }
     if options.proxy is .Some(proxy) {
@@ -300,7 +314,9 @@ priv fn watchdog_env(temp_profile: str, more: Vec<(str, str)> = []) -> Vec<str> 
 }
 
 /// Reads Chrome's stderr until it prints its address.
-priv fn await_endpoint(mut child: std.sys.IoChild, executable: str, timeout_ms: u64, port: u16) -> str needs { std.sys.Clock } fails { Error } {
+priv fn await_endpoint(mut child: std.sys.IoChild, executable: str, timeout_ms: u64, port: u16) -> str
+    needs { std.sys.Clock } fails { Error }
+{
     let log = std.bytes.Bytes.new()
     let deadline = deadline_after(timeout_ms)
     loop {
@@ -315,7 +331,9 @@ priv fn await_endpoint(mut child: std.sys.IoChild, executable: str, timeout_ms: 
             fail .Launch { detail: "the port $port is in use by another program" }
         }
         // It runs on without one.
-        if std.text.from_utf8_lossy(log.view_of()).contains("Cannot start http server for devtools") { fail .Launch { detail: "the port $port is in use by another program" } }
+        if std.text.from_utf8_lossy(log.view_of()).contains("Cannot start http server for devtools") {
+            fail .Launch { detail: "the port $port is in use by another program" }
+        }
         match got {
             .Ok(0) => fail .Launch { detail: "$executable exited before it was ready${log_tail(log.view_of())}" },
             .Ok(_) | .Err(std.sys.IoError { kind: .TimedOut, .. }) => {},
@@ -369,7 +387,6 @@ priv fn loopback_endpoint(endpoint: str) -> str fails { Error } {
     }
 }
 
-/// Whether `text` is `:` and a port number.
 priv fn is_port_suffix(text: str) -> bool {
     if !text.starts_with(":") { return false }
     let port = std.num.parse_u64(text[1..text.len()]) ?? 0

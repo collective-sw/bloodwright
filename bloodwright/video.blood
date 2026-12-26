@@ -2,7 +2,6 @@
 
 namespace bloodwright
 
-/// What kind of file a video is.
 @derive(Copy, Eq, Show)
 pub enum VideoFormat {
     /// What Playwright writes, and what browsers play. The browser of the test encodes it, as VP9, when
@@ -23,7 +22,6 @@ pub struct VideoRecording {
     pub format: VideoFormat = .WebM,
 }
 
-/// The video of a page.
 pub struct Video { priv owner: str, priv target: str, priv file: str, priv format: VideoFormat = .WebM }
 
 /// What a context records as videos, when this is the state of its settings.
@@ -57,7 +55,6 @@ priv struct Reel {
 /// The longest side of a video that has no size.
 priv const VIDEO_SIDE: u64 = 800
 
-/// Starts what `ContextOptions.record_video` asks for.
 priv fn record_videos(c: Context, wanted: VideoRecording) needs { Browser } fails { Error } {
     if wanted.dir.is_empty() { fail .Protocol { method: "record_video", detail: "dir is empty; name a folder for the videos" } }
     film_context(c, wanted)?
@@ -67,8 +64,13 @@ priv fn record_videos(c: Context, wanted: VideoRecording) needs { Browser } fail
 priv fn film_context(c: Context, wanted: VideoRecording) needs { Browser } fails { Error } {
     let size = wanted.size ?? Viewport { width: VIDEO_SIDE, height: VIDEO_SIDE }
     check_viewport("record_video", size)?
-    Browser.change_page(settings_key(c), .Filmed(.Some(VideoState { dir: wanted.dir.clone(), width: size.width, height: size.height, format: wanted.format })))
-    for session in Browser.page_state(settings_key(c)).members { Browser.tape(.ReelBegun { owner: settings_key(c), session: session.clone() }) }
+    Browser.change_page(
+        settings_key(c),
+        .Filmed(.Some(VideoState { dir: wanted.dir.clone(), width: size.width, height: size.height, format: wanted.format }))
+    )
+    for session in Browser.page_state(settings_key(c)).members {
+        Browser.tape(.ReelBegun { owner: settings_key(c), session: session.clone() })
+    }
     film_pages(c)?
 }
 
@@ -82,7 +84,9 @@ pub fn Page.video(p: Page) -> Option<Video> needs { Browser } {
     .Some(Video { owner, target: p.target.clone(), file: video_path(state, p.target), format: state.format })
 }
 
-priv fn video_path(state: VideoState, target: str) -> str { if state.dir.is_empty() { "" } else { std.path.join(state.dir, "$target.${video_ending(state.format)}") } }
+priv fn video_path(state: VideoState, target: str) -> str {
+    if state.dir.is_empty() { "" } else { std.path.join(state.dir, "$target.${video_ending(state.format)}") }
+}
 
 priv fn video_ending(format: VideoFormat) -> str { match format { .WebM => "webm", .MotionJpeg => "mov" } }
 
@@ -95,14 +99,23 @@ pub fn Video.path(v: Video) -> str { v.file.clone() }
 ///
 /// What a test types can be seen in it, so only its owner can read it.
 pub fn Video.save_as(v: Video, path: str) needs { Browser, std.sys.Fs } fails { Error } {
-    if path.is_empty() || path.ends_with("/") { fail .Protocol { method: "video.save_as", detail: "the path ${json_string(path)} names no file" } }
+    if path.is_empty() || path.ends_with("/") {
+        fail .Protocol { method: "video.save_as", detail: "the path ${json_string(path)} names no file" }
+    }
     await_picture(v.owner, v.target)?
     let reels = Browser.reels(v.owner, v.target, true)
     if reels.is_empty() {
-        let bytes = try { std.sys.Fs.read(v.file)? } catch { std.sys.IoError { .. } => fail .Protocol { method: "video.save_as", detail: "there is no video of the page: it was deleted, or the context was closed without close_and_save" } }
+        let bytes = try { std.sys.Fs.read(v.file)? } catch {
+            std.sys.IoError { .. } => fail .Protocol {
+                method: "video.save_as",
+                detail: "there is no video of the page: it was deleted, or the context was closed without close_and_save"
+            }
+        }
         return write_video("video.save_as", path, bytes)?
     }
-    let .Some(bytes) = film_file(v.format, reels[0])? else { fail .Protocol { method: "video.save_as", detail: "there is no video of the page yet: Chrome has not drawn it" } }
+    let .Some(bytes) = film_file(v.format, reels[0])? else {
+        fail .Protocol { method: "video.save_as", detail: "there is no video of the page yet: Chrome has not drawn it" }
+    }
     write_video("video.save_as", path, bytes)?
 }
 
@@ -204,10 +217,11 @@ priv fn reel_times(reel: Reel) -> Vec<u64> {
 /// The film of a page as Motion JPEG.
 priv fn reel_file(reel: Reel) -> Option<Vec<u8>> {
     let times = reel_times(reel)
-    movie_file([MoviePicture { jpeg: std.enc.base64_decode_vec(reel.frames[i].data, .Standard) ?? [], ms: times[i] } for i in 0..times.len()])
+    movie_file([MoviePicture {
+        jpeg: std.enc.base64_decode_vec(reel.frames[i].data, .Standard) ?? [],
+        ms: times[i]
+    } for i in 0..times.len()])
 }
-
-// ---- In the state of the connection ----------------------------------------------------------------
 
 priv fn begin_reel(mut m: Mux, owner: str, session: str) {
     let .Some(at) = life_page(m.life, session) else { return }
@@ -230,10 +244,14 @@ priv fn film_reel(mut s: Studio, owner: str, move picture: FilmFrame, now: f64) 
 }
 
 /// The page is closed, and its last picture is the end of its video.
-priv fn end_reel(mut s: Studio, session: str, now: f64) { for reel in mut s.reels { if reel.session == session && reel.over == 0.0 { reel.over = now } } }
+priv fn end_reel(mut s: Studio, session: str, now: f64) {
+    for reel in mut s.reels { if reel.session == session && reel.over == 0.0 { reel.over = now } }
+}
 
 /// Whether a page is open that has a video without a picture.
-priv fn lacks_picture(s: Studio, owner: str, target: str) -> bool { s.reels.any({ reel => reel.owner == owner && reel.target == target && !reel.dropped && reel.over == 0.0 && reel.frames.is_empty() }) }
+priv fn lacks_picture(s: Studio, owner: str, target: str) -> bool {
+    s.reels.any({ reel => reel.owner == owner && reel.target == target && !reel.dropped && reel.over == 0.0 && reel.frames.is_empty() })
+}
 
 priv fn drop_reel(mut s: Studio, owner: str, target: str) {
     s.reels.retain({ reel => reel.owner != owner || reel.target != target })
@@ -249,7 +267,14 @@ priv fn reels_of(mut s: Studio, owner: str, target: str, keep: bool, now: f64) -
     for reel in mut s.reels {
         if reel.owner != owner || reel.target != target || reel.dropped { continue }
         let frames = if keep { reel.frames.clone() } else { std.mem.take(mut reel.frames) }
-        found.push(Reel { owner: owner.clone(), session: reel.session.clone(), target: target.clone(), frames, heard: reel.heard, over: if reel.over == 0.0 { now } else { reel.over } })
+        found.push(Reel {
+            owner: owner.clone(),
+            session: reel.session.clone(),
+            target: target.clone(),
+            frames,
+            heard: reel.heard,
+            over: if reel.over == 0.0 { now } else { reel.over }
+        })
     }
     if !keep { s.reels.retain({ reel => reel.owner != owner || reel.target != target }) }
     found

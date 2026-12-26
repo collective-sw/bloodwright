@@ -65,7 +65,9 @@ priv fn find_key(name: str) -> Key fails { Error } {
         if name == "F$n" { return Key { key: name.clone(), code: name.clone(), windows_code: 111 + n, text: "", shift: false } }
     }
     for (plain, shifted, code, windows_code) in move symbol_keys() {
-        if name == plain || name == shifted { return Key { key: name.clone(), code, windows_code, text: name.clone(), shift: name == shifted } }
+        if name == plain || name == shifted {
+            return Key { key: name.clone(), code, windows_code, text: name.clone(), shift: name == shifted }
+        }
     }
     let upper = std.text.ascii_upper_str(name)
     if name.len() == 1 && "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(upper) {

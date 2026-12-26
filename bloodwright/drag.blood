@@ -1,5 +1,3 @@
-// Dragging with the mouse, and tapping with a finger.
-
 namespace bloodwright
 
 /// How `drag_to` goes about it. Each place is as in `ClickOptions.position`.
@@ -27,7 +25,9 @@ pub struct DragOptions {
 /// (`draggable`, `dragstart`, `drop`). When `target` is outside the window, the drag begins with a move of
 /// a few pixels, and then the page scrolls to it. All of it shares the timeout of this locator.
 pub fn Locator.drag_to(l: Locator, target: Locator, options: DragOptions = DragOptions {}) needs { Browser } fails { Error } {
-    if l.session != target.session { fail .Selector { target: locator_target(l), detail: "the locator given to drag_to() belongs to another page" } }
+    if l.session != target.session {
+        fail .Selector { target: locator_target(l), detail: "the locator given to drag_to() belongs to another page" }
+    }
     let wait = watching_wait(l, "drag_to")
     if options.force { wait.heeds = false }
     let look = if options.trial { LOOK_ACTIONABLE } else { "$ARM_DRAG_JS($LOOK_ACTIONABLE)" }
@@ -55,7 +55,9 @@ pub fn Locator.drag_to(l: Locator, target: Locator, options: DragOptions = DragO
 ///
 /// Either end can be in a frame of another site. So all points here are those of the window, which is
 /// also where a drag goes on when it leaves a frame.
-priv fn drag_from(l: Locator, wait: Wait, mut to_wait: Wait, from: Probe, to_js: str, steps: u64, far: bool) needs { Browser } fails { Error } {
+priv fn drag_from(l: Locator, wait: Wait, mut to_wait: Wait, from: Probe, to_js: str, steps: u64, far: bool)
+    needs { Browser } fails { Error }
+{
     let page = split_session(l.session).0
     let hand = if from.session == l.session && !is_in_frame(l.session) { l.session.clone() } else { page.clone() }
     let held = MouseAt { x: from.x ?? 0.0, y: from.y ?? 0.0, button: .Left, held: 0 }
@@ -93,7 +95,9 @@ priv fn drag_from(l: Locator, wait: Wait, mut to_wait: Wait, from: Probe, to_js:
 priv fn release_quietly(w: Wait, session: str, mouse: MouseAt) needs { Browser } { mouse_button(w, session, mouse, false, 1) ?? return }
 
 /// Moves what is held from one point to the other and lets go. `source` is where it came from.
-priv fn carry_and_drop(session: str, source: str, w: Wait, move data: Option<str>, from: MouseAt, to: MouseAt, steps: u64) needs { Browser } fails { Error } {
+priv fn carry_and_drop(session: str, source: str, w: Wait, move data: Option<str>, from: MouseAt, to: MouseAt, steps: u64)
+    needs { Browser } fails { Error }
+{
     for i in 1..=steps {
         let part = i.to_f64() / steps.to_f64()
         carry(session, source, w, mut data, from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part)?
@@ -156,8 +160,6 @@ priv const DRAG_STARTED_JS: str = r#"(() => {
   drag.end();
   return !drag.event.defaultPrevented;
 })()"#
-
-// ---- Touch -----------------------------------------------------------------------------------
 
 /// How `tap` goes about it. The fields are those of `ClickOptions`.
 pub struct TapOptions {

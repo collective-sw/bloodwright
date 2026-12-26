@@ -32,8 +32,18 @@ pub fn snapshot_path_of(kind: SnapshotKind, name: str) -> str needs { Test } fai
     let stem = if name.ends_with(ending) { name[0..name.len() - ending.len()].clone() } else { name.clone() }
     let template = template_for(state.rules, kind)
     if template.is_empty() { return std.path.join(state.snapshot_dir, "$stem$ending") }
-    let values = TemplateValues { owner: owner_in(state), test_dir: state.rules.test_dir.clone(), dir: state.snapshot_dir.clone(), project: state.setup.project.clone(), arg: stem, ext: ending }
-    match fill_template(template, values) { .Ok(path) => path.clone(), .Err(why) => fail .Snapshot { name: name.clone(), detail: "$template: $why" } }
+    let values = TemplateValues {
+        owner: owner_in(state),
+        test_dir: state.rules.test_dir.clone(),
+        dir: state.snapshot_dir.clone(),
+        project: state.setup.project.clone(),
+        arg: stem,
+        ext: ending
+    }
+    match fill_template(template, values) {
+        .Ok(path) => path.clone(),
+        .Err(why) => fail .Snapshot { name: name.clone(), detail: "$template: $why" }
+    }
 }
 
 /// The next name: "the-menu-opens-1", and with a project "the-menu-opens-1-phone". A template of the
@@ -41,47 +51,63 @@ pub fn snapshot_path_of(kind: SnapshotKind, name: str) -> str needs { Test } fai
 priv fn next_snapshot(kind: SnapshotKind) -> str needs { Test } {
     Test.change(.SnapshotNamed)
     let state = Test.state()
-    let project = if state.setup.project.is_empty() || !template_for(state.rules, kind).is_empty() { "" } else { "-${slug(state.setup.project)}" }
+    let project = if state.setup.project.is_empty() || !template_for(state.rules, kind).is_empty() {
+        ""
+    } else {
+        "-${slug(state.setup.project)}"
+    }
     "${slug(state.name)}-${state.unnamed}$project"
 }
 
 /// As `Page.expect_screenshot`, with a name from the test. The first one in a test is always the same
 /// one, so the order of these calls must not change.
-pub fn Page.expect_own_screenshot(p: Page, options: SnapshotOptions = SnapshotOptions {}) needs { Browser, Test, std.sys.Fs, std.sys.Env } fails { Error } {
+pub fn Page.expect_own_screenshot(p: Page, options: SnapshotOptions = SnapshotOptions {})
+    needs { Browser, Test, std.sys.Fs, std.sys.Env } fails { Error }
+{
     let name = next_snapshot(.Screenshot)
     let own = in_test(Test.state(), options)
     with_evidence(own, name, ".png", "image/png", try p.expect_screenshot(name, own))?
 }
 
 /// As `Locator.expect_screenshot`, with a name from the test.
-pub fn Locator.expect_own_screenshot(l: Locator, options: SnapshotOptions = SnapshotOptions {}) needs { Browser, Test, std.sys.Fs, std.sys.Env } fails { Error } {
+pub fn Locator.expect_own_screenshot(l: Locator, options: SnapshotOptions = SnapshotOptions {})
+    needs { Browser, Test, std.sys.Fs, std.sys.Env } fails { Error }
+{
     let name = next_snapshot(.Screenshot)
     let own = in_test(Test.state(), options)
     with_evidence(own, name, ".png", "image/png", try l.expect_screenshot(name, own))?
 }
 
 /// As `Locator.expect_aria_snapshot`, with a name from the test.
-pub fn Locator.expect_own_aria_snapshot(l: Locator, options: SnapshotOptions = SnapshotOptions {}) needs { Browser, Test, std.sys.Fs, std.sys.Env } fails { Error } {
+pub fn Locator.expect_own_aria_snapshot(l: Locator, options: SnapshotOptions = SnapshotOptions {})
+    needs { Browser, Test, std.sys.Fs, std.sys.Env } fails { Error }
+{
     let name = next_snapshot(.Aria)
     let own = in_test(Test.state(), options)
     with_evidence(own, name, ".aria.yml", "text/plain", try l.expect_aria_snapshot(name, own))?
 }
 
 /// As `expect_snapshot`, with a name from the test.
-pub fn expect_own_snapshot(text: str, options: SnapshotOptions = SnapshotOptions {}) needs { Test, std.sys.Fs, std.sys.Env } fails { Error } {
+pub fn expect_own_snapshot(text: str, options: SnapshotOptions = SnapshotOptions {})
+    needs { Test, std.sys.Fs, std.sys.Env } fails { Error }
+{
     let name = next_snapshot(.Snapshot)
     let own = in_test(Test.state(), options)
     with_evidence(own, name, ".txt", "text/plain", try expect_snapshot(name, text, own))?
 }
 
 /// Attaches the files that a mismatch has left in the folder of the test, and passes the failure on.
-priv fn with_evidence(own: SnapshotOptions, name: str, ending: str, content_type: str, r: Result<(), Error>) needs { Test, std.sys.Fs } fails { Error } {
+priv fn with_evidence(own: SnapshotOptions, name: str, ending: str, content_type: str, r: Result<(), Error>)
+    needs { Test, std.sys.Fs } fails { Error }
+{
     let .Err(e) = r else { return }
     let state = Test.state()
     if state.writes && own.results_dir == state.folder && e is .Snapshot { .. } {
         for what in ["expected", "actual", "diff"] {
             let file = "$name-$what$ending"
-            if std.sys.Fs.exists(std.path.join(state.folder, file)) ?? false { Test.change(.Attach(Attachment { name: file.clone(), path: file, content_type: content_type.clone() })) }
+            if std.sys.Fs.exists(std.path.join(state.folder, file)) ?? false {
+                Test.change(.Attach(Attachment { name: file.clone(), path: file, content_type: content_type.clone() }))
+            }
         }
     }
     fail e.clone()

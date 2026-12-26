@@ -1,17 +1,13 @@
-// The Chrome DevTools Protocol, typed. This is the only library file that names a CDP method,
-// which `tools/check-cdp-strings.sh` enforces.
-//
-// Each command has one `cdp_*` function that takes and returns plain Blood values. A reply that
-// is read has a struct with just the fields we use, spelled as Chrome spells them. Commands to a
-// page take its `session` first.
+// The Chrome DevTools Protocol, typed. This is the only library file that names a CDP method, which
+// `tools/check-cdp-strings.sh` enforces.
+// Each command has one `cdp_*` function. A reply that is read has a struct with just the fields we
+// use, spelled as Chrome spells them. Commands to a page take its `session` first.
 
 namespace bloodwright
 
 /// How long one command may take, unless its caller has a deadline of its own.
 priv const COMMAND_TIMEOUT_MS: u64 = 30_000
 
-/// Sends one command and returns the raw JSON of its result. Says plainly when its page or
-/// context is gone.
 priv fn cdp_call(session: str, method: str, params: str, timeout_ms: u64) -> str needs { Browser } fails { Error } {
     try { Browser.call(session, method, params, timeout_ms)? } catch {
         e => fail plain_refusal(e),
@@ -53,7 +49,7 @@ priv fn cdp_version() -> str needs { Browser } fails { Error } {
     cdp_command<VersionReply>("", "Browser.getVersion", "{}", COMMAND_TIMEOUT_MS)?.product
 }
 
-// ---- Contexts and tabs -----------------------------------------------------------------------
+// ---- Contexts and tabs ----
 
 @derive(std.Json)
 priv struct ContextReply { browserContextId: str }
@@ -64,7 +60,6 @@ priv fn cdp_create_context() -> str needs { Browser } fails { Error } {
     cdp_command<ContextReply>("", "Target.createBrowserContext", r#"{"disposeOnDetach":true}"#, COMMAND_TIMEOUT_MS)?.browserContextId
 }
 
-/// Closes a context with all its pages.
 priv fn cdp_dispose_context(context: str) needs { Browser } fails { Error } {
     let _ = cdp_call("", "Target.disposeBrowserContext", "{\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?
 }
@@ -77,7 +72,12 @@ priv struct TargetReply { targetId: str }
 /// timers of the others and never runs their animation frames.
 priv fn cdp_create_target(context: str) -> str needs { Browser } fails { Error } {
     let in_context = if context.is_empty() { "" } else { ",\"browserContextId\":${json_string(context)}" }
-    cdp_command<TargetReply>("", "Target.createTarget", "{\"url\":\"about:blank\",\"newWindow\":true$in_context}", COMMAND_TIMEOUT_MS)?.targetId
+    cdp_command<TargetReply>(
+        "",
+        "Target.createTarget",
+        "{\"url\":\"about:blank\",\"newWindow\":true$in_context}",
+        COMMAND_TIMEOUT_MS
+    )?.targetId
 }
 
 @derive(std.Json)
@@ -85,16 +85,20 @@ priv struct SessionReply { sessionId: str }
 
 /// The session that commands to the tab `target` must name.
 priv fn cdp_attach(target: str) -> str needs { Browser } fails { Error } {
-    cdp_command<SessionReply>("", "Target.attachToTarget", "{\"targetId\":${json_string(target)},\"flatten\":true}", COMMAND_TIMEOUT_MS)?.sessionId
+    cdp_command<SessionReply>(
+        "",
+        "Target.attachToTarget",
+        "{\"targetId\":${json_string(target)},\"flatten\":true}",
+        COMMAND_TIMEOUT_MS
+    )?.sessionId
 }
 
 priv fn cdp_close_target(target: str) needs { Browser } fails { Error } {
     let _ = cdp_call("", "Target.closeTarget", "{\"targetId\":${json_string(target)}}", COMMAND_TIMEOUT_MS)?
 }
 
-// ---- Documents -------------------------------------------------------------------------------
+// ---- Documents ----
 
-/// Turns on the events that `cdp_page_event` reads, and the one that announces a dialog.
 priv fn cdp_enable_page_events(session: str) needs { Browser } fails { Error } {
     let _ = cdp_call(session, "Page.enable", "{}", COMMAND_TIMEOUT_MS)?
     let _ = cdp_call(session, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#, COMMAND_TIMEOUT_MS)?
@@ -127,7 +131,6 @@ priv struct FrameTree { frame: MainFrame }
 @derive(std.Json)
 priv struct FrameTreeReply { frameTree: FrameTree }
 
-/// The page's top frame and the document in it.
 priv fn cdp_main_frame(session: str, timeout_ms: u64) -> MainFrame needs { Browser } fails { Error } {
     cdp_command<FrameTreeReply>(session, "Page.getFrameTree", "{}", timeout_ms)?.frameTree.frame
 }
@@ -142,7 +145,6 @@ priv fn cdp_set_document(session: str, frame: str, html: str, timeout_ms: u64) n
     let _ = cdp_call(session, "Page.setDocumentContent", "{\"frameId\":${json_string(frame)},\"html\":${json_string(html)}}", timeout_ms)?
 }
 
-/// What an event says about the documents of a page.
 @derive(Eq, Show)
 priv enum PageEvent {
     /// `frame` now shows the new document `loader`.
@@ -155,9 +157,7 @@ priv enum PageEvent {
     Moved { frame: str },
     /// `frame` shows a document again that Chrome had kept whole. It does not load a second time.
     Restored { frame: str },
-    /// The process that ran the page died.
     Crashed,
-    /// The page was closed, by us or by itself.
     Closed,
     Other,
 }
@@ -181,7 +181,11 @@ priv fn cdp_page_event(event: str) -> PageEvent {
     if method == "Page.frameNavigated" && restored_frame(event) is .Some(frame) { return .Restored { frame } }
     let PageEventParams { frame, frameId, loaderId, name } = (std.json.decode<PageEventFrame>(event) ?? return .Other).params
     if move frame is .Some(shown) {
-        return if method == "Page.frameNavigated" { .Committed { frame: shown.id, loader: shown.loaderId } } else { .Reopened { frame: shown.id } }
+        return if method == "Page.frameNavigated" {
+            .Committed { frame: shown.id, loader: shown.loaderId }
+        } else {
+            .Reopened { frame: shown.id }
+        }
     }
     let .Some(id) = frameId else { return .Other }
     if method == "Page.navigatedWithinDocument" { return .Moved { frame: id } }
@@ -199,7 +203,7 @@ priv fn restored_frame(event: str) -> Option<str> {
     } catch { std.json.Bad { .. } => .None }
 }
 
-// ---- JavaScript ------------------------------------------------------------------------------
+// ---- JavaScript ----
 
 /// Runs a JavaScript expression, awaits it if it is a promise, and returns its value as JSON, or
 /// `None` for `undefined`. A throw is `Error.Script`, a value with no JSON form `Error.Decode`.
@@ -235,7 +239,6 @@ priv fn is_context_lost(e: Error) -> bool {
     false
 }
 
-/// How a piece of JavaScript ended.
 priv enum Evaluated {
     Value { json: str },
     Undefined,
@@ -282,7 +285,7 @@ priv fn raw_json(value: std.json.Cursor) -> str fails { std.json.Bad } {
     std.text.from_utf8_slice(value.raw()?) ?? fail std.json.Bad { at: value.offset(), expected: "UTF-8", found: .Other }
 }
 
-// ---- Mouse and keyboard ----------------------------------------------------------------------
+// ---- Mouse and keyboard ----
 
 /// Moves the mouse, and does not wait for the reply. Chrome holds that back until the page paints
 /// its next frame, unless another mouse event follows. Commands are run in order, so the next one
@@ -319,7 +322,7 @@ priv fn key_members(key: Key) -> str {
     "\"key\":${json_string(key.key)},\"code\":\"${key.code}\",\"windowsVirtualKeyCode\":${key.windows_code},\"modifiers\":$modifiers"
 }
 
-// ---- Screenshots -----------------------------------------------------------------------------
+// ---- Screenshots ----
 
 /// The bytes of a PNG of the visible part of the page.
 priv fn cdp_screenshot(session: str) -> Vec<u8> needs { Browser } fails { Error } { capture(session, r#"{"format":"png"}"#)? }
@@ -351,19 +354,22 @@ priv fn capture(session: str, params: str) -> Vec<u8> needs { Browser } fails { 
     reply_data(method, reply, "image")?
 }
 
-// ---- Page control (0.2) ----------------------------------------------------------------------
+// ---- Page control ----
 
-/// Chrome's own name of `site`, for a cookie.
 priv fn same_site_name(site: SameSite) -> str {
     match site { .Strict => "Strict", .Lax => "Lax", .None => "None" }
 }
 
-/// Sets one cookie in `context`.
 priv fn cdp_set_cookie(context: str, cookie: Cookie) needs { Browser } fails { Error } {
     let site = if cookie.same_site is .Some(chosen) { ",\"sameSite\":\"${same_site_name(chosen)}\"" } else { "" }
     let expires = if cookie.expires is .Some(seconds) { ",\"expires\":$seconds" } else { "" }
     let fields = "\"name\":${json_string(cookie.name)},\"value\":${json_string(cookie.value)},\"domain\":${json_string(cookie.domain)},\"path\":${json_string(cookie.path)},\"httpOnly\":${cookie.http_only},\"secure\":${cookie.secure}$site$expires"
-    let _ = cdp_call("", "Storage.setCookies", "{\"browserContextId\":${json_string(context)},\"cookies\":[{$fields}]}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(
+        "",
+        "Storage.setCookies",
+        "{\"browserContextId\":${json_string(context)},\"cookies\":[{$fields}]}",
+        COMMAND_TIMEOUT_MS
+    )?
 }
 
 @derive(std.Json)
@@ -402,7 +408,6 @@ priv fn cdp_clear_cookies(context: str) needs { Browser } fails { Error } {
     let _ = cdp_call("", "Storage.clearCookies", "{\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?
 }
 
-/// Gives the page a window of this size, whatever it navigates to.
 priv fn cdp_set_viewport(session: str, size: Viewport) needs { Browser } fails { Error } {
     // A scale factor of 0 leaves that of the browser.
     let params = "{\"width\":${size.width},\"height\":${size.height},\"deviceScaleFactor\":0,\"mobile\":false}"
@@ -459,7 +464,7 @@ priv fn cdp_key_event(session: str, key: Key, down: bool, modifiers: u64, comman
     let _ = cdp_call(session, "Input.dispatchKeyEvent", "{\"type\":\"$kind\",$members$text$commands}", timeout_ms)?
 }
 
-// ---- Network (0.2) ---------------------------------------------------------------------------
+// ---- Network ----
 
 /// Turns on the events about requests, with bodies of up to 1 MiB.
 priv fn cdp_enable_network(session: str) needs { Browser } fails { Error } {
@@ -488,14 +493,12 @@ priv fn cdp_accept_downloads(context: str, folder: str) needs { Browser } fails 
 @derive(std.Json)
 priv struct SystemReply { commandLine: str }
 
-/// The command line that Chrome was started with.
 priv fn cdp_command_line() -> str needs { Browser } fails { Error } {
     cdp_command<SystemReply>("", "SystemInfo.getInfo", "{}", COMMAND_TIMEOUT_MS)?.commandLine
 }
 
-// ---- Events that Browser.Live must act on ----------------------------------------------------
+// ---- Events that Browser.Live must act on ----
 
-/// Whether `method` moves the mouse or presses a key.
 priv fn cdp_is_input(method: str) -> bool { method.starts_with("Input.") }
 
 /// Whether events of type `method` say nothing beyond what `cdp_news` reads.
@@ -506,7 +509,6 @@ priv fn cdp_is_only_news(method: str) -> bool {
 /// A command that answers an event, sent to the session the event came from.
 priv struct AutoReply { method: str, params: str }
 
-/// The command that carries `answer`, for the session whose event asked for it.
 priv fn auto_reply(answer: Answer) -> AutoReply {
     match answer {
         .Dialog { accept, text } => {
@@ -546,7 +548,11 @@ priv fn read_news(method: str, event: std.json.Cursor, raw: str) -> News fails {
     match method {
         "Page.javascriptDialogOpening" => {
             let dialog = event.field("params")?
-            .DialogOpened { kind: dialog.str_or("type", "")?, message: dialog.str_or("message", "")?, default_value: dialog.str_or("defaultPrompt", "")? }
+            .DialogOpened {
+                kind: dialog.str_or("type", "")?,
+                message: dialog.str_or("message", "")?,
+                default_value: dialog.str_or("defaultPrompt", "")?
+            }
         },
         "Network.requestWillBeSent" => read_sent(event.field("params")?, raw)?,
         "Network.responseReceived" => {
@@ -558,30 +564,53 @@ priv fn read_news(method: str, event: std.json.Cursor, raw: str) -> News fails {
                 headers_told: params.bool_or("hasExtraInfo", false)?,
             })
         },
-        "Network.loadingFinished" => .RequestEnded { id: event.field("params")?.field("requestId")?.as_str()?, failure: .None, raw: raw.clone() },
+        "Network.loadingFinished" => .RequestEnded {
+            id: event.field("params")?.field("requestId")?.as_str()?,
+            failure: .None,
+            raw: raw.clone()
+        },
         "Network.loadingFailed" => {
             let params = event.field("params")?
-            .RequestEnded { id: params.field("requestId")?.as_str()?, failure: .Some(params.str_or("errorText", "net::ERR_FAILED")?), raw: raw.clone() }
+            .RequestEnded {
+                id: params.field("requestId")?.as_str()?,
+                failure: .Some(params.str_or("errorText", "net::ERR_FAILED")?),
+                raw: raw.clone()
+            }
         },
         "Network.requestWillBeSentExtraInfo" | "Network.responseReceivedExtraInfo" => {
-            .HeadersTold { id: event.field("params")?.field("requestId")?.as_str()?, sent: method == "Network.requestWillBeSentExtraInfo", raw: raw.clone() }
+            .HeadersTold {
+                id: event.field("params")?.field("requestId")?.as_str()?,
+                sent: method == "Network.requestWillBeSentExtraInfo",
+                raw: raw.clone()
+            }
         },
         "Fetch.requestPaused" => read_pause(event.field("params")?, raw)?,
         "Fetch.authRequired" => read_auth(event.field("params")?)?,
         "Page.frameNavigated" => {
             let frame = event.field("params")?.field("frame")?
-            .DocumentShown { frame: frame.field("id")?.as_str()?, loader: frame.str_or("loaderId", "")?, top: frame.str_or("parentId", "")?.is_empty() }
+            .DocumentShown {
+                frame: frame.field("id")?.as_str()?,
+                loader: frame.str_or("loaderId", "")?,
+                top: frame.str_or("parentId", "")?.is_empty()
+            }
         },
         "Page.downloadWillBegin" => {
             let params = event.field("params")?
-            .DownloadBegun { id: params.field("guid")?.as_str()?, name: params.str_or("suggestedFilename", "")?, url: params.str_or("url", "")? }
+            .DownloadBegun {
+                id: params.field("guid")?.as_str()?,
+                name: params.str_or("suggestedFilename", "")?,
+                url: params.str_or("url", "")?
+            }
         },
         "Browser.downloadProgress" => {
             let params = event.field("params")?
             let state = params.str_or("state", "")?
             if state == "inProgress" { return .Nothing }
             let path = params.str_or("filePath", "")?
-            .DownloadEnded { id: params.field("guid")?.as_str()?, path: if state == "completed" && !path.is_empty() { .Some(path) } else { .None } }
+            .DownloadEnded {
+                id: params.field("guid")?.as_str()?,
+                path: if state == "completed" && !path.is_empty() { .Some(path) } else { .None }
+            }
         },
         _ => .Nothing,
     }
@@ -619,7 +648,9 @@ priv fn read_paused(params: std.json.Cursor) -> Paused fails { std.json.Bad } {
         id: params.field("requestId")?.as_str()?,
         url: request.field("url")?.as_str()?,
         origin: header_of(headers, "Origin")?,
-        asks_for: if method == "OPTIONS" && wanted is .Some(asked) { .Some((asked.clone(), header_of(headers, "Access-Control-Request-Headers")? ?? "")) } else { .None },
+        asks_for: if method == "OPTIONS" && wanted is .Some(asked) {
+            .Some((asked.clone(), header_of(headers, "Access-Control-Request-Headers")? ?? ""))
+        } else { .None },
         method,
         redirected: !params.str_or("redirectedRequestId", "")?.is_empty(),
         network: params.str_or("networkId", "")?,
@@ -638,7 +669,6 @@ priv fn header_of(headers: str, name: str) -> Option<str> fails { std.json.Bad }
     .None
 }
 
-/// A session that will answer no more commands, and why.
 priv struct SessionEnd { session: str, why: str }
 
 /// The session that event `method`, sent by session `from`, says is over. Chrome sends no reply
@@ -646,11 +676,13 @@ priv struct SessionEnd { session: str, why: str }
 priv fn session_end(from: str, method: str, event: str) -> Option<SessionEnd> {
     if method == "Inspector.targetCrashed" { return .Some(SessionEnd { session: from.clone(), why: PAGE_CRASHED }) }
     if method != "Target.detachedFromTarget" { return .None }
-    let session = try { std.json.Cursor.new(event).field("params")?.field("sessionId")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+    let session = try { std.json.Cursor.new(event).field("params")?.field("sessionId")?.as_str()? } catch {
+        std.json.Bad { .. } => return .None
+    }
     .Some(SessionEnd { session, why: PAGE_CLOSED })
 }
 
-// ---- For the locators of 0.3 -----------------------------------------------------------------
+// ---- For the locators ----
 
 /// Presses or releases a mouse button, as the click number `count` of a row. Returns when the page
 /// has handled that.
@@ -670,7 +702,12 @@ priv fn cdp_mouse_button(session: str, mouse: MouseAt, down: bool, count: u64, t
 /// that.
 priv fn cdp_mouse_glide(session: str, x: f64, y: f64, pressed: bool, held: u64, timeout_ms: u64) needs { Browser } fails { Error } {
     let button = if pressed { ",\"button\":\"left\",\"buttons\":1" } else { "" }
-    let _ = cdp_call(session, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y$button${held_member(held)}}", timeout_ms)?
+    let _ = cdp_call(
+        session,
+        "Input.dispatchMouseEvent",
+        "{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y$button${held_member(held)}}",
+        timeout_ms
+    )?
 }
 
 priv fn held_member(held: u64) -> str { if held == 0 { "" } else { ",\"modifiers\":$held" } }
@@ -727,22 +764,24 @@ priv fn cdp_drag_event(session: str, kind: str, x: f64, y: f64, data: str, timeo
 
 /// Puts one finger on the screen. Returns when the page has handled that.
 priv fn cdp_touch_start(session: str, x: f64, y: f64, held: u64, timeout_ms: u64) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Input.dispatchTouchEvent", "{\"type\":\"touchStart\",\"touchPoints\":[{\"x\":$x,\"y\":$y}],\"modifiers\":$held}", timeout_ms)?
+    let _ = cdp_call(
+        session,
+        "Input.dispatchTouchEvent",
+        "{\"type\":\"touchStart\",\"touchPoints\":[{\"x\":$x,\"y\":$y}],\"modifiers\":$held}",
+        timeout_ms
+    )?
 }
 
-/// Takes the finger away.
 priv fn cdp_touch_end(session: str, held: u64, timeout_ms: u64) needs { Browser } fails { Error } {
     let _ = cdp_call(session, "Input.dispatchTouchEvent", "{\"type\":\"touchEnd\",\"touchPoints\":[],\"modifiers\":$held}", timeout_ms)?
 }
 
-/// Whether the page has a touch screen.
 priv fn cdp_set_touch(session: str, on: bool) needs { Browser } fails { Error } {
     let _ = cdp_call(session, "Emulation.setTouchEmulationEnabled", "{\"enabled\":$on}", COMMAND_TIMEOUT_MS)?
 }
 
-// ---- Contexts, emulation, clock and the browser (0.3) ------------------------------------------
+// ---- Contexts, emulation, clock and the browser ----
 
-/// Gives the page a window and a screen of its own.
 priv fn cdp_set_device(session: str, device: Device) needs { Browser } fails { Error } {
     let Device { size, screen, scale, mobile } = device
     // Only a mobile page is told how the device is held. Chrome would say "landscape" of every one.
@@ -768,7 +807,12 @@ priv fn cdp_set_user_agent(session: str, user_agent: str, language: str, mobile:
         let model = if parts.len() > 1 { parts[1].clone() } else { "" }
         ",\"userAgentMetadata\":{\"platform\":\"Android\",\"platformVersion\":${json_string(parts[0])},\"architecture\":\"\",\"model\":${json_string(model)},\"mobile\":$mobile}"
     } else { "" }
-    let _ = cdp_call(session, "Emulation.setUserAgentOverride", "{\"userAgent\":${json_string(user_agent)}$accept$more}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(
+        session,
+        "Emulation.setUserAgentOverride",
+        "{\"userAgent\":${json_string(user_agent)}$accept$more}",
+        COMMAND_TIMEOUT_MS
+    )?
 }
 
 priv fn cdp_set_locale(session: str, locale: str) needs { Browser } fails { Error } {
@@ -797,12 +841,16 @@ priv fn cdp_set_all_media(session: str, media: Media) needs { Browser } fails { 
     let scheme = match media.color_scheme { .Some(.Dark) => "dark", .Some(.Light) => "light", .None => "" }
     let forced = match media.forced_colors { .Some(true) => "active", .Some(false) => "none", .None => "" }
     let contrast = match media.more_contrast { .Some(true) => "more", .Some(false) => "no-preference", .None => "" }
-    let wishes: Vec<(str, str)> = [("prefers-reduced-motion", motion), ("prefers-color-scheme", scheme), ("forced-colors", forced), ("prefers-contrast", contrast)]
+    let wishes: Vec<(str, str)> = [
+        ("prefers-reduced-motion", motion),
+        ("prefers-color-scheme", scheme),
+        ("forced-colors", forced),
+        ("prefers-contrast", contrast)
+    ]
     let features = std.text.join(["{\"name\":\"$name\",\"value\":\"$value\"}" for (name, value) in wishes], ",")
     let _ = cdp_call(session, "Emulation.setEmulatedMedia", "{\"media\":\"$kind\",\"features\":[$features]}", COMMAND_TIMEOUT_MS)?
 }
 
-/// Chrome's own name of `permission`.
 priv fn permission_name(permission: Permission) -> str {
     match permission {
         .Geolocation => "geolocation",
@@ -826,7 +874,12 @@ priv fn permission_name(permission: Permission) -> str {
 priv fn cdp_grant_permissions(context: str, origin: str, permissions: Vec<Permission>) needs { Browser } fails { Error } {
     let site = if origin.is_empty() { "" } else { ",\"origin\":${json_string(origin)}" }
     let names = std.text.join(["\"${permission_name(permission)}\"" for permission in permissions], ",")
-    let _ = cdp_call("", "Browser.grantPermissions", "{\"browserContextId\":${json_string(context)}$site,\"permissions\":[$names]}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(
+        "",
+        "Browser.grantPermissions",
+        "{\"browserContextId\":${json_string(context)}$site,\"permissions\":[$names]}",
+        COMMAND_TIMEOUT_MS
+    )?
 }
 
 priv fn cdp_reset_permissions(context: str) needs { Browser } fails { Error } {
@@ -836,7 +889,12 @@ priv fn cdp_reset_permissions(context: str) needs { Browser } fails { Error } {
 /// Deletes one cookie, by giving it an end that has passed.
 priv fn cdp_expire_cookie(context: str, cookie: Cookie) needs { Browser } fails { Error } {
     let fields = "\"name\":${json_string(cookie.name)},\"value\":\"\",\"domain\":${json_string(cookie.domain)},\"path\":${json_string(cookie.path)},\"secure\":${cookie.secure},\"expires\":1"
-    let _ = cdp_call("", "Storage.setCookies", "{\"browserContextId\":${json_string(context)},\"cookies\":[{$fields}]}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(
+        "",
+        "Storage.setCookies",
+        "{\"browserContextId\":${json_string(context)},\"cookies\":[{$fields}]}",
+        COMMAND_TIMEOUT_MS
+    )?
 }
 
 @derive(std.Json)
@@ -845,7 +903,6 @@ priv struct TargetRow { url: str, browserContextId: Option<str> }
 @derive(std.Json)
 priv struct TargetsReply { targetInfos: Vec<TargetRow> }
 
-/// The addresses that the pages and workers of `context` are at now.
 priv fn cdp_context_urls(context: str) -> Vec<str> needs { Browser } fails { Error } {
     let reply = cdp_command<TargetsReply>("", "Target.getTargets", "{}", COMMAND_TIMEOUT_MS)?
     [row.url.clone() for row in reply.targetInfos if row.browserContextId == .Some(context.clone())]
@@ -862,7 +919,12 @@ priv struct ScriptReply { identifier: str }
 
 /// As `cdp_add_init_script`. Returns the name that `cdp_remove_init_script` takes.
 priv fn cdp_add_replaceable_script(session: str, script: str) -> str needs { Browser } fails { Error } {
-    cdp_command<ScriptReply>(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${json_string(script)}}", COMMAND_TIMEOUT_MS)?.identifier
+    cdp_command<ScriptReply>(
+        session,
+        "Page.addScriptToEvaluateOnNewDocument",
+        "{\"source\":${json_string(script)}}",
+        COMMAND_TIMEOUT_MS
+    )?.identifier
 }
 
 priv fn cdp_remove_init_script(session: str, name: str) needs { Browser } fails { Error } {
@@ -877,14 +939,15 @@ priv fn cdp_create_context_with_proxy(server: str, bypass: str) -> str needs { B
 @derive(std.Json)
 priv struct DefaultContextReply { defaultBrowserContextId: Option<str> }
 
-/// The id of the context that the browser came with.
 priv fn cdp_default_context() -> str needs { Browser } fails { Error } {
     cdp_command<DefaultContextReply>("", "Target.getBrowserContexts", "{}", COMMAND_TIMEOUT_MS)?.defaultBrowserContextId
         ?? fail .Protocol { method: "Target.getBrowserContexts", detail: "this Chrome is too old: it does not name its default context" }
 }
 
 /// Closes the page of `session` without asking it.
-priv fn cdp_close_page(session: str) needs { Browser } fails { Error } { let _ = cdp_call(session, "Page.close", "{}", COMMAND_TIMEOUT_MS)? }
+priv fn cdp_close_page(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.close", "{}", COMMAND_TIMEOUT_MS)?
+}
 
 /// Whether a command as it goes over the wire is a mouse, touch or key event, or a navigation.
 priv fn cdp_is_action(frame: str) -> bool {
@@ -897,22 +960,33 @@ priv fn cdp_is_action(frame: str) -> bool {
 
 /// Breaks a download off. Chrome takes it well when that is over.
 priv fn cdp_cancel_download(context: str, id: str) needs { Browser } fails { Error } {
-    let _ = cdp_call("", "Browser.cancelDownload", "{\"guid\":${json_string(id)},\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(
+        "",
+        "Browser.cancelDownload",
+        "{\"guid\":${json_string(id)},\"browserContextId\":${json_string(context)}}",
+        COMMAND_TIMEOUT_MS
+    )?
 }
 
 /// One mouse event at a place: `button` is what it is about, `buttons` has the bits of those that are
 /// down, and `clicks` counts the clicks in a row. Returns when the page has handled it.
-priv fn cdp_button_event(session: str, kind: str, x: f64, y: f64, button: str, buttons: u64, clicks: u64, modifiers: u64, timeout_ms: u64) needs { Browser } fails { Error } {
+priv fn cdp_button_event(session: str, kind: str, x: f64, y: f64, button: str, buttons: u64, clicks: u64, modifiers: u64, timeout_ms: u64)
+    needs { Browser } fails { Error }
+{
     let params = "{\"type\":\"$kind\",\"x\":$x,\"y\":$y,\"button\":\"$button\",\"buttons\":$buttons,\"clickCount\":$clicks,\"modifiers\":$modifiers}"
     let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
 }
 
 /// Runs `script` in the document that is there and before any script of those to come.
 priv fn cdp_add_script_now(session: str, script: str) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${json_string(script)},\"runImmediately\":true}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(
+        session,
+        "Page.addScriptToEvaluateOnNewDocument",
+        "{\"source\":${json_string(script)},\"runImmediately\":true}",
+        COMMAND_TIMEOUT_MS
+    )?
 }
 
-/// A session with the browser itself.
 priv fn cdp_attach_browser() -> str needs { Browser } fails { Error } {
     cdp_command<SessionReply>("", "Target.attachToBrowserTarget", "{}", COMMAND_TIMEOUT_MS)?.sessionId
 }
@@ -921,7 +995,6 @@ priv fn cdp_detach(session: str) needs { Browser } fails { Error } {
     let _ = cdp_call("", "Target.detachFromTarget", "{\"sessionId\":${json_string(session)}}", COMMAND_TIMEOUT_MS)?
 }
 
-/// The bytes of a PDF.
 priv fn cdp_print(session: str, params: str) -> Vec<u8> needs { Browser } fails { Error } {
     let method = "Page.printToPDF"
     let reply = cdp_call(session, method, params, COMMAND_TIMEOUT_MS)?
@@ -1011,7 +1084,19 @@ priv fn cdp_sheet_text(session: str, sheet: str) -> str needs { Browser } fails 
 
 /// What the Performance panel of Chrome records.
 priv fn trace_categories() -> Vec<str> {
-    ["-*", "devtools.timeline", "v8.execute", "disabled-by-default-devtools.timeline", "disabled-by-default-devtools.timeline.frame", "toplevel", "blink.console", "blink.user_timing", "latencyInfo", "disabled-by-default-devtools.timeline.stack", "disabled-by-default-v8.cpu_profiler"]
+    [
+        "-*",
+        "devtools.timeline",
+        "v8.execute",
+        "disabled-by-default-devtools.timeline",
+        "disabled-by-default-devtools.timeline.frame",
+        "toplevel",
+        "blink.console",
+        "blink.user_timing",
+        "latencyInfo",
+        "disabled-by-default-devtools.timeline.stack",
+        "disabled-by-default-v8.cpu_profiler"
+    ]
 }
 
 priv fn cdp_start_tracing(session: str, categories: Vec<str>, screenshots: bool) needs { Browser } fails { Error } {
@@ -1024,7 +1109,9 @@ priv fn cdp_start_tracing(session: str, categories: Vec<str>, screenshots: bool)
 }
 
 /// Ends the trace. An event that `cdp_trace_stream` reads says where it is.
-priv fn cdp_end_tracing(session: str) needs { Browser } fails { Error } { let _ = cdp_call(session, "Tracing.end", "{}", COMMAND_TIMEOUT_MS)? }
+priv fn cdp_end_tracing(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Tracing.end", "{}", COMMAND_TIMEOUT_MS)?
+}
 
 @derive(std.Json)
 priv struct StreamName { stream: str }
@@ -1040,7 +1127,6 @@ priv fn cdp_trace_stream(event: str) -> Option<str> {
 @derive(std.Json)
 priv struct StreamPart { data: str, eof: bool, base64Encoded: Option<bool> }
 
-/// All of the text that Chrome keeps under the name `stream`.
 priv fn cdp_read_stream(session: str, stream: str) -> str needs { Browser } fails { Error } {
     let handle = json_string(stream)
     // Chrome keeps the stream until it is closed, also when reading it went wrong.
@@ -1063,16 +1149,19 @@ priv fn cdp_read_parts(session: str, handle: str) -> str needs { Browser } fails
     std.text.join(all, "")
 }
 
-// ---- Events, pages, frames and workers (0.3) ---------------------------------------------------
+// ---- Events, pages, frames and workers ----
 
-/// Which targets a connection asks to be told of.
 priv const WATCHED: str = r#"[{"type":"page"},{"type":"service_worker"}]"#
 
 /// Asks for every new page and service worker of the browser. Those of a browser of our own are held
 /// until they are set up. In a shared browser that would also hold the pages of the others.
 priv fn cdp_watch_command(own_browser: bool) -> Command {
     if own_browser {
-        return Command { session: "", method: "Target.setAutoAttach", params: "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true,\"filter\":$WATCHED}" }
+        return Command {
+            session: "",
+            method: "Target.setAutoAttach",
+            params: "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true,\"filter\":$WATCHED}"
+        }
     }
     Command { session: "", method: "Target.setDiscoverTargets", params: "{\"discover\":true,\"filter\":$WATCHED}" }
 }
@@ -1087,14 +1176,15 @@ priv fn cdp_attach_command(target: str) -> Command {
 }
 
 /// Lets a target run that was held at its start.
-priv fn cdp_start_command(session: str) -> Command { Command { session: session.clone(), method: "Runtime.runIfWaitingForDebugger", params: "{}" } }
+priv fn cdp_start_command(session: str) -> Command {
+    Command { session: session.clone(), method: "Runtime.runIfWaitingForDebugger", params: "{}" }
+}
 
 /// Gives up a session. Its target goes on.
 priv fn cdp_detach_command(session: str) -> Command {
     Command { session: "", method: "Target.detachFromTarget", params: "{\"sessionId\":${json_string(session)}}" }
 }
 
-/// Asks for the events of the scripts in `session`.
 priv fn cdp_listen_command(session: str) -> Command { Command { session: session.clone(), method: "Runtime.enable", params: "{}" } }
 
 /// Turns on the events about scripts, messages, frames with a process of their own and workers. None
@@ -1109,13 +1199,17 @@ priv fn cdp_enable_life(session: str) needs { Browser } fails { Error } {
 priv fn cdp_is_setup(method: str) -> bool {
     if method.starts_with("Input.") || method == "Runtime.evaluate" { return false }
     if method.ends_with(".enable") || method.ends_with(".disable") { return true }
-    if method.starts_with("Emulation.set") || method.starts_with("Network.set") || method.starts_with("Network.emulate") || cdp_adds_up(method) { return true }
+    if method.starts_with("Emulation.set") || method.starts_with("Network.set") || method.starts_with("Network.emulate") || cdp_adds_up(method) {
+        return true
+    }
     method == "Page.setLifecycleEventsEnabled" || method == "Page.setBypassCSP" || method == "Network.configureDurableMessages" || method == "Page.setInterceptFileChooserDialog" || method == "Target.setAutoAttach"
 }
 
 /// Whether a set up command of this kind is about the requests of a page. A context makes these for
 /// all of its pages, at any time, so a pop up takes them from its opener as they are now.
-priv fn cdp_is_of_requests(method: str) -> bool { method.starts_with("Fetch.") || method.starts_with("Network.") || method == "Page.setBypassCSP" }
+priv fn cdp_is_of_requests(method: str) -> bool {
+    method.starts_with("Fetch.") || method.starts_with("Network.") || method == "Page.setBypassCSP"
+}
 
 /// Whether each command of this kind counts, and not only the last.
 priv fn cdp_adds_up(method: str) -> bool { method == "Page.addScriptToEvaluateOnNewDocument" || method == "Runtime.addBinding" }
@@ -1137,7 +1231,6 @@ priv fn cdp_is_only_seen(method: str) -> bool {
     method.starts_with("Runtime.") || method.starts_with("Log.") || method.starts_with("Target.target") || method == "Target.attachedToTarget" || method.starts_with("Inspector.worker")
 }
 
-/// Where a command to a frame must go.
 @derive(Copy, Eq)
 priv enum Home {
     /// To the process of the frame, and to its document.
@@ -1151,7 +1244,9 @@ priv enum Home {
 
 priv fn cdp_home(method: str) -> Home {
     if method == "Runtime.evaluate" { return .Script }
-    if method.starts_with("Runtime.") || method.starts_with("DOM.") || method == "Page.navigate" || method == "Page.setDocumentContent" { return .Frame }
+    if method.starts_with("Runtime.") || method.starts_with("DOM.") || method == "Page.navigate" || method == "Page.setDocumentContent" {
+        return .Frame
+    }
     if method == "Input.dispatchMouseEvent" || method == "Input.dispatchTouchEvent" || method == "Input.dispatchDragEvent" { .Window } else { .Page }
 }
 
@@ -1177,7 +1272,6 @@ priv fn cdp_shift(params: str, dx: f64, dy: f64) -> str fails { std.json.Bad } {
     "{${std.text.join(members, ",")}}"
 }
 
-/// The place that a mouse event names.
 priv fn cdp_point(params: str) -> Option<(f64, f64)> {
     try {
         let event = std.json.Cursor.new(params)
@@ -1189,7 +1283,11 @@ priv fn cdp_point(params: str) -> Option<(f64, f64)> {
 /// Asks how many frames up the scripts of a frame can look.
 priv fn cdp_climb_command(session: str, scope: u64) -> Command {
     let script = json_string("(() => { let steps = 0, view = window; for (; view.frameElement; steps++) view = view.parent; return steps })()")
-    Command { session: session.clone(), method: "Runtime.evaluate", params: "{\"contextId\":$scope,\"expression\":$script,\"returnByValue\":true}" }
+    Command {
+        session: session.clone(),
+        method: "Runtime.evaluate",
+        params: "{\"contextId\":$scope,\"expression\":$script,\"returnByValue\":true}"
+    }
 }
 
 priv fn cdp_climbed(reply: str) -> u64 fails { std.json.Bad } { std.json.Cursor.new(reply).field("result")?.u64_or("value", 0)? }
@@ -1236,10 +1334,13 @@ priv fn cdp_show_command(session: str, owner: str, box: str, x: f64, y: f64) -> 
     let edge = std.json.Cursor.new(box).field("model")?.field("border")?
     let (left, top) = cdp_box_corner(box)?
     let (right, down) = (left - edge.index(0)?.as_f64()? + x, top - edge.index(1)?.as_f64()? + y)
-    Command { session: session.clone(), method: "DOM.scrollIntoViewIfNeeded", params: "{\"backendNodeId\":$node,\"rect\":{\"x\":$right,\"y\":$down,\"width\":1,\"height\":1}}" }
+    Command {
+        session: session.clone(),
+        method: "DOM.scrollIntoViewIfNeeded",
+        params: "{\"backendNodeId\":$node,\"rect\":{\"x\":$right,\"y\":$down,\"width\":1,\"height\":1}}"
+    }
 }
 
-/// Asks for the `<iframe>` of a frame.
 priv fn cdp_frame_owner_command(session: str, frame: str) -> Command {
     Command { session: session.clone(), method: "DOM.getFrameOwner", params: "{\"frameId\":${json_string(frame)}}" }
 }
@@ -1279,14 +1380,20 @@ priv fn add_frames(mut found: Vec<FrameState>, node: TreeNode) {
 }
 
 /// Starts a navigation of `frame`. An empty `referer` sends none.
-priv fn cdp_navigate_frame(session: str, frame: str, url: str, referer: Option<str>, timeout_ms: u64) -> Navigation needs { Browser } fails { Error } {
+priv fn cdp_navigate_frame(session: str, frame: str, url: str, referer: Option<str>, timeout_ms: u64) -> Navigation
+    needs { Browser } fails { Error }
+{
     let from = if referer is .Some(from) { ",\"referrer\":${json_string(from)}" } else { "" }
     navigate_with(session, url, ",\"frameId\":${json_string(frame)}$from", timeout_ms)?
 }
 
-priv fn cdp_bring_to_front(session: str) needs { Browser } fails { Error } { let _ = cdp_call(session, "Page.bringToFront", "{}", COMMAND_TIMEOUT_MS)? }
+priv fn cdp_bring_to_front(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.bringToFront", "{}", COMMAND_TIMEOUT_MS)?
+}
 
-priv fn cdp_collect_garbage(session: str) needs { Browser } fails { Error } { let _ = cdp_call(session, "HeapProfiler.collectGarbage", "{}", COMMAND_TIMEOUT_MS)? }
+priv fn cdp_collect_garbage(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "HeapProfiler.collectGarbage", "{}", COMMAND_TIMEOUT_MS)?
+}
 
 /// Gives the documents of a page, now and later, a function `name` whose calls are events.
 priv fn cdp_add_binding(session: str, name: str) needs { Browser } fails { Error } {
@@ -1302,14 +1409,15 @@ priv fn cdp_expose_commands(name: str, script: str) -> Vec<Command> {
     ]
 }
 
-/// Runs JavaScript in the document `scope` of a session and ignores its value.
 priv fn cdp_run_in(session: str, scope: u64, script: str) needs { Browser } fails { Error } {
     let params = "{\"expression\":${json_string(script)},\"returnByValue\":false,\"awaitPromise\":false,\"contextId\":$scope}"
     let reply = cdp_call(session, "Runtime.evaluate", params, COMMAND_TIMEOUT_MS)?
-    if (try { read_evaluated(reply)? } catch { bad => fail unexpected_reply("Runtime.evaluate", bad) }) is .Threw { detail } { fail .Script { detail } }
+    if (try { read_evaluated(reply)? } catch { bad => fail unexpected_reply("Runtime.evaluate", bad) }) is .Threw { detail } {
+        fail .Script { detail }
+    }
 }
 
-// ---- Objects in the page (0.3) -----------------------------------------------------------------
+// ---- Objects in the page ----
 
 /// A JavaScript value as an event or a reply carries it: its JSON if it came along, else the id by
 /// which Chrome knows it. `text` is how the console shows it.
@@ -1356,7 +1464,10 @@ priv fn preview_text(preview: std.json.Cursor) -> str fails { std.json.Bad } {
 
 /// Runs a JavaScript expression and leaves its value in the page. Awaits it if it is a promise.
 priv fn cdp_evaluate_remote(session: str, expression: str) -> RemoteValue needs { Browser } fails { Error } {
-    read_result("Runtime.evaluate", cdp_call(session, "Runtime.evaluate", "{\"expression\":${json_string(expression)},\"returnByValue\":false,\"awaitPromise\":true}", COMMAND_TIMEOUT_MS)?)?
+    read_result(
+        "Runtime.evaluate",
+        cdp_call(session, "Runtime.evaluate", "{\"expression\":${json_string(expression)},\"returnByValue\":false,\"awaitPromise\":true}", COMMAND_TIMEOUT_MS)?
+    )?
 }
 
 /// Calls the JavaScript function `js` with an object that the page keeps. With `by_value` the answer
@@ -1370,7 +1481,9 @@ priv fn cdp_call_on(session: str, object: str, js: str, by_value: bool) -> Remot
 priv fn read_result(method: str, reply: str) -> RemoteValue fails { Error } {
     let read = try {
         let cur = std.json.Cursor.new(reply)
-        if cur.opt_field("exceptionDetails")? is .Some(thrown) { (thrown_text(thrown)?, RemoteValue { json: .None, object: "", kind: "", text: "" }) }
+        if cur.opt_field("exceptionDetails")? is .Some(thrown) {
+            (thrown_text(thrown)?, RemoteValue { json: .None, object: "", kind: "", text: "" })
+        }
         else { ("", read_remote(cur.field("result")?)?) }
     } catch { bad => fail unexpected_reply(method, bad) }
     let (thrown, value) = read
@@ -1393,12 +1506,11 @@ priv fn cdp_properties(session: str, object: str) -> Vec<(str, RemoteValue)> nee
     } catch { bad => fail unexpected_reply(method, bad) }
 }
 
-/// Lets the page forget an object.
 priv fn cdp_release(session: str, object: str) needs { Browser } fails { Error } {
     let _ = cdp_call(session, "Runtime.releaseObject", "{\"objectId\":${json_string(object)}}", COMMAND_TIMEOUT_MS)?
 }
 
-// ---- What events say of the life of a page (0.3) -----------------------------------------------
+// ---- What events say of the life of a page ----
 
 /// What `event`, of type `method`, says for `Life`. One that cannot be read says nothing.
 priv fn cdp_seen(method: str, event: str) -> Seen {
@@ -1422,11 +1534,23 @@ priv fn read_seen(method: str, event: std.json.Cursor) -> Seen fails { std.json.
         "Page.frameNavigated" => {
             let frame = params.field("frame")?
             let url = "${frame.str_or("url", "")?}${frame.str_or("urlFragment", "")?}"
-            .FrameNavigated { id: frame.field("id")?.as_str()?, parent: frame.str_or("parentId", "")?, name: frame.str_or("name", "")?, url, loader: frame.str_or("loaderId", "")?, failed: frame.str_or("unreachableUrl", "")?, restored: params.str_or("type", "")? == "BackForwardCacheRestore" }
+            .FrameNavigated {
+                id: frame.field("id")?.as_str()?,
+                parent: frame.str_or("parentId", "")?,
+                name: frame.str_or("name", "")?,
+                url,
+                loader: frame.str_or("loaderId", "")?,
+                failed: frame.str_or("unreachableUrl", "")?,
+                restored: params.str_or("type", "")? == "BackForwardCacheRestore"
+            }
         },
         "Page.navigatedWithinDocument" => .FrameMoved { id: params.field("frameId")?.as_str()?, url: params.str_or("url", "")? },
         // With "swap" the frame goes on in another process.
-        "Page.frameDetached" => if params.str_or("reason", "remove")? == "swap" { .Nothing } else { .FrameDetached { id: params.field("frameId")?.as_str()? } },
+        "Page.frameDetached" => if params.str_or("reason", "remove")? == "swap" {
+            .Nothing
+        } else {
+            .FrameDetached { id: params.field("frameId")?.as_str()? }
+        },
         "Page.lifecycleEvent" => {
             let frame = params.str_or("frameId", "")?
             let loader = params.str_or("loaderId", "")?
@@ -1460,22 +1584,37 @@ priv fn read_seen(method: str, event: std.json.Cursor) -> Seen fails { std.json.
         "Target.detachedFromTarget" => .SessionGone { session: params.field("sessionId")?.as_str()? },
         "Inspector.targetCrashed" => .Crashed,
         "Page.windowOpen" => .WindowAsked { url: params.str_or("url", "")? },
-        "Page.javascriptDialogOpening" => .Asked { kind: params.str_or("type", "")?, message: params.str_or("message", "")?, default_value: params.str_or("defaultPrompt", "")? },
+        "Page.javascriptDialogOpening" => .Asked {
+            kind: params.str_or("type", "")?,
+            message: params.str_or("message", "")?,
+            default_value: params.str_or("defaultPrompt", "")?
+        },
         "Network.webSocketCreated" => .SocketMade { id: params.field("requestId")?.as_str()?, url: params.str_or("url", "")? },
         "Network.webSocketFrameSent" | "Network.webSocketFrameReceived" => {
             let frame = params.field("response")?
             let code = frame.f64_or("opcode", 1.0)?
             // 1 is text and 2 is bytes. The others are not the business of the page.
             if code != 1.0 && code != 2.0 { return .Nothing }
-            .SocketSaid { id: params.field("requestId")?.as_str()?, sent: method.ends_with("Sent"), text: code == 1.0, payload: frame.str_or("payloadData", "")? }
+            .SocketSaid {
+                id: params.field("requestId")?.as_str()?,
+                sent: method.ends_with("Sent"),
+                text: code == 1.0,
+                payload: frame.str_or("payloadData", "")?
+            }
         },
-        "Network.webSocketFrameError" => .SocketFailed { id: params.field("requestId")?.as_str()?, why: params.str_or("errorMessage", "")? },
+        "Network.webSocketFrameError" => .SocketFailed {
+            id: params.field("requestId")?.as_str()?,
+            why: params.str_or("errorMessage", "")?
+        },
         "Network.webSocketClosed" => .SocketGone { id: params.field("requestId")?.as_str()? },
         "Runtime.bindingCalled" => {
             if params.str_or("name", "")? != CALL_BINDING { return .Nothing }
             .Called { payload: params.str_or("payload", "")?, scope: params.field("executionContextId")?.as_u64()? }
         },
-        "Page.fileChooserOpened" => .FilesAsked { node: params.field("backendNodeId")?.as_u64()?, several: params.str_or("mode", "")? == "selectMultiple" },
+        "Page.fileChooserOpened" => .FilesAsked {
+            node: params.field("backendNodeId")?.as_u64()?,
+            several: params.str_or("mode", "")? == "selectMultiple"
+        },
         _ => .Nothing,
     }
 }
@@ -1490,7 +1629,6 @@ priv fn read_target(info: std.json.Cursor) -> Target fails { std.json.Bad } {
     }
 }
 
-/// Where the script was that `params` tells of.
 priv fn stack_top(params: std.json.Cursor) -> Location fails { std.json.Bad } {
     let nowhere = Location { url: "", line: 0, column: 0 }
     let .Some(stack) = params.opt_field("stackTrace")? else { return nowhere }
@@ -1509,7 +1647,7 @@ priv fn read_thrown(details: std.json.Cursor) -> Seen fails { std.json.Bad } {
     .Threw { name: plain[0..end].clone(), message: plain[end + 2..plain.len()].clone(), stack }
 }
 
-// ---- Bodies of requests and responses (0.3) --------------------------------------------------
+// ---- Bodies of requests and responses ----
 
 /// Text that Chrome sends as base64. `call` is the function that needs it, for the error.
 priv fn decode_base64(call: str, coded: str) -> Vec<u8> fails { Error } {
@@ -1521,12 +1659,17 @@ priv fn decode_base64(call: str, coded: str) -> Vec<u8> fails { Error } {
 @derive(std.Json)
 priv struct BodyReply { body: str, base64Encoded: bool }
 
-/// The body of an answer that is all there.
 priv fn cdp_response_body(session: str, request: str, url: str) -> Vec<u8> needs { Browser } fails { Error } {
-    let reply = try { cdp_command<BodyReply>(session, "Network.getResponseBody", "{\"requestId\":${json_string(request)}}", COMMAND_TIMEOUT_MS)? } catch {
+    let reply = try {
+        cdp_command<BodyReply>(session, "Network.getResponseBody", "{\"requestId\":${json_string(request)}}", COMMAND_TIMEOUT_MS)?
+    } catch {
         Error.Protocol { method, detail } => return given_body(session, request) ?? fail .Protocol {
             method: if detail.starts_with("No resource with") || detail.starts_with("No data found") { "response.body" } else { method },
-            detail: if detail.starts_with("No resource with") || detail.starts_with("No data found") { "Chrome no longer has the body of $url; ask for it before the page goes elsewhere" } else { detail },
+            detail: if detail.starts_with("No resource with") || detail.starts_with("No data found") {
+                "Chrome no longer has the body of $url; ask for it before the page goes elsewhere"
+            } else {
+                detail
+            },
         },
         e => fail e,
     }
@@ -1538,19 +1681,20 @@ priv struct PostDataReply { postData: str, base64Encoded: bool = false }
 
 /// The body of a request. `None` when Chrome does not have it.
 priv fn cdp_request_body(session: str, request: str) -> Option<Vec<u8>> needs { Browser } fails { Error } {
-    let reply = try { cdp_command<PostDataReply>(session, "Network.getRequestPostData", "{\"requestId\":${json_string(request)}}", COMMAND_TIMEOUT_MS)? } catch {
+    let reply = try {
+        cdp_command<PostDataReply>(session, "Network.getRequestPostData", "{\"requestId\":${json_string(request)}}", COMMAND_TIMEOUT_MS)?
+    } catch {
         Error.Protocol { detail, .. } if detail.starts_with("No post data") || detail.starts_with("No resource with") => return .None,
         e => fail e,
     }
     .Some(if reply.base64Encoded { decode_base64("request.post_data_bytes", reply.postData)? } else { std.bytes.of_str(reply.postData) })
 }
 
-// ---- Requests that a route changes or holds (0.3) --------------------------------------------
+// ---- Requests that a route changes or holds ----
 
 /// Chrome has the same words for the reasons as `AbortReason`.
 priv fn reason_word(reason: AbortReason) -> str { "$reason".replace("AbortReason.", "") }
 
-/// Headers as the `Fetch` commands want them.
 priv fn header_list(headers: Vec<(str, str)>) -> str {
     let all = std.text.join(["{\"name\":${json_string(name)},\"value\":${json_string(value)}}" for (name, value) in headers], ",")
     "[$all]"
@@ -1577,19 +1721,17 @@ priv fn read_pause(params: std.json.Cursor, raw: str) -> News fails { std.json.B
     .RequestPaused(request)
 }
 
-/// Tells Chrome what becomes of a paused request.
 priv fn cdp_answer_request(session: str, id: str, verdict: Verdict) needs { Browser } fails { Error } {
     let command = answer_request(id, verdict)
     let _ = cdp_call(session, command.method, command.params, COMMAND_TIMEOUT_MS)?
 }
 
-/// The body of the answer that a paused request has.
 priv fn cdp_paused_body(session: str, id: str) -> Vec<u8> needs { Browser } fails { Error } {
     let reply = cdp_command<BodyReply>(session, "Fetch.getResponseBody", "{\"requestId\":${json_string(id)}}", COMMAND_TIMEOUT_MS)?
     if reply.base64Encoded { decode_base64("route.fetch", reply.body)? } else { std.bytes.of_str(reply.body) }
 }
 
-// ---- Settings of the network (0.3) -----------------------------------------------------------
+// ---- Settings of the network ----
 
 /// Stops every request, and also when a server asks for a password.
 priv fn cdp_intercept_with_passwords(session: str) needs { Browser } fails { Error } {
@@ -1599,7 +1741,11 @@ priv fn cdp_intercept_with_passwords(session: str) needs { Browser } fails { Err
 /// `Fetch.authRequired`.
 priv fn read_auth(params: std.json.Cursor) -> News fails { std.json.Bad } {
     let challenge = params.field("authChallenge")?
-    .PasswordAsked(AuthAsked { id: params.field("requestId")?.as_str()?, origin: challenge.str_or("origin", "")?, proxy: challenge.str_or("source", "")? == "Proxy" })
+    .PasswordAsked(AuthAsked {
+        id: params.field("requestId")?.as_str()?,
+        origin: challenge.str_or("origin", "")?,
+        proxy: challenge.str_or("source", "")? == "Proxy"
+    })
 }
 
 priv fn answer_login(id: str, login: Login) -> AutoReply {
@@ -1618,7 +1764,12 @@ priv fn cdp_set_extra_headers(session: str, headers: Vec<(str, str)>) needs { Br
 }
 
 priv fn cdp_set_offline(session: str, offline: bool) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Network.emulateNetworkConditions", "{\"offline\":$offline,\"latency\":0,\"downloadThroughput\":-1,\"uploadThroughput\":-1}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(
+        session,
+        "Network.emulateNetworkConditions",
+        "{\"offline\":$offline,\"latency\":0,\"downloadThroughput\":-1,\"uploadThroughput\":-1}",
+        COMMAND_TIMEOUT_MS
+    )?
 }
 
 priv fn cdp_ignore_certificates(session: str, ignore: bool) needs { Browser } fails { Error } {
@@ -1629,12 +1780,11 @@ priv fn cdp_bypass_csp(session: str, bypass: bool) needs { Browser } fails { Err
     let _ = cdp_call(session, "Page.setBypassCSP", "{\"enabled\":$bypass}", COMMAND_TIMEOUT_MS)?
 }
 
-// ---- Cookies for requests of the test's own (0.3) --------------------------------------------
+// ---- Cookies for requests of the test's own ----
 
 /// The member that names a context. The default one has none.
 priv fn in_context(context: str) -> str { if context.is_empty() { "" } else { "\"browserContextId\":${json_string(context)}" } }
 
-/// All cookies of `context`, which can be the default one.
 priv fn cdp_context_cookies(context: str) -> Vec<Cookie> needs { Browser } fails { Error } {
     let reply = cdp_command<CookiesReply>("", "Storage.getCookies", "{${in_context(context)}}", COMMAND_TIMEOUT_MS)?
     [read_cookie(row) for row in reply.cookies]
@@ -1653,19 +1803,17 @@ priv fn cdp_keep_cookie(context: str, cookie: Cookie) needs { Browser } fails { 
 @derive(std.Json)
 priv struct AgentReply { userAgent: str }
 
-/// What the browser calls itself.
 priv fn cdp_user_agent() -> str needs { Browser } fails { Error } {
     cdp_command<AgentReply>("", "Browser.getVersion", "{}", COMMAND_TIMEOUT_MS)?.userAgent
 }
 
-// ---- Files that a page asks for (0.4) ----------------------------------------------------------
+// ---- Files that a page asks for ----
 
 /// Whether a request of the page for files comes to us, as an event, and no dialog opens.
 priv fn cdp_catch_file_choosers(session: str, on: bool) needs { Browser } fails { Error } {
     let _ = cdp_call(session, "Page.setInterceptFileChooserDialog", "{\"enabled\":$on}", COMMAND_TIMEOUT_MS)?
 }
 
-/// The object of a node that an event has named.
 priv fn cdp_resolve_node(session: str, node: u64) -> RemoteValue needs { Browser } fails { Error } {
     let method = "DOM.resolveNode"
     let reply = cdp_call(session, method, "{\"backendNodeId\":$node}", COMMAND_TIMEOUT_MS)?
@@ -1678,11 +1826,13 @@ priv fn cdp_choose_files(session: str, object: str, paths: Vec<str>, timeout_ms:
     let _ = cdp_call(session, "DOM.setFileInputFiles", "{\"files\":[$all],\"objectId\":${json_string(object)}}", timeout_ms)?
 }
 
-// ---- Pictures (0.4) ----------------------------------------------------------------------------
+// ---- Pictures ----
 
 /// A picture of the visible part of the page, or of one part of the document, with its zoom. It is a JPEG
 /// when `quality` is there, and else a PNG. `beyond` also takes what is outside the window.
-priv fn cdp_picture(session: str, part: Option<(Rect, f64)>, beyond: bool, quality: Option<u64>, timeout_ms: u64) -> Vec<u8> needs { Browser } fails { Error } {
+priv fn cdp_picture(session: str, part: Option<(Rect, f64)>, beyond: bool, quality: Option<u64>, timeout_ms: u64) -> Vec<u8>
+    needs { Browser } fails { Error }
+{
     let params = if quality is .Some(n) { "\"format\":\"jpeg\",\"quality\":$n" } else { "\"format\":\"png\"" }
     if part is .Some((area, zoom)) {
         params.push(",\"clip\":{\"x\":${area.x},\"y\":${area.y},\"width\":${area.width},\"height\":${area.height},\"scale\":$zoom},\"captureBeyondViewport\":$beyond")
@@ -1698,15 +1848,20 @@ priv fn cdp_clear_background(session: str, on: bool, timeout_ms: u64) needs { Br
     let _ = cdp_call(session, "Emulation.setDefaultBackgroundColorOverride", params, timeout_ms)?
 }
 
-// ---- Recording (0.4) ---------------------------------------------------------------------------
+// ---- Recording ----
 
 /// Chrome keeps the bodies of all answers from now on, up to 100 MB each and 500 MB together, also when
 /// the page goes elsewhere.
 priv fn cdp_keep_bodies(session: str) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Network.configureDurableMessages", r#"{"maxTotalBufferSize":500000000,"maxResourceBufferSize":100000000}"#, COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(
+        session,
+        "Network.configureDurableMessages",
+        r#"{"maxTotalBufferSize":500000000,"maxResourceBufferSize":100000000}"#,
+        COMMAND_TIMEOUT_MS
+    )?
 }
 
-// ---- Frames of another site (0.4) ------------------------------------------------------------
+// ---- Frames of another site ----
 
 /// The error of a document that is gone, which `is_context_lost` knows.
 priv fn cdp_context_lost() -> Error { .Protocol { method: "Runtime.evaluate", detail: "Cannot find context with specified id" } }
@@ -1762,12 +1917,15 @@ priv fn cdp_scrolled(session: str) -> (f64, f64) needs { Browser } fails { Error
 }
 
 /// Adds a script for every new document of a session that is still to be named.
-priv fn cdp_init_command(script: str) -> Command { Command { session: "", method: "Page.addScriptToEvaluateOnNewDocument", params: "{\"source\":${json_string(script)}}" } }
+priv fn cdp_init_command(script: str) -> Command {
+    Command { session: "", method: "Page.addScriptToEvaluateOnNewDocument", params: "{\"source\":${json_string(script)}}" }
+}
 
-/// Asks for the requests of a worker.
-priv fn cdp_traffic_command(session: str) -> Command { Command { session: session.clone(), method: "Network.enable", params: r#"{"maxPostDataSize":1048576}"# } }
+priv fn cdp_traffic_command(session: str) -> Command {
+    Command { session: session.clone(), method: "Network.enable", params: r#"{"maxPostDataSize":1048576}"# }
+}
 
-// ---- Element handles (0.5) ---------------------------------------------------------------------
+// ---- Element handles ----
 
 /// The node of the `<iframe>` that shows `frame`. `holder` is the session of the document around it.
 priv fn cdp_frame_owner(holder: str, frame: str) -> u64 needs { Browser } fails { Error } {
@@ -1776,7 +1934,7 @@ priv fn cdp_frame_owner(holder: str, frame: str) -> u64 needs { Browser } fails 
     try { std.json.Cursor.new(reply).field("backendNodeId")?.as_u64()? } catch { bad => fail unexpected_reply(ask.method, bad) }
 }
 
-// ---- Coverage over more than one document (0.5) ----------------------------------------------
+// ---- Coverage over more than one document ----
 
 /// The address of the script below, to know it among those of the page.
 priv const LEAVING_URL: str = "bloodwright-leaving"
@@ -1786,10 +1944,14 @@ priv fn cdp_follow_documents(session: str) needs { Browser } fails { Error } {
     let _ = cdp_call(session, "Debugger.enable", "{}", COMMAND_TIMEOUT_MS)?
     let _ = cdp_call(session, "Page.enable", "{}", COMMAND_TIMEOUT_MS)?
     let source = json_string("addEventListener('beforeunload', () => { debugger })\n//# sourceURL=$LEAVING_URL")
-    let _ = cdp_call(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":$source,\"worldName\":\"bloodwright-coverage\",\"runImmediately\":true}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(
+        session,
+        "Page.addScriptToEvaluateOnNewDocument",
+        "{\"source\":$source,\"worldName\":\"bloodwright-coverage\",\"runImmediately\":true}",
+        COMMAND_TIMEOUT_MS
+    )?
 }
 
-/// What a followed session is for.
 @derive(Copy, Eq, Show)
 priv struct Follow { css: bool, anonymous: bool }
 
@@ -1805,11 +1967,19 @@ priv fn cdp_follow_up(follow: Follow, method: str, event: str) -> Vec<FollowUp> 
                 let id = script.field("scriptId")?.as_str()?
                 let url = script.str_or("url", "")?
                 if url == LEAVING_URL || (url.is_empty() && !follow.anonymous) { return [] }
-                [FollowUp { method: "Debugger.getScriptSource", params: "{\"scriptId\":${json_string(id)}}", kept: "{\"source\":${json_string(id)},\"url\":${json_string(url)},\"reply\":" }]
+                [FollowUp {
+                    method: "Debugger.getScriptSource",
+                    params: "{\"scriptId\":${json_string(id)}}",
+                    kept: "{\"source\":${json_string(id)},\"url\":${json_string(url)},\"reply\":"
+                }]
             },
             "CSS.styleSheetAdded" => {
                 let id = std.json.Cursor.new(event).field("params")?.field("header")?.field("styleSheetId")?.as_str()?
-                [FollowUp { method: "CSS.getStyleSheetText", params: "{\"styleSheetId\":${json_string(id)}}", kept: "{\"sheet\":${json_string(id)},\"reply\":" }]
+                [FollowUp {
+                    method: "CSS.getStyleSheetText",
+                    params: "{\"styleSheetId\":${json_string(id)}}",
+                    kept: "{\"sheet\":${json_string(id)},\"reply\":"
+                }]
             },
             "Debugger.paused" => [
                 if follow.css { FollowUp { method: "CSS.takeCoverageDelta", params: "{}", kept: "{\"rules\":true,\"reply\":" } }
@@ -1845,7 +2015,6 @@ priv struct DeltaReply { coverage: Vec<RuleRow> }
 @derive(std.Json)
 priv struct KeptRules { rules: bool, reply: Kept<DeltaReply> }
 
-/// A script without counts yet, and its source.
 priv fn cdp_kept_source(frame: str) -> Option<(ScriptRow, str)> {
     let kept = std.json.decode<KeptSource>(frame) ?? return .None
     .Some((ScriptRow { scriptId: kept.source.clone(), url: kept.url.clone(), functions: [] }, kept.reply.result.scriptSource.clone()))
@@ -1860,7 +2029,7 @@ priv fn cdp_kept_text(frame: str) -> Option<(str, str)> {
 
 priv fn cdp_kept_rules(frame: str) -> Vec<RuleRow> { (std.json.decode<KeptRules>(frame) ?? return []).reply.result.coverage.clone() }
 
-// ---- The recorder (0.5) ------------------------------------------------------------------------
+// ---- The recorder ----
 
 /// The object of the `<iframe>` that shows `frame`, in the document `holder` around it.
 priv fn cdp_frame_element(holder: str, frame: str) -> str needs { Browser } fails { Error } {
@@ -1874,14 +2043,26 @@ priv fn cdp_frame_element(holder: str, frame: str) -> str needs { Browser } fail
 /// call the test. Only that world has the function `name`.
 priv fn cdp_recorder_commands(name: str, world: str, script: str) -> Vec<Command> {
     [
-        Command { session: "", method: "Runtime.addBinding", params: "{\"name\":${json_string(name)},\"executionContextName\":${json_string(world)}}" },
-        Command { session: "", method: "Page.addScriptToEvaluateOnNewDocument", params: "{\"source\":${json_string(script)},\"worldName\":${json_string(world)},\"runImmediately\":true}" },
+        Command {
+            session: "",
+            method: "Runtime.addBinding",
+            params: "{\"name\":${json_string(name)},\"executionContextName\":${json_string(world)}}"
+        },
+        Command {
+            session: "",
+            method: "Page.addScriptToEvaluateOnNewDocument",
+            params: "{\"source\":${json_string(script)},\"worldName\":${json_string(world)},\"runImmediately\":true}"
+        },
     ]
 }
 
-/// The id of the frame that shows the document `scope`.
 priv fn cdp_frame_in(session: str, scope: u64) -> str needs { Browser } fails { Error } {
-    let reply = cdp_call(session, "Runtime.evaluate", "{\"expression\":\"document.documentElement\",\"contextId\":$scope}", COMMAND_TIMEOUT_MS)?
+    let reply = cdp_call(
+        session,
+        "Runtime.evaluate",
+        "{\"expression\":\"document.documentElement\",\"contextId\":$scope}",
+        COMMAND_TIMEOUT_MS
+    )?
     let found = std.json.decode<ObjectReply>(reply) ?? fail cdp_context_lost()
     let id = json_string(found.result.objectId)
     let described = try cdp_command<NodeReply>(session, "DOM.describeNode", "{\"objectId\":$id}", COMMAND_TIMEOUT_MS)
@@ -1889,7 +2070,7 @@ priv fn cdp_frame_in(session: str, scope: u64) -> str needs { Browser } fails { 
     (described?).node.frameId ?? fail cdp_context_lost()
 }
 
-// ---- Recordings for the trace viewer of Playwright (0.5) -----------------------------------------
+// ---- Recordings for the trace viewer of Playwright ----
 
 /// Playwright's name for the call that sends `method`, if that command is the whole call. Empty for all
 /// others, which are parts of a call that notes itself.
@@ -1913,10 +2094,8 @@ priv fn cdp_step(method: str) -> str {
 /// The context that a command to the browser names. Empty when it names none.
 priv fn cdp_context_in(params: str) -> str { std.json.Cursor.new(params).str_or("browserContextId", "") ?? "" }
 
-/// Whether a command presses a button of the mouse or a finger on a place.
 priv fn cdp_presses(method: str, params: str) -> bool { method == "Input.dispatchMouseEvent" && params.contains("\"mousePressed\"") }
 
-/// Asks a page how it looks. The answer is a text.
 priv fn cdp_look_command(session: str, js: str) -> Command {
     Command { session: session.clone(), method: "Runtime.evaluate", params: "{\"expression\":${json_string(js)},\"returnByValue\":true}" }
 }
@@ -1929,7 +2108,11 @@ priv fn cdp_look_text(reply: str) -> str {
 
 /// Asks a page for pictures of itself while it changes, as events. Each must be answered.
 priv fn cdp_film_command(session: str, plan: FilmPlan) -> Command {
-    Command { session: session.clone(), method: "Page.startScreencast", params: "{\"format\":\"jpeg\",\"quality\":${plan.quality},\"maxWidth\":${plan.width},\"maxHeight\":${plan.height}}" }
+    Command {
+        session: session.clone(),
+        method: "Page.startScreencast",
+        params: "{\"format\":\"jpeg\",\"quality\":${plan.quality},\"maxWidth\":${plan.width},\"maxHeight\":${plan.height}}"
+    }
 }
 
 priv fn cdp_start_film(session: str, plan: FilmPlan) needs { Browser } fails { Error } {
@@ -1952,9 +2135,11 @@ priv fn cdp_read_picture(event: str) -> Option<(FilmFrame, u64)> {
     } catch { std.json.Bad { .. } => .None }
 }
 
-priv fn cdp_seen_picture_command(session: str, number: u64) -> Command { Command { session: session.clone(), method: "Page.screencastFrameAck", params: "{\"sessionId\":$number}" } }
+priv fn cdp_seen_picture_command(session: str, number: u64) -> Command {
+    Command { session: session.clone(), method: "Page.screencastFrameAck", params: "{\"sessionId\":$number}" }
+}
 
-// ---- The window of the inspector (0.5) ---------------------------------------------------------
+// ---- The window of the inspector ----
 
 @derive(Copy, Eq, Show, std.Json)
 priv struct WindowBounds { left: i64 = 0, top: i64 = 0, width: i64 = 0, height: i64 = 0 }
@@ -1968,20 +2153,24 @@ priv fn cdp_window_of(target: str) -> (u64, WindowBounds) needs { Browser } fail
     (found.windowId, found.bounds)
 }
 
-/// Moves a window and gives it a size.
 priv fn cdp_place_window(window: u64, bounds: WindowBounds) needs { Browser } fails { Error } {
     let params = "{\"windowId\":$window,\"bounds\":{\"left\":${bounds.left},\"top\":${bounds.top},\"width\":${bounds.width},\"height\":${bounds.height},\"windowState\":\"normal\"}}"
     let _ = cdp_call("", "Browser.setWindowBounds", params, COMMAND_TIMEOUT_MS)?
 }
 
-// ---- The page that encodes videos (0.6) ----------------------------------------------------------
+// ---- The page that encodes videos ----
 
 /// Opens an empty page that no window shows, also in a browser that has windows.
 priv fn cdp_create_hidden_target(context: str) -> str needs { Browser } fails { Error } {
-    cdp_command<TargetReply>("", "Target.createTarget", "{\"url\":\"about:blank\",\"hidden\":true,\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?.targetId
+    cdp_command<TargetReply>(
+        "",
+        "Target.createTarget",
+        "{\"url\":\"about:blank\",\"hidden\":true,\"browserContextId\":${json_string(context)}}",
+        COMMAND_TIMEOUT_MS
+    )?.targetId
 }
 
-// ---- The end of a browser (0.6) ------------------------------------------------------------------
+// ---- The end of a browser ----
 
 /// Closes the browser. It hangs up, perhaps before it answers.
 priv fn cdp_close_browser() needs { Browser } fails { Error } {
@@ -1992,7 +2181,7 @@ priv fn cdp_close_browser() needs { Browser } fails { Error } {
     }
 }
 
-// ---- Looks at the frames of a page, for recordings (0.6) -------------------------------------------
+// ---- Looks at the frames of a page, for recordings ----
 
 /// Asks for the object of the `<iframe>` that the reply to `cdp_frame_owner_command` names.
 priv fn cdp_node_command(session: str, owner: str) -> Option<Command> {

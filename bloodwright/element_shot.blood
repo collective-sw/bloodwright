@@ -1,8 +1,5 @@
-// Screenshots of one element.
-
 namespace bloodwright
 
-/// How `Page.screenshot` and `Locator.screenshot` take their picture.
 pub struct ShotOptions {
     /// Stop animations and hide the text cursor, as `expect_screenshot` does. Both of the next two.
     pub hold_still: bool = false,
@@ -61,7 +58,13 @@ pub fn Locator.expect_not_screenshot(l: Locator, name: str, options: SnapshotOpt
     let baseline = read_unwanted(place)?
     let shot = shot_of_snapshot(with_style_files(name, place.options)?)
     check_subject(.Element(l.clone()), shot)?
-    await_other(.Element(l.clone()), Wait { pause_ms: 20, ..check_wait(l, "expect_not_screenshot") }, shot, baseline, place.options.compare)?
+    await_other(
+        .Element(l.clone()),
+        Wait { pause_ms: 20, ..check_wait(l, "expect_not_screenshot") },
+        shot,
+        baseline,
+        place.options.compare
+    )?
 }
 
 priv fn more_masks(options: SnapshotOptions, mask: Vec<Locator>) -> Shot {

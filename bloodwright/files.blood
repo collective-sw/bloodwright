@@ -1,8 +1,5 @@
-// Files for `<input type="file">`.
-
 namespace bloodwright
 
-/// A file that exists only for the page.
 pub struct FileData { pub name: str, pub mime_type: str = "application/octet-stream", pub bytes: Vec<u8> }
 
 /// Chooses these files in an `<input type="file">`, as a person does in the dialog of the system.
@@ -38,7 +35,6 @@ pub fn Locator.set_input_file_data(l: Locator, files: Vec<FileData>) needs { Bro
     let _ = await_element(l, "set_input_file_data", "$FILE_INPUT_JS($GIVE_FILES)", file_rows(files))?
 }
 
-/// The files as `GIVE_FILES` reads them.
 priv fn file_rows(files: Vec<FileData>) -> str {
     let all: Vec<str> = []
     for file in files {
@@ -54,7 +50,9 @@ priv fn read_choice(target: str, paths: Vec<str>) -> Choice needs { std.sys.Fs }
     let choice = Choice { paths: [] }
     for path in paths {
         let (whole, folder) = real_path(target, path)?
-        if folder && paths.len() > 1 { fail .Selector { target: target.clone(), detail: "cannot choose $path with other files: it is a folder" } }
+        if folder && paths.len() > 1 {
+            fail .Selector { target: target.clone(), detail: "cannot choose $path with other files: it is a folder" }
+        }
         if folder { choice.folder = true; choice.named = path.clone() }
         choice.paths.push(whole.clone())
     }
@@ -65,7 +63,9 @@ priv fn read_choice(target: str, paths: Vec<str>) -> Choice needs { std.sys.Fs }
 priv fn check_choice(target: str, choice: Choice, folders: bool) fails { Error } {
     if choice.folder && !folders { fail .Selector { target: target.clone(), detail: "cannot choose ${choice.named}: it is a folder" } }
     // Chrome would say nothing, and choose nothing.
-    if folders && !choice.folder { fail .Selector { target: target.clone(), detail: "takes a folder, because it has webkitdirectory, and not a file" } }
+    if folders && !choice.folder {
+        fail .Selector { target: target.clone(), detail: "takes a folder, because it has webkitdirectory, and not a file" }
+    }
 }
 
 /// The whole path of what can be chosen, and whether it is a folder.
@@ -117,8 +117,6 @@ priv const GIVE_FILES: str = r#"(input, files) => {
   input.dispatchEvent(new Event("change", { bubbles: true }));
 }"#
 
-// ---- When the page asks for files -----------------------------------------------------------------
-
 /// A page has asked for files, and waits for them. No dialog is open.
 pub struct FileChooser { priv page: Page, priv session: str, priv node: u64, priv several: bool }
 
@@ -130,7 +128,6 @@ pub struct FileChooser { priv page: Page, priv session: str, priv node: u64, pri
 /// one opens.
 pub fn Page.catch_file_choosers(p: Page) needs { Browser } fails { Error } { set_catching(p, true)? }
 
-/// Ends `catch_file_choosers`.
 pub fn Page.ignore_file_choosers(p: Page) needs { Browser } fails { Error } { set_catching(p, false)? }
 
 priv fn set_catching(p: Page, on: bool) needs { Browser } fails { Error } {
@@ -151,16 +148,17 @@ pub fn Page.wait_for_file_chooser(p: Page) -> FileChooser needs { Browser } fail
     chooser.clone()
 }
 
-/// Whether the input takes more than one file.
 pub fn FileChooser.is_multiple(c: FileChooser) -> bool { c.several }
 
-/// The page that has asked.
 pub fn FileChooser.page(c: FileChooser) -> Page { c.page.clone() }
 
 /// The `<input type="file">`. The page may have it nowhere in its document.
 pub fn FileChooser.element(c: FileChooser) -> JsHandle needs { Browser } fails { Error } {
     let value = try { cdp_resolve_node(c.session, c.node)? } catch {
-        Error.Protocol { detail, .. } if detail.starts_with("No node") || detail.starts_with("Node with given id") => fail .Protocol { method: "file_chooser", detail: "the input is gone: the page has gone to another document" },
+        Error.Protocol { detail, .. } if detail.starts_with("No node") || detail.starts_with("Node with given id") => fail .Protocol {
+            method: "file_chooser",
+            detail: "the input is gone: the page has gone to another document"
+        },
         e => fail e,
     }
     JsHandle { session: c.session.clone(), value, page: .Some(c.page.clone()) }
@@ -184,13 +182,11 @@ priv fn choose_for(c: FileChooser, paths: Vec<str>) needs { Browser, std.sys.Fs 
     done_with(c.session, input.value.object)?
 }
 
-/// Chooses files that are not on the disk.
 pub fn FileChooser.set_file_data(c: FileChooser, files: Vec<FileData>) needs { Browser } fails { Error } {
     tape_call(c.session, "set_input_files")
     tape_over(try { give_chosen(c.element()?, file_rows(files))? })?
 }
 
-/// What the messages call a `FileChooser`.
 priv const CHOOSER: str = "file chooser"
 
 priv fn give_chosen(input: JsHandle, rows: str) needs { Browser } fails { Error } {

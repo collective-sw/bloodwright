@@ -12,7 +12,6 @@
 
 namespace bloodwright
 
-/// One step of a test.
 @derive(Eq, Show)
 priv struct TapeStep {
     /// Playwright's class and method, such as "Frame.click". The viewer has words for those it knows.
@@ -58,7 +57,6 @@ priv struct TapeLook { name: str, target: str, at: f64, took: f64, frames: str }
 /// One picture of a page while it changes. `data` is a JPEG in base64, and `at` in seconds since 1970.
 priv struct FilmFrame { target: str, at: f64, width: u64, height: u64, data: str }
 
-/// The recording of one context.
 priv struct Tape {
     context: str,
     options: TraceRecording,
@@ -97,7 +95,6 @@ priv struct Studio {
     reels: Vec<Reel> = [],
 }
 
-/// Something to note.
 pub enum TapeNote {
     /// The context is recorded from now on.
     Started(Tape),
@@ -135,7 +132,7 @@ pub enum TapeNote {
     TestStepFailed { id: u64, why: str },
 }
 
-// ---- What the library says -----------------------------------------------------------------------
+// ---- What the library says ----
 
 /// Notes that a wait begins.
 priv fn tape_wait(action: str, target: str) needs { Browser } {
@@ -213,11 +210,16 @@ priv fn wait_step(action: str, target: str) -> TapeStep {
     let call = viewer_call(action, if target.is_empty() || target.starts_with("\"") { .Page } else { .Locator })
     let title = if action.starts_with("expect") { action.clone() } else { "" }
     let params: Vec<(str, str)> = []
-    if target.starts_with("\"") { params.push((param_name(action), target.clone())) } else if target.starts_with(".") { params.push(("state", json_string(target[1..target.len()]))) } else if !target.is_empty() { params.push(("selector", json_string(target))) }
+    if target.starts_with("\"") {
+        params.push((param_name(action), target.clone()))
+    } else if target.starts_with(".") {
+        params.push(("state", json_string(target[1..target.len()])))
+    } else if !target.is_empty() {
+        params.push(("selector", json_string(target)))
+    }
     TapeStep { call, title, params }
 }
 
-/// What a call is about.
 @derive(Copy, Eq)
 priv enum CallSubject { Page, Context, Locator }
 
@@ -367,7 +369,14 @@ priv fn taped_step(session: str, call: str, value: str) -> TapeStep {
     let title = if known { "" } else if rest.is_empty() { name.replace("_", " ") } else { "${name.replace("_", " ")} {$argument}" }
     let params: Vec<(str, str)> = if rest.is_empty() { [] } else { [(argument, tape_value(value))] }
     // The answer to its last command is how it ends.
-    TapeStep { call: if known { whole } else { "Bloodwright.$name" }, closes: call == "close", title, params, page: split_session(session).0, command: ANY_COMMAND }
+    TapeStep {
+        call: if known { whole } else { "Bloodwright.$name" },
+        closes: call == "close",
+        title,
+        params,
+        page: split_session(session).0,
+        command: ANY_COMMAND
+    }
 }
 
 /// Notes that a call begins, which ends when the next step does. When it fails and no command of it has,
@@ -411,7 +420,7 @@ priv fn tape_failed(move e: Error) -> Error needs { Browser } {
     e
 }
 
-// ---- Taking it in --------------------------------------------------------------------------------
+// ---- Taking it in ----
 
 priv fn studio_note(mut m: Mux, move note: TapeNote, now: f64, wall: f64) {
     m.studio.now = now
@@ -424,7 +433,14 @@ priv fn studio_note(mut m: Mux, move note: TapeNote, now: f64, wall: f64) {
         },
         .Cleared { context, title, name } => {
             let .Some(i) = tape_of(m.studio, context) else { return }
-            m.studio.tapes[i] = Tape { context, options: TraceRecording { name, ..m.studio.tapes[i].options.clone() }, clock: now, wall, title, pages: [] }
+            m.studio.tapes[i] = Tape {
+                context,
+                options: TraceRecording { name, ..m.studio.tapes[i].options.clone() },
+                clock: now,
+                wall,
+                title,
+                pages: []
+            }
         },
         .Over(context) => {
             m.studio.tapes.retain({ tape => tape.context != context })
@@ -619,7 +635,19 @@ priv fn studio_command(mut m: Mux, session: str, method: str, params: str, now: 
         // One call can tell the same to every page of its context.
         let goes_on = if m.studio.open is .Some(step) { step.command == method && step.page != page } else { false }
         if !goes_on && !session.contains("/") {
-            begin_step(mut m, TapeStep { call: viewer_call(name, if page.is_empty() { .Context } else { .Page }), params: [("command", json_string(method)), ("params", if params.len() > MAX_TAPED { tape_value(params) } else { params.clone() })], page: page.clone(), context: if page.is_empty() { cdp_context_in(params) } else { "" }, command: method.clone() })
+            begin_step(
+                mut m,
+                TapeStep {
+                    call: viewer_call(name, if page.is_empty() { .Context } else { .Page }),
+                    params: [
+                        ("command", json_string(method)),
+                        ("params", if params.len() > MAX_TAPED { tape_value(params) } else { params.clone() })
+                    ],
+                    page: page.clone(),
+                    context: if page.is_empty() { cdp_context_in(params) } else { "" },
+                    command: method.clone()
+                }
+            )
         }
     }
     if !page.is_empty() { settle_step(mut m, page) }
@@ -627,7 +655,9 @@ priv fn studio_command(mut m: Mux, session: str, method: str, params: str, now: 
     let wanted: Option<(str, str)> = .None
     if step.fresh && !step.page.is_empty() {
         step.fresh = false
-        if tape_of(m.studio, step.context) is .Some(i) && m.studio.tapes[i].options.snapshots { wanted = .Some((step.page.clone(), step.target.clone())) }
+        if tape_of(m.studio, step.context) is .Some(i) && m.studio.tapes[i].options.snapshots {
+            wanted = .Some((step.page.clone(), step.target.clone()))
+        }
     }
     if cdp_presses(method, params) && cdp_point(params) is .Some(point) { step.point = .Some(point) }
     m.studio.open = .Some(step)
@@ -637,7 +667,11 @@ priv fn studio_command(mut m: Mux, session: str, method: str, params: str, now: 
 /// How a command ended. Only when it was a whole call by itself, that is how the call ended.
 priv fn studio_reply(mut m: Mux, method: str, why: str) {
     let .Some(step) = std.mem.replace(mut m.studio.open, .None) else { return }
-    if step.command == method || (step.command == ANY_COMMAND && !step.failed) { step.error = why.clone() } else if why.is_empty() && !step.failed && !step.held { step.error = "" }
+    if step.command == method || (step.command == ANY_COMMAND && !step.failed) {
+        step.error = why.clone()
+    } else if why.is_empty() && !step.failed && !step.held {
+        step.error = ""
+    }
     m.studio.open = .Some(step)
 }
 
@@ -736,7 +770,12 @@ priv fn keep_picture(mut film: Vec<FilmFrame>, move picture: FilmFrame) {
 /// Takes out what was recorded of a context. The recording goes on without it.
 priv fn studio_take(mut m: Mux, context: str) -> Option<Tape> {
     let .Some(i) = tape_of(m.studio, context) else { return .None }
-    let fresh = Tape { context: context.clone(), options: m.studio.tapes[i].options.clone(), clock: m.studio.tapes[i].clock, wall: m.studio.tapes[i].wall }
+    let fresh = Tape {
+        context: context.clone(),
+        options: m.studio.tapes[i].options.clone(),
+        clock: m.studio.tapes[i].clock,
+        wall: m.studio.tapes[i].wall
+    }
     let taken = std.mem.replace(mut m.studio.tapes[i], fresh)
     // Groups that nobody has ended last until now.
     for step in mut taken.steps { if taken.groups.contains(step.number) { step.end = m.studio.now } }

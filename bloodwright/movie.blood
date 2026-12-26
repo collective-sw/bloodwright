@@ -81,21 +81,46 @@ priv fn movie_index(pictures: Vec<MoviePicture>, sizes: Vec<(u64, u64)>, kinds: 
     }
     // Every picture is a chunk of its own. A row tells from which chunk on the pictures are of which kind.
     let rows: Vec<Vec<u8>> = []
-    for i in 0..kinds.len() { if i == 0 || kinds[i] != kinds[i - 1] { rows.push(number_bytes(i + 1, 4)); rows.push(number_bytes(1, 4)); rows.push(number_bytes(kinds[i], 4)) } }
+    for i in 0..kinds.len() {
+        if i == 0 || kinds[i] != kinds[i - 1] {
+            rows.push(number_bytes(i + 1, 4)); rows.push(number_bytes(1, 4)); rows.push(number_bytes(kinds[i], 4))
+        }
+    }
     let chunks: Vec<Vec<u8>> = [number_bytes(0, 4), number_bytes(rows.len() / 3, 4)]
     for row in rows { chunks.push(row.clone()) }
     let offsets: Vec<Vec<u8>> = [number_bytes(0, 4), number_bytes(places.len(), 4)]
     for place in places { offsets.push(number_bytes(place, 8)) }
 
-    let table = movie_box("stbl", [movie_box("stsd", kinds_box), movie_box("stts", times), movie_box("stsc", chunks), movie_box("stsz", lengths), movie_box("co64", offsets)])
+    let table = movie_box(
+        "stbl",
+        [
+            movie_box("stsd", kinds_box),
+            movie_box("stts", times),
+            movie_box("stsc", chunks),
+            movie_box("stsz", lengths),
+            movie_box("co64", offsets)
+        ]
+    )
     let here = movie_box("dinf", [movie_box("dref", [number_bytes(0, 4), number_bytes(1, 4), movie_box("url ", [number_bytes(1, 4)])])])
     let media = movie_box("mdia", [
         movie_box("mdhd", [number_bytes(0, 12), number_bytes(MOVIE_CLOCK, 4), number_bytes(length, 4), number_bytes(0, 4)]),
         movie_box("hdlr", [number_bytes(0, 4), std.bytes.of_str("mhlr"), std.bytes.of_str("vide"), number_bytes(0, 13)]),
         movie_box("minf", [movie_box("vmhd", [number_bytes(1, 4), number_bytes(0, 8)]), here, table]),
     ])
-    let track = movie_box("tkhd", [number_bytes(7, 4), number_bytes(0, 8), number_bytes(1, 4), number_bytes(0, 4), number_bytes(length, 4), number_bytes(0, 16), straight.clone(), number_bytes(width * 0x10000, 4), number_bytes(height * 0x10000, 4)])
-    let head = movie_box("mvhd", [number_bytes(0, 12), number_bytes(MOVIE_CLOCK, 4), number_bytes(length, 4), number_bytes(0x10000, 4), number_bytes(0x100, 2), number_bytes(0, 10), straight, number_bytes(0, 24), number_bytes(2, 4)])
+    let track = movie_box(
+        "tkhd",
+        [
+            number_bytes(7, 4), number_bytes(0, 8), number_bytes(1, 4), number_bytes(0, 4), number_bytes(length, 4),
+            number_bytes(0, 16), straight.clone(), number_bytes(width * 0x10000, 4), number_bytes(height * 0x10000, 4)
+        ]
+    )
+    let head = movie_box(
+        "mvhd",
+        [
+            number_bytes(0, 12), number_bytes(MOVIE_CLOCK, 4), number_bytes(length, 4), number_bytes(0x10000, 4),
+            number_bytes(0x100, 2), number_bytes(0, 10), straight, number_bytes(0, 24), number_bytes(2, 4)
+        ]
+    )
     movie_box("moov", [head, movie_box("trak", [track, media])])
 }
 

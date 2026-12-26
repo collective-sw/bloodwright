@@ -79,7 +79,6 @@ priv fn put_attempt_of(mut w: std.json.Writer, c: Case, retry: u64) {
     w.field_u64("retry", retry)
 }
 
-/// An attempt begins.
 priv fn test_begin_event(c: Case, retry: u64, started_ms: i64) -> str {
     let w = new_event("onTestBegin")
     put_attempt_of(mut w, c, retry)
@@ -165,8 +164,15 @@ priv fn run_status(report: Report) -> str {
 /// of the tests.
 priv fn attempts_in_order(report: Report) -> Vec<(u64, u64)> {
     let out: Vec<(i64, u64, u64)> = []
-    for i in 0..report.cases.len() { for n in 0..report.cases[i].attempts.len() { out.push((report.cases[i].attempts[n].started_ms, i, n)) } }
-    out.sort_by({ (a: (i64, u64, u64), b: (i64, u64, u64)) -> std.Ordering => match a.0.cmp(b.0) { .Equal => match a.2.cmp(b.2) { .Equal => a.1.cmp(b.1), o => o }, o => o } })
+    for i in 0..report.cases.len() {
+        for n in 0..report.cases[i].attempts.len() { out.push((report.cases[i].attempts[n].started_ms, i, n)) }
+    }
+    out.sort_by({
+        (a: (i64, u64, u64), b: (i64, u64, u64)) -> std.Ordering => match a.0.cmp(b.0) {
+            .Equal => match a.2.cmp(b.2) { .Equal => a.1.cmp(b.1), o => o },
+            o => o
+        }
+    })
     [(i, n) for (_, i, n) in out]
 }
 
@@ -196,7 +202,6 @@ priv fn open_programs(reporters: Vec<ReporterSpec>, mut report: Report) -> Vec<L
     out
 }
 
-/// Gives one event to every program.
 priv fn tell_programs(mut programs: Vec<Listener>, line: str) needs { std.sys.Clock } {
     for i in 0..std.Vec.len_linear(programs) { give_event(mut programs[i], line) }
 }

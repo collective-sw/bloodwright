@@ -5,12 +5,9 @@
 
 namespace bloodwright
 
-/// One step of a URL glob.
 @derive(Copy, Eq, Show)
 priv enum Piece {
-    /// Exactly this byte.
     Byte(u8),
-    /// Any one byte.
     One,
     /// Any run of bytes without a slash, also an empty one.
     Run,
@@ -32,9 +29,13 @@ priv fn read_pattern(call: str, text: str) -> RequestPattern fails { Error } {
     if index_of(text, " ") is .Some(at) {
         method = .Some(text[0..at].clone())
         url = text[at + 1..text.len()].clone()
-        if !is_method(text[0..at].clone()) { fail bad_pattern(call, text, "what is before the space is not a method in capitals, such as POST") }
+        if !is_method(text[0..at].clone()) {
+            fail bad_pattern(call, text, "what is before the space is not a method in capitals, such as POST")
+        }
     }
-    if url.is_empty() || url.contains(" ") { fail bad_pattern(call, text, "not a URL pattern; use one such as \"**/api/events\" or \"POST **/api/events\"") }
+    if url.is_empty() || url.contains(" ") {
+        fail bad_pattern(call, text, "not a URL pattern; use one such as \"**/api/events\" or \"POST **/api/events\"")
+    }
     // Every URL has a scheme, so that anything else could never match.
     if !url.starts_with("*") && !url.contains("://") { fail bad_pattern(call, text, "a URL starts with its scheme; use \"**\" in front") }
     // The browser writes a site without a path with a slash.
@@ -43,7 +44,6 @@ priv fn read_pattern(call: str, text: str) -> RequestPattern fails { Error } {
     RequestPattern { text: text.clone(), method: move method, globs }
 }
 
-/// Where `part` begins in `text`.
 priv fn index_of(text: str, part: str) -> Option<u64> { .Some(text.find(part) ?? return .None) }
 
 priv fn is_method(word: str) -> bool {
@@ -56,7 +56,6 @@ priv fn is_method(word: str) -> bool {
 
 priv fn bad_pattern(call: str, text: str, why: str) -> Error { .Selector { target: "$call(${json_string(text)})", detail: why.clone() } }
 
-/// Why a glob cannot be read.
 @derive(Eq, Show)
 priv struct BadGlob { why: str }
 
@@ -124,7 +123,6 @@ priv fn read_globs(glob: str) -> Vec<Vec<Piece>> fails { BadGlob } {
     current
 }
 
-/// Puts `piece` at the end of each of `globs`.
 priv fn add_piece(mut globs: Vec<Vec<Piece>>, piece: Piece) {
     for glob in mut globs { glob.push(piece) }
 }

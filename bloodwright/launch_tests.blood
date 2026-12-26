@@ -223,7 +223,12 @@ test "a proxy becomes two flags, or is refused" {
 
 @tag("unit")
 test "a channel names one browser, before the environment does" {
-    assert channel_candidates("/home/ada", "chrome-beta")? == ["google-chrome-beta", "/opt/google/chrome-beta/chrome", "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta", "/home/ada/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta"]
+    assert channel_candidates("/home/ada", "chrome-beta")? == [
+        "google-chrome-beta",
+        "/opt/google/chrome-beta/chrome",
+        "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
+        "/home/ada/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta"
+    ]
     assert channel_candidates("/home/ada", "chromium-headless-shell")? == ["chrome-headless-shell", "chromium-headless-shell"]
     let env = std.sys.EnvMap.from([("BLOODWRIGHT_CHROME", "/opt/env")])?
     provide { std.sys.Env.Fixed(move env), Installed("/usr/bin/chromium") } {
@@ -261,7 +266,12 @@ test "only what a person could watch is slowed down" {
 
 @tag("unit")
 test "contexts: a proxy, a folder for downloads and the default context, as exact commands" {
-    let script = answers([("Target.createBrowserContext", r#"{"browserContextId":"C1"}"#), ("Browser.setDownloadBehavior", "{}"), ("Target.getBrowserContexts", r#"{"browserContextIds":[],"defaultBrowserContextId":"D1"}"#), ("Target.getBrowserContexts", r#"{"browserContextIds":[]}"#)])
+    let script = answers([
+        ("Target.createBrowserContext", r#"{"browserContextId":"C1"}"#),
+        ("Browser.setDownloadBehavior", "{}"),
+        ("Target.getBrowserContexts", r#"{"browserContextIds":[],"defaultBrowserContextId":"D1"}"#),
+        ("Target.getBrowserContexts", r#"{"browserContextIds":[]}"#)
+    ])
     provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
         let _ = new_context_with(ContextOptions { proxy: .Some(Proxy { server: "p:1", bypass: ["a"] }), accept_downloads: true, downloads_dir: "/d" })?
         let _ = default_context()?

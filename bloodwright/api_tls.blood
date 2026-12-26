@@ -6,7 +6,8 @@
 
 namespace bloodwright
 
-/// A certificate that a client shows to a server that asks for one, as the text of PEM files.
+/// Shown to a server that asks for a client certificate. `cert` and `key` are the text of PEM
+/// files.
 @derive(Eq)
 pub struct ClientCertificate {
     /// The site that gets it, such as "https://127.0.0.1:8443".
@@ -21,20 +22,24 @@ impl std.Show for ClientCertificate {
     fn show(c: Self, mut out: str) { out.push("ClientCertificate { origin: ${c.origin} }") }
 }
 
-/// A certificate from two PEM files.
 pub fn ClientCertificate.from_files(origin: str, cert_path: str, key_path: str) -> ClientCertificate needs { std.sys.Fs } fails { Error } {
     let texts: Vec<str> = []
     for path in [cert_path.clone(), key_path.clone()] {
-        texts.push(try { std.sys.Fs.read_text(path)? } catch { _ => fail .Protocol { method: "ClientCertificate.from_files", detail: "cannot read ${json_string(quoted(path))}" } })
+        texts.push(try { std.sys.Fs.read_text(path)? } catch { _ =>
+            fail .Protocol { method: "ClientCertificate.from_files", detail: "cannot read ${json_string(quoted(path))}" }
+        })
     }
     ClientCertificate { origin: origin.clone(), cert: texts[0].clone(), key: texts[1].clone() }
 }
 
-/// The fault of `certificates`, if one cannot be used.
 priv fn certificate_fault(certificates: Vec<ClientCertificate>) -> Option<str> {
     for one in certificates {
-        if origin_of(one.origin) != one.origin || !one.origin.starts_with("https://") { return .Some("${json_string(quoted(one.origin))} is not the origin of a client certificate; use one such as \"https://127.0.0.1:8443\", without a path") }
-        if (try tls.cfg_chain_pem(std.bytes.of_str(one.cert))) is .Err(_) { return .Some("the client certificate for ${one.origin} is not PEM text with certificates") }
+        if origin_of(one.origin) != one.origin || !one.origin.starts_with("https://") {
+            return .Some("${json_string(quoted(one.origin))} is not the origin of a client certificate; use one such as \"https://127.0.0.1:8443\", without a path")
+        }
+        if (try tls.cfg_chain_pem(std.bytes.of_str(one.cert))) is .Err(_) {
+            return .Some("the client certificate for ${one.origin} is not PEM text with certificates")
+        }
         match try tls.ServerKey.from_pem(std.bytes.of_str(one.key)) {
             .Ok(key) => key.wipe(),
             .Err(_) => return .Some("the key of the client certificate for ${one.origin} is not PEM text with a private key that has no passphrase"),
@@ -43,7 +48,6 @@ priv fn certificate_fault(certificates: Vec<ClientCertificate>) -> Option<str> {
     .None
 }
 
-/// The secrets for both directions.
 @derive(Copy)
 priv struct OwnKeys { client: [u8; 32], server: [u8; 32] }
 
@@ -100,8 +104,10 @@ priv fn own_hello(host: str, random: [u8; 32], share: [u8; 32]) -> Vec<u8> {
     own_message(1, out)
 }
 
-/// The next record, with its five bytes in front.
-priv fn own_record(mut line: Line, mut rx: std.bytes.Bytes) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpFailure } {
+/// The next record, with its five header bytes. `None` when the server has hung up.
+priv fn own_record(mut line: Line, mut rx: std.bytes.Bytes) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpFailure }
+{
     loop {
         if rx.len() >= 5 {
             let size = own_u16(rx.view_of(), 3)
@@ -130,7 +136,11 @@ priv fn own_server_hello(message: Vec<u8>) -> (tls.CipherSuite, [u8; 32]) fails 
     if message.len() < 44 || message[0] != 2 { fail bad }
     let at = 39 + message[38].to_u64()
     if message.len() < at + 5 { fail bad }
-    let suite = match own_u16(message, at) { 0x1301 => tls.CipherSuite.Aes128GcmSha256, 0x1303 => tls.CipherSuite.ChaCha20Poly1305Sha256, _ => fail bad }
+    let suite = match own_u16(message, at) {
+        0x1301 => tls.CipherSuite.Aes128GcmSha256,
+        0x1303 => tls.CipherSuite.ChaCha20Poly1305Sha256,
+        _ => fail bad
+    }
     at += 5
     let newest = false
     let share: Option<[u8; 32]> = .None
@@ -177,7 +187,9 @@ priv fn own_signed(side: str, log: [u8]) -> Vec<u8> {
 }
 
 /// Reads what the server sends under its first key, up to its `Finished`.
-priv fn own_flight(mut line: Line, mut keys: tls.HalfConn, mut flight: OwnFlight, secret: [u8; 32], host: str, checks: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots } fails { HttpFailure } {
+priv fn own_flight(mut line: Line, mut keys: tls.HalfConn, mut flight: OwnFlight, secret: [u8; 32], host: str, checks: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots } fails { HttpFailure }
+{
     let inbox = std.bytes.Bytes.new()
     let certificate: Vec<u8> = []
     let proven = false
@@ -211,7 +223,9 @@ priv fn own_flight(mut line: Line, mut keys: tls.HalfConn, mut flight: OwnFlight
                 proven = true
             },
             20 => {
-                if !proven || message.len() != 36 || message[4..36].to_vec() != own_finished(secret, flight.log).to_vec() { fail own_fault("the server does not have the keys that it says") }
+                if !proven || message.len() != 36 || message[4..36].to_vec() != own_finished(secret, flight.log).to_vec() {
+                    fail own_fault("the server does not have the keys that it says")
+                }
                 flight.log.push_bytes(message)
                 return
             },
@@ -222,7 +236,9 @@ priv fn own_flight(mut line: Line, mut keys: tls.HalfConn, mut flight: OwnFlight
 }
 
 /// Fails unless the certificate is good for `host`, and the server has its key.
-priv fn own_check(certificate: Vec<u8>, proof: Vec<u8>, log: Vec<u8>, host: str) needs { std.sys.Clock, std.sys.TlsRoots } fails { HttpFailure } {
+priv fn own_check(certificate: Vec<u8>, proof: Vec<u8>, log: Vec<u8>, host: str)
+    needs { std.sys.Clock, std.sys.TlsRoots } fails { HttpFailure }
+{
     let broken = own_fault("the certificate of the server cannot be read")
     let parts: Vec<std.bytes.Span> = []
     if certificate.len() < 8 || proof.len() < 8 { fail broken }
@@ -247,11 +263,23 @@ priv fn own_check(certificate: Vec<u8>, proof: Vec<u8>, log: Vec<u8>, host: str)
     let scheme = tls.SigScheme.from_code(code.to_u16()) ?? fail unproven
     let from = parts[0].off.to_u64()
     if !scheme.takes(leaf.key) { fail unproven }
-    try { tls.verify_signature(scheme.alg(), leaf.key, certificate[from..from + parts[0].len.to_u64()], own_signed("server", log), proof[8..proof.len()])? } catch { _ => fail unproven }
+    try {
+        tls.verify_signature(
+            scheme.alg(),
+            leaf.key,
+            certificate[from..from + parts[0].len.to_u64()],
+            own_signed("server", log),
+            proof[8..proof.len()]
+        )?
+    } catch { _ =>
+        fail unproven
+    }
 }
 
 /// What the client says after the `Finished` of the server: its certificate, if one was asked for.
-priv fn own_reply(asked: Option<Vec<u8>>, certificate: Option<ClientCertificate>, secret: [u8; 32], log: Vec<u8>) -> Vec<u8> needs { std.sys.Random } fails { HttpFailure } {
+priv fn own_reply(asked: Option<Vec<u8>>, certificate: Option<ClientCertificate>, secret: [u8; 32], log: Vec<u8>) -> Vec<u8>
+    needs { std.sys.Random } fails { HttpFailure }
+{
     let all = log.clone()
     if asked is .Some(context) {
         let chain: Vec<u8> = []
@@ -265,11 +293,19 @@ priv fn own_reply(asked: Option<Vec<u8>>, certificate: Option<ClientCertificate>
         content.push_bytes(own_list(3, chain))
         all.push_bytes(own_message(11, content))
         if certificate is .Some(own) {
-            let key = try { tls.ServerKey.from_pem(std.bytes.of_str(own.key))? } catch { _ => fail own_fault("the key of the client certificate cannot be read") }
+            let key = try { tls.ServerKey.from_pem(std.bytes.of_str(own.key))? } catch { _ =>
+                fail own_fault("the key of the client certificate cannot be read")
+            }
             defer key.wipe()
             let scheme = key.scheme()
             let proof = number_bytes(scheme.code().to_u64(), 2)
-            proof.push_bytes(own_list(2, try { key.sign_scheme(scheme, own_signed("client", all), random_32()?)? } catch { tls.BadSignature { .. } => fail own_fault("the key of the client certificate cannot sign"), e => fail e }))
+            proof.push_bytes(own_list(
+                2,
+                try { key.sign_scheme(scheme, own_signed("client", all), random_32()?)? } catch {
+                    tls.BadSignature { .. } => fail own_fault("the key of the client certificate cannot sign"),
+                    e => fail e
+                }
+            ))
             all.push_bytes(own_message(15, proof))
         }
     }
@@ -277,8 +313,9 @@ priv fn own_reply(asked: Option<Vec<u8>>, certificate: Option<ClientCertificate>
     all[log.len()..all.len()].to_vec()
 }
 
-/// The exchange over the TLS of this file.
-priv fn own_exchange(mut line: Line, host: str, way: HttpWay, bytes: Vec<u8>, mut reply: HttpInbox) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HttpFailure } {
+priv fn own_exchange(mut line: Line, host: str, way: HttpWay, bytes: Vec<u8>, mut reply: HttpInbox)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { HttpFailure }
+{
     let private = random_32()?
     let flight = OwnFlight {}
     let hello = own_hello(host, random_32()?, std.crypto.x25519_public(private))
@@ -323,7 +360,11 @@ priv fn own_exchange(mut line: Line, host: str, way: HttpWay, bytes: Vec<u8>, mu
             .ApplicationData => { reply.raw.push_bytes(plain.view_of())
                 inbox_take(mut reply)?
             },
-            .Alert => if plain.len() == 2 && plain.view_of()[1] == 0 { inbox_over(mut reply)? } else { fail own_alert(plain.view_of().to_vec()) },
+            .Alert => if plain.len() == 2 && plain.view_of()[1] == 0 {
+                inbox_over(mut reply)?
+            } else {
+                fail own_alert(plain.view_of().to_vec())
+            },
             // The server takes a new key. Tickets for another connection are of no use here.
             .Handshake => if plain.len() > 0 && plain.view_of()[0] == 24 {
                 let next: [u8; 32] = [0; 32]
@@ -339,7 +380,6 @@ priv fn own_exchange(mut line: Line, host: str, way: HttpWay, bytes: Vec<u8>, mu
     let _ = std.sys.Net.send_from(line.fd, bye, 0) ?? 0
 }
 
-/// Packs `bytes` into as many records as they need.
 priv fn own_seal(mut keys: tls.HalfConn, kind: tls.RecordKind, bytes: Vec<u8>, mut out: std.bytes.Bytes) {
     let at: u64 = 0
     while at < bytes.len() {

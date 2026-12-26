@@ -3,7 +3,6 @@
 
 namespace bloodwright
 
-/// How `fill`, `clear`, `select_option` and the like go about it.
 @derive(Copy)
 pub struct ForceOptions {
     /// Do not wait for the element to be visible, enabled or editable, whichever the action asks for.
@@ -13,7 +12,6 @@ pub struct ForceOptions {
     pub strict: bool = false,
 }
 
-/// How `press` goes about it.
 pub struct PressOptions {
     /// Keys to hold meanwhile, besides those in the name of the key.
     pub modifiers: Vec<Modifier> = [],
@@ -24,8 +22,6 @@ pub struct PressOptions {
     pub strict: bool = false,
 }
 
-// ---- Text ------------------------------------------------------------------------------------
-
 /// Replaces the value of an input, textarea or contenteditable.
 ///
 /// Waits until the element is visible, enabled and not `readonly`. The page sees one edit by a
@@ -33,10 +29,14 @@ pub struct PressOptions {
 /// Enter is pressed in it. An empty `text` clears the element. A `<label>` stands for its field.
 /// An element that is not made for
 /// text, such as a checkbox or a date, is `Error.Selector` at once. `set_value` is for dates.
-pub fn Locator.fill(l: Locator, text: str, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } { fill_as(l, "fill", text, options)? }
+pub fn Locator.fill(l: Locator, text: str, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } {
+    fill_as(l, "fill", text, options)?
+}
 
 /// Empties an input, textarea or contenteditable, as `fill` with an empty text.
-pub fn Locator.clear(l: Locator, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } { fill_as(l, "clear", "", options)? }
+pub fn Locator.clear(l: Locator, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } {
+    fill_as(l, "clear", "", options)?
+}
 
 priv fn fill_as(l: Locator, action: str, text: str, options: ForceOptions) needs { Browser } fails { Error } {
     let wait = locator_wait(l, action)
@@ -60,7 +60,9 @@ priv const FORCED_JS: str = "(look => (el, arg, tools) => look(el, arg, { ...too
 ///
 /// Waits as `fill` does. The value is written as HTML has it, such as `2026-12-24` or `#ff0000`, and
 /// one that the input does not take is `Error.Selector` at once. The page gets `input` and `change`.
-pub fn Locator.set_value(l: Locator, value: str) needs { Browser } fails { Error } { let _ = await_element(l, "set_value", of_field(LOOK_SET_VALUE), value)? }
+pub fn Locator.set_value(l: Locator, value: str) needs { Browser } fails { Error } {
+    let _ = await_element(l, "set_value", of_field(LOOK_SET_VALUE), value)?
+}
 
 priv const LOOK_SET_VALUE: str = r#"(el, want, { hiddenWhy, isDisabled }) => {
   const unusable = detail => ({ state: "unusable", detail });
@@ -101,8 +103,6 @@ priv const LOOK_SELECT_TEXT: str = r#"(el, _, { hiddenWhy }) => {
   return {};
 }"#
 
-// ---- Keys ------------------------------------------------------------------------------------
-
 /// Focuses the element, then presses one key, or several together such as "Shift+Tab" and
 /// "ControlOrMeta+a".
 ///
@@ -115,18 +115,21 @@ pub fn Locator.press(l: Locator, key: str, options: PressOptions = PressOptions 
     tape_param("press", key)
     let _ = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_PRESS, ""))?
     let down = keys_down(l.session)
-    if known.modifiers.is_empty() && options.modifiers.is_empty() && options.delay_ms == 0 && down == 0 { return press_key(wait, l.session, known.key)? }
+    if known.modifiers.is_empty() && options.modifiers.is_empty() && options.delay_ms == 0 && down == 0 {
+        return press_key(wait, l.session, known.key)?
+    }
     // Whether `ControlOrMeta` is Meta is for the page to say.
     let all = known.modifiers.clone()
     for modifier in options.modifiers { all.push(modifier) }
-    let page = if all.contains(.ControlOrMeta) { wait_answer(mut wait, l.session, "({ state: 'ready', what: /Mac/.test(navigator.platform) ? 'mac' : '' })")? } else {
+    let page = if all.contains(.ControlOrMeta) {
+        wait_answer(mut wait, l.session, "({ state: 'ready', what: /Mac/.test(navigator.platform) ? 'mac' : '' })")?
+    } else {
         Probe { state: "ready", value: .None }
     }
     let own = without_bits(held_bits(all, page), down)
     press_held(wait, l.session, known.key, own, own + down, options.delay_ms)?
 }
 
-/// A key and the modifiers that its name asks for.
 priv struct KnownChord { modifiers: Vec<Modifier>, key: Key }
 
 /// Fails for a name that is no key, before anything is sent to Chrome.
@@ -217,7 +220,6 @@ pub fn Locator.press_sequentially(l: Locator, text: str, delay_ms: u64 = 0) need
     }
 }
 
-/// The name of the key that types `character`.
 priv fn key_of(character: str) -> str {
     match character {
         "\n" | "\r" => "Enter",
@@ -226,9 +228,6 @@ priv fn key_of(character: str) -> str {
     }
 }
 
-// ---- Choices ---------------------------------------------------------------------------------
-
-/// Which option of a `<select>` to pick.
 @derive(std.Eq, std.Show)
 pub enum OptionChoice {
     /// The option with this `value`.
@@ -255,11 +254,15 @@ pub fn Locator.select_option(l: Locator, value: str, options: ForceOptions = For
 ///
 /// Waits as `select_option` does, until all of them are there. Only a `<select multiple>` takes more
 /// than one. With no choices, nothing stays picked.
-pub fn Locator.select_options(l: Locator, choices: Vec<OptionChoice>, options: ForceOptions = ForceOptions {}) -> Vec<str> needs { Browser } fails { Error } {
+pub fn Locator.select_options(l: Locator, choices: Vec<OptionChoice>, options: ForceOptions = ForceOptions {}) -> Vec<str>
+    needs { Browser } fails { Error }
+{
     select_as(l, "select_options", choices, options)?
 }
 
-priv fn select_as(l: Locator, action: str, choices: Vec<OptionChoice>, options: ForceOptions) -> Vec<str> needs { Browser } fails { Error } {
+priv fn select_as(l: Locator, action: str, choices: Vec<OptionChoice>, options: ForceOptions) -> Vec<str>
+    needs { Browser } fails { Error }
+{
     let wanted: Vec<str> = []
     for choice in choices {
         wanted.push(match choice {
@@ -270,7 +273,13 @@ priv fn select_as(l: Locator, action: str, choices: Vec<OptionChoice>, options: 
         })
     }
     let wait = watching_wait(l, action)
-    tape_param(action, std.text.join([match choice { .Value(text) | .Label(text) | .Either(text) => text.clone(), .Index(index) => "$index" } for choice in choices], ", "))
+    tape_param(
+        action,
+        std.text.join(
+            [match choice { .Value(text) | .Label(text) | .Either(text) => text.clone(), .Index(index) => "$index" } for choice in choices],
+            ", "
+        )
+    )
     if options.force { wait.heeds = false }
     let arg = "{\"force\":${options.force},\"choices\":[${std.text.join(wanted, ",")}]}"
     wait_ready(mut wait, l.session, chain_js(l, .One, of_field(LOOK_SELECT), arg))?.texts
@@ -281,14 +290,20 @@ priv fn select_as(l: Locator, action: str, choices: Vec<OptionChoice>, options: 
 /// Waits as `click` does, and then until the page shows it as checked. Works on `<input>`, on
 /// elements with such a role and `aria-checked`, and on the `<label>` of one. Anything else is
 /// `Error.Selector` at once.
-pub fn Locator.check(l: Locator, options: CheckOptions = CheckOptions {}) needs { Browser } fails { Error } { check_as(l, "check", true, options)? }
+pub fn Locator.check(l: Locator, options: CheckOptions = CheckOptions {}) needs { Browser } fails { Error } {
+    check_as(l, "check", true, options)?
+}
 
 /// Makes sure that a checkbox or a switch is not checked. A radio button that is checked is
 /// `Error.Selector`, because only another one can uncheck it.
-pub fn Locator.uncheck(l: Locator, options: CheckOptions = CheckOptions {}) needs { Browser } fails { Error } { check_as(l, "uncheck", false, options)? }
+pub fn Locator.uncheck(l: Locator, options: CheckOptions = CheckOptions {}) needs { Browser } fails { Error } {
+    check_as(l, "uncheck", false, options)?
+}
 
 /// `check` when `checked` is true, and `uncheck` when it is false.
-pub fn Locator.set_checked(l: Locator, checked: bool, options: CheckOptions = CheckOptions {}) needs { Browser } fails { Error } { check_as(l, "set_checked", checked, options)? }
+pub fn Locator.set_checked(l: Locator, checked: bool, options: CheckOptions = CheckOptions {}) needs { Browser } fails { Error } {
+    check_as(l, "set_checked", checked, options)?
+}
 
 priv fn check_as(l: Locator, action: str, want: bool, options: CheckOptions) needs { Browser } fails { Error } {
     let wait = watching_wait(l, action)
@@ -304,8 +319,6 @@ priv fn check_as(l: Locator, action: str, want: bool, options: CheckOptions) nee
     // One click must do. Another one would undo it when the page is only slow to show it.
     let _ = wait_ready(mut wait, l.session, chain_js(l, .One, look_checked(), "$want"))?
 }
-
-// ---- Without the mouse -----------------------------------------------------------------------
 
 /// Moves the mouse to the middle of the element, or to `HoverOptions.position`, and leaves it there.
 ///
@@ -340,12 +353,16 @@ priv fn hover_at(w: Wait, session: str, found: Probe, options: HoverOptions) nee
 pub fn Locator.focus(l: Locator) needs { Browser } fails { Error } { let _ = await_element(l, "focus", LOOK_FOCUS, "")? }
 
 /// Takes the focus away from the element. Waits until it exists.
-pub fn Locator.blur(l: Locator) needs { Browser } fails { Error } { let _ = await_element(l, "blur", "el => { el.blur(); return {}; }", "")? }
+pub fn Locator.blur(l: Locator) needs { Browser } fails { Error } {
+    let _ = await_element(l, "blur", "el => { el.blur(); return {}; }", "")?
+}
 
 /// Scrolls until the element is in the middle of the visible part of the page, unless all of it is
 /// there already. Waits until the element has a place in the page and is at rest. It can be empty or
 /// have `visibility: hidden`.
-pub fn Locator.scroll_into_view(l: Locator) needs { Browser } fails { Error } { let _ = await_element(l, "scroll_into_view", LOOK_SCROLL, "")? }
+pub fn Locator.scroll_into_view(l: Locator) needs { Browser } fails { Error } {
+    let _ = await_element(l, "scroll_into_view", LOOK_SCROLL, "")?
+}
 
 /// Sends the element an event that a script makes, visible or not. Waits until it exists.
 ///
