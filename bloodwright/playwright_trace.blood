@@ -146,7 +146,7 @@ priv fn end_chunk(c: Context, call: str, path: str) needs { Browser, std.sys.Fs 
     if path.is_empty() { return }
     let known = c.clone()
     if known.options.test_id_attribute.is_empty() { known.options.test_id_attribute = Browser.engine(TEST_ID_KEY) ?? "" }
-    let bytes = pack_trace(known, trace, traffic_of(c, trace)?)?
+    let bytes = pack_trace(known, trace, traffic_of(c, trace)?, "tracing.$call")?
     try { write_private(path, bytes)? } catch {
         std.sys.IoError { kind, .. } => fail .Protocol { method: "tracing.$call", detail: "could not write $path: ${kind.message()}" },
     }
@@ -163,7 +163,9 @@ priv fn look_at_pages(c: Context) needs { Browser } fails { Error } {
 /// The lines about requests, and the bodies that go with them.
 priv struct TraceTraffic { lines: Vec<str> = [], files: Vec<(str, Vec<u8>)> = [] }
 
-priv fn pack_trace(c: Context, trace: ContextTrace, traffic: TraceTraffic) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+priv fn pack_trace(c: Context, trace: ContextTrace, traffic: TraceTraffic, method: str) -> Vec<u8>
+    needs { std.sys.Fs } fails { Error }
+{
     let name = if trace.options.name.is_empty() { "trace" } else { trace.options.name.clone() }
     let archive = zip.Archive.new()
     try {
@@ -188,7 +190,7 @@ priv fn pack_trace(c: Context, trace: ContextTrace, traffic: TraceTraffic) -> Ve
             }
         }
         zip.Archive.to_bytes(archive)
-    } catch { _ => fail .Protocol { method: "tracing.stop", detail: "the recording is too large for a zip file; record it in chunks" } }
+    } catch { _ => fail .Protocol { method: method.clone(), detail: "the recording is too large for a zip file; record it in chunks" } }
 }
 
 /// Whether a file of this name is small already.
