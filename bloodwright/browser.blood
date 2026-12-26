@@ -438,7 +438,7 @@ priv fn page_call(
             .Reply { result } => return result,
             .Refused { detail, .. } => fail .Protocol { method: method.clone(), detail },
             .Malformed { detail } => fail .Protocol { method: method.clone(), detail },
-            .LateReply { id: late } => std.sync.Shared.with_mutex(mux) { mut m => mux_keep_reply(mut m, late, frame) },
+            .LateReply { id: late } => keep_reply(mux, late, frame)?,
             .Event { session: from, method: event } => {
                 if on_event(mux, from, event, frame, now)? is .Some(end) && end.session == session {
                     fail .Protocol { method: method.clone(), detail: end.why.clone() }
@@ -464,10 +464,16 @@ priv fn live_pause(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ms: u64, asking: b
         match classify(frame, 0) {
             .Event { session, method } => { let _ = on_event(mux, session, method, frame, now)? },
             .Malformed { detail } => fail .Protocol { method: "pause", detail },
-            .LateReply { id } => std.sync.Shared.with_mutex(mux) { mut m => mux_keep_reply(mut m, id, frame) },
+            .LateReply { id } => keep_reply(mux, id, frame)?,
             .Reply { .. } | .Refused { .. } => {},
         }
     }
+}
+
+/// Takes in the reply to a command that nobody waits for.
+priv fn keep_reply(mux: std.sync.Shared<std.sync.Mutex<Mux>>, id: u64, frame: str) needs { Wire } fails { Error } {
+    let next = std.sync.Shared.with_mutex(mux) { mut m => mux_keep_reply(mut m, id, frame) }
+    if next is .Some(one) { send_told(mux, one.session, one.method, one.params)? }
 }
 
 /// Every event passes here once, on arrival: remembered if it is about the state of its page or the

@@ -664,7 +664,8 @@ priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisa
   // Every window that could get the click has its guard: the one of the element, and those around it.
   const watched = placesOf(el).map(({ node }) => ({ node, view: node.ownerDocument.defaultView }));
   const inTheWay = () => el.ownerDocument.defaultView ? otherAt([x, y]) ?? "nothing" : "another page";
-  let landed, stays = false;
+  let landed, stays = false, reached = false;
+  const arrive = event => { if (event.isTrusted) reached = true; };
   const retire = () => { for (const { view } of watched) for (const step of steps) view.removeEventListener(step, guard, true); };
   const guard = event => {
     if (!event.isTrusted) return;
@@ -685,10 +686,14 @@ priv const LOOK_ACTIONABLE: str = r#"async (el, act, { nameOf, hiddenWhy, isDisa
     if (event.type === "click" || event.type === "auxclick") retire();
   };
   for (const { view } of watched) for (const step of steps) view.addEventListener(step, guard, true);
+  for (const { view } of watched) view.addEventListener("pointermove", arrive, { capture: true, once: true });
   // Without any event the page itself hides them from us, or a frame took them.
-  window[Symbol.for("bloodwright.guard")] = { pressed: () => landed ?? inTheWay(), released: () => landed ?? "" };
+  window[Symbol.for("bloodwright.guard")] = { reached: () => reached, pressed: () => landed ?? inTheWay(), released: () => landed ?? "" };
   return answer;
 }"#
+
+/// Whether the mouse has come to the document of the guard. `true` without a guard, which has nothing to say.
+priv const REACHED_JS: str = r#"window[Symbol.for("bloodwright.guard")]?.reached() ?? true"#
 
 /// Where the mouse was pressed: empty for the element that was meant, or what was there instead.
 ///

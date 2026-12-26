@@ -185,6 +185,8 @@ priv enum News {
     RequestPaused(Paused),
     /// `frame` shows a new document. `top`: it is the page itself.
     DocumentShown { frame: str, loader: str, top: bool },
+    /// The document that `loader` brought has loaded, with all its parts.
+    DocumentLoaded { loader: str },
     DownloadBegun { id: str, name: str, url: str },
     /// `path` is `None` when it failed. The browser says this, not the page.
     DownloadEnded { id: str, path: Option<str> },
@@ -289,11 +291,17 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
 priv fn hear(mut s: PageState, move news: News, now_ms: u64) -> Option<Answer> {
     match move news {
         .Nothing => {},
-        .RequestSent(sent) => request_sent(mut s.traffic, move sent, now_ms),
+        .RequestSent(sent) => {
+            let id = sent.id.clone()
+            request_sent(mut s.traffic, move sent, now_ms)
+            // Chrome can say that a request is paused before it says that it was sent.
+            if s.paused.any({ held => held.case.paused.network == id }) { hold_noted(mut s.traffic, id, true) }
+        },
         .RequestAnswered(answer) => request_answered(mut s.traffic, move answer),
         .RequestEnded { id, failure, raw } => request_over(mut s.traffic, id, move failure, move raw, now_ms),
         .HeadersTold { id, sent, raw } => headers_told(mut s.traffic, id, sent, move raw),
         .DocumentShown { frame, loader, top } => document_shown(mut s.traffic, frame, loader, top, now_ms),
+        .DocumentLoaded { loader } => document_loaded(mut s.traffic, loader, now_ms),
         .DownloadBegun { id, name, url } => {
             s.downloads.push(Loading { id, name, url })
             s.downloads_begun += 1

@@ -136,6 +136,7 @@ priv fn click_at(w: Wait, session: str, found: Probe, options: ClickOptions, cou
         hold_modifiers(w, session, own)?
         let clicked = try {
             move_mouse(w, session, found, options.steps, mouse.held, false)?
+            if is_in_frame(session) && !options.force { enter_frame(w, session, mouse)? }
             let landed = first_click(w, session, mouse, options)?
             // The guard kept a click that went wrong from the page. More of them would get there.
             if landed.is_empty() {
@@ -149,6 +150,31 @@ priv fn click_at(w: Wait, session: str, found: Probe, options: ClickOptions, cou
         freed?
         landed
     } catch { e => fail during(w, e, NO_REPLY) }
+}
+
+/// How long the mouse may take to come to a frame. A page that hides the moves from the guard costs this.
+priv const ENTER_MS: u64 = 1_000
+
+/// How long to wait between two moves to a frame that gets none.
+priv const ENTER_WAIT_MS: u64 = 20
+
+/// Moves the mouse again until the frame gets it.
+///
+/// For a moment after a frame with a process of its own has come, Chrome still gives the mouse to the
+/// document around it. A click would be lost there, and no guard would see it.
+priv fn enter_frame(w: Wait, session: str, mouse: MouseAt) needs { Browser } fails { Error } {
+    let deadline = std.num.min(Browser.now_ms().saturating_add(ENTER_MS), w.deadline)
+    loop {
+        let reached = try cdp_evaluate(session, REACHED_JS, answer_time(w))
+        match move reached {
+            .Ok(answer) => if answer != .Some("false") { return },
+            // `first_click` finds out what has become of the document.
+            .Err(e) => if is_context_lost(e) { return } else { fail e },
+        }
+        if Browser.now_ms() >= deadline { return }
+        Browser.pause(ENTER_WAIT_MS)?
+        mouse_to(w, session, mouse.x, mouse.y, mouse.held)?
+    }
 }
 
 /// Where the mouse is, and what is held while it clicks. `held` are Chrome's bits for the keys.

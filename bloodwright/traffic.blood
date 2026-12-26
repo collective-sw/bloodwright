@@ -226,7 +226,8 @@ pub fn Request.form(r: Request) -> Vec<(str, str)> {
 /// What the page wants it for: "document", "stylesheet", "image", "media", "font", "script",
 /// "texttrack", "xhr", "fetch", "eventsource", "websocket", "manifest" or "other".
 pub fn Request.resource_type(r: Request) -> str {
-    let kind = std.text.ascii_lower_str(kept_text(r.record.sent, "type") ?? "")
+    // The event of a paused request, which can come first, has another name for it.
+    let kind = std.text.ascii_lower_str(kept_text(r.record.sent, "type") ?? kept_text(r.record.sent, "resourceType") ?? "")
     let known: Vec<str> = [
         "document", "stylesheet", "image", "media", "font", "script", "texttrack", "xhr", "fetch", "eventsource",
         "websocket", "manifest"
@@ -425,7 +426,11 @@ pub fn Request.sizes(r: Request) -> Sizes needs { Browser } fails { Error } {
         try {
             let params = kept(raw)?; (params.f64_or("encodedDataLength", 0.0)?.to_u64(), params.i64_or("encodedBodyLength", -1)?)
         } catch {
-            std.json.Bad { .. } => (0, 0)
+            // Chrome has not told the end, as of every redirect. The body of one of those does not count.
+            std.json.Bad { .. } => {
+                let told = if answer.status >= 300 && answer.status < 400 { "" } else { value_of(answer.headers_array()?, "content-length") ?? "" }
+                (0, std.num.parse_i64(told) ?? 0)
+            }
         }
     } else { (0, 0) }
     Sizes {

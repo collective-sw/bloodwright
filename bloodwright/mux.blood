@@ -28,8 +28,9 @@ priv struct Mux {
 /// The unread events of a session that belongs to the user, as in `CdpSession`.
 ///
 /// Of a session that is followed, `frames` are the replies to what it asks by itself. `asked` has the
-/// numbers of those that are on their way, and what goes in front of each.
-priv struct RawEvents { session: str, frames: Vec<str>, follow: Option<Follow> = .None, asked: Vec<(u64, str)> = [] }
+/// numbers of those that are on their way, and what goes in front of each. `look` is the number of the one
+/// that the page stands still for, or 0.
+priv struct RawEvents { session: str, frames: Vec<str>, follow: Option<Follow> = .None, asked: Vec<(u64, str)> = [], look: u64 = 0 }
 
 /// How many of them are kept for each session.
 priv const MAX_RAW_EVENTS: u64 = 10_000
@@ -92,7 +93,7 @@ priv fn mux_change_raw(mut m: Mux, session: str, open: bool) {
 
 priv fn mux_follow(mut m: Mux, session: str, follow: Follow) {
     mux_change_raw(mut m, session, true)
-    m.raw[m.raw.len() - 1].follow = .Some(follow)
+    m.raw[m.raw.len() - 1].follow = .Some(follow.clone())
 }
 
 /// What an event of a followed session asks for, each with the number that it gets.
@@ -104,6 +105,7 @@ priv fn mux_follow_up(mut m: Mux, session: str, method: str, frame: str) -> Vec<
         for ask in move cdp_follow_up(follow, method, frame) {
             let id = mux_next_told_id(mut m)
             if !ask.kept.is_empty() { m.raw[i].asked.push((id, ask.kept.clone())) }
+            if cdp_is_stop(method) { m.raw[i].look = id }
             all.push((id, ask))
         }
         return all
@@ -111,16 +113,28 @@ priv fn mux_follow_up(mut m: Mux, session: str, method: str, frame: str) -> Vec<
     all
 }
 
-/// Keeps the reply to such a question. Nobody waits for the others that come here.
-priv fn mux_keep_reply(mut m: Mux, id: u64, frame: str) {
+/// Keeps the reply to such a question. Nobody waits for the others that come here. Returns what must be
+/// sent, if anything.
+///
+/// A page that stands still goes on for all of its sessions at once, and is soon gone. So it is let go only
+/// when each of them has its counts.
+priv fn mux_keep_reply(mut m: Mux, id: u64, frame: str) -> Option<Command> {
+    let looked: Option<(str, str)> = .None
     for raw in mut m.raw {
         for i in 0..raw.asked.len() {
             if raw.asked[i].0 != id { continue }
             raw.frames.push("${raw.asked[i].1}$frame}")
-            let _ = raw.asked.remove(i) ?? return
-            return
+            let _ = raw.asked.remove(i) ?? return .None
+            break
+        }
+        if raw.look == id && raw.follow is .Some(follow) {
+            looked = .Some((raw.session.clone(), follow.page.clone()))
+            raw.look = 0
         }
     }
+    let .Some((session, page)) = looked else { return .None }
+    for raw in m.raw { if raw.look != 0 && raw.follow is .Some(follow) && follow.page == page { return .None } }
+    .Some(cdp_resume_command(session))
 }
 
 priv fn mux_give_back(mut m: Mux, session: str, move frames: Vec<str>) {
