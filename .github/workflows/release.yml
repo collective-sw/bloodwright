@@ -25,7 +25,9 @@ concurrency:
 jobs:
   verify:
     name: Check the tag and the library
-    runs-on: macos-15
+    # On Linux, because a job on macOS can wait so long for a machine that GitHub gives up on it. Only the
+    # build of the macOS programs needs one. If that job gets none, run the failed jobs again.
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.tag.outputs.version }}
     steps:
