@@ -235,21 +235,6 @@ priv fn obey(mut i: Inspector, call: BindingCall) needs { Browser } fails { Erro
     }
 }
 
-/// Draws a box around each of `els`, and gives how many there are. The page can find the boxes in its document,
-/// and no event of the mouse can reach them.
-priv const MARK_JS: str = r#"(els => {
-  for (const el of els) {
-    const { x, y, width, height } = el.getBoundingClientRect(), doc = el.ownerDocument;
-    const host = doc.createElement("bloodwright-box"), frame = doc.createElement("div");
-    host.setAttribute("marks", "");
-    Object.assign(host.style, { all: "initial", position: "fixed", inset: "0", zIndex: "2147483647", pointerEvents: "none" });
-    Object.assign(frame.style, { position: "fixed", boxSizing: "border-box", left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px`, background: "rgba(200, 30, 45, 0.18)", outline: "2px solid rgb(200, 30, 45)", pointerEvents: "none" });
-    host.attachShadow({ mode: "closed" }).append(frame);
-    doc.documentElement.append(host);
-  }
-  return els.length;
-})(els)"#
-
 priv const UNMARK_JS: str = "for (const box of document.querySelectorAll('bloodwright-box[marks]')) box.remove()"
 
 priv fn clear_marks(page: Page) needs { Browser } {
@@ -285,3 +270,20 @@ priv fn show_marks(mut i: Inspector) needs { Browser } fails { Error } {
 }
 
 priv fn mark(page: Page, code: str) -> u64 needs { Browser } fails { Error } { page.locator_from_code(code)?.eval_all<u64>(MARK_JS)? }
+
+// ---- JavaScript for the page ----
+
+/// Draws a box around each of `els`, and gives how many there are. The page can find the boxes in its document,
+/// and no event of the mouse can reach them.
+priv const MARK_JS: str = r#"(els => {
+  for (const el of els) {
+    const { x, y, width, height } = el.getBoundingClientRect(), doc = el.ownerDocument;
+    const host = doc.createElement("bloodwright-box"), frame = doc.createElement("div");
+    host.setAttribute("marks", "");
+    Object.assign(host.style, { all: "initial", position: "fixed", inset: "0", zIndex: "2147483647", pointerEvents: "none" });
+    Object.assign(frame.style, { position: "fixed", boxSizing: "border-box", left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px`, background: "rgba(200, 30, 45, 0.18)", outline: "2px solid rgb(200, 30, 45)", pointerEvents: "none" });
+    host.attachShadow({ mode: "closed" }).append(frame);
+    doc.documentElement.append(host);
+  }
+  return els.length;
+})(els)"#

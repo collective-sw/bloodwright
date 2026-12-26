@@ -312,7 +312,75 @@ priv fn list_js(how: str, texts: Vec<str>, options: ExpectOptions) -> str {
     "[${std.text.join([check_words_js(how, text, options) for text in texts], ",")}]"
 }
 
-// ---- JavaScript ----
+// ---- States right now ----
+
+/// Whether a checkbox, a radio button or a switch is checked. Waits only until the element exists,
+/// as do `is_disabled`, `is_editable` and `is_enabled`.
+pub fn Locator.is_checked(l: Locator) -> bool needs { Browser } fails { Error } { ask_state(l, "is_checked", "checked")? }
+
+/// Whether the element is disabled, by itself or by what it is in.
+pub fn Locator.is_disabled(l: Locator) -> bool needs { Browser } fails { Error } { ask_state(l, "is_disabled", "disabled")? }
+
+/// Whether the element is enabled and not `readonly`. What can never be edited is `Error.Selector`.
+pub fn Locator.is_editable(l: Locator) -> bool needs { Browser } fails { Error } { ask_state(l, "is_editable", "editable")? }
+
+pub fn Locator.is_enabled(l: Locator) -> bool needs { Browser } fails { Error } { ask_state(l, "is_enabled", "enabled")? }
+
+priv fn ask_state(l: Locator, action: str, state: str) -> bool needs { Browser } fails { Error } {
+    await_element(l, action, "$ASK_JS(${state_look(state).js})", state)?.value == .Some("yes")
+}
+
+// ---- The page ----
+
+/// What `Page.expect` can wait for. All of them also wait until the document is parsed.
+@derive(std.Eq, std.Show)
+pub enum PageCheck {
+    /// The title is this and nothing more. Space does not matter.
+    Title(str),
+    TitleMatching(str),
+    /// The address is this. One without a host, such as `/login`, is on the site of the page.
+    Url(str),
+    UrlContains(str),
+    UrlMatching(str),
+    /// The address fits a glob: `**` is anything, `*` anything but `/`, and `{a,b}` is either.
+    UrlGlob(str),
+}
+
+/// The check as messages show it: `Title("Inbox")`.
+pub fn PageCheck.to_string(c: PageCheck) -> str {
+    match c {
+        .Title(text) => "Title(${json_string(text)})",
+        .TitleMatching(pattern) => "TitleMatching(${json_string(pattern)})",
+        .Url(url) => "Url(${json_string(url)})",
+        .UrlContains(part) => "UrlContains(${json_string(part)})",
+        .UrlMatching(pattern) => "UrlMatching(${json_string(pattern)})",
+        .UrlGlob(glob) => "UrlGlob(${json_string(glob)})",
+    }
+}
+
+/// Waits until `check` holds for the page. Fails as `Locator.expect` does.
+pub fn Page.expect(p: Page, check: PageCheck, options: ExpectOptions = ExpectOptions {}) needs { Browser } fails { Error } {
+    expect_page(p, "expect(${quoted(check.to_string())})", check, options, true)?
+}
+
+pub fn Page.expect_not(p: Page, check: PageCheck, options: ExpectOptions = ExpectOptions {}) needs { Browser } fails { Error } {
+    expect_page(p, "expect_not(${quoted(check.to_string())})", check, options, false)?
+}
+
+priv fn expect_page(p: Page, action: str, check: PageCheck, options: ExpectOptions, holds: bool) needs { Browser } fails { Error } {
+    let (what, how, text) = match check {
+        .Title(text) => ("title", "exact", text.clone()),
+        .TitleMatching(pattern) => ("title", "pattern", pattern.clone()),
+        .Url(url) => ("URL", "exact", url.clone()),
+        .UrlContains(part) => ("URL", "has", part.clone()),
+        .UrlMatching(pattern) => ("URL", "pattern", pattern.clone()),
+        .UrlGlob(glob) => ("URL", "glob", glob.clone()),
+    }
+    let wait = Wait { heeds: heeds_overlays(p.session, action), ..wait_start(action, "", page_check_time(p)) }
+    let _ = wait_ready(mut wait, p.session, "$PAGE_CHECK_JS(\"$what\", ${check_words_js(how, text, options)}, $holds)")?
+}
+
+// ---- JavaScript for the page ----
 
 /// Ready when `look` is not. Tells what `look` saw.
 priv const OPPOSITE_JS: str = r#"(look => async (it, arg, tools) => {
@@ -400,79 +468,11 @@ priv const LOOK_FOR_VALUES: str = r#"(el, arg, { cut, matcher }) => {
   return { state: "other list", what, detail, value: JSON.stringify(wanted.map(([how, want, flags = ""]) => how === "pattern" ? `/${want}/${flags}` : want)) };
 }"#
 
-// ---- States right now ----
-
-/// Whether a checkbox, a radio button or a switch is checked. Waits only until the element exists,
-/// as do `is_disabled`, `is_editable` and `is_enabled`.
-pub fn Locator.is_checked(l: Locator) -> bool needs { Browser } fails { Error } { ask_state(l, "is_checked", "checked")? }
-
-/// Whether the element is disabled, by itself or by what it is in.
-pub fn Locator.is_disabled(l: Locator) -> bool needs { Browser } fails { Error } { ask_state(l, "is_disabled", "disabled")? }
-
-/// Whether the element is enabled and not `readonly`. What can never be edited is `Error.Selector`.
-pub fn Locator.is_editable(l: Locator) -> bool needs { Browser } fails { Error } { ask_state(l, "is_editable", "editable")? }
-
-pub fn Locator.is_enabled(l: Locator) -> bool needs { Browser } fails { Error } { ask_state(l, "is_enabled", "enabled")? }
-
-priv fn ask_state(l: Locator, action: str, state: str) -> bool needs { Browser } fails { Error } {
-    await_element(l, action, "$ASK_JS(${state_look(state).js})", state)?.value == .Some("yes")
-}
-
 /// Turns the answer of a look into a value that is there at once.
 priv const ASK_JS: str = r#"(look => (el, arg, tools) => {
   const now = look(el, arg, tools);
   return now.state === "unusable" ? now : { value: now.state ? "no" : "yes" };
 })"#
-
-// ---- The page ----
-
-/// What `Page.expect` can wait for. All of them also wait until the document is parsed.
-@derive(std.Eq, std.Show)
-pub enum PageCheck {
-    /// The title is this and nothing more. Space does not matter.
-    Title(str),
-    TitleMatching(str),
-    /// The address is this. One without a host, such as `/login`, is on the site of the page.
-    Url(str),
-    UrlContains(str),
-    UrlMatching(str),
-    /// The address fits a glob: `**` is anything, `*` anything but `/`, and `{a,b}` is either.
-    UrlGlob(str),
-}
-
-/// The check as messages show it: `Title("Inbox")`.
-pub fn PageCheck.to_string(c: PageCheck) -> str {
-    match c {
-        .Title(text) => "Title(${json_string(text)})",
-        .TitleMatching(pattern) => "TitleMatching(${json_string(pattern)})",
-        .Url(url) => "Url(${json_string(url)})",
-        .UrlContains(part) => "UrlContains(${json_string(part)})",
-        .UrlMatching(pattern) => "UrlMatching(${json_string(pattern)})",
-        .UrlGlob(glob) => "UrlGlob(${json_string(glob)})",
-    }
-}
-
-/// Waits until `check` holds for the page. Fails as `Locator.expect` does.
-pub fn Page.expect(p: Page, check: PageCheck, options: ExpectOptions = ExpectOptions {}) needs { Browser } fails { Error } {
-    expect_page(p, "expect(${quoted(check.to_string())})", check, options, true)?
-}
-
-pub fn Page.expect_not(p: Page, check: PageCheck, options: ExpectOptions = ExpectOptions {}) needs { Browser } fails { Error } {
-    expect_page(p, "expect_not(${quoted(check.to_string())})", check, options, false)?
-}
-
-priv fn expect_page(p: Page, action: str, check: PageCheck, options: ExpectOptions, holds: bool) needs { Browser } fails { Error } {
-    let (what, how, text) = match check {
-        .Title(text) => ("title", "exact", text.clone()),
-        .TitleMatching(pattern) => ("title", "pattern", pattern.clone()),
-        .Url(url) => ("URL", "exact", url.clone()),
-        .UrlContains(part) => ("URL", "has", part.clone()),
-        .UrlMatching(pattern) => ("URL", "pattern", pattern.clone()),
-        .UrlGlob(glob) => ("URL", "glob", glob.clone()),
-    }
-    let wait = Wait { heeds: heeds_overlays(p.session, action), ..wait_start(action, "", page_check_time(p)) }
-    let _ = wait_ready(mut wait, p.session, "$PAGE_CHECK_JS(\"$what\", ${check_words_js(how, text, options)}, $holds)")?
-}
 
 priv const PAGE_CHECK_JS: str = r##"((what, [how, want, flags = ""], holds) => {
   const url = what === "URL", now = url ? location.href : document.title.replace(/\s+/g, " ").trim();

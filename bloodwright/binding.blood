@@ -9,31 +9,6 @@ namespace bloodwright
 /// The one function that Chrome gives the page. All exposed functions go through it.
 priv const CALL_BINDING: str = "__bloodwright_call"
 
-/// Makes a function `name` that sends its arguments to the test and promises the answer.
-priv const EXPOSE_JS: str = r#"(name => {
-  const send = globalThis.__bloodwright_call;
-  if (!globalThis.__bloodwright_calls) {
-    const open = new Map();
-    Object.defineProperty(globalThis, "__bloodwright_calls", { value: {
-      last: 0,
-      open,
-      settle(id, good, value) {
-        const call = open.get(id);
-        if (!call) return false;
-        open.delete(id);
-        if (good) call.resolve(value); else call.reject(new Error(value));
-        return true;
-      },
-    } });
-  }
-  const calls = globalThis.__bloodwright_calls;
-  globalThis[name] = (...args) => new Promise((resolve, reject) => {
-    const text = JSON.stringify({ name, id: ++calls.last, args });
-    calls.open.set(calls.last, { resolve, reject });
-    send(text);
-  });
-})"#
-
 /// A call that the page has made of a function from `expose_function`. The page has a promise, which
 /// is open until `resolve` or `reject`.
 pub struct BindingCall {
@@ -197,3 +172,30 @@ priv fn settle_call(c: BindingCall, action: str, outcome: str) needs { Browser }
         .Err(e) => fail e,
     }
 }
+
+// ---- JavaScript for the page ----
+
+/// Makes a function `name` that sends its arguments to the test and promises the answer.
+priv const EXPOSE_JS: str = r#"(name => {
+  const send = globalThis.__bloodwright_call;
+  if (!globalThis.__bloodwright_calls) {
+    const open = new Map();
+    Object.defineProperty(globalThis, "__bloodwright_calls", { value: {
+      last: 0,
+      open,
+      settle(id, good, value) {
+        const call = open.get(id);
+        if (!call) return false;
+        open.delete(id);
+        if (good) call.resolve(value); else call.reject(new Error(value));
+        return true;
+      },
+    } });
+  }
+  const calls = globalThis.__bloodwright_calls;
+  globalThis[name] = (...args) => new Promise((resolve, reject) => {
+    const text = JSON.stringify({ name, id: ++calls.last, args });
+    calls.open.set(calls.last, { resolve, reject });
+    send(text);
+  });
+})"#

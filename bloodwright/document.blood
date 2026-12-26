@@ -40,19 +40,6 @@ pub fn Page.add_style_tag(p: Page, tag: StyleTag) needs { Browser } fails { Erro
     p.run("$ADD_TAG_JS(\"style\", ${json_string(text)}, $address, \"\")")?
 }
 
-/// What comes with its text has no `load`. A script runs as soon as it is in the document, and a
-/// module a little later.
-priv const ADD_TAG_JS: str = r#"((what, text, address, kind) => new Promise((done, failed) => {
-  const tag = document.createElement(what === "style" && address ? "link" : what);
-  if (kind) tag.type = kind;
-  if (address) { if (what === "style") { tag.rel = "stylesheet"; tag.href = text; } else tag.src = text; }
-  else tag.textContent = text;
-  tag.onload = () => done();
-  tag.onerror = () => failed(new Error(`the ${what} ${address ? `from ${text} ` : ""}could not be loaded`));
-  (document.head ?? document.documentElement).appendChild(tag);
-  if (!address) done();
-}))"#
-
 /// How far a navigation must have come before its call returns.
 @derive(Copy, Eq, Show)
 pub enum WaitUntil {
@@ -249,3 +236,18 @@ priv fn trip_end(p: Page, trip: Trip) -> Option<Response> needs { Browser } fail
     }
     .Some(answer_of(document))
 }
+
+// ---- JavaScript for the page ----
+
+/// What comes with its text has no `load`. A script runs as soon as it is in the document, and a
+/// module a little later.
+priv const ADD_TAG_JS: str = r#"((what, text, address, kind) => new Promise((done, failed) => {
+  const tag = document.createElement(what === "style" && address ? "link" : what);
+  if (kind) tag.type = kind;
+  if (address) { if (what === "style") { tag.rel = "stylesheet"; tag.href = text; } else tag.src = text; }
+  else tag.textContent = text;
+  tag.onload = () => done();
+  tag.onerror = () => failed(new Error(`the ${what} ${address ? `from ${text} ` : ""}could not be loaded`));
+  (document.head ?? document.documentElement).appendChild(tag);
+  if (!address) done();
+}))"#

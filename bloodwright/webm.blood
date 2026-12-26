@@ -152,63 +152,6 @@ priv fn ask_encoder(e: Encoder, js: str) -> Vec<WebmPicture> needs { Browser } f
     }
 }
 
-/// Sets up `window.film`. A picture that is smaller than the film is made as large as it can be, and lies
-/// at the top left on grey, as in the videos of Playwright. The quality is the same for each picture, so
-/// one that is like the last costs nothing.
-priv const ENCODER_JS: str = r#"(async (width, height) => {
-  if (!window.VideoEncoder) throw new Error("it has no encoder");
-  const config = { codec: "vp09.00.51.08", width, height, bitrateMode: "quantizer", latencyMode: "realtime" };
-  if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error(`it has no VP9 encoder for ${width} by ${height}`);
-  const canvas = new OffscreenCanvas(width, height), pen = canvas.getContext("2d", { alpha: false });
-  let made = [], broken = null;
-  const encoder = new VideoEncoder({
-    output: chunk => {
-      const bytes = new Uint8Array(chunk.byteLength);
-      chunk.copyTo(bytes);
-      let text = "";
-      for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
-      made.push({ at: Math.round(chunk.timestamp / 1000), key: chunk.type === "key", data: btoa(text) });
-    },
-    error: error => { broken = error; },
-  });
-  encoder.configure(config);
-  const take = () => {
-    if (broken) throw broken;
-    const all = made;
-    made = [];
-    return all;
-  };
-  window.film = {
-    add: async pictures => {
-      for (const [at, keyFrame, data] of pictures) {
-        if (broken) break;
-        if (data) {
-          const picture = await createImageBitmap(new Blob([Uint8Array.from(atob(data), letter => letter.charCodeAt(0))]));
-          const scale = Math.min(width / picture.width, height / picture.height);
-          pen.fillStyle = "gray";
-          pen.fillRect(0, 0, width, height);
-          // An odd side has lost a pixel.
-          const near = side => Math.abs(scale - 1) * side < 2;
-          if (near(picture.width) && near(picture.height)) pen.drawImage(picture, 0, 0);
-          else pen.drawImage(picture, 0, 0, picture.width * scale, picture.height * scale);
-          picture.close();
-        }
-        const frame = new VideoFrame(canvas, { timestamp: at * 1000 });
-        encoder.encode(frame, { keyFrame, vp9: { quantizer: 36 } });
-        frame.close();
-        while (encoder.encodeQueueSize > 8 && !broken) await new Promise(done => encoder.addEventListener("dequeue", done, { once: true }));
-      }
-      return take();
-    },
-    end: async () => {
-      await encoder.flush();
-      encoder.close();
-      return take();
-    },
-  };
-  return [];
-})"#
-
 /// `length` is in milliseconds. The first picture must be a key.
 priv fn webm_file(width: u64, height: u64, pictures: Vec<WebmPicture>, length: u64) -> Vec<u8> {
     // Each key begins a new part.
@@ -294,3 +237,62 @@ priv fn webm_signed(name: Vec<u8>, to: u64, from: u64) -> Vec<u8> {
     let back = from - to
     webm_box(name, [number_bytes((0xFFFF_FFFF_FFFF_FFFF - back) + 1, 8)])
 }
+
+// ---- JavaScript for the page ----
+
+/// Sets up `window.film`. A picture that is smaller than the film is made as large as it can be, and lies
+/// at the top left on grey, as in the videos of Playwright. The quality is the same for each picture, so
+/// one that is like the last costs nothing.
+priv const ENCODER_JS: str = r#"(async (width, height) => {
+  if (!window.VideoEncoder) throw new Error("it has no encoder");
+  const config = { codec: "vp09.00.51.08", width, height, bitrateMode: "quantizer", latencyMode: "realtime" };
+  if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error(`it has no VP9 encoder for ${width} by ${height}`);
+  const canvas = new OffscreenCanvas(width, height), pen = canvas.getContext("2d", { alpha: false });
+  let made = [], broken = null;
+  const encoder = new VideoEncoder({
+    output: chunk => {
+      const bytes = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(bytes);
+      let text = "";
+      for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      made.push({ at: Math.round(chunk.timestamp / 1000), key: chunk.type === "key", data: btoa(text) });
+    },
+    error: error => { broken = error; },
+  });
+  encoder.configure(config);
+  const take = () => {
+    if (broken) throw broken;
+    const all = made;
+    made = [];
+    return all;
+  };
+  window.film = {
+    add: async pictures => {
+      for (const [at, keyFrame, data] of pictures) {
+        if (broken) break;
+        if (data) {
+          const picture = await createImageBitmap(new Blob([Uint8Array.from(atob(data), letter => letter.charCodeAt(0))]));
+          const scale = Math.min(width / picture.width, height / picture.height);
+          pen.fillStyle = "gray";
+          pen.fillRect(0, 0, width, height);
+          // An odd side has lost a pixel.
+          const near = side => Math.abs(scale - 1) * side < 2;
+          if (near(picture.width) && near(picture.height)) pen.drawImage(picture, 0, 0);
+          else pen.drawImage(picture, 0, 0, picture.width * scale, picture.height * scale);
+          picture.close();
+        }
+        const frame = new VideoFrame(canvas, { timestamp: at * 1000 });
+        encoder.encode(frame, { keyFrame, vp9: { quantizer: 36 } });
+        frame.close();
+        while (encoder.encodeQueueSize > 8 && !broken) await new Promise(done => encoder.addEventListener("dequeue", done, { once: true }));
+      }
+      return take();
+    },
+    end: async () => {
+      await encoder.flush();
+      encoder.close();
+      return take();
+    },
+  };
+  return [];
+})"#

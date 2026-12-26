@@ -6,153 +6,6 @@
 
 namespace bloodwright
 
-/// `(tools => pick)`, where `tools` are those that `PROBE_JS` gives to a look. `ROLES_JS` must be there.
-///
-/// - `pick.own(el, plain)` gives the steps for `el` in its document, as `PROBE_JS` takes them. With `plain`
-///   they do not use the text of the element, for a check of that text.
-/// - `pick.frames(doc)` gives the steps that lead into `doc`: `steps`, `up` for how many frames they go
-///   through, and `rest` when a frame of another site is around the outermost.
-/// - `pick.into(frame)` gives the steps that lead into the document of an `<iframe>`.
-/// - `pick.code(steps)` writes steps as the calls of a locator in Blood.
-/// - `pick.quote(text)` writes a text as a literal in Blood.
-///
-/// The order: test id, role and name, label, placeholder, alt text, title, text, role, CSS by id or name.
-/// The first that matches only this element is it. Then the same in something around it, then the first
-/// with its place among the matches, and at last a path of CSS.
-priv const PICK_JS: str = r#"(({ cut, squeeze, fullText, around, resolve, about }) => {
-  const testId = globalThis.__bloodwrightTestId ?? "data-testid";
-  const above = el => el.parentElement ?? el.getRootNode().host ?? null;
-  const known = new Map();
-  // What `steps` find in the whole document. Those of one look are remembered.
-  const find = (steps, doc) => {
-    if (!known.has(doc)) known.set(doc, new Map());
-    const memory = known.get(doc), key = JSON.stringify(steps);
-    if (!memory.has(key)) {
-      const scopes = steps.length > 1 ? find(steps.slice(0, -1), doc) : [doc];
-      let found = [];
-      if (scopes.length) try { found = resolve(steps.slice(-1), scopes).found; } catch {}
-      memory.set(key, found);
-    }
-    return memory.get(key);
-  };
-  const isOnly = (steps, el) => { const found = find(steps, el.ownerDocument); return found.length === 1 && found[0] === el; };
-  const shorten = (text, max) => {
-    const start = cut(text, max);
-    if (start === text) return text;
-    const end = start.lastIndexOf(" ");
-    return end > max / 2 ? start.slice(0, end) : start;
-  };
-  // A part of the text in any case is easier to read. The whole text tells more apart.
-  const wordsFor = text => text === shorten(text, 80) ? [["part", text], ["exact", text]] : [["part", shorten(text, 80)]];
-  const textOf = el => squeeze(fullText(el) ?? "");
-  const isEditable = el => el.isContentEditable || ["textarea", "select"].includes(el.localName) || el.localName === "input" && !["submit", "button"].includes(el.type);
-  // By what a person sees or hears of the element, the best first.
-  const names = (el, plain) => {
-    const list = [], own = textOf(el), role = about.inTree(el) ? about.roleOf(el) : "";
-    const fits = text => text && !(plain && own && (own.includes(text) || text.includes(own)));
-    const id = el.getAttribute(testId);
-    if (id) list.push([["test id", id, null]]);
-    const name = role ? squeeze(about.nameOf(el)) : "";
-    if (fits(name)) for (const words of wordsFor(name)) list.push([["role", role, null], ["name", words, null]]);
-    if (el.matches(`[aria-label], [aria-labelledby], ${about.LABELABLE}`)) {
-      for (const label of about.labelsOf(el, fullText).map(squeeze).filter(fits)) for (const words of wordsFor(label)) list.push([["label", words, null]]);
-    }
-    for (const attribute of ["placeholder", "alt", "title"]) {
-      const text = squeeze(el.getAttribute(attribute) ?? "");
-      if (fits(text)) for (const words of wordsFor(text)) list.push([["attribute", [attribute, words], null]]);
-    }
-    if (!plain && own && own.length <= 400 && !isEditable(el)) for (const words of wordsFor(own)) list.push([words[0] === "part" ? ["text", words[1], null] : ["words", words, null]]);
-    if (role) list.push([["role", role, null]]);
-    return list;
-  };
-  // An id with many digits in it is made by a program, and another one next time.
-  const idCss = el => {
-    const id = el.getAttribute("id") ?? "";
-    return /^[A-Za-z_][\w-]*$/.test(id) && !/\d{3}|(?=[a-f]*\d)[0-9a-f]{6}/i.test(id) ? `#${id}` : "";
-  };
-  const attributeCss = (el, name) => {
-    const value = el.getAttribute(name);
-    return value && !/[\n\r\f]/.test(value) ? `${CSS.escape(el.localName)}[${name}="${value.replace(/["\\]/g, "\\$&")}"]` : "";
-  };
-  const marks = el => [idCss(el), ["button", "form", "input", "select", "textarea"].includes(el.localName) ? attributeCss(el, "name") : ""].filter(Boolean).map(css => [["css", css, null]]);
-  // What an element around the one that is meant is known by.
-  const places = (el, plain, inner) => {
-    const list = names(el, plain).filter(([[kind], name]) => ["test id", "label"].includes(kind) || kind === "role" && name);
-    const role = about.inTree(el) ? about.roleOf(el) : "";
-    if (["article", "gridcell", "group", "listitem", "row"].includes(role)) {
-      const heading = [...el.querySelectorAll("h1, h2, h3, h4, h5, h6, th, td, strong, b, label, a[href]")].find(one => textOf(one) && !one.contains(inner) && !inner.contains(one));
-      const own = textOf(inner), whole = textOf(el);
-      for (const text of [heading ? textOf(heading) : "", whole.length <= 200 ? whole : ""]) {
-        if (text && !(plain && own && text.includes(own))) list.push([["role", role, null], ["has text", ["part", shorten(text, 50)], null]]);
-      }
-    }
-    return list;
-  };
-  const path = el => {
-    const parts = [];
-    for (let at = el; at; at = above(at)) {
-      const same = [...at.parentNode?.children ?? []].filter(one => one.localName === at.localName);
-      parts.unshift(idCss(at) || CSS.escape(at.localName) + (same.length > 1 ? `:nth-of-type(${same.indexOf(at) + 1})` : ""));
-      const steps = [["css", parts.join(" > "), null]];
-      if (isOnly(steps, el)) return steps;
-    }
-    return [["css", "*", find([["css", "*", null]], el.ownerDocument).indexOf(el)]];
-  };
-  const own = (el, plain = false) => {
-    const first = names(el, plain);
-    for (const steps of [...first, ...marks(el)]) if (isOnly(steps, el)) return steps;
-    const outer = [];
-    for (let at = around(el); at && at !== el.ownerDocument.documentElement && outer.length < 12; at = around(at)) if (at.localName !== "body") outer.push(at);
-    for (const placesOf of [at => places(at, plain, el), marks]) {
-      for (const at of outer) for (const place of placesOf(at)) {
-        if (find(place, el.ownerDocument).length > 20) continue;
-        for (const steps of first) if (isOnly([...place, ...steps], el)) return [...place, ...steps];
-      }
-    }
-    for (const steps of first) {
-      const index = find(steps, el.ownerDocument).indexOf(el);
-      if (index >= 0) return [...steps.slice(0, -1), [...steps.at(-1).slice(0, 2), index]];
-    }
-    return path(el);
-  };
-  const frameSteps = frame => {
-    for (const css of [attributeCss(frame, "name"), attributeCss(frame, "title"), idCss(frame), attributeCss(frame, testId), frame.localName, attributeCss(frame, "src")]) {
-      if (css && isOnly([["css", css, null]], frame)) return [["frame", css, null]];
-    }
-    const [[, css, index]] = path(frame);
-    return index === null ? [["frame", css, null]] : [["css", css, index], ["enter", null, null]];
-  };
-  const frames = doc => {
-    const steps = [];
-    let up = 0, view = doc.defaultView;
-    for (;;) {
-      let frame = null;
-      try { frame = view?.frameElement; } catch {}
-      if (!frame) return { steps, up, rest: !!view && view.parent !== view };
-      steps.unshift(...frameSteps(frame));
-      up++;
-      view = frame.ownerDocument.defaultView;
-    }
-  };
-  const quote = text => `"${text.toWellFormed().replace(/["\\]/g, "\\$&").replace(/\$/g, "$$$$").replace(/[\x00-\x1f\x7f]/g, c => ({ "\n": "\\n", "\r": "\\r", "\t": "\\t" })[c] ?? `\\u{${c.codePointAt(0).toString(16)}}`)}"`;
-  const call = (name, [how, text]) => `${name}${how === "exact" ? "_exact" : ""}(${quote(text)})`;
-  const CALLS = {
-    "css": css => `locator(${quote(css)})`,
-    "frame": css => `frame_locator(${quote(css)})`,
-    "enter": () => "content_frame()",
-    "test id": id => `by_test_id(${quote(id)})`,
-    "role": role => `by_role(${quote(role)})`,
-    "name": words => call("named", words),
-    "label": words => call("by_label", words),
-    "attribute": ([name, words]) => call(name === "alt" ? "by_alt_text" : `by_${name}`, words),
-    "text": text => `by_text(${quote(text)})`,
-    "words": words => call("by_text", words),
-    "has text": words => call("filter_text", words),
-  };
-  const code = steps => steps.map(([kind, want, index]) => CALLS[kind](want) + (index === null ? "" : `.nth(${index})`)).join(".");
-  return { own, frames, into: frameSteps, code, quote };
-})"#
-
 /// The look that gives the locator of an element. The argument is `plain` for one without its text.
 priv fn look_pick() -> str {
     "(el, how, tools) => { const pick = $PICK_JS(tools), { steps, up, rest } = pick.frames(el.ownerDocument); return { value: pick.code([...steps, ...pick.own(el, how === \"plain\")]), count: up, detail: rest ? \"rest\" : \"\" }; }"
@@ -426,3 +279,152 @@ priv fn read_raw_text(mut r: CodeReader) -> str fails { Error } {
     r.at += length + end.len()
     rest[0..length].clone()
 }
+
+// ---- JavaScript for the page ----
+
+/// `(tools => pick)`, where `tools` are those that `PROBE_JS` gives to a look. `ROLES_JS` must be there.
+///
+/// - `pick.own(el, plain)` gives the steps for `el` in its document, as `PROBE_JS` takes them. With `plain`
+///   they do not use the text of the element, for a check of that text.
+/// - `pick.frames(doc)` gives the steps that lead into `doc`: `steps`, `up` for how many frames they go
+///   through, and `rest` when a frame of another site is around the outermost.
+/// - `pick.into(frame)` gives the steps that lead into the document of an `<iframe>`.
+/// - `pick.code(steps)` writes steps as the calls of a locator in Blood.
+/// - `pick.quote(text)` writes a text as a literal in Blood.
+///
+/// The order: test id, role and name, label, placeholder, alt text, title, text, role, CSS by id or name.
+/// The first that matches only this element is it. Then the same in something around it, then the first
+/// with its place among the matches, and at last a path of CSS.
+priv const PICK_JS: str = r#"(({ cut, squeeze, fullText, around, resolve, about }) => {
+  const testId = globalThis.__bloodwrightTestId ?? "data-testid";
+  const above = el => el.parentElement ?? el.getRootNode().host ?? null;
+  const known = new Map();
+  // What `steps` find in the whole document. Those of one look are remembered.
+  const find = (steps, doc) => {
+    if (!known.has(doc)) known.set(doc, new Map());
+    const memory = known.get(doc), key = JSON.stringify(steps);
+    if (!memory.has(key)) {
+      const scopes = steps.length > 1 ? find(steps.slice(0, -1), doc) : [doc];
+      let found = [];
+      if (scopes.length) try { found = resolve(steps.slice(-1), scopes).found; } catch {}
+      memory.set(key, found);
+    }
+    return memory.get(key);
+  };
+  const isOnly = (steps, el) => { const found = find(steps, el.ownerDocument); return found.length === 1 && found[0] === el; };
+  const shorten = (text, max) => {
+    const start = cut(text, max);
+    if (start === text) return text;
+    const end = start.lastIndexOf(" ");
+    return end > max / 2 ? start.slice(0, end) : start;
+  };
+  // A part of the text in any case is easier to read. The whole text tells more apart.
+  const wordsFor = text => text === shorten(text, 80) ? [["part", text], ["exact", text]] : [["part", shorten(text, 80)]];
+  const textOf = el => squeeze(fullText(el) ?? "");
+  const isEditable = el => el.isContentEditable || ["textarea", "select"].includes(el.localName) || el.localName === "input" && !["submit", "button"].includes(el.type);
+  // By what a person sees or hears of the element, the best first.
+  const names = (el, plain) => {
+    const list = [], own = textOf(el), role = about.inTree(el) ? about.roleOf(el) : "";
+    const fits = text => text && !(plain && own && (own.includes(text) || text.includes(own)));
+    const id = el.getAttribute(testId);
+    if (id) list.push([["test id", id, null]]);
+    const name = role ? squeeze(about.nameOf(el)) : "";
+    if (fits(name)) for (const words of wordsFor(name)) list.push([["role", role, null], ["name", words, null]]);
+    if (el.matches(`[aria-label], [aria-labelledby], ${about.LABELABLE}`)) {
+      for (const label of about.labelsOf(el, fullText).map(squeeze).filter(fits)) for (const words of wordsFor(label)) list.push([["label", words, null]]);
+    }
+    for (const attribute of ["placeholder", "alt", "title"]) {
+      const text = squeeze(el.getAttribute(attribute) ?? "");
+      if (fits(text)) for (const words of wordsFor(text)) list.push([["attribute", [attribute, words], null]]);
+    }
+    if (!plain && own && own.length <= 400 && !isEditable(el)) for (const words of wordsFor(own)) list.push([words[0] === "part" ? ["text", words[1], null] : ["words", words, null]]);
+    if (role) list.push([["role", role, null]]);
+    return list;
+  };
+  // An id with many digits in it is made by a program, and another one next time.
+  const idCss = el => {
+    const id = el.getAttribute("id") ?? "";
+    return /^[A-Za-z_][\w-]*$/.test(id) && !/\d{3}|(?=[a-f]*\d)[0-9a-f]{6}/i.test(id) ? `#${id}` : "";
+  };
+  const attributeCss = (el, name) => {
+    const value = el.getAttribute(name);
+    return value && !/[\n\r\f]/.test(value) ? `${CSS.escape(el.localName)}[${name}="${value.replace(/["\\]/g, "\\$&")}"]` : "";
+  };
+  const marks = el => [idCss(el), ["button", "form", "input", "select", "textarea"].includes(el.localName) ? attributeCss(el, "name") : ""].filter(Boolean).map(css => [["css", css, null]]);
+  // What an element around the one that is meant is known by.
+  const places = (el, plain, inner) => {
+    const list = names(el, plain).filter(([[kind], name]) => ["test id", "label"].includes(kind) || kind === "role" && name);
+    const role = about.inTree(el) ? about.roleOf(el) : "";
+    if (["article", "gridcell", "group", "listitem", "row"].includes(role)) {
+      const heading = [...el.querySelectorAll("h1, h2, h3, h4, h5, h6, th, td, strong, b, label, a[href]")].find(one => textOf(one) && !one.contains(inner) && !inner.contains(one));
+      const own = textOf(inner), whole = textOf(el);
+      for (const text of [heading ? textOf(heading) : "", whole.length <= 200 ? whole : ""]) {
+        if (text && !(plain && own && text.includes(own))) list.push([["role", role, null], ["has text", ["part", shorten(text, 50)], null]]);
+      }
+    }
+    return list;
+  };
+  const path = el => {
+    const parts = [];
+    for (let at = el; at; at = above(at)) {
+      const same = [...at.parentNode?.children ?? []].filter(one => one.localName === at.localName);
+      parts.unshift(idCss(at) || CSS.escape(at.localName) + (same.length > 1 ? `:nth-of-type(${same.indexOf(at) + 1})` : ""));
+      const steps = [["css", parts.join(" > "), null]];
+      if (isOnly(steps, el)) return steps;
+    }
+    return [["css", "*", find([["css", "*", null]], el.ownerDocument).indexOf(el)]];
+  };
+  const own = (el, plain = false) => {
+    const first = names(el, plain);
+    for (const steps of [...first, ...marks(el)]) if (isOnly(steps, el)) return steps;
+    const outer = [];
+    for (let at = around(el); at && at !== el.ownerDocument.documentElement && outer.length < 12; at = around(at)) if (at.localName !== "body") outer.push(at);
+    for (const placesOf of [at => places(at, plain, el), marks]) {
+      for (const at of outer) for (const place of placesOf(at)) {
+        if (find(place, el.ownerDocument).length > 20) continue;
+        for (const steps of first) if (isOnly([...place, ...steps], el)) return [...place, ...steps];
+      }
+    }
+    for (const steps of first) {
+      const index = find(steps, el.ownerDocument).indexOf(el);
+      if (index >= 0) return [...steps.slice(0, -1), [...steps.at(-1).slice(0, 2), index]];
+    }
+    return path(el);
+  };
+  const frameSteps = frame => {
+    for (const css of [attributeCss(frame, "name"), attributeCss(frame, "title"), idCss(frame), attributeCss(frame, testId), frame.localName, attributeCss(frame, "src")]) {
+      if (css && isOnly([["css", css, null]], frame)) return [["frame", css, null]];
+    }
+    const [[, css, index]] = path(frame);
+    return index === null ? [["frame", css, null]] : [["css", css, index], ["enter", null, null]];
+  };
+  const frames = doc => {
+    const steps = [];
+    let up = 0, view = doc.defaultView;
+    for (;;) {
+      let frame = null;
+      try { frame = view?.frameElement; } catch {}
+      if (!frame) return { steps, up, rest: !!view && view.parent !== view };
+      steps.unshift(...frameSteps(frame));
+      up++;
+      view = frame.ownerDocument.defaultView;
+    }
+  };
+  const quote = text => `"${text.toWellFormed().replace(/["\\]/g, "\\$&").replace(/\$/g, "$$$$").replace(/[\x00-\x1f\x7f]/g, c => ({ "\n": "\\n", "\r": "\\r", "\t": "\\t" })[c] ?? `\\u{${c.codePointAt(0).toString(16)}}`)}"`;
+  const call = (name, [how, text]) => `${name}${how === "exact" ? "_exact" : ""}(${quote(text)})`;
+  const CALLS = {
+    "css": css => `locator(${quote(css)})`,
+    "frame": css => `frame_locator(${quote(css)})`,
+    "enter": () => "content_frame()",
+    "test id": id => `by_test_id(${quote(id)})`,
+    "role": role => `by_role(${quote(role)})`,
+    "name": words => call("named", words),
+    "label": words => call("by_label", words),
+    "attribute": ([name, words]) => call(name === "alt" ? "by_alt_text" : `by_${name}`, words),
+    "text": text => `by_text(${quote(text)})`,
+    "words": words => call("by_text", words),
+    "has text": words => call("filter_text", words),
+  };
+  const code = steps => steps.map(([kind, want, index]) => CALLS[kind](want) + (index === null ? "" : `.nth(${index})`)).join(".");
+  return { own, frames, into: frameSteps, code, quote };
+})"#

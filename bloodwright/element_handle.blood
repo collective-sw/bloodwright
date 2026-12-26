@@ -22,15 +22,6 @@ pub struct ElementHandle { priv owner: Page, priv key: str, priv call: str }
 
 // ---- The table ----
 
-/// Puts a thing into the table of the page and gives its key. The mark in it is of this document alone, so
-/// a handle of an earlier document finds nothing, and not something else.
-priv const KEEP_JS: str = r#"(thing => {
-  const store = globalThis[Symbol.for("bloodwright.kept")] ??= { mark: [...crypto.getRandomValues(new Uint32Array(2))].join("-"), last: 0, things: new Map() };
-  const key = `${store.mark}-${++store.last}`;
-  store.things.set(key, thing);
-  return key;
-})"#
-
 priv fn kept_js(key: str) -> str { "globalThis[Symbol.for('bloodwright.kept')]?.things.get(${json_string(key)})" }
 
 priv fn take_kept_js(key: str) -> str {
@@ -531,6 +522,17 @@ pub fn ElementHandle.wait_for_state(h: ElementHandle, state: ElementState) needs
     }
     expect_as(held(h, state != .Hidden), action, check, ExpectOptions {}, true)?
 }
+
+// ---- JavaScript for the page ----
+
+/// Puts a thing into the table of the page and gives its key. The mark in it is of this document alone, so
+/// a handle of an earlier document finds nothing, and not something else.
+priv const KEEP_JS: str = r#"(thing => {
+  const store = globalThis[Symbol.for("bloodwright.kept")] ??= { mark: [...crypto.getRandomValues(new Uint32Array(2))].join("-"), last: 0, things: new Map() };
+  const key = `${store.mark}-${++store.last}`;
+  store.things.set(key, thing);
+  return key;
+})"#
 
 /// As the start of `LOOK_ACTIONABLE`: visible, and in one place from one frame to the next.
 priv const LOOK_STABLE: str = r#"async (el, _, { hiddenWhy, atRest }) => {
