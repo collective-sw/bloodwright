@@ -127,7 +127,11 @@ priv fn run_watched(plan: Plan, look: Look, watch: Watch) -> u8
     // A file that does not compile takes all tests with it.
     let refused: Vec<str> = [r.why.clone() for r in verdict.refusals if !r.why.contains("no matching tests")]
     if !refused.is_empty() { fail Trouble { message: "the tests cannot be listed:\n${std.text.join(refused, "\n")}" } }
-    report.cases = pick_cases(plan, listed_tests(verdict), find_places(plan.root, [plan.output.clone()])?, narrowing(plan, watch)?)?
+    let narrowed = match move narrowing(plan, watch)? {
+        .Ok(n) => n,
+        .Err(why) => { std.sys.Stdio.eprintln("Error: ${halt_text(why, plan)}"); return halt_code(why) },
+    }
+    report.cases = pick_cases(plan, listed_tests(verdict), find_places(plan.root, [plan.output.clone()])?, narrowed)?
     if report.cases.is_empty() && !plan.pass_with_no_tests { fail Trouble { message: "no tests found" } }
     if plan.list {
         say(if has_ui_events(plan.reporters) { "$EVENT_MARK${begin_event(report, std.json.Value.Null)}\n" } else { list_text(report) })
@@ -207,29 +211,34 @@ priv fn empty_report(plan: Plan) -> Report needs { std.sys.Clock } {
     }
 }
 
-/// Reads what the filters need from the disk and from git.
-priv fn narrowing(plan: Plan, watch: Watch) -> Narrowing needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Trouble } {
+/// Reads what the filters need from the disk and from git. `.Err`: the run was stopped meanwhile.
+priv fn narrowing(plan: Plan, watch: Watch) -> Result<Narrowing, Halt> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Trouble } {
     let n = Narrowing {}
     if plan.last_failed { n.failed_ids = .Some(read_last_failed(plan.output)) }
     if plan.only_changed is .Some(since) {
         let files = changed_files(plan.root, since)?
-        n.reached = tests_that_use(plan.root, files, watch)?
+        n.reached = match move tests_that_use(plan.root, files, watch)? {
+            .Ok(names) => names,
+            .Err(why) => return .Err(why),
+        }
         n.changed = .Some(files)
     }
     for p in plan.projects { if p.respect_git_ignore && n.ignored.is_empty() { n.ignored = ignored_files(plan.root)? } }
     if plan.test_list is .Some(path) { n.names = .Some(read_test_list(below(plan.root, path))?) }
     if plan.test_list_invert is .Some(path) { n.left_out = read_test_list(below(plan.root, path))? }
-    n
+    .Ok(n)
 }
 
-/// The names of the tests that use what is in `files`, however far away. `blood test` knows.
-priv fn tests_that_use(root: str, files: Vec<str>, watch: Watch) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Trouble } {
+/// The names of the tests that use what is in `files`, however far away. `blood test` knows. `.Err`: the
+/// run was stopped while it was asked.
+priv fn tests_that_use(root: str, files: Vec<str>, watch: Watch) -> Result<Vec<str>, Halt> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Trouble } {
     let words: Vec<str> = ["--list", "--all-reaching"]
     for f in files { if f.ends_with(".blood") && !f.ends_with("package.blood") && (std.sys.Fs.exists("$root/$f") ?? false) { words.push(f.clone()) } }
-    if words.len() == 2 { return [] }
+    if words.len() == 2 { return .Ok([]) }
     match ask_and_wait(root, words, watch)? {
-        .Done { verdict } => [t.name.clone() for t in listed_tests(verdict)],
-        _ => fail Trouble { message: "--only-changed: stopped" },
+        .Done { verdict } => .Ok([t.name.clone() for t in listed_tests(verdict)]),
+        .Stopped { why } => .Err(why),
+        .Enough => fail Trouble { message: "--only-changed: stopped" },
     }
 }
 

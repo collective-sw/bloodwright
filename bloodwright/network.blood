@@ -341,7 +341,7 @@ priv fn seen_requests(p: Page, wanted: RequestPattern) -> str needs { Browser } 
         let last = all[all.len() - 1].clone()
         return "no request fits; the last one was ${last.request.method} ${quoted(last.request.url)}"
     }
-    let open = ["" for one in fitting if one.status.is_none()].len()
+    let open = fitting.count({ one => one.status.is_none() })
     if open > 0 { "$open of ${fitting.len()} fitting requests had no answer" } else { "all ${fitting.len()} fitting requests were returned before" }
 }
 

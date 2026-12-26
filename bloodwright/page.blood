@@ -215,7 +215,7 @@ pub fn Page.go_forward(p: Page) needs { Browser } fails { Error } {
 }
 
 priv fn step_to(p: Page, action: str, history: History, index: u64) needs { Browser } fails { Error } {
-    tape_call(p.session, if action == "go_back" { "go_back" } else { "go_forward" })
+    tape_call(p.session, action)
     tape_over(try walk_to(p, action, history, index))?
 }
 

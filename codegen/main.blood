@@ -10,8 +10,7 @@ const LOOK_MS: u64 = 40
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let args: Vec<str> = []
-        while std.sys.Env.arg(args.len()) is .Some(word) { args.push(word.clone()) }
+        let args = std.os.args()
         try {
             let o = read_options(args)?
             if o.help { std.sys.Stdio.write_out(USAGE)?; return 0 }

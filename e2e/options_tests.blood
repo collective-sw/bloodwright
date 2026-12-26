@@ -63,6 +63,11 @@ test "modifiers are held during an action and free after it" {
         assert page.eval<str>("held")? == "S"
         assert page.eval<Vec<f64>>("moves.at(-1)")? == [130.0, 62.0]
         assert page.eval<Vec<str>>("down")? == ["Shift S", "-Shift"]
+        // A key that the test holds down itself is not pressed again, and above all not let go.
+        page.key_down("Shift")?
+        assert click_with(pad, bloodwright.ClickOptions { modifiers: [.Shift] }, "4")? == "S, S, S"
+        assert page.eval<Vec<str>>("down")?.is_empty()
+        page.key_up("Shift")?
         context.close()?
     }
 }

@@ -97,6 +97,9 @@ test "a web server is on this machine" {
     assert parse_url("http://localhost:3000")? == Address { host: "localhost", port: 3000, path: "/" }
     assert parse_url("http://127.0.0.1/a?b=1")? == Address { host: "127.0.0.1", port: 80, path: "/a?b=1" }
     assert parse_url("http://[::1]:81?x")? == Address { host: "[::1]", port: 81, path: "/?x" }
+    assert parse_url("http://localhost:3000?next=/a")? == Address { host: "localhost", port: 3000, path: "/?next=/a" }
+    assert status_of("HTTP/1.1 204 No Content") == 204
+    assert status_of(std.text.from_utf8_lossy([72, 84, 84, 80, 47, 255, 255, 255, 255, 255, 255, 255])) == 0
     assert parse_url("https://localhost")? == Address { host: "localhost", port: 443, path: "/", secure: true }
     assert parse_url("https://localhost:8443/up")? == Address { host: "localhost", port: 8443, path: "/up", secure: true }
     assert url_error("ftp://localhost") == "webServer: \"ftp://localhost\" must start with http:// or https://"

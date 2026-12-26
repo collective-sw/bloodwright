@@ -23,8 +23,7 @@ priv fn json_status(c: Case) -> str {
 priv fn error_place(error: str, c: Case) -> Option<(str, u64)> {
     for line in error.lines() {
         for word in line.split(" ") {
-            let at = word.find(".blood:") ?? std.u64.MAX
-            if at == std.u64.MAX { continue }
+            let at = word.find(".blood:") ?? continue
             let start: u64 = if word.starts_with("(") { 1 } else { 0 }
             let end = at + 7
             while end < word.len() && word.byte(end) >= '0' && word.byte(end) <= '9' { end += 1 }
@@ -186,7 +185,7 @@ priv fn settings_json(plan: Plan) -> str {
     let w = std.json.Writer.new()
     w.object() { mut w =>
         w.field_bool("forbidOnly", plan.forbid_only)
-        w.field_bool("fullyParallel", true)
+        w.field_bool("fullyParallel", plan.projects.all({ p => p.fully_parallel }))
         w.field_array("globalSetup") { mut w => for one in plan.global_setup { w.str(one) } }
         w.field_array("globalTeardown") { mut w => for one in plan.global_teardown { w.str(one) } }
         w.field_u64("globalTimeout", plan.global_timeout_ms)

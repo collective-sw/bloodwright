@@ -708,6 +708,11 @@ priv fn settle_paused(r: PausedRoute, verdict: Verdict) needs { Browser } fails 
 // ---- With a RouteHandler -------------------------------------------------------------------------------
 
 /// `Browser.Live` for tests with a `RouteHandler`: routes with the reply `.Ask` ask that one.
+///
+/// It is `Browser.Live` once more, line for line, but for the handler that `call` and `pause` pass on and
+/// for what `page_state` says of it. A layer cannot take the handler as a value, because it needs a service,
+/// and a layer over `Browser.Live` could not reach into the wait for a reply, where the handler is asked.
+/// `tools/check-browser-layers.sh` fails when the two differ in anything else.
 pub layer Browser.Answering: Browser needs { Wire, std.sys.Clock, RouteHandler } {
     let mux: std.sync.Shared<std.sync.Mutex<Mux>> = shared_mux()
     defer free_mux(move mux)
@@ -725,11 +730,7 @@ pub layer Browser.Answering: Browser needs { Wire, std.sys.Clock, RouteHandler }
     fn pause(ms: u64) fails { Error } {
         try { live_pause(mux, ms, true, { request => RouteHandler.answer(request) })? } catch { e => fail lost_during(mux, e, "pause") }
     }
-    fn page_state(session: str) -> PageState {
-        let state = std.sync.Shared.with_mutex(mux) { mut m => mux_page_state(mut m, split_session(session).0) }
-        state.asks = true
-        state
-    }
+    fn page_state(session: str) -> PageState { live_page_state(mux, session, true) }
     fn change_page(session: str, move change: PageChange) {
         std.sync.Shared.with_mutex(mux) { mut m => mux_change_page(mut m, split_session(session).0, move change) }
     }
@@ -775,14 +776,14 @@ pub layer Browser.Answering: Browser needs { Wire, std.sys.Clock, RouteHandler }
     fn engine(name: str) -> Option<str> {
         std.sync.Shared.with_mutex(mux) { mut m => life_engine(m.life, name) }
     }
-    fn owns_browser() -> bool { Wire.owns_browser() }
-    fn launch_proxy() -> Option<Proxy> { Wire.launch_proxy() }
     fn is_stepping() -> bool {
         std.sync.Shared.with_mutex(mux) { mut m => m.life.stepping.is_some() }
     }
     fn stepping() -> Option<Inspector> {
         std.sync.Shared.with_mutex(mux) { mut m => m.life.stepping.clone() }
     }
+    fn owns_browser() -> bool { Wire.owns_browser() }
+    fn launch_proxy() -> Option<Proxy> { Wire.launch_proxy() }
     fn is_taping() -> bool { live_taping(mux) }
     fn tape(move note: TapeNote) { live_tape(mux, move note) }
     fn look_at(page: str, target: str) fails { Error } { look_all_over(mux, page, target)? }

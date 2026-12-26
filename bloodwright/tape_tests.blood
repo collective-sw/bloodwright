@@ -136,3 +136,23 @@ test "steps are written in the order in which they began" {
     let text = trace_text(context, tape)
     assert (index_of(text, "Frame") ?? 0) < (index_of(text, "Dialog") ?? 0) && text.contains("Dialog")
 }
+
+@tag("unit")
+test "what a call within a step says of itself is not added to the step" {
+    let m = Mux { last_id: 0, events: [], crashed: [], pages: [] }
+    studio_note(mut m, .Started(a_tape(TraceRecording {})), 1.0, 1.0)
+    studio_note(mut m, .Begin(TapeStep { held: true, context: "C1", ..taped_step("", "goto(url)", "http://h/") }), 2.0, 2.0)
+    studio_note(mut m, .Param { name: "own", value: "\"1\"" }, 2.0, 2.0)
+    // A wait for a locator that the call makes on its way.
+    studio_note(mut m, .Begin(wait_step("click", "locator(\"#a\")")), 3.0, 3.0)
+    studio_note(mut m, .Param { name: "value", value: "\"inner\"" }, 3.0, 3.0)
+    let .Some(step) = running(mut m.studio) else { assert false; return }
+    assert [name.clone() for (name, _) in step.params] == ["url", "own"]
+    put_back(mut m.studio, step)
+    studio_note(mut m, .End(.None), 4.0, 4.0)
+    // The next step is one of its own again.
+    studio_note(mut m, .Begin(TapeStep { context: "C1", ..wait_step("click", "locator(\"#b\")") }), 5.0, 5.0)
+    studio_note(mut m, .Param { name: "value", value: "\"mine\"" }, 5.0, 5.0)
+    let .Some(next) = running(mut m.studio) else { assert false; return }
+    assert [name.clone() for (name, _) in next.params] == ["selector", "value"]
+}

@@ -44,6 +44,8 @@ test "a place has its column, the name of its helper and whether it has a time" 
     assert [p.timed for p in found] == [false, true, false, false, false, false]
     assert [p.helper.clone() for p in found] == ["", "", "", "", "list > sorts", ""]
     assert places_in("a", "namespace a\ntest \"x\" {\n  run_test(\"at $${n}\") {}\n}")[0].helper == ""
+    // A helper that is called after the end of a test is not that of the test.
+    assert [p.helper.clone() for p in places_in("a", "namespace a\ntest \"x\" {\n  check()\n}\nfn later() { run_test(\"y\") {} }\ntest \"z\" {\n  run_test(\"own\") {}\n}")] == ["", "own"]
 }
 
 test "a tag speaks for its group and the groups in it, and the inner one wins" {

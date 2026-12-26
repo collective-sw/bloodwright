@@ -252,6 +252,7 @@ const bloodwright = (() => {
         }
         const near = step => pictures.filter(one => one.timestamp <= step.endTime).at(-1) ?? pictures[0]
         const show = step => {
+            if (!step) return
             chosen = step
             for (const [one, button] of buttons) button.setAttribute("aria-pressed", one === step)
             const film = near(step)
@@ -283,7 +284,7 @@ const bloodwright = (() => {
             return el("li", {}, button)
         }))
         const film = el("div", { class: "film" }, strip.map(one => {
-            const button = el("button", { type: "button", "aria-label": `The page after ${took(one.timestamp - t.start)}`, onclick: () => show(order.map(s => s[0]).filter(s => s.startTime <= one.timestamp).at(-1) ?? order[0][0]) }, el("img", { alt: "", src: jpeg(one) }))
+            const button = el("button", { type: "button", "aria-label": `The page after ${took(one.timestamp - t.start)}`, onclick: () => show(order.map(s => s[0]).filter(s => s.startTime <= one.timestamp).at(-1) ?? order[0]?.[0]) }, el("img", { alt: "", src: jpeg(one) }))
             thumbs.set(one, button)
             return button
         }))

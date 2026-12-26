@@ -50,6 +50,7 @@ pub fn merge_reports(parts: Vec<Report>) -> Report {
         all.started_ms = std.num.min(all.started_ms, part.started_ms)
         all.duration_ms = std.num.max(all.duration_ms, part.duration_ms)
         all.interrupted = all.interrupted || part.interrupted
+        all.timed_out = all.timed_out || part.timed_out
         all.fail_on_flaky = all.fail_on_flaky || part.fail_on_flaky
         for e in part.errors { if !all.errors.contains(e) { all.errors.push(e.clone()) } }
         for p in part.projects {
