@@ -17,14 +17,25 @@ const PLAYER: str = r#"async data => {
     window.color = async (seconds, x, y) => {
         await until('seeked', () => { film.currentTime = seconds })
         const near = value => Math.round(value / 51) * 51
-        for (let tries = 0; ; tries++) {
+        const paint = picture => {
             pen.clearRect(0, 0, film.videoWidth, film.videoHeight)
-            pen.drawImage(film, 0, 0)
-            const [red, green, blue, solid] = pen.getImageData(x, y, 1, 1).data
-            // The picture can come a moment after the event, and until then nothing is drawn.
-            if (solid || tries === 100) return [red, green, blue].map(near).join()
+            pen.drawImage(picture, 0, 0)
+            return pen.getImageData(x, y, 1, 1).data
+        }
+        for (let tries = 0; tries < 200; tries++) {
+            // For a moment after the event the film can show nothing, or still the picture from before.
+            // While nothing changes, a picture stays for longer than its own duration says.
+            if (paint(film)[3]) {
+                const shown = new VideoFrame(film)
+                const [red, green, blue] = paint(shown)
+                const at = seconds * 1e6 - shown.timestamp
+                const right = at >= 0 && (at < shown.duration || tries >= 10)
+                shown.close()
+                if (right) return [red, green, blue].map(near).join()
+            }
             await new Promise(done => setTimeout(done, 10))
         }
+        throw new Error('the film shows no picture of second ' + seconds)
     }
     return [film.duration * 1000, film.videoWidth, film.videoHeight]
 }"#
