@@ -1,0 +1,34 @@
+// JSON that we write ourselves: the parameters of CDP commands above all. An object is a list of its
+// members in order, each made by one of the `*_field` functions:
+//
+//     json_object([str_field("url", url), num_field("x", x), opt_str_field("referrer", referer)])
+//
+// gives `{"url":"https://a.test/","x":1.5}` when there is no referer.
+
+namespace bloodwright
+
+/// In place of a member that is left out. `json_object` skips it.
+priv const NO_FIELD: str = ""
+
+/// `s` as a quoted, escaped JSON string.
+priv fn json_string(s: str) -> str { std.json.encode(s) }
+
+/// The object with these members, in this order.
+priv fn json_object(fields: Vec<str>) -> str { "{${std.text.join([field.clone() for field in fields if !field.is_empty()], ",")}}" }
+
+/// The array of `items`, each of which is JSON already.
+priv fn json_array(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+/// A member whose value is JSON already: an object, an array or a constant such as `1`.
+priv fn json_field(name: str, json: str) -> str { "\"$name\":$json" }
+
+/// A member that is a string. The value is escaped, the name is not.
+priv fn str_field(name: str, value: str) -> str { json_field(name, json_string(value)) }
+
+/// A member that is a number, written as `"$value"` writes it.
+priv fn num_field<T: std.Show>(name: str, value: T) -> str { json_field(name, "$value") }
+
+priv fn bool_field(name: str, value: bool) -> str { json_field(name, "$value") }
+
+/// A string member, or none for `None`.
+priv fn opt_str_field(name: str, value: Option<str>) -> str { if value is .Some(text) { str_field(name, text) } else { NO_FIELD } }

@@ -74,13 +74,25 @@ priv const NO_TEMPLATE: str = "<span></span>"
 
 priv fn pdf_params(o: PdfOptions) -> str {
     let (width, height) = paper_size(o.paper)
-    let parts: Vec<str> = [
-        "\"paperWidth\":$width,\"paperHeight\":$height,\"landscape\":${o.landscape},\"scale\":${o.scale},\"printBackground\":${o.background}",
-        "\"marginTop\":${o.margins.top},\"marginRight\":${o.margins.right},\"marginBottom\":${o.margins.bottom},\"marginLeft\":${o.margins.left}",
-        "\"pageRanges\":${json_string(o.pages)},\"preferCSSPageSize\":${o.prefer_page_size},\"generateDocumentOutline\":${o.outline},\"generateTaggedPDF\":${o.tagged || o.outline}",
+    let fields: Vec<str> = [
+        num_field("paperWidth", width),
+        num_field("paperHeight", height),
+        bool_field("landscape", o.landscape),
+        num_field("scale", o.scale),
+        bool_field("printBackground", o.background),
+        num_field("marginTop", o.margins.top),
+        num_field("marginRight", o.margins.right),
+        num_field("marginBottom", o.margins.bottom),
+        num_field("marginLeft", o.margins.left),
+        str_field("pageRanges", o.pages),
+        bool_field("preferCSSPageSize", o.prefer_page_size),
+        bool_field("generateDocumentOutline", o.outline),
+        bool_field("generateTaggedPDF", o.tagged || o.outline),
     ]
     if o.header.is_some() || o.footer.is_some() {
-        parts.push("\"displayHeaderFooter\":true,\"headerTemplate\":${json_string(o.header ?? NO_TEMPLATE)},\"footerTemplate\":${json_string(o.footer ?? NO_TEMPLATE)}")
+        fields.push(bool_field("displayHeaderFooter", true))
+        fields.push(str_field("headerTemplate", o.header ?? NO_TEMPLATE))
+        fields.push(str_field("footerTemplate", o.footer ?? NO_TEMPLATE))
     }
-    "{${std.text.join(parts, ",")}}"
+    json_object(fields)
 }

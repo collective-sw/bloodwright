@@ -267,12 +267,13 @@ priv fn mux_see(mut m: Mux, session: str, move seen: Seen) -> Vec<Command> {
 /// The JSON frame of one command. `params` must already be a JSON object: it is copied as is.
 /// An empty `session` addresses the browser itself.
 priv fn encode_command(id: u64, session: str, method: str, params: str) -> str {
-    let on_session = if session.is_empty() { "" } else { ",\"sessionId\":${json_string(session)}" }
-    "{\"id\":$id,\"method\":${json_string(method)}$on_session,\"params\":$params}"
+    json_object([
+        num_field("id", id),
+        str_field("method", method),
+        if session.is_empty() { NO_FIELD } else { str_field("sessionId", session) },
+        json_field("params", params),
+    ])
 }
-
-/// `s` as a quoted, escaped JSON string.
-priv fn json_string(s: str) -> str { std.json.encode(s) }
 
 /// Reads `frame` on behalf of the caller that waits for the reply to command `id`.
 priv fn classify(frame: str, id: u64) -> Incoming {

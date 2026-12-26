@@ -61,7 +61,7 @@ priv fn cdp_create_context() -> str needs { Browser } fails { Error } {
 }
 
 priv fn cdp_dispose_context(context: str) needs { Browser } fails { Error } {
-    let _ = cdp_call("", "Target.disposeBrowserContext", "{\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call("", "Target.disposeBrowserContext", json_object([str_field("browserContextId", context)]), COMMAND_TIMEOUT_MS)?
 }
 
 @derive(std.Json)
@@ -71,13 +71,8 @@ priv struct TargetReply { targetId: str }
 /// window of its own. In a shared window only the newest tab is visible: Chrome slows down the
 /// timers of the others and never runs their animation frames.
 priv fn cdp_create_target(context: str) -> str needs { Browser } fails { Error } {
-    let in_context = if context.is_empty() { "" } else { ",\"browserContextId\":${json_string(context)}" }
-    cdp_command<TargetReply>(
-        "",
-        "Target.createTarget",
-        "{\"url\":\"about:blank\",\"newWindow\":true$in_context}",
-        COMMAND_TIMEOUT_MS
-    )?.targetId
+    let params = json_object([str_field("url", "about:blank"), bool_field("newWindow", true), context_field(context)])
+    cdp_command<TargetReply>("", "Target.createTarget", params, COMMAND_TIMEOUT_MS)?.targetId
 }
 
 @derive(std.Json)
@@ -88,13 +83,13 @@ priv fn cdp_attach(target: str) -> str needs { Browser } fails { Error } {
     cdp_command<SessionReply>(
         "",
         "Target.attachToTarget",
-        "{\"targetId\":${json_string(target)},\"flatten\":true}",
+        json_object([str_field("targetId", target), bool_field("flatten", true)]),
         COMMAND_TIMEOUT_MS
     )?.sessionId
 }
 
 priv fn cdp_close_target(target: str) needs { Browser } fails { Error } {
-    let _ = cdp_call("", "Target.closeTarget", "{\"targetId\":${json_string(target)}}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call("", "Target.closeTarget", json_object([str_field("targetId", target)]), COMMAND_TIMEOUT_MS)?
 }
 
 // ---- Documents ----
@@ -111,12 +106,14 @@ priv struct Navigation { frameId: str, loaderId: Option<str>, errorText: Option<
 
 /// Starts a navigation. Returns once the server has answered, before the document is loaded.
 priv fn cdp_navigate(session: str, url: str, timeout_ms: u64) -> Navigation needs { Browser } fails { Error } {
-    navigate_with(session, url, "", timeout_ms)?
+    navigate_with(session, url, [], timeout_ms)?
 }
 
-/// `Page.navigate` to `url`. `more` is the rest of its parameters, each with a comma before it.
-priv fn navigate_with(session: str, url: str, more: str, timeout_ms: u64) -> Navigation needs { Browser } fails { Error } {
-    try { cdp_command<Navigation>(session, "Page.navigate", "{\"url\":${json_string(url)}$more}", timeout_ms)? } catch {
+/// `Page.navigate` to `url`. `more` is the rest of its parameters, as `str_field` and its like write them.
+priv fn navigate_with(session: str, url: str, more: Vec<str>, timeout_ms: u64) -> Navigation needs { Browser } fails { Error } {
+    let fields: Vec<str> = [str_field("url", url)]
+    fields.append_cloned(more)
+    try { cdp_command<Navigation>(session, "Page.navigate", json_object(fields), timeout_ms)? } catch {
         Error.Protocol { detail: "Cannot navigate to invalid URL", .. } => fail .Navigation { url: url.clone(), detail: "not a valid URL" },
         e => fail e,
     }
@@ -142,7 +139,7 @@ priv fn cdp_stop_loading(session: str, timeout_ms: u64) needs { Browser } fails 
 
 /// Writes `html` over the document in `frame`. Returns when it is parsed, maybe before it is loaded.
 priv fn cdp_set_document(session: str, frame: str, html: str, timeout_ms: u64) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Page.setDocumentContent", "{\"frameId\":${json_string(frame)},\"html\":${json_string(html)}}", timeout_ms)?
+    let _ = cdp_call(session, "Page.setDocumentContent", json_object([str_field("frameId", frame), str_field("html", html)]), timeout_ms)?
 }
 
 @derive(Eq, Show)
@@ -248,7 +245,7 @@ priv enum Evaluated {
 }
 
 priv fn evaluate(session: str, script: str, by_value: bool, timeout_ms: u64) -> Evaluated needs { Browser } fails { Error } {
-    let params = "{\"expression\":${json_string(script)},\"returnByValue\":$by_value,\"awaitPromise\":true}"
+    let params = json_object([str_field("expression", script), bool_field("returnByValue", by_value), bool_field("awaitPromise", true)])
     let r = try cdp_call(session, "Runtime.evaluate", params, timeout_ms)
     match move r {
         .Ok(reply) => try { read_evaluated(reply)? } catch { bad => fail unexpected_reply("Runtime.evaluate", bad) },
@@ -293,7 +290,7 @@ priv fn raw_json(value: std.json.Cursor) -> str fails { std.json.Bad } {
 priv fn cdp_mouse_move(session: str, x: f64, y: f64) needs { Browser } fails { Error } {
     Browser.change_page(session, .MouseAt { x, y })
     // With no time to wait, a call only sends. Its reply is dropped later, as a late one.
-    let r = try cdp_call(session, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y}", 0)
+    let r = try cdp_call(session, "Input.dispatchMouseEvent", json_object([str_field("type", "mouseMoved"), num_field("x", x), num_field("y", y)]), 0)
     match move r {
         .Ok(_) | .Err(.Timeout { .. }) => {},
         .Err(e) => fail e,
@@ -302,24 +299,34 @@ priv fn cdp_mouse_move(session: str, x: f64, y: f64) needs { Browser } fails { E
 
 /// Replaces the selection in the focused element with `text`, as one edit by a person.
 priv fn cdp_insert_text(session: str, text: str, timeout_ms: u64) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Input.insertText", "{\"text\":${json_string(text)}}", timeout_ms)?
+    let _ = cdp_call(session, "Input.insertText", json_object([str_field("text", text)]), timeout_ms)?
 }
 
 priv fn cdp_key_down(session: str, key: Key, timeout_ms: u64) needs { Browser } fails { Error } {
     // Only a `keyDown` types its text. `rawKeyDown` is for the keys that have none.
     let kind = if key.text.is_empty() { "rawKeyDown" } else { "keyDown" }
-    let text = if key.text.is_empty() { "" } else { ",\"text\":${json_string(key.text)}" }
-    let _ = cdp_call(session, "Input.dispatchKeyEvent", "{\"type\":\"$kind\",${key_members(key)}$text}", timeout_ms)?
+    let _ = cdp_call(session, "Input.dispatchKeyEvent", key_event(kind, key, shift_bit(key), key.text, ""), timeout_ms)?
 }
 
 priv fn cdp_key_up(session: str, key: Key, timeout_ms: u64) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Input.dispatchKeyEvent", "{\"type\":\"keyUp\",${key_members(key)}}", timeout_ms)?
+    let _ = cdp_call(session, "Input.dispatchKeyEvent", key_event("keyUp", key, shift_bit(key), "", ""), timeout_ms)?
 }
 
-priv fn key_members(key: Key) -> str {
-    // In Chrome's bit field of modifiers, 8 is Shift.
-    let modifiers: u64 = if key.shift { 8 } else { 0 }
-    "\"key\":${json_string(key.key)},\"code\":\"${key.code}\",\"windowsVirtualKeyCode\":${key.windows_code},\"modifiers\":$modifiers"
+/// In Chrome's bit field of modifiers, 8 is Shift.
+priv fn shift_bit(key: Key) -> u64 { if key.shift { 8 } else { 0 } }
+
+/// The parameters of `Input.dispatchKeyEvent`. An empty `text` types nothing, and an empty `command`
+/// names no editing command.
+priv fn key_event(kind: str, key: Key, modifiers: u64, text: str, command: str) -> str {
+    json_object([
+        str_field("type", kind),
+        str_field("key", key.key),
+        str_field("code", key.code),
+        num_field("windowsVirtualKeyCode", key.windows_code),
+        num_field("modifiers", modifiers),
+        if text.is_empty() { NO_FIELD } else { str_field("text", text) },
+        if command.is_empty() { NO_FIELD } else { json_field("commands", json_array([json_string(command)])) },
+    ])
 }
 
 // ---- Screenshots ----
@@ -336,7 +343,14 @@ priv struct LayoutMetrics { cssContentSize: PageSize }
 /// The bytes of a PNG of the whole page, as far as it can be scrolled.
 priv fn cdp_full_screenshot(session: str) -> Vec<u8> needs { Browser } fails { Error } {
     let size = cdp_command<LayoutMetrics>(session, "Page.getLayoutMetrics", "{}", COMMAND_TIMEOUT_MS)?.cssContentSize
-    capture(session, "{\"format\":\"png\",\"captureBeyondViewport\":true,\"clip\":{\"x\":0,\"y\":0,\"width\":${size.width},\"height\":${size.height},\"scale\":1}}")?
+    let clip = json_object([
+        json_field("x", "0"),
+        json_field("y", "0"),
+        num_field("width", size.width),
+        num_field("height", size.height),
+        json_field("scale", "1"),
+    ])
+    capture(session, json_object([str_field("format", "png"), bool_field("captureBeyondViewport", true), json_field("clip", clip)]))?
 }
 
 /// The bytes that the reply to `method` has as base64 in its `data`. `what` names them, for the error.
@@ -361,15 +375,23 @@ priv fn same_site_name(site: SameSite) -> str {
 }
 
 priv fn cdp_set_cookie(context: str, cookie: Cookie) needs { Browser } fails { Error } {
-    let site = if cookie.same_site is .Some(chosen) { ",\"sameSite\":\"${same_site_name(chosen)}\"" } else { "" }
-    let expires = if cookie.expires is .Some(seconds) { ",\"expires\":$seconds" } else { "" }
-    let fields = "\"name\":${json_string(cookie.name)},\"value\":${json_string(cookie.value)},\"domain\":${json_string(cookie.domain)},\"path\":${json_string(cookie.path)},\"httpOnly\":${cookie.http_only},\"secure\":${cookie.secure}$site$expires"
-    let _ = cdp_call(
-        "",
-        "Storage.setCookies",
-        "{\"browserContextId\":${json_string(context)},\"cookies\":[{$fields}]}",
-        COMMAND_TIMEOUT_MS
-    )?
+    let cookies = json_array([cookie_object(cookie, cookie.expires)])
+    let params = json_object([str_field("browserContextId", context), json_field("cookies", cookies)])
+    let _ = cdp_call("", "Storage.setCookies", params, COMMAND_TIMEOUT_MS)?
+}
+
+/// One cookie as `Storage.setCookies` takes it, to end at `expires`, in seconds.
+priv fn cookie_object(cookie: Cookie, expires: Option<u64>) -> str {
+    json_object([
+        str_field("name", cookie.name),
+        str_field("value", cookie.value),
+        str_field("domain", cookie.domain),
+        str_field("path", cookie.path),
+        bool_field("httpOnly", cookie.http_only),
+        bool_field("secure", cookie.secure),
+        if cookie.same_site is .Some(chosen) { str_field("sameSite", same_site_name(chosen)) } else { NO_FIELD },
+        if expires is .Some(seconds) { num_field("expires", seconds) } else { NO_FIELD },
+    ])
 }
 
 @derive(std.Json)
@@ -380,7 +402,7 @@ priv struct CookiesReply { cookies: Vec<CookieRow> }
 
 /// All cookies of `context`, whatever site they are for.
 priv fn cdp_cookies(context: str) -> Vec<Cookie> needs { Browser } fails { Error } {
-    let reply = cdp_command<CookiesReply>("", "Storage.getCookies", "{\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?
+    let reply = cdp_command<CookiesReply>("", "Storage.getCookies", json_object([str_field("browserContextId", context)]), COMMAND_TIMEOUT_MS)?
     [read_cookie(row) for row in reply.cookies]
 }
 
@@ -405,12 +427,17 @@ priv fn read_cookie(row: CookieRow) -> Cookie {
 }
 
 priv fn cdp_clear_cookies(context: str) needs { Browser } fails { Error } {
-    let _ = cdp_call("", "Storage.clearCookies", "{\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call("", "Storage.clearCookies", json_object([str_field("browserContextId", context)]), COMMAND_TIMEOUT_MS)?
 }
 
 priv fn cdp_set_viewport(session: str, size: Viewport) needs { Browser } fails { Error } {
     // A scale factor of 0 leaves that of the browser.
-    let params = "{\"width\":${size.width},\"height\":${size.height},\"deviceScaleFactor\":0,\"mobile\":false}"
+    let params = json_object([
+        num_field("width", size.width),
+        num_field("height", size.height),
+        json_field("deviceScaleFactor", "0"),
+        bool_field("mobile", false),
+    ])
     let _ = cdp_call(session, "Emulation.setDeviceMetricsOverride", params, COMMAND_TIMEOUT_MS)?
 }
 
@@ -418,9 +445,12 @@ priv fn cdp_set_viewport(session: str, size: Viewport) needs { Browser } fails {
 priv fn cdp_set_media(session: str, media: Media) needs { Browser } fails { Error } {
     let motion = match media.reduced_motion { .Some(true) => "reduce", .Some(false) => "no-preference", .None => "" }
     let scheme = match media.color_scheme { .Some(.Dark) => "dark", .Some(.Light) => "light", .None => "" }
-    let params = "{\"features\":[{\"name\":\"prefers-reduced-motion\",\"value\":\"$motion\"},{\"name\":\"prefers-color-scheme\",\"value\":\"$scheme\"}]}"
-    let _ = cdp_call(session, "Emulation.setEmulatedMedia", params, COMMAND_TIMEOUT_MS)?
+    let features = json_array([media_feature("prefers-reduced-motion", motion), media_feature("prefers-color-scheme", scheme)])
+    let _ = cdp_call(session, "Emulation.setEmulatedMedia", json_object([json_field("features", features)]), COMMAND_TIMEOUT_MS)?
 }
+
+/// One wish of `Emulation.setEmulatedMedia`.
+priv fn media_feature(name: str, value: str) -> str { json_object([str_field("name", name), str_field("value", value)]) }
 
 @derive(std.Json)
 priv struct HistoryEntry { id: i64, url: str }
@@ -434,7 +464,7 @@ priv fn cdp_history(session: str) -> History needs { Browser } fails { Error } {
 
 /// Starts going to an entry of the history. Returns before the page is there.
 priv fn cdp_go_to_entry(session: str, entry: i64) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Page.navigateToHistoryEntry", "{\"entryId\":$entry}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Page.navigateToHistoryEntry", json_object([num_field("entryId", entry)]), COMMAND_TIMEOUT_MS)?
 }
 
 /// Starts loading the page again. Returns before that is done.
@@ -444,13 +474,20 @@ priv fn cdp_reload(session: str) needs { Browser } fails { Error } {
 
 /// Runs `script` before any script of each document that the page opens from now on.
 priv fn cdp_add_init_script(session: str, script: str) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${json_string(script)}}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Page.addScriptToEvaluateOnNewDocument", json_object([str_field("source", script)]), COMMAND_TIMEOUT_MS)?
 }
 
 /// Turns the wheel over a place. Returns when the page has handled the event, which can be before
 /// it has scrolled.
 priv fn cdp_mouse_wheel(session: str, x: f64, y: f64, dx: f64, dy: f64, modifiers: u64, timeout_ms: u64) needs { Browser } fails { Error } {
-    let params = "{\"type\":\"mouseWheel\",\"x\":$x,\"y\":$y,\"deltaX\":$dx,\"deltaY\":$dy,\"modifiers\":$modifiers}"
+    let params = json_object([
+        str_field("type", "mouseWheel"),
+        num_field("x", x),
+        num_field("y", y),
+        num_field("deltaX", dx),
+        num_field("deltaY", dy),
+        num_field("modifiers", modifiers),
+    ])
     let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
 }
 
@@ -458,10 +495,8 @@ priv fn cdp_mouse_wheel(session: str, x: f64, y: f64, dx: f64, dy: f64, modifier
 /// an editing command of Chrome that goes with it, if any.
 priv fn cdp_key_event(session: str, key: Key, down: bool, modifiers: u64, command: str, timeout_ms: u64) needs { Browser } fails { Error } {
     let kind = if !down { "keyUp" } else if key.text.is_empty() { "rawKeyDown" } else { "keyDown" }
-    let text = if down && !key.text.is_empty() { ",\"text\":${json_string(key.text)}" } else { "" }
-    let commands = if command.is_empty() { "" } else { ",\"commands\":[\"$command\"]" }
-    let members = "\"key\":${json_string(key.key)},\"code\":\"${key.code}\",\"windowsVirtualKeyCode\":${key.windows_code},\"modifiers\":$modifiers"
-    let _ = cdp_call(session, "Input.dispatchKeyEvent", "{\"type\":\"$kind\",$members$text$commands}", timeout_ms)?
+    let text = if down { key.text.clone() } else { "" }
+    let _ = cdp_call(session, "Input.dispatchKeyEvent", key_event(kind, key, modifiers, text, command), timeout_ms)?
 }
 
 // ---- Network ----
@@ -475,8 +510,8 @@ priv fn cdp_enable_network(session: str) needs { Browser } fails { Error } {
 /// Stops every request that fits one of `patterns` until it is answered. Those of before no longer
 /// count.
 priv fn cdp_intercept(session: str, patterns: Vec<str>) needs { Browser } fails { Error } {
-    let all = std.text.join(["{\"urlPattern\":${json_string(pattern)}}" for pattern in patterns], ",")
-    let _ = cdp_call(session, "Fetch.enable", "{\"patterns\":[$all]}", COMMAND_TIMEOUT_MS)?
+    let all = json_array([json_object([str_field("urlPattern", pattern)]) for pattern in patterns])
+    let _ = cdp_call(session, "Fetch.enable", json_object([json_field("patterns", all)]), COMMAND_TIMEOUT_MS)?
 }
 
 /// Lets every request go, also those that are stopped.
@@ -486,7 +521,12 @@ priv fn cdp_stop_intercepting(session: str) needs { Browser } fails { Error } {
 
 /// Lets `context` download into `folder`, under names that Chrome makes up.
 priv fn cdp_accept_downloads(context: str, folder: str) needs { Browser } fails { Error } {
-    let params = "{\"behavior\":\"allowAndName\",\"browserContextId\":${json_string(context)},\"downloadPath\":${json_string(folder)},\"eventsEnabled\":true}"
+    let params = json_object([
+        str_field("behavior", "allowAndName"),
+        str_field("browserContextId", context),
+        str_field("downloadPath", folder),
+        bool_field("eventsEnabled", true),
+    ])
     let _ = cdp_call("", "Browser.setDownloadBehavior", params, COMMAND_TIMEOUT_MS)?
 }
 
@@ -511,9 +551,9 @@ priv struct AutoReply { method: str, params: str }
 
 priv fn auto_reply(answer: Answer) -> AutoReply {
     match answer {
-        .Dialog { accept, text } => {
-            let typed = if text is .Some(words) { ",\"promptText\":${json_string(words)}" } else { "" }
-            AutoReply { method: "Page.handleJavaScriptDialog", params: "{\"accept\":$accept$typed}" }
+        .Dialog { accept, text } => AutoReply {
+            method: "Page.handleJavaScriptDialog",
+            params: json_object([bool_field("accept", accept), opt_str_field("promptText", text)])
         },
         .Request { id, verdict } => answer_request(id, verdict),
         .Ask { case, .. } => answer_request(case.paused.id, .Ask),
@@ -522,19 +562,29 @@ priv fn auto_reply(answer: Answer) -> AutoReply {
 }
 
 priv fn answer_request(id: str, verdict: Verdict) -> AutoReply {
-    let request = "\"requestId\":${json_string(id)}"
+    let request = str_field("requestId", id)
     match verdict {
         .Pass { url, method, headers, body, stop_again } => {
-            let params = "{$request${changed_members(url, method, headers, body)}${if stop_again { ",\"interceptResponse\":true" } else { "" }}}"
-            AutoReply { method: "Fetch.continueRequest", params }
+            let fields: Vec<str> = [request]
+            fields.append_move(changed_fields(url, method, headers, body))
+            if stop_again { fields.push(bool_field("interceptResponse", true)) }
+            AutoReply { method: "Fetch.continueRequest", params: json_object(fields) }
         },
-        .Refuse(reason) => AutoReply { method: "Fetch.failRequest", params: "{$request,\"errorReason\":\"${reason_word(reason)}\"}" },
-        .Give { status, headers, body } => {
-            let coded = std.enc.base64_str(body, .Standard)
-            AutoReply { method: "Fetch.fulfillRequest", params: "{$request,\"responseCode\":$status,\"responseHeaders\":${header_list(headers)},\"body\":\"$coded\"}" }
+        .Refuse(reason) => AutoReply {
+            method: "Fetch.failRequest",
+            params: json_object([request, str_field("errorReason", reason_word(reason))])
+        },
+        .Give { status, headers, body } => AutoReply {
+            method: "Fetch.fulfillRequest",
+            params: json_object([
+                request,
+                num_field("responseCode", status),
+                json_field("responseHeaders", header_list(headers)),
+                str_field("body", std.enc.base64_str(body, .Standard)),
+            ])
         },
         // These two never get here: the first is no answer, and `give_answer` replaces the second.
-        .Hold | .Ask => AutoReply { method: "Fetch.continueRequest", params: "{$request}" },
+        .Hold | .Ask => AutoReply { method: "Fetch.continueRequest", params: json_object([request]) },
     }
 }
 
@@ -699,39 +749,46 @@ priv fn cdp_mouse_button(session: str, mouse: MouseAt, down: bool, count: u64, t
         .Middle => ("middle", 4),
     }
     let buttons: u64 = if down { bit } else { 0 }
-    let params = "{\"type\":\"$kind\",\"x\":${mouse.x},\"y\":${mouse.y},\"button\":\"$name\",\"buttons\":$buttons,\"clickCount\":$count${held_member(mouse.held)}}"
+    let params = json_object([
+        str_field("type", kind),
+        num_field("x", mouse.x),
+        num_field("y", mouse.y),
+        str_field("button", name),
+        num_field("buttons", buttons),
+        num_field("clickCount", count),
+        held_field(mouse.held),
+    ])
     let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
 }
 
 /// Moves the mouse, with the left button down when `pressed`, and waits until the page has handled
 /// that.
 priv fn cdp_mouse_glide(session: str, x: f64, y: f64, pressed: bool, held: u64, timeout_ms: u64) needs { Browser } fails { Error } {
-    let button = if pressed { ",\"button\":\"left\",\"buttons\":1" } else { "" }
-    let _ = cdp_call(
-        session,
-        "Input.dispatchMouseEvent",
-        "{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y$button${held_member(held)}}",
-        timeout_ms
-    )?
+    let params = json_object([
+        str_field("type", "mouseMoved"),
+        num_field("x", x),
+        num_field("y", y),
+        if pressed { str_field("button", "left") } else { NO_FIELD },
+        if pressed { json_field("buttons", "1") } else { NO_FIELD },
+        held_field(held),
+    ])
+    let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
 }
 
-priv fn held_member(held: u64) -> str { if held == 0 { "" } else { ",\"modifiers\":$held" } }
+/// The modifiers that are down. Without any, the member is left out.
+priv fn held_field(held: u64) -> str { if held == 0 { NO_FIELD } else { num_field("modifiers", held) } }
 
 /// Presses or releases a key that types nothing here, while the modifiers `held` are down.
 priv fn cdp_modifier_key(session: str, key: Key, down: bool, held: u64, timeout_ms: u64) needs { Browser } fails { Error } {
     let kind = if down { "rawKeyDown" } else { "keyUp" }
-    let params = "{\"type\":\"$kind\",\"key\":${json_string(key.key)},\"code\":\"${key.code}\",\"windowsVirtualKeyCode\":${key.windows_code},\"modifiers\":$held}"
-    let _ = cdp_call(session, "Input.dispatchKeyEvent", params, timeout_ms)?
+    let _ = cdp_call(session, "Input.dispatchKeyEvent", key_event(kind, key, held, "", ""), timeout_ms)?
 }
 
 /// Presses a key while the modifiers `held` are down. `command` is what the editor of macOS does
 /// with it, such as `selectAll`, or empty.
 priv fn cdp_chord_key(session: str, key: Key, held: u64, command: str, timeout_ms: u64) needs { Browser } fails { Error } {
     let kind = if key.text.is_empty() { "rawKeyDown" } else { "keyDown" }
-    let text = if key.text.is_empty() { "" } else { ",\"text\":${json_string(key.text)}" }
-    let commands = if command.is_empty() { "" } else { ",\"commands\":[\"$command\"]" }
-    let params = "{\"type\":\"$kind\",\"key\":${json_string(key.key)},\"code\":\"${key.code}\",\"windowsVirtualKeyCode\":${key.windows_code},\"modifiers\":$held$text$commands}"
-    let _ = cdp_call(session, "Input.dispatchKeyEvent", params, timeout_ms)?
+    let _ = cdp_call(session, "Input.dispatchKeyEvent", key_event(kind, key, held, key.text, command), timeout_ms)?
 }
 
 @derive(std.Json)
@@ -742,17 +799,17 @@ priv struct ObjectReply { result: ObjectResult }
 
 /// Chooses `files`, which are whole paths, in the file input that the JavaScript `input` gives.
 priv fn cdp_set_files(session: str, input: str, files: Vec<str>, timeout_ms: u64) needs { Browser } fails { Error } {
-    let found = cdp_command<ObjectReply>(session, "Runtime.evaluate", "{\"expression\":${json_string(input)}}", timeout_ms)?.result.objectId
+    let found = cdp_command<ObjectReply>(session, "Runtime.evaluate", json_object([str_field("expression", input)]), timeout_ms)?.result.objectId
     let r = try cdp_choose_files(session, found, files, timeout_ms)
     // The error of the command is the one to tell, not that of the release after it.
-    let released = try cdp_call(session, "Runtime.releaseObject", "{\"objectId\":${json_string(found)}}", timeout_ms)
+    let released = try cdp_call(session, "Runtime.releaseObject", json_object([str_field("objectId", found)]), timeout_ms)
     r?
     let _ = released?
 }
 
 /// Whether HTML drags come to us, as an event that `cdp_drag_data` reads, instead of to the system.
 priv fn cdp_intercept_drags(session: str, on: bool, timeout_ms: u64) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Input.setInterceptDrags", "{\"enabled\":$on}", timeout_ms)?
+    let _ = cdp_call(session, "Input.setInterceptDrags", json_object([bool_field("enabled", on)]), timeout_ms)?
 }
 
 /// What is dragged, as the JSON that `cdp_drag_event` takes, when `event` says that a drag began.
@@ -764,25 +821,27 @@ priv fn cdp_drag_data(event: str) -> Option<str> {
 
 /// One step of a drag: `dragEnter`, `dragOver` or `drop`.
 priv fn cdp_drag_event(session: str, kind: str, x: f64, y: f64, data: str, timeout_ms: u64) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Input.dispatchDragEvent", "{\"type\":\"$kind\",\"x\":$x,\"y\":$y,\"data\":$data}", timeout_ms)?
+    let params = json_object([str_field("type", kind), num_field("x", x), num_field("y", y), json_field("data", data)])
+    let _ = cdp_call(session, "Input.dispatchDragEvent", params, timeout_ms)?
 }
 
 /// Puts one finger on the screen. Returns when the page has handled that.
 priv fn cdp_touch_start(session: str, x: f64, y: f64, held: u64, timeout_ms: u64) needs { Browser } fails { Error } {
-    let _ = cdp_call(
-        session,
-        "Input.dispatchTouchEvent",
-        "{\"type\":\"touchStart\",\"touchPoints\":[{\"x\":$x,\"y\":$y}],\"modifiers\":$held}",
-        timeout_ms
-    )?
+    let params = json_object([
+        str_field("type", "touchStart"),
+        json_field("touchPoints", json_array([json_object([num_field("x", x), num_field("y", y)])])),
+        num_field("modifiers", held),
+    ])
+    let _ = cdp_call(session, "Input.dispatchTouchEvent", params, timeout_ms)?
 }
 
 priv fn cdp_touch_end(session: str, held: u64, timeout_ms: u64) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Input.dispatchTouchEvent", "{\"type\":\"touchEnd\",\"touchPoints\":[],\"modifiers\":$held}", timeout_ms)?
+    let params = json_object([str_field("type", "touchEnd"), json_field("touchPoints", "[]"), num_field("modifiers", held)])
+    let _ = cdp_call(session, "Input.dispatchTouchEvent", params, timeout_ms)?
 }
 
 priv fn cdp_set_touch(session: str, on: bool) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Emulation.setTouchEmulationEnabled", "{\"enabled\":$on}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Emulation.setTouchEmulationEnabled", json_object([bool_field("enabled", on)]), COMMAND_TIMEOUT_MS)?
 }
 
 // ---- Contexts, emulation, clock and the browser ----
@@ -790,10 +849,18 @@ priv fn cdp_set_touch(session: str, on: bool) needs { Browser } fails { Error } 
 priv fn cdp_set_device(session: str, device: Device) needs { Browser } fails { Error } {
     let Device { size, screen, scale, mobile } = device
     // Only a mobile page is told how the device is held. Chrome would say "landscape" of every one.
-    let held = if !mobile { "" }
-        else if size.width > size.height { r#","screenOrientation":{"type":"landscapePrimary","angle":90}"# }
-        else { r#","screenOrientation":{"type":"portraitPrimary","angle":0}"# }
-    let params = "{\"width\":${size.width},\"height\":${size.height},\"deviceScaleFactor\":$scale,\"mobile\":$mobile,\"screenWidth\":${screen.width},\"screenHeight\":${screen.height}$held}"
+    let held = if !mobile { NO_FIELD }
+        else if size.width > size.height { json_field("screenOrientation", r#"{"type":"landscapePrimary","angle":90}"#) }
+        else { json_field("screenOrientation", r#"{"type":"portraitPrimary","angle":0}"#) }
+    let params = json_object([
+        num_field("width", size.width),
+        num_field("height", size.height),
+        num_field("deviceScaleFactor", scale),
+        bool_field("mobile", mobile),
+        num_field("screenWidth", screen.width),
+        num_field("screenHeight", screen.height),
+        held,
+    ])
     let _ = cdp_call(session, "Emulation.setDeviceMetricsOverride", params, COMMAND_TIMEOUT_MS)?
 }
 
@@ -804,33 +871,37 @@ priv fn cdp_emulate_touch(session: str) needs { Browser } fails { Error } {
 /// Sets the user agent and the language that requests ask for. An empty one stays that of the
 /// browser.
 priv fn cdp_set_user_agent(session: str, user_agent: str, language: str, mobile: bool) needs { Browser } fails { Error } {
-    let accept = if language.is_empty() { "" } else { ",\"acceptLanguage\":${json_string(language)}" }
+    let accept = if language.is_empty() { NO_FIELD } else { str_field("acceptLanguage", language) }
     // Chrome on Android says in further headers what it runs on. Other user agents have no such thing.
     let more = if index_of(user_agent, "Android ") is .Some(at) {
         let about = user_agent[at + 8..user_agent.len()].clone()
         let parts = about[0..about.find(")") ?? about.len()].clone().split("; ")
         let model = if parts.len() > 1 { parts[1].clone() } else { "" }
-        ",\"userAgentMetadata\":{\"platform\":\"Android\",\"platformVersion\":${json_string(parts[0])},\"architecture\":\"\",\"model\":${json_string(model)},\"mobile\":$mobile}"
-    } else { "" }
-    let _ = cdp_call(
-        session,
-        "Emulation.setUserAgentOverride",
-        "{\"userAgent\":${json_string(user_agent)}$accept$more}",
-        COMMAND_TIMEOUT_MS
-    )?
+        json_field("userAgentMetadata", json_object([
+            str_field("platform", "Android"),
+            str_field("platformVersion", parts[0]),
+            str_field("architecture", ""),
+            str_field("model", model),
+            bool_field("mobile", mobile),
+        ]))
+    } else { NO_FIELD }
+    let params = json_object([str_field("userAgent", user_agent), accept, more])
+    let _ = cdp_call(session, "Emulation.setUserAgentOverride", params, COMMAND_TIMEOUT_MS)?
 }
 
 priv fn cdp_set_locale(session: str, locale: str) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Emulation.setLocaleOverride", "{\"locale\":${json_string(locale)}}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Emulation.setLocaleOverride", json_object([str_field("locale", locale)]), COMMAND_TIMEOUT_MS)?
 }
 
 priv fn cdp_set_timezone(session: str, zone: str) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Emulation.setTimezoneOverride", "{\"timezoneId\":${json_string(zone)}}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Emulation.setTimezoneOverride", json_object([str_field("timezoneId", zone)]), COMMAND_TIMEOUT_MS)?
 }
 
 /// `None`: the place cannot be found out.
 priv fn cdp_set_geolocation(session: str, place: Option<Geolocation>) needs { Browser } fails { Error } {
-    let params = if place is .Some(known) { "{\"latitude\":${known.latitude},\"longitude\":${known.longitude},\"accuracy\":${known.accuracy}}" } else { "{}" }
+    let params = if place is .Some(known) {
+        json_object([num_field("latitude", known.latitude), num_field("longitude", known.longitude), num_field("accuracy", known.accuracy)])
+    } else { "{}" }
     let _ = cdp_call(session, "Emulation.setGeolocationOverride", params, COMMAND_TIMEOUT_MS)?
 }
 
@@ -852,8 +923,9 @@ priv fn cdp_set_all_media(session: str, media: Media) needs { Browser } fails { 
         ("forced-colors", forced),
         ("prefers-contrast", contrast)
     ]
-    let features = std.text.join(["{\"name\":\"$name\",\"value\":\"$value\"}" for (name, value) in wishes], ",")
-    let _ = cdp_call(session, "Emulation.setEmulatedMedia", "{\"media\":\"$kind\",\"features\":[$features]}", COMMAND_TIMEOUT_MS)?
+    let features = json_array([media_feature(name, value) for (name, value) in wishes])
+    let params = json_object([str_field("media", kind), json_field("features", features)])
+    let _ = cdp_call(session, "Emulation.setEmulatedMedia", params, COMMAND_TIMEOUT_MS)?
 }
 
 priv fn permission_name(permission: Permission) -> str {
@@ -877,29 +949,30 @@ priv fn permission_name(permission: Permission) -> str {
 /// Grants exactly `permissions` to `origin` in `context`, and denies the others. An empty `origin` is
 /// every site.
 priv fn cdp_grant_permissions(context: str, origin: str, permissions: Vec<Permission>) needs { Browser } fails { Error } {
-    let site = if origin.is_empty() { "" } else { ",\"origin\":${json_string(origin)}" }
-    let names = std.text.join(["\"${permission_name(permission)}\"" for permission in permissions], ",")
-    let _ = cdp_call(
-        "",
-        "Browser.grantPermissions",
-        "{\"browserContextId\":${json_string(context)}$site,\"permissions\":[$names]}",
-        COMMAND_TIMEOUT_MS
-    )?
+    let params = json_object([
+        str_field("browserContextId", context),
+        if origin.is_empty() { NO_FIELD } else { str_field("origin", origin) },
+        json_field("permissions", json_array([json_string(permission_name(permission)) for permission in permissions])),
+    ])
+    let _ = cdp_call("", "Browser.grantPermissions", params, COMMAND_TIMEOUT_MS)?
 }
 
 priv fn cdp_reset_permissions(context: str) needs { Browser } fails { Error } {
-    let _ = cdp_call("", "Browser.resetPermissions", "{\"browserContextId\":${json_string(context)}}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call("", "Browser.resetPermissions", json_object([str_field("browserContextId", context)]), COMMAND_TIMEOUT_MS)?
 }
 
 /// Deletes one cookie, by giving it an end that has passed.
 priv fn cdp_expire_cookie(context: str, cookie: Cookie) needs { Browser } fails { Error } {
-    let fields = "\"name\":${json_string(cookie.name)},\"value\":\"\",\"domain\":${json_string(cookie.domain)},\"path\":${json_string(cookie.path)},\"secure\":${cookie.secure},\"expires\":1"
-    let _ = cdp_call(
-        "",
-        "Storage.setCookies",
-        "{\"browserContextId\":${json_string(context)},\"cookies\":[{$fields}]}",
-        COMMAND_TIMEOUT_MS
-    )?
+    let expired = json_object([
+        str_field("name", cookie.name),
+        str_field("value", ""),
+        str_field("domain", cookie.domain),
+        str_field("path", cookie.path),
+        bool_field("secure", cookie.secure),
+        json_field("expires", "1"),
+    ])
+    let params = json_object([str_field("browserContextId", context), json_field("cookies", json_array([expired]))])
+    let _ = cdp_call("", "Storage.setCookies", params, COMMAND_TIMEOUT_MS)?
 }
 
 @derive(std.Json)
@@ -927,17 +1000,17 @@ priv fn cdp_add_replaceable_script(session: str, script: str) -> str needs { Bro
     cdp_command<ScriptReply>(
         session,
         "Page.addScriptToEvaluateOnNewDocument",
-        "{\"source\":${json_string(script)}}",
+        json_object([str_field("source", script)]),
         COMMAND_TIMEOUT_MS
     )?.identifier
 }
 
 priv fn cdp_remove_init_script(session: str, name: str) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${json_string(name)}}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Page.removeScriptToEvaluateOnNewDocument", json_object([str_field("identifier", name)]), COMMAND_TIMEOUT_MS)?
 }
 
 priv fn cdp_create_context_with_proxy(server: str, bypass: str) -> str needs { Browser } fails { Error } {
-    let params = "{\"disposeOnDetach\":true,\"proxyServer\":${json_string(server)},\"proxyBypassList\":${json_string(bypass)}}"
+    let params = json_object([bool_field("disposeOnDetach", true), str_field("proxyServer", server), str_field("proxyBypassList", bypass)])
     cdp_command<ContextReply>("", "Target.createBrowserContext", params, COMMAND_TIMEOUT_MS)?.browserContextId
 }
 
@@ -956,10 +1029,10 @@ priv fn cdp_close_page(session: str) needs { Browser } fails { Error } {
 
 /// Whether a command as it goes over the wire is a mouse, touch or key event, or a navigation.
 priv fn cdp_is_action(frame: str) -> bool {
-    let method = "\"method\":\""
+    let method = r#""method":""#
     let .Some(at) = index_of(frame, method) else { return false }
     let name: view str = frame[at + method.len()..frame.len()]
-    for start in ["Input.dispatch", "Input.insertText\"", "Page.navigate", "Page.reload\""] { if name.starts_with(start) { return true } }
+    for start in ["Input.dispatch", r#"Input.insertText""#, "Page.navigate", r#"Page.reload""#] { if name.starts_with(start) { return true } }
     false
 }
 
@@ -968,7 +1041,7 @@ priv fn cdp_cancel_download(context: str, id: str) needs { Browser } fails { Err
     let _ = cdp_call(
         "",
         "Browser.cancelDownload",
-        "{\"guid\":${json_string(id)},\"browserContextId\":${json_string(context)}}",
+        json_object([str_field("guid", id), str_field("browserContextId", context)]),
         COMMAND_TIMEOUT_MS
     )?
 }
@@ -978,7 +1051,15 @@ priv fn cdp_cancel_download(context: str, id: str) needs { Browser } fails { Err
 priv fn cdp_button_event(session: str, kind: str, x: f64, y: f64, button: str, buttons: u64, clicks: u64, modifiers: u64, timeout_ms: u64)
     needs { Browser } fails { Error }
 {
-    let params = "{\"type\":\"$kind\",\"x\":$x,\"y\":$y,\"button\":\"$button\",\"buttons\":$buttons,\"clickCount\":$clicks,\"modifiers\":$modifiers}"
+    let params = json_object([
+        str_field("type", kind),
+        num_field("x", x),
+        num_field("y", y),
+        str_field("button", button),
+        num_field("buttons", buttons),
+        num_field("clickCount", clicks),
+        num_field("modifiers", modifiers),
+    ])
     let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
 }
 
@@ -987,7 +1068,7 @@ priv fn cdp_add_script_now(session: str, script: str) needs { Browser } fails { 
     let _ = cdp_call(
         session,
         "Page.addScriptToEvaluateOnNewDocument",
-        "{\"source\":${json_string(script)},\"runImmediately\":true}",
+        json_object([str_field("source", script), bool_field("runImmediately", true)]),
         COMMAND_TIMEOUT_MS
     )?
 }
@@ -997,7 +1078,7 @@ priv fn cdp_attach_browser() -> str needs { Browser } fails { Error } {
 }
 
 priv fn cdp_detach(session: str) needs { Browser } fails { Error } {
-    let _ = cdp_call("", "Target.detachFromTarget", "{\"sessionId\":${json_string(session)}}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call("", "Target.detachFromTarget", json_object([str_field("sessionId", session)]), COMMAND_TIMEOUT_MS)?
 }
 
 priv fn cdp_print(session: str, params: str) -> Vec<u8> needs { Browser } fails { Error } {
@@ -1036,7 +1117,7 @@ priv fn cdp_take_js_coverage(session: str) -> Vec<ScriptRow> needs { Browser } f
 priv struct SourceReply { scriptSource: str }
 
 priv fn cdp_script_source(session: str, script: str) -> str needs { Browser } fails { Error } {
-    cdp_command<SourceReply>(session, "Debugger.getScriptSource", "{\"scriptId\":${json_string(script)}}", COMMAND_TIMEOUT_MS)?.scriptSource
+    cdp_command<SourceReply>(session, "Debugger.getScriptSource", json_object([str_field("scriptId", script)]), COMMAND_TIMEOUT_MS)?.scriptSource
 }
 
 priv fn cdp_start_css_coverage(session: str) needs { Browser } fails { Error } {
@@ -1084,7 +1165,7 @@ priv fn cdp_sheet_removed(event: str) -> Option<str> {
 priv struct TextReply { text: str }
 
 priv fn cdp_sheet_text(session: str, sheet: str) -> str needs { Browser } fails { Error } {
-    cdp_command<TextReply>(session, "CSS.getStyleSheetText", "{\"styleSheetId\":${json_string(sheet)}}", COMMAND_TIMEOUT_MS)?.text
+    cdp_command<TextReply>(session, "CSS.getStyleSheetText", json_object([str_field("styleSheetId", sheet)]), COMMAND_TIMEOUT_MS)?.text
 }
 
 /// What the Performance panel of Chrome records.
@@ -1107,10 +1188,11 @@ priv fn trace_categories() -> Vec<str> {
 priv fn cdp_start_tracing(session: str, categories: Vec<str>, screenshots: bool) needs { Browser } fails { Error } {
     let names = if categories.is_empty() { trace_categories() } else { categories.clone() }
     if screenshots { names.push("disabled-by-default-devtools.screenshot") }
-    let left_out = std.text.join([json_string(name[1..name.len()]) for name in names if name.starts_with("-")], ",")
-    let recorded = std.text.join([json_string(name) for name in names if !name.starts_with("-")], ",")
-    let config = "{\"excludedCategories\":[$left_out],\"includedCategories\":[$recorded]}"
-    let _ = cdp_call(session, "Tracing.start", "{\"transferMode\":\"ReturnAsStream\",\"traceConfig\":$config}", COMMAND_TIMEOUT_MS)?
+    let left_out = json_array([json_string(name[1..name.len()]) for name in names if name.starts_with("-")])
+    let recorded = json_array([json_string(name) for name in names if !name.starts_with("-")])
+    let config = json_object([json_field("excludedCategories", left_out), json_field("includedCategories", recorded)])
+    let params = json_object([str_field("transferMode", "ReturnAsStream"), json_field("traceConfig", config)])
+    let _ = cdp_call(session, "Tracing.start", params, COMMAND_TIMEOUT_MS)?
 }
 
 /// Ends the trace. An event that `cdp_trace_stream` reads says where it is.
@@ -1133,20 +1215,20 @@ priv fn cdp_trace_stream(event: str) -> Option<str> {
 priv struct StreamPart { data: str, eof: bool, base64Encoded: Option<bool> }
 
 priv fn cdp_read_stream(session: str, stream: str) -> str needs { Browser } fails { Error } {
-    let handle = json_string(stream)
     // Chrome keeps the stream until it is closed, also when reading it went wrong.
-    let text = try cdp_read_parts(session, handle)
-    let closed = try cdp_call(session, "IO.close", "{\"handle\":$handle}", COMMAND_TIMEOUT_MS)
+    let text = try cdp_read_parts(session, stream)
+    let closed = try cdp_call(session, "IO.close", json_object([str_field("handle", stream)]), COMMAND_TIMEOUT_MS)
     let all = text?
     let _ = closed?
     all
 }
 
-/// Reads the stream to its end. `handle` is its name as JSON.
-priv fn cdp_read_parts(session: str, handle: str) -> str needs { Browser } fails { Error } {
+/// Reads the stream to its end.
+priv fn cdp_read_parts(session: str, stream: str) -> str needs { Browser } fails { Error } {
+    let params = json_object([str_field("handle", stream), json_field("size", "1048576")])
     let all: Vec<str> = []
     loop {
-        let part = cdp_command<StreamPart>(session, "IO.read", "{\"handle\":$handle,\"size\":1048576}", COMMAND_TIMEOUT_MS)?
+        let part = cdp_command<StreamPart>(session, "IO.read", params, COMMAND_TIMEOUT_MS)?
         if part.base64Encoded == .Some(true) { fail .Protocol { method: "IO.read", detail: "the stream is not text" } }
         all.push(part.data.clone())
         if part.eof { break }
@@ -1165,10 +1247,19 @@ priv fn cdp_watch_command(own_browser: bool) -> Command {
         return Command {
             session: "",
             method: "Target.setAutoAttach",
-            params: "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true,\"filter\":$WATCHED}"
+            params: json_object([
+                bool_field("autoAttach", true),
+                bool_field("waitForDebuggerOnStart", true),
+                bool_field("flatten", true),
+                json_field("filter", WATCHED),
+            ])
         }
     }
-    Command { session: "", method: "Target.setDiscoverTargets", params: "{\"discover\":true,\"filter\":$WATCHED}" }
+    Command {
+        session: "",
+        method: "Target.setDiscoverTargets",
+        params: json_object([bool_field("discover", true), json_field("filter", WATCHED)])
+    }
 }
 
 /// Whether `method` opens a page. The question for new pages goes out before the first of these, so
@@ -1177,7 +1268,7 @@ priv fn cdp_watch_command(own_browser: bool) -> Command {
 priv fn cdp_lets_open(method: str) -> bool { method == "Target.createTarget" }
 
 priv fn cdp_attach_command(target: str) -> Command {
-    Command { session: "", method: "Target.attachToTarget", params: "{\"targetId\":${json_string(target)},\"flatten\":true}" }
+    Command { session: "", method: "Target.attachToTarget", params: json_object([str_field("targetId", target), bool_field("flatten", true)]) }
 }
 
 /// Lets a target run that was held at its start.
@@ -1187,7 +1278,7 @@ priv fn cdp_start_command(session: str) -> Command {
 
 /// Gives up a session. Its target goes on.
 priv fn cdp_detach_command(session: str) -> Command {
-    Command { session: "", method: "Target.detachFromTarget", params: "{\"sessionId\":${json_string(session)}}" }
+    Command { session: "", method: "Target.detachFromTarget", params: json_object([str_field("sessionId", session)]) }
 }
 
 priv fn cdp_listen_command(session: str) -> Command { Command { session: session.clone(), method: "Runtime.enable", params: "{}" } }
@@ -1256,7 +1347,7 @@ priv fn cdp_home(method: str) -> Home {
 }
 
 /// The parameters of `Runtime.evaluate` for the document `scope`.
-priv fn cdp_in_scope(params: str, scope: u64) -> str { "{\"contextId\":$scope,${params[1..params.len()]}" }
+priv fn cdp_in_scope(params: str, scope: u64) -> str { "{${num_field("contextId", scope)},${params[1..params.len()]}" }
 
 /// The parameters of a mouse or touch event, moved by `dx` and `dy`.
 priv fn cdp_shift(params: str, dx: f64, dy: f64) -> str fails { std.json.Bad } {
@@ -1264,17 +1355,17 @@ priv fn cdp_shift(params: str, dx: f64, dy: f64) -> str fails { std.json.Bad } {
     let all = std.json.Cursor.new(params)
     while all.next_field()? is .Some(member) {
         let key = std.text.from_utf8_slice(member.key_raw) ?? continue
-        if key == "x" { members.push("\"x\":${member.value.as_f64()? + dx}") }
-        else if key == "y" { members.push("\"y\":${member.value.as_f64()? + dy}") }
+        if key == "x" { members.push(num_field("x", member.value.as_f64()? + dx)) }
+        else if key == "y" { members.push(num_field("y", member.value.as_f64()? + dy)) }
         else if key == "touchPoints" {
             let points: Vec<str> = []
             let each = member.value
             while each.next_elem()? is .Some(point) { points.push(cdp_shift(raw_json(point)?, dx, dy)?) }
-            members.push("\"touchPoints\":[${std.text.join(points, ",")}]")
+            members.push(json_field("touchPoints", json_array(points)))
         }
-        else { members.push("\"$key\":${raw_json(member.value)?}") }
+        else { members.push(json_field(key, raw_json(member.value)?)) }
     }
-    "{${std.text.join(members, ",")}}"
+    json_object(members)
 }
 
 priv fn cdp_point(params: str) -> Option<(f64, f64)> {
@@ -1287,11 +1378,11 @@ priv fn cdp_point(params: str) -> Option<(f64, f64)> {
 
 /// Asks how many frames up the scripts of a frame can look.
 priv fn cdp_climb_command(session: str, scope: u64) -> Command {
-    let script = json_string("(() => { let steps = 0, view = window; for (; view.frameElement; steps++) view = view.parent; return steps })()")
+    let script = "(() => { let steps = 0, view = window; for (; view.frameElement; steps++) view = view.parent; return steps })()"
     Command {
         session: session.clone(),
         method: "Runtime.evaluate",
-        params: "{\"contextId\":$scope,\"expression\":$script,\"returnByValue\":true}"
+        params: json_object([num_field("contextId", scope), str_field("expression", script), bool_field("returnByValue", true)])
     }
 }
 
@@ -1322,7 +1413,7 @@ priv fn cdp_metrics_command(session: str) -> Command { Command { session: sessio
 priv fn cdp_hit_command(session: str, metrics: str, x: f64, y: f64) -> Command fails { std.json.Bad } {
     let view = std.json.Cursor.new(metrics).field("cssVisualViewport")?
     let (left, top) = ((x + view.f64_or("pageX", 0.0)?).floor(), (y + view.f64_or("pageY", 0.0)?).floor())
-    Command { session: session.clone(), method: "DOM.getNodeForLocation", params: "{\"x\":${left.to_i64()},\"y\":${top.to_i64()}}" }
+    Command { session: session.clone(), method: "DOM.getNodeForLocation", params: json_object([num_field("x", left.to_i64()), num_field("y", top.to_i64())]) }
 }
 
 /// Whether that is the `<iframe>` of the reply to `cdp_frame_owner_command`, and the frame it is in.
@@ -1339,21 +1430,22 @@ priv fn cdp_show_command(session: str, owner: str, box: str, x: f64, y: f64) -> 
     let edge = std.json.Cursor.new(box).field("model")?.field("border")?
     let (left, top) = cdp_box_corner(box)?
     let (right, down) = (left - edge.index(0)?.as_f64()? + x, top - edge.index(1)?.as_f64()? + y)
+    let rect = json_object([num_field("x", right), num_field("y", down), json_field("width", "1"), json_field("height", "1")])
     Command {
         session: session.clone(),
         method: "DOM.scrollIntoViewIfNeeded",
-        params: "{\"backendNodeId\":$node,\"rect\":{\"x\":$right,\"y\":$down,\"width\":1,\"height\":1}}"
+        params: json_object([num_field("backendNodeId", node), json_field("rect", rect)])
     }
 }
 
 priv fn cdp_frame_owner_command(session: str, frame: str) -> Command {
-    Command { session: session.clone(), method: "DOM.getFrameOwner", params: "{\"frameId\":${json_string(frame)}}" }
+    Command { session: session.clone(), method: "DOM.getFrameOwner", params: json_object([str_field("frameId", frame)]) }
 }
 
 /// Asks for the box of the `<iframe>` that the reply to `cdp_frame_owner_command` names.
 priv fn cdp_owner_box_command(session: str, owner: str) -> Command fails { std.json.Bad } {
     let node = std.json.Cursor.new(owner).field("backendNodeId")?.as_u64()?
-    Command { session: session.clone(), method: "DOM.getBoxModel", params: "{\"backendNodeId\":$node}" }
+    Command { session: session.clone(), method: "DOM.getBoxModel", params: json_object([num_field("backendNodeId", node)]) }
 }
 
 /// Where the content of a box starts, in the window of its session.
@@ -1388,8 +1480,7 @@ priv fn add_frames(mut found: Vec<FrameState>, node: TreeNode) {
 priv fn cdp_navigate_frame(session: str, frame: str, url: str, referer: Option<str>, timeout_ms: u64) -> Navigation
     needs { Browser } fails { Error }
 {
-    let from = if referer is .Some(from) { ",\"referrer\":${json_string(from)}" } else { "" }
-    navigate_with(session, url, ",\"frameId\":${json_string(frame)}$from", timeout_ms)?
+    navigate_with(session, url, [str_field("frameId", frame), opt_str_field("referrer", referer)], timeout_ms)?
 }
 
 priv fn cdp_bring_to_front(session: str) needs { Browser } fails { Error } {
@@ -1402,20 +1493,25 @@ priv fn cdp_collect_garbage(session: str) needs { Browser } fails { Error } {
 
 /// Gives the documents of a page, now and later, a function `name` whose calls are events.
 priv fn cdp_add_binding(session: str, name: str) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Runtime.addBinding", "{\"name\":${json_string(name)}}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Runtime.addBinding", json_object([str_field("name", name)]), COMMAND_TIMEOUT_MS)?
 }
 
 /// What gives a page that is being opened a function: the way to call the test, and the script that
 /// uses it, for the documents to come.
 priv fn cdp_expose_commands(name: str, script: str) -> Vec<Command> {
     [
-        Command { session: "", method: "Runtime.addBinding", params: "{\"name\":${json_string(name)}}" },
-        Command { session: "", method: "Page.addScriptToEvaluateOnNewDocument", params: "{\"source\":${json_string(script)}}" },
+        Command { session: "", method: "Runtime.addBinding", params: json_object([str_field("name", name)]) },
+        Command { session: "", method: "Page.addScriptToEvaluateOnNewDocument", params: json_object([str_field("source", script)]) },
     ]
 }
 
 priv fn cdp_run_in(session: str, scope: u64, script: str) needs { Browser } fails { Error } {
-    let params = "{\"expression\":${json_string(script)},\"returnByValue\":false,\"awaitPromise\":false,\"contextId\":$scope}"
+    let params = json_object([
+        str_field("expression", script),
+        bool_field("returnByValue", false),
+        bool_field("awaitPromise", false),
+        num_field("contextId", scope),
+    ])
     let reply = cdp_call(session, "Runtime.evaluate", params, COMMAND_TIMEOUT_MS)?
     if (try { read_evaluated(reply)? } catch { bad => fail unexpected_reply("Runtime.evaluate", bad) }) is .Threw { detail } {
         fail .Script { detail }
@@ -1469,17 +1565,20 @@ priv fn preview_text(preview: std.json.Cursor) -> str fails { std.json.Bad } {
 
 /// Runs a JavaScript expression and leaves its value in the page. Awaits it if it is a promise.
 priv fn cdp_evaluate_remote(session: str, expression: str) -> RemoteValue needs { Browser } fails { Error } {
-    read_result(
-        "Runtime.evaluate",
-        cdp_call(session, "Runtime.evaluate", "{\"expression\":${json_string(expression)},\"returnByValue\":false,\"awaitPromise\":true}", COMMAND_TIMEOUT_MS)?
-    )?
+    let params = json_object([str_field("expression", expression), bool_field("returnByValue", false), bool_field("awaitPromise", true)])
+    read_result("Runtime.evaluate", cdp_call(session, "Runtime.evaluate", params, COMMAND_TIMEOUT_MS)?)?
 }
 
 /// Calls the JavaScript function `js` with an object that the page keeps. With `by_value` the answer
 /// comes as JSON.
 priv fn cdp_call_on(session: str, object: str, js: str, by_value: bool) -> RemoteValue needs { Browser } fails { Error } {
-    let id = json_string(object)
-    let params = "{\"functionDeclaration\":${json_string(js)},\"objectId\":$id,\"arguments\":[{\"objectId\":$id}],\"returnByValue\":$by_value,\"awaitPromise\":true}"
+    let params = json_object([
+        str_field("functionDeclaration", js),
+        str_field("objectId", object),
+        json_field("arguments", json_array([json_object([str_field("objectId", object)])])),
+        bool_field("returnByValue", by_value),
+        bool_field("awaitPromise", true),
+    ])
     read_result("Runtime.callFunctionOn", cdp_call(session, "Runtime.callFunctionOn", params, COMMAND_TIMEOUT_MS)?)?
 }
 
@@ -1499,7 +1598,7 @@ priv fn read_result(method: str, reply: str) -> RemoteValue fails { Error } {
 /// The own properties of an object that can be listed, with their names.
 priv fn cdp_properties(session: str, object: str) -> Vec<(str, RemoteValue)> needs { Browser } fails { Error } {
     let method = "Runtime.getProperties"
-    let reply = cdp_call(session, method, "{\"objectId\":${json_string(object)},\"ownProperties\":true}", COMMAND_TIMEOUT_MS)?
+    let reply = cdp_call(session, method, json_object([str_field("objectId", object), bool_field("ownProperties", true)]), COMMAND_TIMEOUT_MS)?
     try {
         let found: Vec<(str, RemoteValue)> = []
         let all = std.json.Cursor.new(reply).field("result")?
@@ -1512,7 +1611,7 @@ priv fn cdp_properties(session: str, object: str) -> Vec<(str, RemoteValue)> nee
 }
 
 priv fn cdp_release(session: str, object: str) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Runtime.releaseObject", "{\"objectId\":${json_string(object)}}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Runtime.releaseObject", json_object([str_field("objectId", object)]), COMMAND_TIMEOUT_MS)?
 }
 
 // ---- What events say of the life of a page ----
@@ -1666,7 +1765,7 @@ priv struct BodyReply { body: str, base64Encoded: bool }
 
 priv fn cdp_response_body(session: str, request: str, url: str) -> Vec<u8> needs { Browser } fails { Error } {
     let reply = try {
-        cdp_command<BodyReply>(session, "Network.getResponseBody", "{\"requestId\":${json_string(request)}}", COMMAND_TIMEOUT_MS)?
+        cdp_command<BodyReply>(session, "Network.getResponseBody", json_object([str_field("requestId", request)]), COMMAND_TIMEOUT_MS)?
     } catch {
         Error.Protocol { method, detail } => return given_body(session, request) ?? fail .Protocol {
             method: if detail.starts_with("No resource with") || detail.starts_with("No data found") { "response.body" } else { method },
@@ -1687,7 +1786,7 @@ priv struct PostDataReply { postData: str, base64Encoded: bool = false }
 /// The body of a request. `None` when Chrome does not have it.
 priv fn cdp_request_body(session: str, request: str) -> Option<Vec<u8>> needs { Browser } fails { Error } {
     let reply = try {
-        cdp_command<PostDataReply>(session, "Network.getRequestPostData", "{\"requestId\":${json_string(request)}}", COMMAND_TIMEOUT_MS)?
+        cdp_command<PostDataReply>(session, "Network.getRequestPostData", json_object([str_field("requestId", request)]), COMMAND_TIMEOUT_MS)?
     } catch {
         Error.Protocol { detail, .. } if detail.starts_with("No post data") || detail.starts_with("No resource with") => return .None,
         e => fail e,
@@ -1701,18 +1800,17 @@ priv fn cdp_request_body(session: str, request: str) -> Option<Vec<u8>> needs { 
 priv fn reason_word(reason: AbortReason) -> str { "$reason".replace("AbortReason.", "") }
 
 priv fn header_list(headers: Vec<(str, str)>) -> str {
-    let all = std.text.join(["{\"name\":${json_string(name)},\"value\":${json_string(value)}}" for (name, value) in headers], ",")
-    "[$all]"
+    json_array([json_object([str_field("name", name), str_field("value", value)]) for (name, value) in headers])
 }
 
-/// The members of `Fetch.continueRequest` that change the request, each with a comma before it.
-priv fn changed_members(url: Option<str>, method: Option<str>, headers: Option<Vec<(str, str)>>, body: Option<Vec<u8>>) -> str {
-    let all = ""
-    if url is .Some(new_url) { all.push(",\"url\":${json_string(new_url)}") }
-    if method is .Some(name) { all.push(",\"method\":${json_string(name)}") }
-    if body is .Some(bytes) { all.push(",\"postData\":\"${std.enc.base64_str(bytes, .Standard)}\"") }
-    if headers is .Some(rows) { all.push(",\"headers\":${header_list(rows)}") }
-    all
+/// The members of `Fetch.continueRequest` that change the request.
+priv fn changed_fields(url: Option<str>, method: Option<str>, headers: Option<Vec<(str, str)>>, body: Option<Vec<u8>>) -> Vec<str> {
+    [
+        opt_str_field("url", url),
+        opt_str_field("method", method),
+        if body is .Some(bytes) { str_field("postData", std.enc.base64_str(bytes, .Standard)) } else { NO_FIELD },
+        if headers is .Some(rows) { json_field("headers", header_list(rows)) } else { NO_FIELD },
+    ]
 }
 
 /// `Fetch.requestPaused`: before the request goes out, or when its answer is there.
@@ -1732,7 +1830,7 @@ priv fn cdp_answer_request(session: str, id: str, verdict: Verdict) needs { Brow
 }
 
 priv fn cdp_paused_body(session: str, id: str) -> Vec<u8> needs { Browser } fails { Error } {
-    let reply = cdp_command<BodyReply>(session, "Fetch.getResponseBody", "{\"requestId\":${json_string(id)}}", COMMAND_TIMEOUT_MS)?
+    let reply = cdp_command<BodyReply>(session, "Fetch.getResponseBody", json_object([str_field("requestId", id)]), COMMAND_TIMEOUT_MS)?
     if reply.base64Encoded { decode_base64("route.fetch", reply.body)? } else { std.bytes.of_str(reply.body) }
 }
 
@@ -1755,54 +1853,57 @@ priv fn read_auth(params: std.json.Cursor) -> News fails { std.json.Bad } {
 
 priv fn answer_login(id: str, login: Login) -> AutoReply {
     let response = match login {
-        .Give { username, password } => "{\"response\":\"ProvideCredentials\",\"username\":${json_string(username)},\"password\":${json_string(password)}}",
+        .Give { username, password } => json_object([
+            str_field("response", "ProvideCredentials"),
+            str_field("username", username),
+            str_field("password", password),
+        ]),
         .Refuse => r#"{"response":"CancelAuth"}"#,
         .Default => r#"{"response":"Default"}"#,
     }
-    AutoReply { method: "Fetch.continueWithAuth", params: "{\"requestId\":${json_string(id)},\"authChallengeResponse\":$response}" }
+    AutoReply { method: "Fetch.continueWithAuth", params: json_object([str_field("requestId", id), json_field("authChallengeResponse", response)]) }
 }
 
 /// Headers for every request of the page, in place of those before.
 priv fn cdp_set_extra_headers(session: str, headers: Vec<(str, str)>) needs { Browser } fails { Error } {
     let all = std.text.join(["${json_string(name)}:${json_string(value)}" for (name, value) in headers], ",")
-    let _ = cdp_call(session, "Network.setExtraHTTPHeaders", "{\"headers\":{$all}}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Network.setExtraHTTPHeaders", json_object([json_field("headers", "{$all}")]), COMMAND_TIMEOUT_MS)?
 }
 
 priv fn cdp_set_offline(session: str, offline: bool) needs { Browser } fails { Error } {
-    let _ = cdp_call(
-        session,
-        "Network.emulateNetworkConditions",
-        "{\"offline\":$offline,\"latency\":0,\"downloadThroughput\":-1,\"uploadThroughput\":-1}",
-        COMMAND_TIMEOUT_MS
-    )?
+    let params = json_object([
+        bool_field("offline", offline),
+        json_field("latency", "0"),
+        json_field("downloadThroughput", "-1"),
+        json_field("uploadThroughput", "-1"),
+    ])
+    let _ = cdp_call(session, "Network.emulateNetworkConditions", params, COMMAND_TIMEOUT_MS)?
 }
 
 priv fn cdp_ignore_certificates(session: str, ignore: bool) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Security.setIgnoreCertificateErrors", "{\"ignore\":$ignore}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Security.setIgnoreCertificateErrors", json_object([bool_field("ignore", ignore)]), COMMAND_TIMEOUT_MS)?
 }
 
 priv fn cdp_bypass_csp(session: str, bypass: bool) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Page.setBypassCSP", "{\"enabled\":$bypass}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Page.setBypassCSP", json_object([bool_field("enabled", bypass)]), COMMAND_TIMEOUT_MS)?
 }
 
 // ---- Cookies for requests of the test's own ----
 
 /// The member that names a context. The default one has none.
-priv fn in_context(context: str) -> str { if context.is_empty() { "" } else { "\"browserContextId\":${json_string(context)}" } }
+priv fn context_field(context: str) -> str { if context.is_empty() { NO_FIELD } else { str_field("browserContextId", context) } }
 
 priv fn cdp_context_cookies(context: str) -> Vec<Cookie> needs { Browser } fails { Error } {
-    let reply = cdp_command<CookiesReply>("", "Storage.getCookies", "{${in_context(context)}}", COMMAND_TIMEOUT_MS)?
+    let reply = cdp_command<CookiesReply>("", "Storage.getCookies", json_object([context_field(context)]), COMMAND_TIMEOUT_MS)?
     [read_cookie(row) for row in reply.cookies]
 }
 
 /// Sets one cookie as a server would, or deletes it when its life is over.
 priv fn cdp_keep_cookie(context: str, cookie: Cookie) needs { Browser } fails { Error } {
-    let site = if cookie.same_site is .Some(chosen) { ",\"sameSite\":\"${same_site_name(chosen)}\"" } else { "" }
     // Chrome takes 0 for a cookie that lasts as long as the context.
-    let expires = if cookie.expires is .Some(seconds) { ",\"expires\":${std.num.max(seconds, 1)}" } else { "" }
-    let fields = "\"name\":${json_string(cookie.name)},\"value\":${json_string(cookie.value)},\"domain\":${json_string(cookie.domain)},\"path\":${json_string(cookie.path)},\"httpOnly\":${cookie.http_only},\"secure\":${cookie.secure}$site$expires"
-    let owner = if context.is_empty() { "" } else { "${in_context(context)}," }
-    let _ = cdp_call("", "Storage.setCookies", "{$owner\"cookies\":[{$fields}]}", COMMAND_TIMEOUT_MS)?
+    let expires: Option<u64> = if cookie.expires is .Some(seconds) { .Some(std.num.max(seconds, 1)) } else { .None }
+    let params = json_object([context_field(context), json_field("cookies", json_array([cookie_object(cookie, expires)]))])
+    let _ = cdp_call("", "Storage.setCookies", params, COMMAND_TIMEOUT_MS)?
 }
 
 @derive(std.Json)
@@ -1816,19 +1917,19 @@ priv fn cdp_user_agent() -> str needs { Browser } fails { Error } {
 
 /// Whether a request of the page for files comes to us, as an event, and no dialog opens.
 priv fn cdp_catch_file_choosers(session: str, on: bool) needs { Browser } fails { Error } {
-    let _ = cdp_call(session, "Page.setInterceptFileChooserDialog", "{\"enabled\":$on}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Page.setInterceptFileChooserDialog", json_object([bool_field("enabled", on)]), COMMAND_TIMEOUT_MS)?
 }
 
 priv fn cdp_resolve_node(session: str, node: u64) -> RemoteValue needs { Browser } fails { Error } {
     let method = "DOM.resolveNode"
-    let reply = cdp_call(session, method, "{\"backendNodeId\":$node}", COMMAND_TIMEOUT_MS)?
+    let reply = cdp_call(session, method, json_object([num_field("backendNodeId", node)]), COMMAND_TIMEOUT_MS)?
     try { read_remote(std.json.Cursor.new(reply).field("object")?)? } catch { bad => fail unexpected_reply(method, bad) }
 }
 
 /// Chooses files on the disk, or one folder, in the input `object`.
 priv fn cdp_choose_files(session: str, object: str, paths: Vec<str>, timeout_ms: u64) needs { Browser } fails { Error } {
-    let all = std.text.join([json_string(path) for path in paths], ",")
-    let _ = cdp_call(session, "DOM.setFileInputFiles", "{\"files\":[$all],\"objectId\":${json_string(object)}}", timeout_ms)?
+    let params = json_object([json_field("files", json_array([json_string(path) for path in paths])), str_field("objectId", object)])
+    let _ = cdp_call(session, "DOM.setFileInputFiles", params, timeout_ms)?
 }
 
 // ---- Pictures ----
@@ -1838,12 +1939,20 @@ priv fn cdp_choose_files(session: str, object: str, paths: Vec<str>, timeout_ms:
 priv fn cdp_picture(session: str, part: Option<(Rect, f64)>, beyond: bool, quality: Option<u64>, timeout_ms: u64) -> Vec<u8>
     needs { Browser } fails { Error }
 {
-    let params = if quality is .Some(n) { "\"format\":\"jpeg\",\"quality\":$n" } else { "\"format\":\"png\"" }
+    let fields: Vec<str> = if quality is .Some(n) { [str_field("format", "jpeg"), num_field("quality", n)] } else { [str_field("format", "png")] }
     if part is .Some((area, zoom)) {
-        params.push(",\"clip\":{\"x\":${area.x},\"y\":${area.y},\"width\":${area.width},\"height\":${area.height},\"scale\":$zoom},\"captureBeyondViewport\":$beyond")
+        let clip = json_object([
+            num_field("x", area.x),
+            num_field("y", area.y),
+            num_field("width", area.width),
+            num_field("height", area.height),
+            num_field("scale", zoom),
+        ])
+        fields.push(json_field("clip", clip))
+        fields.push(bool_field("captureBeyondViewport", beyond))
     }
     let method = "Page.captureScreenshot"
-    let reply = cdp_call(session, method, "{$params}", timeout_ms)?
+    let reply = cdp_call(session, method, json_object(fields), timeout_ms)?
     reply_data(method, reply, "image")?
 }
 
@@ -1880,12 +1989,12 @@ priv struct NodeReply { node: NodeRow }
 /// The id of the frame that the `<iframe>` which the JavaScript `frame` gives shows. Empty when that is
 /// no frame. An element that is gone is told as a document that is.
 priv fn cdp_frame_of(session: str, frame: str, timeout_ms: u64) -> str needs { Browser } fails { Error } {
-    let reply = cdp_call(session, "Runtime.evaluate", "{\"expression\":${json_string(frame)}}", timeout_ms)?
+    let reply = cdp_call(session, "Runtime.evaluate", json_object([str_field("expression", frame)]), timeout_ms)?
     // Without an object, a new document has taken the place of the one that kept it.
     let found = std.json.decode<ObjectReply>(reply) ?? fail cdp_context_lost()
-    let id = json_string(found.result.objectId)
-    let r = try cdp_command<NodeReply>(session, "DOM.describeNode", "{\"objectId\":$id}", timeout_ms)
-    Browser.tell(session, "Runtime.releaseObject", "{\"objectId\":$id}")?
+    let object = json_object([str_field("objectId", found.result.objectId)])
+    let r = try cdp_command<NodeReply>(session, "DOM.describeNode", object, timeout_ms)
+    Browser.tell(session, "Runtime.releaseObject", object)?
     match move r {
         .Ok(described) => described.node.frameId ?? "",
         .Err(.Protocol { detail, .. }) if detail != PAGE_CLOSED && detail != PAGE_CRASHED => fail cdp_context_lost(),
@@ -1923,7 +2032,7 @@ priv fn cdp_scrolled(session: str) -> (f64, f64) needs { Browser } fails { Error
 
 /// Adds a script for every new document of a session that is still to be named.
 priv fn cdp_init_command(script: str) -> Command {
-    Command { session: "", method: "Page.addScriptToEvaluateOnNewDocument", params: "{\"source\":${json_string(script)}}" }
+    Command { session: "", method: "Page.addScriptToEvaluateOnNewDocument", params: json_object([str_field("source", script)]) }
 }
 
 priv fn cdp_traffic_command(session: str) -> Command {
@@ -1949,13 +2058,12 @@ priv const LEAVING_URL: str = "bloodwright-leaving"
 priv fn cdp_follow_documents(session: str) needs { Browser } fails { Error } {
     let _ = cdp_call(session, "Debugger.enable", "{}", COMMAND_TIMEOUT_MS)?
     let _ = cdp_call(session, "Page.enable", "{}", COMMAND_TIMEOUT_MS)?
-    let source = json_string("addEventListener('beforeunload', () => { debugger })\n//# sourceURL=$LEAVING_URL")
-    let _ = cdp_call(
-        session,
-        "Page.addScriptToEvaluateOnNewDocument",
-        "{\"source\":$source,\"worldName\":\"bloodwright-coverage\",\"runImmediately\":true}",
-        COMMAND_TIMEOUT_MS
-    )?
+    let params = json_object([
+        str_field("source", "addEventListener('beforeunload', () => { debugger })\n//# sourceURL=$LEAVING_URL"),
+        str_field("worldName", "bloodwright-coverage"),
+        bool_field("runImmediately", true),
+    ])
+    let _ = cdp_call(session, "Page.addScriptToEvaluateOnNewDocument", params, COMMAND_TIMEOUT_MS)?
 }
 
 @derive(Eq, Show)
@@ -1964,6 +2072,9 @@ priv struct Follow { page: str, css: bool, anonymous: bool }
 /// A command that an event of a followed session asks for. Its reply is kept as `kept` and `}` around it,
 /// unless that is empty.
 priv struct FollowUp { method: str, params: str, kept: str }
+
+/// The start of an object with `fields` and then a member `reply`, whose value and the `}` are still to come.
+priv fn kept_with(fields: Vec<str>) -> str { "{${std.text.join(fields, ",")},${json_field("reply", "")}" }
 
 priv fn cdp_follow_up(follow: Follow, method: str, event: str) -> Vec<FollowUp> {
     try {
@@ -1975,21 +2086,21 @@ priv fn cdp_follow_up(follow: Follow, method: str, event: str) -> Vec<FollowUp> 
                 if url == LEAVING_URL || (url.is_empty() && !follow.anonymous) { return [] }
                 [FollowUp {
                     method: "Debugger.getScriptSource",
-                    params: "{\"scriptId\":${json_string(id)}}",
-                    kept: "{\"source\":${json_string(id)},\"url\":${json_string(url)},\"reply\":"
+                    params: json_object([str_field("scriptId", id)]),
+                    kept: kept_with([str_field("source", id), str_field("url", url)])
                 }]
             },
             "CSS.styleSheetAdded" => {
                 let id = std.json.Cursor.new(event).field("params")?.field("header")?.field("styleSheetId")?.as_str()?
                 [FollowUp {
                     method: "CSS.getStyleSheetText",
-                    params: "{\"styleSheetId\":${json_string(id)}}",
-                    kept: "{\"sheet\":${json_string(id)},\"reply\":"
+                    params: json_object([str_field("styleSheetId", id)]),
+                    kept: kept_with([str_field("sheet", id)])
                 }]
             },
             "Debugger.paused" => [
-                if follow.css { FollowUp { method: "CSS.takeCoverageDelta", params: "{}", kept: "{\"rules\":true,\"reply\":" } }
-                else { FollowUp { method: "Profiler.takePreciseCoverage", params: "{}", kept: "{\"counts\":true,\"reply\":" } },
+                if follow.css { FollowUp { method: "CSS.takeCoverageDelta", params: "{}", kept: kept_with([bool_field("rules", true)]) } }
+                else { FollowUp { method: "Profiler.takePreciseCoverage", params: "{}", kept: kept_with([bool_field("counts", true)]) } },
             ],
             _ => [],
         }
@@ -2056,27 +2167,23 @@ priv fn cdp_recorder_commands(name: str, world: str, script: str) -> Vec<Command
         Command {
             session: "",
             method: "Runtime.addBinding",
-            params: "{\"name\":${json_string(name)},\"executionContextName\":${json_string(world)}}"
+            params: json_object([str_field("name", name), str_field("executionContextName", world)])
         },
         Command {
             session: "",
             method: "Page.addScriptToEvaluateOnNewDocument",
-            params: "{\"source\":${json_string(script)},\"worldName\":${json_string(world)},\"runImmediately\":true}"
+            params: json_object([str_field("source", script), str_field("worldName", world), bool_field("runImmediately", true)])
         },
     ]
 }
 
 priv fn cdp_frame_in(session: str, scope: u64) -> str needs { Browser } fails { Error } {
-    let reply = cdp_call(
-        session,
-        "Runtime.evaluate",
-        "{\"expression\":\"document.documentElement\",\"contextId\":$scope}",
-        COMMAND_TIMEOUT_MS
-    )?
+    let params = json_object([str_field("expression", "document.documentElement"), num_field("contextId", scope)])
+    let reply = cdp_call(session, "Runtime.evaluate", params, COMMAND_TIMEOUT_MS)?
     let found = std.json.decode<ObjectReply>(reply) ?? fail cdp_context_lost()
-    let id = json_string(found.result.objectId)
-    let described = try cdp_command<NodeReply>(session, "DOM.describeNode", "{\"objectId\":$id}", COMMAND_TIMEOUT_MS)
-    Browser.tell(session, "Runtime.releaseObject", "{\"objectId\":$id}")?
+    let object = json_object([str_field("objectId", found.result.objectId)])
+    let described = try cdp_command<NodeReply>(session, "DOM.describeNode", object, COMMAND_TIMEOUT_MS)
+    Browser.tell(session, "Runtime.releaseObject", object)?
     (described?).node.frameId ?? fail cdp_context_lost()
 }
 
@@ -2104,10 +2211,10 @@ priv fn cdp_step(method: str) -> str {
 /// The context that a command to the browser names. Empty when it names none.
 priv fn cdp_context_in(params: str) -> str { std.json.Cursor.new(params).str_or("browserContextId", "") ?? "" }
 
-priv fn cdp_presses(method: str, params: str) -> bool { method == "Input.dispatchMouseEvent" && params.contains("\"mousePressed\"") }
+priv fn cdp_presses(method: str, params: str) -> bool { method == "Input.dispatchMouseEvent" && params.contains(r#""mousePressed""#) }
 
 priv fn cdp_look_command(session: str, js: str) -> Command {
-    Command { session: session.clone(), method: "Runtime.evaluate", params: "{\"expression\":${json_string(js)},\"returnByValue\":true}" }
+    Command { session: session.clone(), method: "Runtime.evaluate", params: json_object([str_field("expression", js), bool_field("returnByValue", true)]) }
 }
 
 /// The text that a page has answered. Empty when it threw.
@@ -2121,7 +2228,12 @@ priv fn cdp_film_command(session: str, plan: FilmPlan) -> Command {
     Command {
         session: session.clone(),
         method: "Page.startScreencast",
-        params: "{\"format\":\"jpeg\",\"quality\":${plan.quality},\"maxWidth\":${plan.width},\"maxHeight\":${plan.height}}"
+        params: json_object([
+            str_field("format", "jpeg"),
+            num_field("quality", plan.quality),
+            num_field("maxWidth", plan.width),
+            num_field("maxHeight", plan.height),
+        ])
     }
 }
 
@@ -2146,7 +2258,7 @@ priv fn cdp_read_picture(event: str) -> Option<(FilmFrame, u64)> {
 }
 
 priv fn cdp_seen_picture_command(session: str, number: u64) -> Command {
-    Command { session: session.clone(), method: "Page.screencastFrameAck", params: "{\"sessionId\":$number}" }
+    Command { session: session.clone(), method: "Page.screencastFrameAck", params: json_object([num_field("sessionId", number)]) }
 }
 
 // ---- The window of the inspector ----
@@ -2159,12 +2271,19 @@ priv struct WindowReply { windowId: u64, bounds: WindowBounds }
 
 /// The window that shows `target`: its number, and where it is.
 priv fn cdp_window_of(target: str) -> (u64, WindowBounds) needs { Browser } fails { Error } {
-    let found = cdp_command<WindowReply>("", "Browser.getWindowForTarget", "{\"targetId\":${json_string(target)}}", COMMAND_TIMEOUT_MS)?
+    let found = cdp_command<WindowReply>("", "Browser.getWindowForTarget", json_object([str_field("targetId", target)]), COMMAND_TIMEOUT_MS)?
     (found.windowId, found.bounds)
 }
 
 priv fn cdp_place_window(window: u64, bounds: WindowBounds) needs { Browser } fails { Error } {
-    let params = "{\"windowId\":$window,\"bounds\":{\"left\":${bounds.left},\"top\":${bounds.top},\"width\":${bounds.width},\"height\":${bounds.height},\"windowState\":\"normal\"}}"
+    let placed = json_object([
+        num_field("left", bounds.left),
+        num_field("top", bounds.top),
+        num_field("width", bounds.width),
+        num_field("height", bounds.height),
+        str_field("windowState", "normal"),
+    ])
+    let params = json_object([num_field("windowId", window), json_field("bounds", placed)])
     let _ = cdp_call("", "Browser.setWindowBounds", params, COMMAND_TIMEOUT_MS)?
 }
 
@@ -2172,12 +2291,8 @@ priv fn cdp_place_window(window: u64, bounds: WindowBounds) needs { Browser } fa
 
 /// Opens an empty page that no window shows, also in a browser that has windows.
 priv fn cdp_create_hidden_target(context: str) -> str needs { Browser } fails { Error } {
-    cdp_command<TargetReply>(
-        "",
-        "Target.createTarget",
-        "{\"url\":\"about:blank\",\"hidden\":true,\"browserContextId\":${json_string(context)}}",
-        COMMAND_TIMEOUT_MS
-    )?.targetId
+    let params = json_object([str_field("url", "about:blank"), bool_field("hidden", true), str_field("browserContextId", context)])
+    cdp_command<TargetReply>("", "Target.createTarget", params, COMMAND_TIMEOUT_MS)?.targetId
 }
 
 // ---- The end of a browser ----
@@ -2197,17 +2312,23 @@ priv fn cdp_close_browser() needs { Browser } fails { Error } {
 priv fn cdp_node_command(session: str, owner: str) -> Option<Command> {
     try {
         let node = std.json.Cursor.new(owner).field("backendNodeId")?.as_u64()?
-        .Some(Command { session: session.clone(), method: "DOM.resolveNode", params: "{\"backendNodeId\":$node}" })
+        .Some(Command { session: session.clone(), method: "DOM.resolveNode", params: json_object([num_field("backendNodeId", node)]) })
     } catch { std.json.Bad { .. } => .None }
 }
 
 /// Tells the object that the reply to `cdp_node_command` names which frame it shows, and then lets go of it.
 priv fn cdp_name_frame_commands(session: str, found: str, frame: str) -> Option<(Command, Command)> {
     try {
-        let id = json_string(std.json.Cursor.new(found).field("object")?.field("objectId")?.as_str()?)
+        let object = std.json.Cursor.new(found).field("object")?.field("objectId")?.as_str()?
+        let name_it = json_object([
+            str_field("functionDeclaration", NAME_FRAME_JS),
+            str_field("objectId", object),
+            json_field("arguments", json_array([json_object([str_field("value", frame)])])),
+            bool_field("returnByValue", true),
+        ])
         .Some((
-            Command { session: session.clone(), method: "Runtime.callFunctionOn", params: "{\"functionDeclaration\":${json_string(NAME_FRAME_JS)},\"objectId\":$id,\"arguments\":[{\"value\":${json_string(frame)}}],\"returnByValue\":true}" },
-            Command { session: session.clone(), method: "Runtime.releaseObject", params: "{\"objectId\":$id}" },
+            Command { session: session.clone(), method: "Runtime.callFunctionOn", params: name_it },
+            Command { session: session.clone(), method: "Runtime.releaseObject", params: json_object([str_field("objectId", object)]) },
         ))
     } catch { std.json.Bad { .. } => .None }
 }
