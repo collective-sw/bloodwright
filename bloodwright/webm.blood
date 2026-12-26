@@ -77,6 +77,7 @@ priv fn open_encoder() -> Encoder needs { Browser } fails { Error } {
     let context = cdp_create_context()?
     errdefer dispose_quietly(context)
     let session = cdp_attach(cdp_create_hidden_target(context)?)?
+    errdefer Browser.change_page(session, .Gone)
     Browser.change_page(
         session,
         .Route(new_route(
@@ -158,7 +159,7 @@ priv fn webm_file(width: u64, height: u64, pictures: Vec<WebmPicture>, length: u
     let parts: Vec<(u64, Vec<u8>)> = []
     for i in 0..pictures.len() {
         let one = pictures[i]
-        if one.key { parts.push((one.at, webm_number([0xE7], one.at))) }
+        if one.key || parts.is_empty() { parts.push((one.at, webm_number([0xE7], one.at))) }
         let n = parts.len() - 1
         let bytes = std.enc.base64_decode_vec(one.data, .Standard) ?? []
         // The track, when it is shown since the start of the part, and what it is.
@@ -235,7 +236,7 @@ priv fn webm_number(name: Vec<u8>, n: u64) -> Vec<u8> { webm_box(name, [number_b
 /// How far `to` is back from `from`, as a number below zero.
 priv fn webm_signed(name: Vec<u8>, to: u64, from: u64) -> Vec<u8> {
     let back = from - to
-    webm_box(name, [number_bytes((0xFFFF_FFFF_FFFF_FFFF - back) + 1, 8)])
+    webm_box(name, [number_bytes(if back == 0 { 0 } else { (0xFFFF_FFFF_FFFF_FFFF - back) + 1 }, 8)])
 }
 
 // ---- JavaScript for the page ----

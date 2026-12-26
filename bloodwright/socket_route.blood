@@ -203,11 +203,10 @@ priv fn route_do(r: WebSocketRoute, action: str, what: str) needs { Browser } fa
             }
             fail .Protocol { method: action.clone(), detail: why }
         },
-        .Err(.Protocol { .. }) => fail .Protocol {
-            method: action.clone(),
-            detail: "the page that opened the WebSocket has gone to another document"
+        .Err(e) => {
+            if !is_context_lost(e) { fail e }
+            fail .Protocol { method: action.clone(), detail: "the page that opened the WebSocket has gone to another document" }
         },
-        .Err(e) => fail e,
     }
 }
 

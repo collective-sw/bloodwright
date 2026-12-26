@@ -326,7 +326,8 @@ priv fn run_setup(plan: Plan, mut p: Progress, watch: Watch) -> bool
     let file = "$folder/env"
     if (try open_run_folder(folder)) is .Err(e) { p.report.errors.push(e.message.clone()); return false }
     if (try std.sys.write_text(file, "")) is .Err(e) {
-        p.report.errors.push(io_trouble("cannot write $file", e).message.clone()); return false
+        p.report.errors.push(io_trouble("cannot write $file", e).message.clone())
+        return false
     }
     p.env.push(("BLOODWRIGHT_ENV_FILE", file.clone()))
     // The file is read again after every command, so what was read before goes first.

@@ -101,3 +101,19 @@ test "a drag catches HTML drags only while it lasts" {
         assert sent[4] == r#"{"type":"mouseReleased","x":50.0,"y":60.0,"button":"left","buttons":0,"clickCount":1}"#
     }
 }
+
+@tag("unit")
+test "a PDF refuses a size that is no size, before Chrome is asked" {
+    provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
+        let nothing = 0.0 / 0.0
+        let cases: Vec<PdfOptions> = [
+            PdfOptions { margins: Margins { top: nothing } },
+            PdfOptions { margins: Margins { left: -1.0 } },
+            PdfOptions { paper: .Inches { width: 1.0 / 0.0, height: 11.0 } },
+        ]
+        for options in cases {
+            assert message(try test_page().pdf_with(options)).ends_with("inches is no size for paper or a margin")
+        }
+        assert Wire.FakeControl.sent().is_empty()
+    }
+}
