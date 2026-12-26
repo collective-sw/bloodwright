@@ -72,7 +72,15 @@ Package {
 }
 ```
 
-Then run `blood pkg lock` in the folder of the package. It fetches Bloodwright and the packages of Blood that it uses, and writes `package.lock`. The `grants` give access to the packages that Bloodwright brings along. `blood pkg add` refuses to add Bloodwright until they are there.
+Then run `blood pkg lock` in the folder of the package. It fetches Bloodwright and the packages of Blood that it uses, and writes `package.lock`. The `grants` give access to the packages that Bloodwright brings along.
+
+In a package that you already have, `blood pkg add` can write the dependency for you. Add the `toolchain` and `grants` lines above to your `package.blood` first, because Blood refuses to add Bloodwright without the grants. If your package has `caps`, they must include those above. Then run:
+
+```sh
+blood pkg add github:collective-sw/bloodwright@v0.1.0 --path bloodwright --caps Clock,Env,Fs,Net,Process,Random,Scheduler
+```
+
+It also writes `package.lock`, so you do not need `blood pkg lock`.
 
 There is no `workspace.blood` in this form, so `blood test` runs in the folder of the package itself, and the page address in the quick start becomes `file://$folder/$name`.
 
