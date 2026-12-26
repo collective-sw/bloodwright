@@ -21,7 +21,7 @@ cd "$work/login" || exit 1
 cat >package.blood <<EOF
 Package {
     name: "login"
-    toolchain: "0.0.22"
+    toolchain: "0.0.23"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "bloodwright", source: .Git { url: "file://$repo", branch: "$branch", path: "bloodwright" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }

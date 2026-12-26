@@ -2,19 +2,60 @@
 
 Bloodwright is a browser automation library for the [Blood](https://github.com/anomalyco/blood) programming language. It drives Chrome over the Chrome DevTools Protocol, for people who write browser tests and scripts in Blood. It starts Chrome and always stops it, opens isolated contexts and pages, finds elements, clicks, types, reads, runs JavaScript with typed results and takes screenshots. Every action waits until the page is ready for it, so a test never needs to sleep.
 
-This is the development version after 0.1.0. It is not released yet.
+Releases are Git tags, listed with their notes on the [releases page](https://github.com/collective-sw/bloodwright/releases).
 
 It has 473 of the 530 members of Playwright's API for Chrome, and 37 more in part. It also has helpers for writing tests, a runner with workers, retries, projects, shards, reports and a UI mode, trace files, videos, and a code recorder. This page explains the base of the library. The guides for the rest are not published yet.
 
 ## Requirements
 
-- **Blood 0.0.22.** Blood changes quickly, so Bloodwright is pinned to exactly this version. The `toolchain` line below makes `blood` switch to it.
+- **Blood 0.0.23.** Blood changes quickly, so Bloodwright is pinned to exactly this version. The `toolchain` line below makes `blood` switch to it.
 - **Chrome, or `chrome-headless-shell`,** which starts faster. Bloodwright does not download a browser. It uses the one that `BLOODWRIGHT_CHROME` names, and otherwise looks in the usual places. The tests ran on `chrome-headless-shell` 159.0.8154.6.
 - **macOS on Apple silicon, or Linux.** All tests pass on both. Windows is not supported.
 
 ## Install
 
-In Blood 0.0.22 a package can depend on another one by path only when both are real folders inside the same workspace. A path that leads out of the workspace is refused, and so is a symbolic link. So a local copy of the library goes into your project:
+### Install a release
+
+Blood has no central registry: a package is fetched from its Git tag. Name the tag of a release in your `package.blood`. To follow the development version instead, write `branch: "main"` in place of the `tag`.
+
+```blood
+Package {
+    name: "login"
+    toolchain: "0.0.23"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bloodwright", source: .Git { url: "https://github.com/collective-sw/bloodwright.git", tag: "v0.1.0", path: "bloodwright" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["bloodwright", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["bloodwright", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["bloodwright", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["bloodwright", "tls"], caps: [.Fs] }
+    ]
+}
+```
+
+Then run `blood pkg lock` in the folder of the package. It fetches Bloodwright and the packages of Blood that it uses, and writes `package.lock`. The `grants` give access to the packages that Bloodwright brings along. `blood pkg add` refuses to add Bloodwright until they are there.
+
+There is no `workspace.blood` in this form, so `blood test` runs in the folder of the package itself, and the page address in the quick start becomes `file://$folder/$name`.
+
+### Install the programs
+
+`bloodwright-test`, the test runner, and `bloodwright-codegen`, the code recorder, are programs of their own. Each release has them in one archive for `macos-arm64` and one for `linux-x64`, which needs glibc 2.34 or newer:
+
+```sh
+version=0.1.0 target=linux-x64
+curl -fsSLO "https://github.com/collective-sw/bloodwright/releases/download/v$version/bloodwright-$version-$target.tar.gz"
+tar -xzf "bloodwright-$version-$target.tar.gz"
+export PATH="$PWD/bloodwright-$version-$target/bin:$PATH"
+bloodwright-test --version
+```
+
+Or build them in a copy of this repository: `blood build runner.main --release -o bloodwright-test` and `blood build codegen.main --release -o bloodwright-codegen`.
+
+### Use a local copy
+
+The quick start below uses this form. In Blood 0.0.23 a package can depend on another one by path only when both are real folders inside the same workspace. A path that leads out of the workspace is refused, and so is a symbolic link. So a local copy of the library goes into your project:
 
 ```text
 shop/
@@ -36,7 +77,7 @@ cp -R /path/to/this/repository/bloodwright bloodwright
 ```blood
 Workspace {
     members: ["login", "bloodwright"]
-    toolchain: "0.0.22"
+    toolchain: "0.0.23"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
@@ -74,27 +115,6 @@ Blood gives a package only the capabilities that you name. Your package must hav
 
 - **The `grants` in `workspace.blood`** give access to the packages that `http` brings along: `schedule` needs the clock, `tls` reads files, and `tls.io` reads files and uses the network. Bloodwright never opens a TLS connection.
 - **`.Stdio`** is not needed by Bloodwright. Add it to `caps` if your own code prints something.
-
-### Install from a repository
-
-This form needs no copy of the library, but one more grant and longer chains in the others, because Bloodwright is then a fetched package and `http` belongs to it. No release is tagged yet, so the line follows the `main` branch. There is no `workspace.blood` in this form, so `blood test` runs in the folder of the package itself, and the page address in the quick start becomes `file://$folder/$name`. This form was tested against the repository with the two quick start tests:
-
-```blood
-Package {
-    name: "login"
-    toolchain: "0.0.22"
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
-    deps: [
-        Dep { name: "bloodwright", source: .Git { url: "https://github.com/collective-sw/bloodwright.git", branch: "main", path: "bloodwright" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
-    ]
-    grants: [
-        Grant { via: ["bloodwright", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["bloodwright", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["bloodwright", "http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["bloodwright", "tls"], caps: [.Fs] }
-    ]
-}
-```
 
 ## Quick start
 
@@ -386,6 +406,17 @@ Run everything from the root of the repository. The library is in `bloodwright/`
 | `node tools/compare/run.mjs <work folder>` | Times the login test against Playwright. Needs Node and npm |
 
 Blood remembers the results of tests that passed. Set `BLOOD_NO_VERDICT_CACHE=1` to run them again.
+
+### Make a release
+
+The version comes from the Git tag, and no file holds it. A build that is not of a release says 0.1.0.
+
+1. Write what is new under `## Unreleased` in `CHANGELOG.md`. It becomes the notes of the release.
+2. Merge to `main` and wait until its `ci` run passes. The release itself does not run the tests in Chrome.
+3. Tag that commit and push the tag: `git tag v0.1.0 && git push origin v0.1.0`. A tag such as `v0.1.0-rc.1` makes a prerelease. The `release` workflow checks the library, builds the programs and publishes the release.
+4. Rename `## Unreleased` to `## 0.1.0` and start a new `## Unreleased`, so that the next release does not repeat these notes.
+
+Never move a tag that is published, because the lock files of users hold its contents. Fix a mistake in a new version.
 
 ### Share one browser across a test run
 
