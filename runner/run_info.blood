@@ -10,7 +10,7 @@ priv fn write_run_info(plan: Plan, report: Report) -> str needs { std.sys.Fs } f
     try {
         std.sys.Fs.make_dir_all(plan.output)?
         std.sys.Fs.create_dir_mode(plan.run_folder, 448)?
-        std.sys.write_text("${plan.run_folder}/$RUN_MARK", "Made by bloodwright-test, which deletes this folder at its end.\n")?
+        std.sys.write_text(std.path.join(plan.run_folder, RUN_MARK), "Made by bloodwright-test, which deletes this folder at its end.\n")?
         std.sys.write_text(path, run_info(plan, report))?
     } catch { e => fail io_trouble("cannot make the folder ${plan.run_folder}", e) }
     path

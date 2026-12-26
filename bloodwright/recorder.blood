@@ -486,9 +486,11 @@ pub fn CodeRecorder.goto(mut r: CodeRecorder, page: Page, url: str) needs { Brow
     if r.resting is .Record { note(mut r, RecordedAction { page: i, kind: .Goto(url.clone()) }) }
     r.pages[i].quiet = true
     let done = try page.goto(url)
-    r.poll()?
+    let polled = try r.poll()
+    // Whatever went wrong, the page is recorded again, and the error of the navigation is the one to tell.
     r.pages[i].quiet = false
     done?
+    polled?
 }
 
 /// Lets the mouse do something else from now on, in all pages.

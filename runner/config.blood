@@ -33,7 +33,7 @@ pub struct Config {
     pub file: str = "",
 }
 
-@derive(Copy, std.Eq, std.Show)
+@derive(Copy, Eq, Show)
 pub struct SlowTests { pub max: u64 = 5, pub threshold_ms: u64 = 300_000 }
 
 /// What a config and each of its projects can both say.
@@ -273,7 +273,8 @@ priv fn Fields.selection(f: Fields) -> Selection fails { Trouble } {
     if f.get("workers") is .Some(v) {
         if v.as_u64() is .Some(n) { workers = .Some("$n") } else if v.as_str() is .Some(s) { workers = .Some(s) } else { fail f.wrong("workers", "a number or a text such as \"50%\"") }
     }
-    if f.number("repeatEach")? is .Some(n) { if n == 0 { fail f.wrong("repeatEach", "1 or more") } }
+    let repeat_each = f.number("repeatEach")?
+    if repeat_each == .Some(0) { fail f.wrong("repeatEach", "1 or more") }
     Selection {
         test_dir: f.text("testDir")?,
         test_match: f.texts("testMatch")?,
@@ -282,7 +283,7 @@ priv fn Fields.selection(f: Fields) -> Selection fails { Trouble } {
         grep: f.texts("grep")?,
         grep_invert: f.texts("grepInvert")?,
         retries: f.number("retries")?,
-        repeat_each: f.number("repeatEach")?,
+        repeat_each,
         timeout: f.number("timeout")?,
         workers,
         snapshot_dir: f.text("snapshotDir")?,

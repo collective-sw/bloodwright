@@ -36,7 +36,9 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: echo "version=$(tools/release/check-tag.sh "$TAG")" >> "$GITHUB_OUTPUT"
       - name: The changelog has notes for the version
-        run: tools/release/notes.sh "${{ steps.tag.outputs.version }}" > /dev/null
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: tools/release/notes.sh "$VERSION" > /dev/null
       - uses: anomalyco/blood/.github/actions/setup-blood@f3fc22cb0beab5bef698feaf274a7d472deb61af # v0.0.23
       # A fresh machine has none of the packages that package.lock names, and blood does nothing without them.
       - name: Fetch the packages
@@ -71,7 +73,10 @@ jobs:
       - name: Fetch the packages
         run: blood pkg fetch
       - name: Build and pack
-        run: tools/release/build.sh "${{ needs.verify.outputs.version }}" "${{ matrix.target }}" dist
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: tools/release/build.sh "$VERSION" "$TARGET" dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-${{ matrix.target }}

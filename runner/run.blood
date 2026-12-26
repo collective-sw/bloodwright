@@ -41,10 +41,10 @@ priv fn here() -> str needs { std.sys.Fs } fails { Trouble } {
 /// The config that `args` names, or the one in this folder, and the folder it is in.
 priv fn load_config(args: Args) -> (Config, str) needs { std.sys.Fs } fails { Trouble } {
     let cwd = here()?
-    let path = "$cwd/$CONFIG_NAME"
+    let path = std.path.join(cwd, CONFIG_NAME)
     if args.config is .Some(named) {
         path = below(cwd, named)
-        if (try std.sys.Fs.stat(path)) is .Ok(stat) { if stat.kind is .Dir { path = "$path/$CONFIG_NAME" } }
+        if (try std.sys.Fs.stat(path)) is .Ok(stat) { if stat.kind is .Dir { path = std.path.join(path, CONFIG_NAME) } }
     } else if !(std.sys.Fs.exists(path) ?? false) {
         return (Config {}, cwd)
     }
@@ -300,12 +300,15 @@ priv fn run_setup(plan: Plan, mut p: Progress, watch: Watch) -> bool
     if (try open_run_folder(folder)) is .Err(e) { p.report.errors.push(e.message.clone()); return false }
     if (try std.sys.write_text(file, "")) is .Err(e) { p.report.errors.push(io_trouble("cannot write $file", e).message.clone()); return false }
     p.env.push(("BLOODWRIGHT_ENV_FILE", file.clone()))
+    // The file is read again after every command, so what was read before goes first.
+    let own = p.env.len()
     for command in plan.global_setup {
         match try run_hook(command, plan.root, p.env, watch) {
             .Ok(.None) => {},
             .Ok(.Some(why)) => { p.halt = .Some(why); return false },
             .Err(e) => { p.report.errors.push("globalSetup: ${e.message}"); return false },
         }
+        p.env.truncate(own)
         for line in (std.sys.Fs.read_text(file) ?? "").lines() {
             let at = line.find("=") ?? 0
             if at > 0 { p.env.push((line[0..at].clone(), line[at + 1..line.len()].clone())) }
@@ -461,7 +464,7 @@ priv fn is_bad_now(p: Progress, i: u64) -> bool {
 priv fn run_call(plan: Plan, project: Project, repeat: u64, retry: u64, cases: Vec<u64>, limited: bool, mut p: Progress, mut helpers: Vec<Helper>, watch: Watch)
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
 {
-    let folder = "${project.output}/${project.slug}"
+    let folder = std.path.join(project.output, project.slug)
     if repeat > 0 { folder.push("-repeat$repeat") }
     if retry > 0 { folder.push("-retry$retry") }
     if (try open_run_folder(folder)) is .Err(e) { p.report.errors.push(e.message.clone()); return }
@@ -513,7 +516,12 @@ priv fn run_call(plan: Plan, project: Project, repeat: u64, retry: u64, cases: V
         attempt.started_ms = started_ms
         if file is .Some(f) { if seats.lookup(f.name) is .Some((worker, seat)) { attempt.worker = .Some(worker); attempt.parallel = .Some(seat) } }
         // `blood test` has the last word: a test can still fail after it has written its result.
-        if live.told.lookup(i) != .Some(attempt.status) { tell_test(mut p, i, attempt, retry < retries_for(project, p.report.cases[i])) }
+        let told = live.told.lookup(i)
+        if told != .Some(attempt.status) {
+            // The attempt is counted already if the test told of it itself.
+            if told.is_some() { p.told -= 1 }
+            tell_test(mut p, i, attempt, retry < retries_for(project, p.report.cases[i]))
+        }
         p.report.cases[i].attempts.push(move attempt)
     }
 }
@@ -671,15 +679,17 @@ priv fn without_marks(line: str) -> str {
     out
 }
 
+/// Where the verdict of `blood test` begins in `text`. Its end, if there is none.
+priv fn verdict_at(text: str) -> u64 { std.num.min(text.find("blood failure: ") ?? text.len(), text.find("blood trap: ") ?? text.len()) }
+
+/// As `verdict_at`, but a text without a verdict counts as one from its start.
 priv fn verdict_start(text: str) -> u64 {
-    std.num.min(text.find("blood failure: ") ?? text.len(), text.find("blood trap: ") ?? text.len()) % std.num.max(text.len(), 1)
+    let at = verdict_at(text)
+    if at == text.len() { 0 } else { at }
 }
 
 /// What the test itself printed to standard error, without the verdict after it.
-priv fn before_verdict(text: str) -> str {
-    let at = std.num.min(text.find("blood failure: ") ?? text.len(), text.find("blood trap: ") ?? text.len())
-    text[0..at].clone()
-}
+priv fn before_verdict(text: str) -> str { text[0..verdict_at(text)].clone() }
 
 /// `blood test` prints the value of a test, `()`, after its output.
 priv fn without_unit(text: str) -> str { if text.ends_with("()\n") { text[0..text.len() - 3].clone() } else { text.clone() } }
@@ -770,7 +780,7 @@ priv fn write_reports(reporters: Vec<ReporterSpec>, root: str, slow: Option<Slow
                 try write_html(report, folder, report_file(r, "title"), report_target(r, "attachmentsBaseURL", "BLOODWRIGHT_HTML_ATTACHMENTS_BASE_URL"))
             },
             "blob" => try write_blob(report, below(root, or_else(report_target(r, "outputDir", "BLOODWRIGHT_BLOB_OUTPUT_DIR"), "blob-report"))),
-            _ => std.Result<(), Trouble>.Ok(()),
+            _ => Result<(), Trouble>.Ok(()),
         }
         if written is .Err(e) { report.errors.push(e.message.clone()) }
     }

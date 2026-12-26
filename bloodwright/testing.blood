@@ -643,14 +643,14 @@ priv fn end_of_test(result: TestResult) needs { std.r#test.Asserts } fails { Err
 pub fn attempt_page_test(name: str, options: TestOptions = TestOptions {}, body: Page -> Result<(), Error>) -> TestResult
     needs { Test, Browser, std.sys.Fs }
 {
-    let plan = match try begin_test(name, options) { .Ok(plan) => plan.clone(), .Err(e) => return finish_test(TestPlan {}, .Err(e.clone()), .None) }
-    let context = match try open_test_context(plan.settings) { .Ok(context) => context.clone(), .Err(e) => return finish_test(plan, .Err(e.clone()), .None) }
+    let plan = match move try begin_test(name, options) { .Ok(plan) => plan, .Err(e) => return finish_test(TestPlan {}, .Err(e), .None) }
+    let context = match move try open_test_context(plan.settings) { .Ok(context) => context, .Err(e) => return finish_test(plan, .Err(e), .None) }
     let opened = try {
         let page = context.new_page()?
         if plan.settings.debug { page.pause(options.pause)? }
         page
     }
-    let outcome: Result<(), Error> = match opened { .Ok(page) => body(page), .Err(e) => .Err(e.clone()) }
+    let outcome: Result<(), Error> = match move opened { .Ok(page) => body(page), .Err(e) => .Err(e) }
     finish_test(plan, move outcome, .Some(context))
 }
 
@@ -658,7 +658,7 @@ pub fn attempt_page_test(name: str, options: TestOptions = TestOptions {}, body:
 pub fn attempt_test(name: str, options: TestOptions = TestOptions {}, body: () -> Result<(), Error>) -> TestResult
     needs { Test, Browser, std.sys.Fs }
 {
-    let plan = match try begin_test(name, options) { .Ok(plan) => plan.clone(), .Err(e) => return finish_test(TestPlan {}, .Err(e.clone()), .None) }
+    let plan = match move try begin_test(name, options) { .Ok(plan) => plan, .Err(e) => return finish_test(TestPlan {}, .Err(e), .None) }
     let outcome = body()
     finish_test(plan, move outcome, .None)
 }

@@ -404,8 +404,10 @@ priv fn pass(case: Case, stop_again: bool) -> Verdict {
 priv fn give(request: Paused, answer: Fulfillment) -> Verdict {
     let headers: Vec<(str, str)> = []
     let own = [std.text.ascii_lower_str(name) for (name, _) in answer.headers]
-    // The page may read the answer of another site only if that site says so.
-    if request.origin is .Some(origin) && !own.contains("access-control-allow-origin") {
+    // The page may read the answer of another site only if that site says so. The answer to the
+    // browser's own question carries none of the headers of `answer`, so it always says so itself.
+    let preflight = request.asks_for.is_some()
+    if request.origin is .Some(origin) && (preflight || !own.contains("access-control-allow-origin")) {
         headers.push(("Access-Control-Allow-Origin", origin.clone()))
         headers.push(("Access-Control-Allow-Credentials", "true"))
     }
@@ -510,8 +512,8 @@ priv fn mux_due(mut m: Mux, now_ms: u64) -> Due {
                 continue
             }
             hold_noted(mut page.traffic, held.case.paused.network, false)
-            page.expired.push(held.case.paused.id.clone())
-            page.expired.push(held.case.paused.url.clone())
+            page.expired_ids.push(held.case.paused.id.clone())
+            page.expired_urls.push(held.case.paused.url.clone())
             due.answers.push((told_by(held.case.paused.raw, page.session), .Request { id: held.case.paused.id.clone(), verdict: .Refuse(.TimedOut) }))
         }
     }
@@ -580,7 +582,7 @@ pub fn Page.next_route(p: Page) -> PausedRoute needs { Browser } fails { Error }
 
 /// What to add to the error of a navigation whose document a route has held until it failed.
 priv fn held_too_long(session: str, url: str) -> str needs { Browser } {
-    if !Browser.page_state(session).expired.contains(url) { return "" }
+    if !Browser.page_state(session).expired_urls.contains(url) { return "" }
     "; a route has held this request, and nobody has answered it. goto waits for the answer, so use a reply or a RouteHandler here"
 }
 
@@ -607,7 +609,7 @@ priv fn still_held(r: PausedRoute, call: str) -> Held needs { Browser } fails { 
     let state = Browser.page_state(r.session)
     for held in state.paused { if held.case.paused.id == r.id { return held.clone() } }
     let what = "${r.request.method} ${quoted(r.request.url)}"
-    let why = if state.expired.contains(r.id) { "nobody answered $what in time, so it has failed" } else { "$what was answered before, or let go with its route" }
+    let why = if state.expired_ids.contains(r.id) { "nobody answered $what in time, so it has failed" } else { "$what was answered before, or let go with its route" }
     fail .Protocol { method: call.clone(), detail: why }
 }
 

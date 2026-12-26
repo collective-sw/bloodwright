@@ -103,7 +103,7 @@ priv fn plan_groups(places: Map<str, Place>) -> Map<str, GroupPlan> fails { Trou
 priv fn group_plan(p: Place, words: Vec<GroupWord>) -> GroupPlan {
     let g = GroupPlan { groups: groups_of(p), after: p.tags.contains("${GROUP_TAG}after") }
     // How deep the group is that has had its say, plus one.
-    let (by_skip, by_retries, by_timeout) = (0u64, 0u64, 0u64)
+    let (by_skip, by_retries, by_timeout): (u64, u64, u64) = (0, 0, 0)
     // For the file, and then for each group from the outside in.
     let modes: Vec<Option<GroupMode>> = [.None for _ in 0..g.groups.len() + 1]
     for w in words {

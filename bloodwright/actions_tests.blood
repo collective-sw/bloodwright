@@ -233,11 +233,11 @@ test "a cover that comes between the press and the release keeps the click from 
         let found = wait_ready(mut wait, page.session, probe_js(go.by, go.index, .One, LOOK_ACTIONABLE, "click"))?
         let x = found.x ?? 0.0
         let y = found.y ?? 0.0
-        cdp_mouse_press(page.session, x, y, 5000)?
+        cdp_button_event(page.session, "mousePressed", x, y, "left", 1, 1, 0, 5000)?
         assert ask_guard(page.session, PRESSED_JS, 5000)?.is_empty()
         // Its priority puts it behind the guard's own task.
         page.run("scheduler.postTask(() => { cover.hidden = false }, { priority: 'background' })")?
-        cdp_mouse_release(page.session, x, y, 5000)?
+        cdp_button_event(page.session, "mouseReleased", x, y, "left", 0, 1, 0, 5000)?
         assert ask_guard(page.session, RELEASED_JS, 5000)? == "<div#cover>"
         assert page.eval<u64>("clicks")? == 0
         context.close()?

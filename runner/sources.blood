@@ -134,10 +134,10 @@ priv fn find_places(root: str, skipped: Vec<str>) -> Map<str, Place> needs { std
     let folders: Vec<str> = [""]
     while !folders.is_empty() {
         let folder = folders.pop() ?? ""
-        let here = if folder.is_empty() { "$root" } else { "$root/$folder" }
+        let here = std.path.join(root, folder)
         let entries = try { std.sys.Fs.list(here)? } catch { e => fail io_trouble("cannot read the folder $here", e) }
         for entry in entries {
-            let path = if folder.is_empty() { entry.name.clone() } else { "$folder/${entry.name}" }
+            let path = std.path.join(folder, entry.name)
             if entry.name.starts_with(".") || entry.name == "node_modules" || skipped.contains("$root/$path") { continue }
             if entry.kind is .Dir { folders.push(path); continue }
             if !entry.name.ends_with(".blood") { continue }

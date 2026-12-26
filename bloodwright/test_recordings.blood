@@ -190,7 +190,7 @@ priv fn end_records(status: TestStatus, after_ms: u64) -> Vec<str> needs { Test,
             match try settle_record(t.folder, file, if is_trace { "trace" } else { "video" }, number) { .Ok(kept) => Test.change(.Attach(kept)), .Err(e) => faults.push(e.message()) }
         }
     }
-    let waiting = "${t.folder}/$WAITING_RECORDS"
+    let waiting = std.path.join(t.folder, WAITING_RECORDS)
     if std.sys.Fs.exists(waiting) ?? false { try { std.sys.Fs.remove_tree(waiting)? } catch { e => faults.push(output_fault(waiting, e).message()) } }
     faults
 }

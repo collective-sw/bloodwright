@@ -1052,8 +1052,8 @@ priv fn words_js(words: Words) -> str {
 priv fn split_pattern(pattern: str) -> (str, str) {
     if pattern.starts_with("(?") {
         let end: u64 = 2
-        while end < pattern.len() && pattern.byte(end) >= 97 && pattern.byte(end) <= 122 { end += 1 }
-        if end > 2 && end < pattern.len() && pattern.byte(end) == 41 { return (pattern[end + 1..pattern.len()].clone(), pattern[2..end].clone()) }
+        while end < pattern.len() && pattern.byte(end) >= 'a' && pattern.byte(end) <= 'z' { end += 1 }
+        if end > 2 && end < pattern.len() && pattern.byte(end) == ')' { return (pattern[end + 1..pattern.len()].clone(), pattern[2..end].clone()) }
     }
     (pattern.clone(), "")
 }

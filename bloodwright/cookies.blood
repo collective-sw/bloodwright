@@ -118,7 +118,7 @@ priv struct CookiePlace { secure: bool, host: str, path: str }
 priv fn read_place(call: str, url: str) -> CookiePlace fails { Error } {
     let .Some(site) = storage_site(url) else { fail .Protocol { method: call.clone(), detail: "${json_string(quoted(url))} is not an http or https address" } }
     let secure = site.starts_with("https://")
-    let from = if secure { 8u64 } else { 7 }
+    let from: u64 = if secure { 8 } else { 7 }
     // A name and a password can stand before the host.
     for i in from..site.len() { if site.byte(i) == '@' { from = i + 1 } }
     let host = site[from..site.len()].clone()

@@ -107,7 +107,12 @@ priv struct Navigation { frameId: str, loaderId: Option<str>, errorText: Option<
 
 /// Starts a navigation. Returns once the server has answered, before the document is loaded.
 priv fn cdp_navigate(session: str, url: str, timeout_ms: u64) -> Navigation needs { Browser } fails { Error } {
-    try { cdp_command<Navigation>(session, "Page.navigate", "{\"url\":${json_string(url)}}", timeout_ms)? } catch {
+    navigate_with(session, url, "", timeout_ms)?
+}
+
+/// `Page.navigate` to `url`. `more` is the rest of its parameters, each with a comma before it.
+priv fn navigate_with(session: str, url: str, more: str, timeout_ms: u64) -> Navigation needs { Browser } fails { Error } {
+    try { cdp_command<Navigation>(session, "Page.navigate", "{\"url\":${json_string(url)}$more}", timeout_ms)? } catch {
         Error.Protocol { detail: "Cannot navigate to invalid URL", .. } => fail .Navigation { url: url.clone(), detail: "not a valid URL" },
         e => fail e,
     }
@@ -292,18 +297,6 @@ priv fn cdp_mouse_move(session: str, x: f64, y: f64) needs { Browser } fails { E
     }
 }
 
-/// Presses the left button. Returns when the page has handled that.
-priv fn cdp_mouse_press(session: str, x: f64, y: f64, timeout_ms: u64) needs { Browser } fails { Error } {
-    let params = "{\"type\":\"mousePressed\",\"x\":$x,\"y\":$y,\"button\":\"left\",\"buttons\":1,\"clickCount\":1}"
-    let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
-}
-
-/// Releases the left button. Returns when the page has handled that and the click that it makes.
-priv fn cdp_mouse_release(session: str, x: f64, y: f64, timeout_ms: u64) needs { Browser } fails { Error } {
-    let params = "{\"type\":\"mouseReleased\",\"x\":$x,\"y\":$y,\"button\":\"left\",\"buttons\":0,\"clickCount\":1}"
-    let _ = cdp_call(session, "Input.dispatchMouseEvent", params, timeout_ms)?
-}
-
 /// Replaces the selection in the focused element with `text`, as one edit by a person.
 priv fn cdp_insert_text(session: str, text: str, timeout_ms: u64) needs { Browser } fails { Error } {
     let _ = cdp_call(session, "Input.insertText", "{\"text\":${json_string(text)}}", timeout_ms)?
@@ -343,14 +336,19 @@ priv fn cdp_full_screenshot(session: str) -> Vec<u8> needs { Browser } fails { E
     capture(session, "{\"format\":\"png\",\"captureBeyondViewport\":true,\"clip\":{\"x\":0,\"y\":0,\"width\":${size.width},\"height\":${size.height},\"scale\":1}}")?
 }
 
+/// The bytes that the reply to `method` has as base64 in its `data`. `what` names them, for the error.
+priv fn reply_data(method: str, reply: str, what: str) -> Vec<u8> fails { Error } {
+    // Read in place: an image can be many megabytes long.
+    try { std.enc.base64_decode_vec(std.json.Cursor.new(reply).field("data")?.as_str_raw()?, .Standard)? } catch {
+        std.json.Bad { at, field, expected, found } => fail unexpected_reply(method, std.json.Bad { at, field, expected, found }),
+        std.Malformed { .. } => fail .Protocol { method: method.clone(), detail: "the $what is not base64" },
+    }
+}
+
 priv fn capture(session: str, params: str) -> Vec<u8> needs { Browser } fails { Error } {
     let method = "Page.captureScreenshot"
     let reply = cdp_call(session, method, params, COMMAND_TIMEOUT_MS)?
-    // Read in place: the image can be many megabytes long.
-    try { std.enc.base64_decode_vec(std.json.Cursor.new(reply).field("data")?.as_str_raw()?, .Standard)? } catch {
-        std.json.Bad { at, field, expected, found } => fail unexpected_reply(method, std.json.Bad { at, field, expected, found }),
-        std.Malformed { .. } => fail .Protocol { method, detail: "the image is not base64" },
-    }
+    reply_data(method, reply, "image")?
 }
 
 // ---- Page control (0.2) ----------------------------------------------------------------------
@@ -703,10 +701,11 @@ priv struct ObjectReply { result: ObjectResult }
 /// Chooses `files`, which are whole paths, in the file input that the JavaScript `input` gives.
 priv fn cdp_set_files(session: str, input: str, files: Vec<str>, timeout_ms: u64) needs { Browser } fails { Error } {
     let found = cdp_command<ObjectReply>(session, "Runtime.evaluate", "{\"expression\":${json_string(input)}}", timeout_ms)?.result.objectId
-    let paths = std.text.join([json_string(file) for file in files], ",")
-    let r = try cdp_call(session, "DOM.setFileInputFiles", "{\"files\":[$paths],\"objectId\":${json_string(found)}}", timeout_ms)
-    let _ = cdp_call(session, "Runtime.releaseObject", "{\"objectId\":${json_string(found)}}", timeout_ms)?
-    let _ = r?
+    let r = try cdp_choose_files(session, found, files, timeout_ms)
+    // The error of the command is the one to tell, not that of the release after it.
+    let released = try cdp_call(session, "Runtime.releaseObject", "{\"objectId\":${json_string(found)}}", timeout_ms)
+    r?
+    let _ = released?
 }
 
 /// Whether HTML drags come to us, as an event that `cdp_drag_data` reads, instead of to the system.
@@ -926,10 +925,7 @@ priv fn cdp_detach(session: str) needs { Browser } fails { Error } {
 priv fn cdp_print(session: str, params: str) -> Vec<u8> needs { Browser } fails { Error } {
     let method = "Page.printToPDF"
     let reply = cdp_call(session, method, params, COMMAND_TIMEOUT_MS)?
-    try { std.enc.base64_decode_vec(std.json.Cursor.new(reply).field("data")?.as_str_raw()?, .Standard)? } catch {
-        std.json.Bad { at, field, expected, found } => fail unexpected_reply(method, std.json.Bad { at, field, expected, found }),
-        std.Malformed { .. } => fail .Protocol { method, detail: "the document is not base64" },
-    }
+    reply_data(method, reply, "document")?
 }
 
 priv fn cdp_start_js_coverage(session: str) needs { Browser } fails { Error } {
@@ -1047,6 +1043,16 @@ priv struct StreamPart { data: str, eof: bool, base64Encoded: Option<bool> }
 /// All of the text that Chrome keeps under the name `stream`.
 priv fn cdp_read_stream(session: str, stream: str) -> str needs { Browser } fails { Error } {
     let handle = json_string(stream)
+    // Chrome keeps the stream until it is closed, also when reading it went wrong.
+    let text = try cdp_read_parts(session, handle)
+    let closed = try cdp_call(session, "IO.close", "{\"handle\":$handle}", COMMAND_TIMEOUT_MS)
+    let all = text?
+    let _ = closed?
+    all
+}
+
+/// Reads the stream to its end. `handle` is its name as JSON.
+priv fn cdp_read_parts(session: str, handle: str) -> str needs { Browser } fails { Error } {
     let all: Vec<str> = []
     loop {
         let part = cdp_command<StreamPart>(session, "IO.read", "{\"handle\":$handle,\"size\":1048576}", COMMAND_TIMEOUT_MS)?
@@ -1054,7 +1060,6 @@ priv fn cdp_read_stream(session: str, stream: str) -> str needs { Browser } fail
         all.push(part.data.clone())
         if part.eof { break }
     }
-    let _ = cdp_call(session, "IO.close", "{\"handle\":$handle}", COMMAND_TIMEOUT_MS)?
     std.text.join(all, "")
 }
 
@@ -1276,10 +1281,7 @@ priv fn add_frames(mut found: Vec<FrameState>, node: TreeNode) {
 /// Starts a navigation of `frame`. An empty `referer` sends none.
 priv fn cdp_navigate_frame(session: str, frame: str, url: str, referer: Option<str>, timeout_ms: u64) -> Navigation needs { Browser } fails { Error } {
     let from = if referer is .Some(from) { ",\"referrer\":${json_string(from)}" } else { "" }
-    try { cdp_command<Navigation>(session, "Page.navigate", "{\"url\":${json_string(url)},\"frameId\":${json_string(frame)}$from}", timeout_ms)? } catch {
-        Error.Protocol { detail: "Cannot navigate to invalid URL", .. } => fail .Navigation { url: url.clone(), detail: "not a valid URL" },
-        e => fail e,
-    }
+    navigate_with(session, url, ",\"frameId\":${json_string(frame)}$from", timeout_ms)?
 }
 
 priv fn cdp_bring_to_front(session: str) needs { Browser } fails { Error } { let _ = cdp_call(session, "Page.bringToFront", "{}", COMMAND_TIMEOUT_MS)? }
@@ -1687,11 +1689,7 @@ priv fn cdp_picture(session: str, part: Option<(Rect, f64)>, beyond: bool, quali
     }
     let method = "Page.captureScreenshot"
     let reply = cdp_call(session, method, "{$params}", timeout_ms)?
-    // Read in place: the image can be many megabytes long.
-    try { std.enc.base64_decode_vec(std.json.Cursor.new(reply).field("data")?.as_str_raw()?, .Standard)? } catch {
-        std.json.Bad { at, field, expected, found } => fail unexpected_reply(method, std.json.Bad { at, field, expected, found }),
-        std.Malformed { .. } => fail .Protocol { method, detail: "the image is not base64" },
-    }
+    reply_data(method, reply, "image")?
 }
 
 /// Whether a page without a background of its own is transparent, and not white.

@@ -78,7 +78,7 @@ priv fn values_made(state: TestState, w: Whereabouts, name: str, share: OnceFor)
     let found: Vec<(u64, str)> = []
     for entry in std.sys.Fs.list(folder) ?? [] {
         if !entry.name.ends_with(".json") { continue }
-        let known: Option<OnceNote> = try std.json.decode<OnceNote>(std.sys.Fs.read_text("$folder/${entry.name}") ?? "")
+        let known: Option<OnceNote> = try std.json.decode<OnceNote>(std.sys.Fs.read_text(std.path.join(folder, entry.name)) ?? "")
         if known is .Some(note) { if note.done && note.failed.is_empty() { found.push((std.num.parse_u64(entry.name[0..entry.name.len() - 5]) ?? 0, note.value.clone())) } }
     }
     found.sort_by({ (a: (u64, str), b: (u64, str)) -> std.Ordering => a.0.cmp(b.0) })

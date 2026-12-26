@@ -187,7 +187,7 @@ pub fn Context.new_page(c: Context) -> Page needs { Browser } fails { Error } {
 pub fn Context.close(move c: Context) needs { Browser } fails { Error } {
     Browser.context_closing(c)
     let unsaved = unsaved_recordings(c)
-    unsaved.append_cloned(unsaved_videos(c))
+    unsaved.append_move(unsaved_videos(c))
     if c.lasting {
         for session in memory_of(c.id).pages { unless_gone(try cdp_close_page(session))? }
     } else { cdp_dispose_context(c.id)? }
