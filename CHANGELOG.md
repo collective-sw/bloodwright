@@ -37,6 +37,7 @@ The aim of this work is to cover as much of Playwright's API for Chrome as Blood
 
 ### Changed
 
+- Chrome starts without a tab of its own (`--no-startup-window`), which makes a launch and a stop about 5 ms shorter each and takes a quarter less processor time. The first page of a browser now takes as long as every later one, about 9 ms more than with the blank tab. `ignore_default_args: ["--no-startup-window"]` brings the blank tab back. `tools/start-browser.sh` starts the shared browser in the same way.
 - Text is matched as Playwright matches it: against the text in the document, shown or not. `by_text` can therefore find more than in 0.1. `filter_visible()` narrows it.
 - `press` only needs the element to take the focus. It no longer waits until nothing covers it.
 - `focus` waits for an element that was just turned off. Before, it could return at once when that element still had the focus.

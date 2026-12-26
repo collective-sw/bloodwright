@@ -258,6 +258,9 @@ priv fn chrome_flags(options: LaunchOptions, profile: str, port: u16 = 0) -> Vec
         // No requests of Chrome's own beside those of the pages under test.
         "--disable-background-networking",
         "--disable-component-update",
+        // No tab of Chrome's own. Nobody uses it, each page gets a window of its own, and a tab is one
+        // process more to start and to stop with every browser.
+        "--no-startup-window",
     ]
     if options.headless { flags.push("--headless=new") }
     if options.devtools { flags.push("--auto-open-devtools-for-tabs") }
@@ -267,8 +270,9 @@ priv fn chrome_flags(options: LaunchOptions, profile: str, port: u16 = 0) -> Vec
     }
     let left_out: Vec<str> = [flag_name(flag) for flag in options.ignore_default_args]
     flags.retain({ flag => !left_out.contains(flag_name(flag)) })
-    // Instead of the new tab page, which loads things from the network.
-    flags.push("about:blank")
+    // A Chrome that opens a tab of its own shows this, and not the new tab page, which loads things from
+    // the network.
+    if left_out.contains("no-startup-window") { flags.push("about:blank") }
     for arg in options.args { flags.push(arg.clone()) }
     flags
 }

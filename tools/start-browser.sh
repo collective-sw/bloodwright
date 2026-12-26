@@ -29,9 +29,9 @@ nohup "$BLOODWRIGHT_CHROME" \
     --password-store=basic \
     --disable-background-networking \
     --disable-component-update \
+    --no-startup-window \
     --headless=new \
-    "$@" \
-    about:blank </dev/null >/dev/null 2>"$log" &
+    "$@" </dev/null >/dev/null 2>"$log" &
 pid=$!
 
 for _ in $(seq 150); do
