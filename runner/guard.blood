@@ -49,16 +49,34 @@ while read -r _; do :; done <&3
 "#
 
 /// Runs its arguments as a command. When the runner closes the pipe, or ends, the command gets
-/// TERM: `blood test` then stops the tests that it has started.
+/// TERM and stops what it has started: on macOS `blood test` then stops its tests. On Linux it
+/// ends and leaves them running, so what the command had started and has left behind is stopped
+/// here, by force if it does not end within three seconds. The command stands still while its
+/// programs are listed, so it cannot start another one in between. The script ends only when all
+/// of this is done.
 priv const CALL_GUARD: str = r#"exec 3<&0 </dev/null
 "$@" 3<&- &
 pid=$!
-( while read -r _; do :; done; kill "$pid" ) <&3 >/dev/null 2>&1 &
+(
+    while read -r _; do :; done
+    trap '' TERM
+    kill -STOP "$pid"
+    started=$(pgrep -P "$pid")
+    kill "$pid"
+    kill -CONT "$pid"
+    while kill -0 "$pid"; do sleep 0.1; done
+    alive() { for one in $started; do kill -0 "$one" && return 0; done; return 1; }
+    for one in $started; do kill "$one"; done
+    tries=0
+    while alive && [ "$tries" -lt 30 ]; do sleep 0.1; tries=$((tries + 1)); done
+    if alive; then for one in $started; do kill -9 "$one"; done; fi
+) <&3 >/dev/null 2>&1 &
 watcher=$!
 exec 3<&-
 wait "$pid"
 code=$?
 kill "$watcher" 2>/dev/null
+wait "$watcher" 2>/dev/null
 exit "$code"
 "#
 

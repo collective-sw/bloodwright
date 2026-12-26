@@ -10,7 +10,7 @@ It has 473 of the 530 members of Playwright's API for Chrome, and 37 more in par
 
 - **Blood 0.0.22.** Blood changes quickly, so Bloodwright is pinned to exactly this version. The `toolchain` line below makes `blood` switch to it.
 - **Chrome, or `chrome-headless-shell`,** which starts faster. Bloodwright does not download a browser. It uses the one that `BLOODWRIGHT_CHROME` names, and otherwise looks in the usual places. The tests ran on `chrome-headless-shell` 159.0.8154.6.
-- **macOS on Apple silicon.** That is the only system it has been tested on. Linux is meant to work and has not been tested. Windows is not supported.
+- **macOS on Apple silicon, or Linux.** All tests pass on both. Windows is not supported.
 
 ## Install
 
@@ -481,7 +481,8 @@ A web app with 176 Playwright tests was ported to Bloodwright test for test. Bot
 - API requests use HTTP/1.1. With `ignore_https_errors` or a client certificate they go through a TLS 1.3 handshake that the library does itself, with the ciphers and the certificate rules of the official `tls` package. All other requests use the official client.
 - `set_content` keeps the address and the global variables of the page, so a second one cannot declare the same top level `const` again. Go to `about:blank` first for a clean start.
 - After a page has crashed, every call on it fails at once. Close it and open a new one.
-- Only macOS on Apple silicon has been tested, and only with `chrome-headless-shell` and Chrome for Testing.
+- A Linux system that keeps core dumps, as `systemd-coredump` does, writes one when a page crashes. Chrome says that the page has crashed only after that, which can take most of a minute.
+- Only macOS on Apple silicon and Linux have been tested. On macOS with `chrome-headless-shell` and Chrome for Testing, on Linux with `chrome-headless-shell` only.
 
 ## License
 

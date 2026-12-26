@@ -47,6 +47,14 @@ runs:
       if: runner.os == 'Linux'
       shell: bash
       run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+    # The image of GitHub keeps a core dump of every program that crashes, whatever its size, and
+    # writing that of a page of Chrome takes most of a minute. Chrome says that a page has crashed
+    # only when the dump is written. With this pattern, and the limit of 0 that the jobs have, none
+    # is written.
+    - name: Keep no core dumps
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo sysctl -w kernel.core_pattern=core
     - name: Use this Chrome
       shell: bash
       env:

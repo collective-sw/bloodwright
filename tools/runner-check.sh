@@ -615,7 +615,7 @@ if part "helpers"; then
         is "$(left --internal-)" "" "no process is left after $how"
         [ $how = KILL ] || is "$(find . -name .run)" "" "nor what the tests shared"
     done
-    is "$(stat -f %Lp test-results/.run 2>/dev/null || stat -c %a test-results/.run)" "700" "what is left after KILL is for this user only"
+    is "$(stat -c %a test-results/.run 2>/dev/null || stat -f %Lp test-results/.run)" "700" "what is left after KILL is for this user only"
     run "live > ends"
     is "$(find . -name .run)" "" "and the next run deletes it"
 fi
