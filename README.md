@@ -19,7 +19,7 @@ Counted against Playwright for Chrome. Firefox and WebKit are out of scope. [COV
 - The 7 rows of Playwright Test that are not built belong to JavaScript and TypeScript only, or to other browsers.
 - Of the 61 rows done for writing tests, 8 are done by Blood itself or by `blood test`, not by a call of the same name.
 
-Next to the library there is a runner with workers, retries, projects, shards, reports and a UI mode, and there are trace files for Playwright's trace viewer, videos, and a code recorder. This page explains the base of the library. The guides for the rest are not published yet.
+Next to the library there is a runner with workers, retries, projects, shards, reports and a UI mode, and there are trace files for Playwright's trace viewer, videos, and a code recorder. This page explains the base of the library. [The documentation](docs/README.md) has a [getting started guide](docs/getting-started.md), guides for the rest and an [API reference](docs/api/README.md) with an example of every call.
 
 ## Requirements
 
@@ -417,6 +417,7 @@ Run everything from the root of the repository. The library is in `bloodwright/`
 | `tools/soak.sh 20` | Runs the Chrome tests 20 times and lists every test that failed even once |
 | `tools/leak-check.sh` | Checks that no Chrome process and no temporary profile is left after a normal exit, a failure, a trap or `kill -9` |
 | `tools/bench.sh` | Measures single actions, and fails when one is over its budget |
+| `tools/docs-check.py` | Compiles the examples in `docs/`, and checks its links and that the API reference has every public call |
 | `tools/check-cdp-strings.sh` | Checks that only `bloodwright/cdp.blood` and the `bloodwright/cdp_*.blood` files beside it name Chrome DevTools Protocol methods (`cdp_session.blood`, the public `CDPSession`, may not) |
 | `tools/check-test-helpers.sh` | Runs tests that fail on purpose and checks what they print and leave behind |
 | `tools/runner-check.sh` | Builds `bloodwright-test` and runs it in every way that its guide names. Needs python3 |
