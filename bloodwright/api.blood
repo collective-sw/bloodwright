@@ -123,7 +123,7 @@ pub struct ApiOptions {
     /// Sent with every request.
     pub headers: Vec<(str, str)> = [],
     pub credentials: Option<HttpCredentials> = .None,
-    /// For a whole call, with its redirects.
+    /// For a whole call, with its redirects. Unlike in Playwright, 0 is no time at all, and not no limit.
     pub timeout_ms: u64 = 30_000,
     pub max_redirects: u64 = 20,
     /// Whether an answer with a status of 400 and more fails the call.
@@ -522,17 +522,17 @@ priv fn multipart(parts: Vec<ApiPart>) -> (str, Vec<u8>) {
     // No part may have the line between them in it.
     let line = "----BloodwrightPart"
     let number: u64 = 0
-    while ["" for part in parts if holds(part.value, std.bytes.of_str("$line$number"))].len() > 0 { number += 1 }
+    while parts.any({ part => holds(part.value, std.bytes.of_str("$line$number")) }) { number += 1 }
     line = "$line$number"
     let out: Vec<u8> = []
     for part in parts {
         let file = if part.file_name.is_empty() { "" } else { "; filename=\"${part_name(part.file_name)}\"" }
         let kind = if part.content_type.is_empty() { "" } else { "Content-Type: ${part_name(part.content_type)}\r\n" }
-        for byte in std.bytes.of_str("--$line\r\nContent-Disposition: form-data; name=\"${part_name(part.name)}\"$file\r\n$kind\r\n") { out.push(byte) }
-        for byte in part.value { out.push(byte) }
-        for byte in std.bytes.of_str("\r\n") { out.push(byte) }
+        out.push_str("--$line\r\nContent-Disposition: form-data; name=\"${part_name(part.name)}\"$file\r\n$kind\r\n")
+        out.push_bytes(part.value)
+        out.push_str("\r\n")
     }
-    for byte in std.bytes.of_str("--$line--\r\n") { out.push(byte) }
+    out.push_str("--$line--\r\n")
     ("multipart/form-data; boundary=$line", out)
 }
 
@@ -588,14 +588,14 @@ priv fn ask_with_cookies(r: ContextRequest, name: str, method: str, url: str, ca
     let client = new_api_context(r.options)?
     client.jar = cdp_context_cookies(r.context)?
     if r.options.user_agent.is_empty() { client.agent = cdp_user_agent()? }
+    let owner = "$CONTEXT_KEY${r.context}"
     if !r.context.is_empty() {
-        let settings = Browser.page_state("$CONTEXT_KEY${r.context}").settings
+        let settings = Browser.page_state(owner).settings
         for (key, value) in settings.headers { if value_of(client.options.headers, key).is_none() { client.options.headers.push((key.clone(), value.clone())) } }
         if client.options.credentials.is_none() { client.options.credentials = settings.credentials.clone() }
         if client.options.ignore_https_errors.is_none() { client.options.ignore_https_errors = .Some(settings.any_certificate) }
         if client.options.proxy.is_none() { client.options.proxy = settings.proxy.clone() }
     }
-    let owner = "$CONTEXT_KEY${r.context}"
     client.records = !r.context.is_empty() && !Browser.page_state(owner).recorder.runs.is_empty()
     let answer = try ask_server(mut client, name, method, url, call)
     if !client.trips.is_empty() { Browser.change_page(owner, .Recorder(.Asked(std.mem.take(mut client.trips)))) }

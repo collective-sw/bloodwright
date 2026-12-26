@@ -135,6 +135,8 @@ pub fn parse_args(words: Vec<str>) -> Args fails { Trouble } {
                 own = .Some(word[at + 1..word.len()].clone())
             }
         } else if word.len() > 2 {
+            // A letter of more than one byte is no option, and cannot be cut in two.
+            if !word.is_char_boundary(2) { fail Trouble { message: "$word is not an option; --help lists them" } }
             name = word[0..2].clone()
             let from: u64 = if word.byte(2) == '=' { 3 } else { 2 }
             own = .Some(word[from..word.len()].clone())

@@ -185,7 +185,7 @@ pub fn Request.post_data_bytes(r: Request) -> Option<Vec<u8>> needs { Browser } 
     let coded = try { posted_parts(kept(r.record.sent)?)? } catch { std.json.Bad { .. } => .None }
     if coded is .Some(parts) {
         let all: Vec<u8> = []
-        for part in parts { for byte in decode_base64("request.post_data_bytes", part)? { all.push(byte) } }
+        for part in parts { all.push_bytes(decode_base64("request.post_data_bytes", part)?) }
         return .Some(all)
     }
     let has = try { let params = kept(r.record.sent)?; params.field("request")?.bool_or("hasPostData", false)? } catch { std.json.Bad { .. } => false }

@@ -11,7 +11,7 @@ priv fn parse_url(url: str) -> Address fails { Trouble } {
     if !secure && !url.starts_with("http://") { fail Trouble { message: "webServer: \"$url\" must start with http:// or https://" } }
     let from: u64 = if secure { 8 } else { 7 }
     let rest: view str = url[from..url.len()]
-    let end = rest.find("/") ?? (rest.find("?") ?? rest.len())
+    let end = std.num.min(rest.find("/") ?? rest.len(), rest.find("?") ?? rest.len())
     let authority: view str = rest[0..end]
     let path = if end == rest.len() { "/" } else if rest.byte(end) == '?' { "/${rest[end..rest.len()]}" } else { rest[end..rest.len()].clone() }
     for host in ["localhost", "127.0.0.1", "[::1]"] {
@@ -103,7 +103,8 @@ priv fn ask_status(socket: std.sys.SocketAddr, at: Address) -> u64 needs { std.s
 
 /// The number in "HTTP/1.1 200 OK", or 0.
 priv fn status_of(answer: str) -> u64 {
-    if !answer.starts_with("HTTP/") || answer.len() < 12 { return 0 }
+    // What is no text has become signs of several bytes, which cannot be cut in two.
+    if !answer.starts_with("HTTP/") || answer.len() < 12 || !answer.is_char_boundary(9) || !answer.is_char_boundary(12) { return 0 }
     std.num.parse_u64(answer[9..12]) ?? 0
 }
 

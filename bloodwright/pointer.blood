@@ -220,10 +220,13 @@ priv fn held_bits(modifiers: Vec<Modifier>, found: Probe) -> u64 {
 /// Chrome's bits for the modifiers that `Page.key_down` holds.
 priv fn keys_down(session: str) -> u64 needs { Browser } { modifier_bits(Browser.page_state(session).held) }
 
+/// Presses the modifiers of `bits`, but for those that the test holds down itself: `free_modifiers` would let
+/// them go, and the test would still take them for held.
 priv fn hold_modifiers(w: Wait, session: str, bits: u64) needs { Browser } fails { Error } {
-    let down: u64 = 0
+    let fresh = without_bits(bits, keys_down(session))
+    let down = bits - fresh
     for (key, code, windows_code, bit) in move modifier_keys() {
-        if bits / bit % 2 == 1 {
+        if fresh / bit % 2 == 1 {
             down += bit
             cdp_modifier_key(session, Key { key, code, windows_code, text: "", shift: false }, true, down, answer_time(w))?
         }
@@ -239,10 +242,12 @@ priv fn touch_modifiers(w: Wait, session: str, modifiers: Vec<Modifier>, found: 
     } catch { e => fail during(w, e, NO_REPLY) }
 }
 
+/// Lets go of what `hold_modifiers` has pressed for `bits`.
 priv fn free_modifiers(w: Wait, session: str, bits: u64) needs { Browser } fails { Error } {
+    let fresh = without_bits(bits, keys_down(session))
     let down = bits
     for (key, code, windows_code, bit) in move modifier_keys() {
-        if bits / bit % 2 == 1 {
+        if fresh / bit % 2 == 1 {
             down -= bit
             last_event(try cdp_modifier_key(session, Key { key, code, windows_code, text: "", shift: false }, false, down, answer_time(w)))?
         }

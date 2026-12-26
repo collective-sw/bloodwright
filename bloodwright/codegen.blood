@@ -213,14 +213,15 @@ priv fn split_device(name: str) -> (str, bool) {
     if lower.ends_with(" landscape") { (lower[0..lower.len() - 10].clone(), true) } else { (lower, false) }
 }
 
-/// The call in Blood that gives the device. Empty for a name that nobody knows.
+/// The call in Blood that gives the device. Empty for a name that nobody knows. It knows the names that
+/// `device_named` knows, however they are written.
 priv fn device_code(name: str) -> str {
     let (plain, sideways) = split_device(name)
-    let call = match plain {
-        "iphone 13" => "iphone_13",
-        "pixel 7" => "pixel_7",
-        "ipad (gen 10)" => "ipad_10",
-        "desktop chrome" => "desktop_chrome",
+    let call = match plain_name(plain) {
+        "iphone13" => "iphone_13",
+        "pixel7" => "pixel_7",
+        "ipad10" | "ipad(gen10)" => "ipad_10",
+        "desktopchrome" => "desktop_chrome",
         _ => return "",
     }
     if sideways { "bloodwright.devices.landscape(bloodwright.devices.$call())" } else { "bloodwright.devices.$call()" }

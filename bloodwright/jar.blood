@@ -81,8 +81,8 @@ priv fn read_set_cookie(header: str, url: str, now_s: u64) -> Option<Cookie> {
     if folder.len() > 1 { folder = folder[0..folder.len() - 1].clone() }
     let cookie = Cookie { name, value, domain: site.host.clone(), path: folder }
     let max_age: Option<str> = .None
-    for part in parts.slice(1, parts.len()) {
-        let (key, text) = cut(part, "=")
+    for i in 1..parts.len() {
+        let (key, text) = cut(parts[i], "=")
         match std.text.ascii_lower_str(key) {
             "domain" => {
                 let wanted = std.text.ascii_lower_str(if text.starts_with(".") { text[1..text.len()].clone() } else { text.clone() })

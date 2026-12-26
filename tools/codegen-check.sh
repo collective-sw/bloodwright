@@ -9,7 +9,8 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/bloodwright-codegen-check.XXXXXX") || exit 1
-trap 'rm -rf "$work"' EXIT
+pid=
+trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM
 mkdir "$work/tmp"
 : "${BLOODWRIGHT_CHROME:?must name the headless shell}"
@@ -49,7 +50,8 @@ TMPDIR="$work/tmp" "$work/codegen" --headless --name gone --output "$work/gone.b
 pid=$!
 for _ in $(seq 150); do grep -q 'page.goto' "$work/gone.blood" 2>/dev/null && break; sleep 0.1; done
 # Only the browser of this run, and not the watchdog that cleans up after it.
-pkill -f "^$BLOODWRIGHT_CHROME.*user-data-dir=$work/tmp/"
+# If no such browser is found, the recorder is ended itself, so that this script does not wait for ever.
+pkill -f "^$BLOODWRIGHT_CHROME.*user-data-dir=$work/tmp/" || kill "$pid"
 wait "$pid"
 code=$?
 [ "$code" -eq 0 ] && grep -q 'page.goto' "$work/gone.blood" || { echo "gone: exit=$code" >&2; cat "$work/gone.err" >&2; bad=1; }
