@@ -93,6 +93,10 @@ test "dblclick is two clicks and a double click, and focus needs no mouse" {
         page.run("i.disabled = true; setTimeout(() => { i.disabled = false }, 100)")?
         page.locator("#i").focus()?
         assert page.eval<str>("document.activeElement.id")? == "i"
+        // Turned off while it has the focus, the field keeps it for Chrome until the page is drawn again.
+        // That does not count as taking the focus.
+        page.run("i.disabled = true")?
+        assert before_count(message(try page.locator("#i").with_timeout(60).focus())) == "focus locator(\"#i\"): timed out after 60ms; element was not taking the focus"
         context.close()?
     }
 }

@@ -724,6 +724,8 @@ priv fn look_eval(js: str) -> str { "async el => ({ value: JSON.stringify(await 
 priv fn look_run(js: str) -> str { "async el => { await (async el => { $js\n })(el); return {}; }" }
 
 priv const LOOK_FOCUS: str = r#"(el, _, { within, focusedIn }) => {
+  // An element that had the focus when it was turned off keeps it until Chrome draws the page again.
+  if (el.matches(":disabled")) return { state: "not taking the focus" };
   el.focus();
   return within(el, focusedIn(el)) ? {} : { state: "not taking the focus" };
 }"#

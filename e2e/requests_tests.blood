@@ -51,7 +51,10 @@ test "what a request is for, and who sent it" {
             page.run("new Promise(done => { const x = new XMLHttpRequest(); x.onload = done; x.open('GET', '/data?xhr'); x.send() })")?
             page.run("new Promise(done => { const f = document.createElement('iframe'); f.onload = done; f.src = '/data?frame'; document.body.append(f) })")?
             let all = page.requests("**")?
-            assert [r.resource_type() for r in all] == ["document", "script", "fetch", "xhr", "document"]
+            // As one text, so that a failure shows what came.
+            let types = ""
+            for r in all { types = "$types ${r.resource_type()}" }
+            assert types == " document script fetch xhr document"
             assert [r.is_navigation() for r in all] == [true, false, false, false, true]
             assert !all[0].frame_id().is_empty() && all[1].frame_id() == all[0].frame_id() && all[4].frame_id() != all[0].frame_id()
             let .Some(answer) = all[4].response()? else { assert "an answer" == ""; return }
