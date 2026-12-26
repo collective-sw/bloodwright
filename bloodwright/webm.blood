@@ -1,9 +1,9 @@
-// A film as a WebM file. The browser encodes the pictures, as VP9, in a page of the library's own that
+// A video as a WebM file. The browser encodes the pictures, as VP9, in a page of the library's own that
 // nobody sees. The file around them is written here.
 //
-// The encoder is told the time of each picture, so it does not take as long as the film is, and it leaves
+// The encoder is told the time of each picture, so it does not take as long as the video is, and it leaves
 // none out. A page that stands still sends no pictures. So the last one is shown again each second, which
-// costs a few bytes: then the film can be played from any place, and its end is where the recording ended.
+// costs a few bytes: then the video can be played from any place, and its end is where the recording ended.
 
 namespace bloodwright
 
@@ -12,7 +12,7 @@ namespace bloodwright
 @derive(Eq, Show, std.Json)
 priv struct WebmPicture { at: u64, key: bool, data: str }
 
-/// What the encoder is asked for: picture `from` of the film, or the last one again.
+/// What the encoder is asked for: picture `from` of the video, or the last one again.
 @derive(Copy, Eq, Show)
 priv struct WebmStep { at: u64, key: bool, from: Option<u64> }
 
@@ -63,7 +63,7 @@ priv fn webm_steps(times: Vec<u64>) -> Vec<WebmStep> {
     steps
 }
 
-/// The size of a film in which each of its pictures has room. The encoder takes even numbers only.
+/// The size of a video in which each of its pictures has room. The encoder takes even numbers only.
 priv fn webm_size(shapes: Vec<(u64, u64)>) -> (u64, u64) {
     let (width, height): (u64, u64) = (0, 0)
     for (w, h) in shapes {
@@ -112,7 +112,7 @@ priv fn no_encoder(why: str) -> Error {
     .Protocol { method: "video", detail: "the browser could not make a WebM file: $why; VideoFormat.MotionJpeg does without" }
 }
 
-/// The bytes of the film, or `None` when it has no pictures. `data` are JPEGs in base64.
+/// The bytes of the video, or `None` when it has no pictures. `data` are JPEGs in base64.
 priv fn encode_webm(e: Encoder, data: Vec<str>, times: Vec<u64>) -> Option<Vec<u8>> needs { Browser } fails { Error } {
     if data.is_empty() { return .None }
     let shapes: Vec<(u64, u64)> = []
@@ -240,7 +240,7 @@ priv fn webm_signed(name: Vec<u8>, to: u64, from: u64) -> Vec<u8> {
 
 // ---- JavaScript for the page ----
 
-/// Sets up `window.film`. A picture that is smaller than the film is made as large as it can be, and lies
+/// Sets up `window.film`. A picture that is smaller than the video is made as large as it can be, and lies
 /// at the top left on grey, as in the videos of Playwright. The quality is the same for each picture, so
 /// one that is like the last costs nothing.
 priv const ENCODER_JS: str = r#"(async (width, height) => {

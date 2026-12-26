@@ -73,8 +73,8 @@ pub fn Page.goto_with(p: Page, url: str, options: NavigationOptions) -> Option<R
 
 /// Loads the page again and returns the answer of the server, as `goto_with` does.
 pub fn Page.reload_with(p: Page, options: NavigationOptions) -> Option<Response> needs { Browser } fails { Error } {
-    tape_call(p.session, "reload")
-    tape_over(try {
+    trace_call(p.session, "reload")
+    trace_over(try {
         let trip = trip_start(p, p.target, "reload", "", options)?
         cdp_reload(p.session)?
         trip_end(p, trip)?
@@ -100,8 +100,8 @@ priv fn step_with(p: Page, action: str, options: NavigationOptions) -> Option<Re
         fail .Protocol { method: action.clone(), detail: "this is the last page of the history" }
     }
     let entry = history.entries[if back { history.currentIndex - 1 } else { history.currentIndex + 1 }].clone()
-    tape_call(p.session, action)
-    tape_over(try {
+    trace_call(p.session, action)
+    trace_over(try {
         let trip = Trip { can_stay: true, ..trip_start(p, p.target, action, entry.url, options)? }
         cdp_go_to_entry(p.session, entry.id)?
         trip_end(p, trip)?
@@ -169,8 +169,8 @@ priv fn trip_start(p: Page, frame: str, action: str, target: str, options: Navig
 }
 
 priv fn navigate_frame(p: Page, frame: str, url: str, options: NavigationOptions) -> Option<Response> needs { Browser } fails { Error } {
-    tape_call(p.session, "goto(url)", url)
-    tape_over(try send_frame(p, frame, url, options))?
+    trace_call(p.session, "goto(url)", url)
+    trace_over(try send_frame(p, frame, url, options))?
 }
 
 priv fn send_frame(p: Page, frame: str, url: str, options: NavigationOptions) -> Option<Response> needs { Browser } fails { Error } {

@@ -102,8 +102,8 @@ priv const CLOCK_TRIES: u64 = 3
 priv fn turn(c: Clock, name: str, act: str, value: str) needs { Browser } fails { Error } {
     let told = if value == "null" { "" } else { value.clone() }
     let called = if told.is_empty() { "clock_$name" } else { "clock_$name(time)" }
-    if c.lone { tape_call(c.owner, called, told) } else { tape_context_call(c.owner, called, told) }
-    tape_over(try turn_clock(c, name, act, value))?
+    if c.lone { trace_call(c.owner, called, told) } else { trace_context_call(c.owner, called, told) }
+    trace_over(try turn_clock(c, name, act, value))?
 }
 
 priv fn turn_clock(c: Clock, name: str, act: str, value: str) needs { Browser } fails { Error } {

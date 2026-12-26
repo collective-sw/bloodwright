@@ -13,7 +13,7 @@ pub struct JsHandle {
 
 /// Runs a JavaScript expression and keeps its value in the page. Awaits it if it is a promise.
 pub fn Page.eval_handle(p: Page, expression: str) -> JsHandle needs { Browser } fails { Error } {
-    tape_step(p.session, "eval_handle(expression)", expression)
+    trace_step(p.session, "eval_handle(expression)", expression)
     JsHandle { session: p.session.clone(), value: cdp_evaluate_remote(p.session, expression)?, page: .Some(p.clone()) }
 }
 
@@ -36,7 +36,7 @@ pub fn JsHandle.eval_handle(h: JsHandle, function: str) -> JsHandle needs { Brow
 
 /// Only objects have an id. Any other value goes along as JSON.
 priv fn handle_call(h: JsHandle, function: str, by_value: bool) -> RemoteValue needs { Browser } fails { Error } {
-    tape_step(h.session, if by_value { "handle_eval(expression)" } else { "handle_eval_handle(expression)" }, function)
+    trace_step(h.session, if by_value { "handle_eval(expression)" } else { "handle_eval_handle(expression)" }, function)
     if h.value.object.is_empty() {
         let plain = if h.value.kind == "undefined" || h.value.kind == "number" || h.value.kind == "bigint" {
             h.value.text.clone()

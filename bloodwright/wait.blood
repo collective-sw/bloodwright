@@ -31,7 +31,7 @@ priv struct Wait {
 /// Starts the clock. `target` is empty or reads like the call that made the locator.
 priv fn wait_start(action: str, target: str, timeout_ms: u64) -> Wait needs { Browser } {
     step_before(action, target)
-    tape_wait(action, target)
+    trace_wait(action, target)
     Wait {
         action: action.clone(),
         target: target.clone(),
@@ -158,7 +158,7 @@ priv fn during(w: Wait, e: Error, last: str) -> Error needs { Browser } {
         .Timeout { .. } => .Timeout { action: w.action.clone(), target: w.target.clone(), waited_ms: w.timeout_ms, last: last.clone() },
         _ => e.clone(),
     }
-    if Browser.is_taping() { Browser.tape(.Failed { why: told.message(), last: false }) }
+    if Browser.is_tracing() { Browser.note_trace(.Failed { why: told.message(), last: false }) }
     told
 }
 
@@ -173,7 +173,7 @@ priv fn wait_retry(mut w: Wait, last: str) needs { Browser } fails { Error } {
     w.waited_ms = 0
     if now >= w.deadline && waited == 0 {
         let times = if w.checks == 1 { "time" } else { "times" }
-        fail tape_failed(Error.Timeout {
+        fail trace_failed(Error.Timeout {
             action: w.action.clone(),
             target: w.target.clone(),
             waited_ms: w.timeout_ms,
@@ -203,7 +203,7 @@ priv fn read_probe(w: Wait, json: str) -> Probe needs { Browser } fails { Error 
     } else {
         w.target.clone()
     }
-    fail tape_failed(Error.Selector { target, detail: why })
+    fail trace_failed(Error.Selector { target, detail: why })
 }
 
 /// The sentence for a probe that is not ready, as the `last` of a timeout.

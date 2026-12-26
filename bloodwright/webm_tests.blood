@@ -1,4 +1,4 @@
-// The steps of a film for the encoder, the file around them, and an encoder that is not there.
+// The steps of a video for the encoder, the file around them, and an encoder that is not there.
 
 namespace bloodwright
 
@@ -40,7 +40,7 @@ test "the encoder gets each picture at its time, the last one again in a rest, a
 }
 
 @tag("unit")
-test "a film has room for all of its pictures, with even sides" {
+test "a video has room for all of its pictures, with even sides" {
     assert webm_size([(403, 200), (201, 401)]) == (402, 400)
     assert webm_size([(1, 1)]) == (2, 2)
 }
@@ -99,12 +99,12 @@ fn encoder_script(last: str) -> Vec<Canned> {
 
 @tag("unit")
 test "an encoder that is not there or loses pictures is an error, and its page is closed" {
-    let reel = Reel { owner: "c", session: "S1", target: "T1", frames: [reel_picture(4, 4, 1.0)], heard: 0.0, over: 500.0 }
+    let page_video = PageVideo { owner: "c", session: "S1", target: "T1", frames: [video_picture(4, 4, 1.0)], heard: 0.0, over: 500.0 }
     let missing = r#"{"result":{"type":"object"},"exceptionDetails":{"text":"Uncaught","exception":{"description":"Error: it has no encoder\n    at x"}}}"#
     let fine = r#"{"result":{"type":"object","value":[]}}"#
     for (reply, wanted) in [(missing, "Error: it has no encoder"), (fine, "it gave 1 pictures for 2")] {
         provide { std.sys.Clock.Test, Wire.Fake(encoder_script(reply)), Browser.Live } {
-            let r = try film_file(.WebM, reel)
+            let r = try video_file(.WebM, page_video)
             let said = if move r is .Err(e) { e.message() } else { "" }
             assert said == "video failed: the browser could not make a WebM file: $wanted; VideoFormat.MotionJpeg does without"
             let sent = Wire.FakeControl.sent()
@@ -114,7 +114,7 @@ test "an encoder that is not there or loses pictures is an error, and its page i
     }
     // The other kind asks the browser for nothing.
     provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
-        assert film_file(.MotionJpeg, reel)?.is_some() && film_file(.WebM, Reel { owner: "c", session: "S1", target: "T1" })?.is_none()
+        assert video_file(.MotionJpeg, page_video)?.is_some() && video_file(.WebM, PageVideo { owner: "c", session: "S1", target: "T1" })?.is_none()
         assert Wire.FakeControl.sent().is_empty()
     }
 }

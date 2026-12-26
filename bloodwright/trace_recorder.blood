@@ -1,19 +1,19 @@
 // What is noted while a context is recorded for the trace viewer of Playwright: the steps of the test,
 // what the pages said meanwhile, and how they looked. Pure state, as in `mux.blood`, which keeps one
-// `Studio`. `playwright_trace.blood` starts and ends a recording and writes the file.
+// `TraceRecorder`. `playwright_trace.blood` starts and ends a recording and writes the file.
 //
-// A step begins in one of three ways. A wait begins one in `wait_start`. Any other call says `tape_step`,
-// or `tape_call` and `tape_over` around commands that are all its own. And a command that is a whole
+// A step begins in one of three ways. A wait begins one in `wait_start`. Any other call says `trace_step`,
+// or `trace_call` and `trace_over` around commands that are all its own. And a command that is a whole
 // call by itself, such as one that sets cookies, is told by its name: `cdp_step` has the list. A wait does
 // not know its page, so its step stays in `next` until the first command goes to one.
 //
-// A step without a `tape_over` ends when the next one begins. Its end is when the wire was last read for
+// A step without a `trace_over` ends when the next one begins. Its end is when the wire was last read for
 // it.
 
 namespace bloodwright
 
 @derive(Eq, Show)
-priv struct TapeStep {
+priv struct TraceStep {
     /// Playwright's class and method, such as "Frame.click". The viewer has words for those it knows.
     call: str,
     /// The words for any other call. Empty: those of the viewer.
@@ -27,7 +27,7 @@ priv struct TapeStep {
     target: str = "",
     /// Whether the page is closed with it.
     closes: bool = false,
-    /// Whether `tape_over` ends it.
+    /// Whether `trace_over` ends it.
     held: bool = false,
     /// The command that told it, if it was one, or `ANY_COMMAND`.
     command: str = "",
@@ -43,7 +43,7 @@ priv struct TapeStep {
     failed: bool = false,
     /// Where the mouse was pressed last.
     point: Option<(f64, f64)> = .None,
-    /// How the page looked before and after, by the names in `Tape.looks`.
+    /// How the page looked before and after, by the names in `ContextTrace.looks`.
     before: str = "",
     after: str = "",
     /// Whether nobody has looked at the page for it yet.
@@ -52,19 +52,19 @@ priv struct TapeStep {
 }
 
 /// How a page looked: a line for each of its frames.
-priv struct TapeLook { name: str, target: str, at: f64, took: f64, frames: str }
+priv struct TraceLook { name: str, target: str, at: f64, took: f64, frames: str }
 
 /// One picture of a page while it changes. `data` is a JPEG in base64, and `at` in seconds since 1970.
-priv struct FilmFrame { target: str, at: f64, width: u64, height: u64, data: str }
+priv struct ScreencastFrame { target: str, at: f64, width: u64, height: u64, data: str }
 
-priv struct Tape {
+priv struct ContextTrace {
     context: str,
     options: TraceRecording,
     /// The same moment on both clocks, in milliseconds.
     clock: f64 = 0.0,
     wall: f64 = 0.0,
     title: str = "",
-    steps: Vec<TapeStep> = [],
+    steps: Vec<TraceStep> = [],
     /// The numbers of the open groups, the innermost last.
     groups: Vec<u64> = [],
     /// Those that are steps of `page_test`: the number that the step has there, and the group.
@@ -75,34 +75,34 @@ priv struct Tape {
     pages: Vec<(str, str)> = [],
     /// The tabs of those that are closed.
     closed: Vec<str> = [],
-    looks: Vec<TapeLook> = [],
-    film: Vec<FilmFrame> = [],
+    looks: Vec<TraceLook> = [],
+    screencast: Vec<ScreencastFrame> = [],
 }
 
-priv struct Studio {
+priv struct TraceRecorder {
     /// Whether there is anything to note. All that a connection without a recording ever looks at.
     on: bool = false,
-    tapes: Vec<Tape> = [],
-    next: Option<TapeStep> = .None,
-    open: Option<TapeStep> = .None,
-    /// How many `tape_call` have not ended.
+    traces: Vec<ContextTrace> = [],
+    next: Option<TraceStep> = .None,
+    open: Option<TraceStep> = .None,
+    /// How many `trace_call` have not ended.
     depth: u64 = 0,
     /// A call within the running one has begun. It is no step, so what it says of itself is not kept.
     inner: bool = false,
     count: u64 = 0,
     now: f64 = 0.0,
-    /// The videos, which are there without a tape too.
-    reels: Vec<Reel> = [],
+    /// The videos, which are there when no trace is recorded too.
+    page_videos: Vec<PageVideo> = [],
 }
 
-pub enum TapeNote {
+pub enum TraceNote {
     /// The context is recorded from now on.
-    Started(Tape),
+    Started(ContextTrace),
     /// What was noted so far is of no use any more.
     Cleared { context: str, title: str, name: str },
     Over(str),
-    Begin(TapeStep),
-    /// `tape_call` is over.
+    Begin(TraceStep),
+    /// `trace_call` is over.
     End(Option<str>),
     /// Steps that begin before `Release` are parts of the one that runs.
     Hold,
@@ -115,19 +115,19 @@ pub enum TapeNote {
     /// The step that has just begun is a call of an `ElementHandle`, by its name here. `whole`: it is about
     /// the element itself, and not about what a selector finds in it.
     OfHandle { action: str, whole: bool },
-    Group { context: str, step: TapeStep },
+    Group { context: str, step: TraceStep },
     GroupEnd(str),
     /// The step that runs is over, because the recording is about to be.
     Cut,
     Looked { session: str, frames: str, took: f64 },
     /// There is a video of the page of `session` from now on.
-    ReelBegun { owner: str, session: str },
+    VideoBegun { owner: str, session: str },
     /// The video of a page is not wanted.
-    ReelDropped { owner: str, target: str },
+    VideoDropped { owner: str, target: str },
     /// The context is closed.
-    ReelsOver(str),
+    VideosOver(str),
     /// A step of the test, as a group in the recording of `context`, or in all when that is empty.
-    TestStep { context: str, id: u64, step: TapeStep },
+    TestStep { context: str, id: u64, step: TraceStep },
     TestStepEnd { id: u64, at: f64 },
     TestStepFailed { id: u64, why: str },
 }
@@ -135,18 +135,18 @@ pub enum TapeNote {
 // ---- What the library says ----
 
 /// Notes that a wait begins.
-priv fn tape_wait(action: str, target: str) needs { Browser } {
+priv fn trace_wait(action: str, target: str) needs { Browser } {
     // A look whether scripts can run in a frame is not a step.
-    if !Browser.is_taping() || target == "in a frame" { return }
-    Browser.tape(.Begin(wait_step(action, target)))
+    if !Browser.is_tracing() || target == "in a frame" { return }
+    Browser.note_trace(.Begin(wait_step(action, target)))
 }
 
 /// Notes that the wait which has just begun is one of an `ElementHandle`, if it is.
-priv fn tape_handle(l: Locator, action: str) needs { Browser } {
-    if !Browser.is_taping() { return }
+priv fn trace_handle(l: Locator, action: str) needs { Browser } {
+    if !Browser.is_tracing() { return }
     let whole = l.before.is_empty()
     let of_handle = if whole { l.by is .Kept(_) } else { l.before[0].by is .Kept(_) }
-    if of_handle { Browser.tape(.OfHandle { action: action.clone(), whole }) }
+    if of_handle { Browser.note_trace(.OfHandle { action: action.clone(), whole }) }
 }
 
 /// Playwright's class and method for a call of an `ElementHandle`.
@@ -169,7 +169,7 @@ priv fn handle_call_name(action: str) -> str {
 }
 
 /// The step of a call of a handle, made from that of a locator.
-priv fn handle_step(move step: TapeStep, action: str, whole: bool) -> TapeStep {
+priv fn handle_step(move step: TraceStep, action: str, whole: bool) -> TraceStep {
     step.call = handle_call_name(action)
     if step.call.starts_with("ElementHandle.") { step.title = "" }
     if whole { for param in mut step.params { if param.0 == "selector" { param.0 = "element" } } }
@@ -187,25 +187,25 @@ priv fn event_word(kind: EventKind) -> str {
 priv const WAITS_FOR_EVENT: str = "waitForEventInfo"
 
 /// Notes that a wait for an event begins, and gives its mark. `class` is that of what is asked.
-priv fn tape_hunt(class: str, session: str, context: str, kind: EventKind, action: str) -> str needs { Browser } {
-    if !Browser.is_taping() { return "" }
+priv fn trace_event_wait(class: str, session: str, context: str, kind: EventKind, action: str) -> str needs { Browser } {
+    if !Browser.is_tracing() { return "" }
     let mark = "$action ${split_session(session).0}$context ${Browser.now_ms()}"
-    Browser.tape(.Begin(TapeStep {
+    Browser.note_trace(.Begin(TraceStep {
         call: "$class.$WAITS_FOR_EVENT", params: [("info", "{\"event\":${json_string(event_word(kind))}}")],
         page: split_session(session).0, context: context.clone(), mark: mark.clone(),
     }))
     mark
 }
 
-priv fn tape_hunt_over(mark: str, why: str) needs { Browser } {
-    if !mark.is_empty() && Browser.is_taping() { Browser.tape(.WaitOver { mark: mark.clone(), why: why.clone() }) }
+priv fn trace_event_wait_over(mark: str, why: str) needs { Browser } {
+    if !mark.is_empty() && Browser.is_tracing() { Browser.note_trace(.WaitOver { mark: mark.clone(), why: why.clone() }) }
 }
 
 /// The step of a wait. `target` is empty, JSON, a state such as ".Load", or the calls that made a locator.
-priv fn wait_step(action: str, target: str) -> TapeStep {
+priv fn wait_step(action: str, target: str) -> TraceStep {
     // Playwright waits for an address as for an event, but its viewer has no words for that one.
     if action == "wait_for_url_where" || action == "wait_for_url_glob" {
-        return TapeStep { call: "Page.$WAITS_FOR_EVENT", title: "Wait for URL", params: [("info", "{\"event\":\"framenavigated\"}")] }
+        return TraceStep { call: "Page.$WAITS_FOR_EVENT", title: "Wait for URL", params: [("info", "{\"event\":\"framenavigated\"}")] }
     }
     let call = viewer_call(action, if target.is_empty() || target.starts_with("\"") { .Page } else { .Locator })
     let title = if action.starts_with("expect") { action.clone() } else { "" }
@@ -217,7 +217,7 @@ priv fn wait_step(action: str, target: str) -> TapeStep {
     } else if !target.is_empty() {
         params.push(("selector", json_string(target)))
     }
-    TapeStep { call, title, params }
+    TraceStep { call, title, params }
 }
 
 @derive(Copy, Eq)
@@ -339,37 +339,37 @@ priv fn param_name(action: str) -> str {
 }
 
 /// How much of an argument is kept, in bytes. A document or a file as an argument would fill the file.
-priv const MAX_TAPED: u64 = 10_000
+priv const MAX_TRACED: u64 = 10_000
 
-priv fn tape_value(value: str) -> str {
-    if value.len() <= MAX_TAPED { return json_string(value) }
-    let end = MAX_TAPED
+priv fn trace_value(value: str) -> str {
+    if value.len() <= MAX_TRACED { return json_string(value) }
+    let end = MAX_TRACED
     while !value.is_char_boundary(end) { end -= 1 }
     json_string("${value[0..end]}...")
 }
 
 /// Adds a text to the step that has just begun, by the name that it has in `action`.
-priv fn tape_param(action: str, value: str) needs { Browser } {
+priv fn trace_param(action: str, value: str) needs { Browser } {
     // What an "is_enabled" passes on only says the same again.
     if action.starts_with("is_") { return }
-    if Browser.is_taping() { Browser.tape(.Param { name: param_name(action), value: tape_value(value) }) }
+    if Browser.is_tracing() { Browser.note_trace(.Param { name: param_name(action), value: trace_value(value) }) }
 }
 
-/// What `TapeStep.command` says of a step that takes the outcome of each of its commands for its own.
+/// What `TraceStep.command` says of a step that takes the outcome of each of its commands for its own.
 priv const ANY_COMMAND: str = "*"
 
 /// The step of a call that is not a wait of a locator. `call` is its name here, with that of its one
 /// argument: "goto(url)". Without a value, the brackets are a part of the name. No session: it is about
 /// the context.
-priv fn taped_step(session: str, call: str, value: str) -> TapeStep {
+priv fn traced_step(session: str, call: str, value: str) -> TraceStep {
     let whole = viewer_call(cut(call, "(").0, if session.is_empty() { .Context } else { .Page })
     let known = !whole.starts_with("Bloodwright.")
     let (name, rest) = if known || !value.is_empty() { cut(call, "(") } else { (call.clone(), "") }
     let argument = rest.replace(")", "")
     let title = if known { "" } else if rest.is_empty() { name.replace("_", " ") } else { "${name.replace("_", " ")} {$argument}" }
-    let params: Vec<(str, str)> = if rest.is_empty() { [] } else { [(argument, tape_value(value))] }
+    let params: Vec<(str, str)> = if rest.is_empty() { [] } else { [(argument, trace_value(value))] }
     // The answer to its last command is how it ends.
-    TapeStep {
+    TraceStep {
         call: if known { whole } else { "Bloodwright.$name" },
         closes: call == "close",
         title,
@@ -380,62 +380,62 @@ priv fn taped_step(session: str, call: str, value: str) -> TapeStep {
 }
 
 /// Notes that a call begins, which ends when the next step does. When it fails and no command of it has,
-/// `tape_failed` tells that.
-priv fn tape_step(session: str, call: str, value: str = "") needs { Browser } {
-    if Browser.is_taping() { Browser.tape(.Begin(taped_step(session, call, value))) }
+/// `trace_failed` tells that.
+priv fn trace_step(session: str, call: str, value: str = "") needs { Browser } {
+    if Browser.is_tracing() { Browser.note_trace(.Begin(traced_step(session, call, value))) }
 }
 
 /// The same for a call about a context and not a page.
-priv fn tape_context_step(context: str, call: str, value: str = "") needs { Browser } {
-    if Browser.is_taping() { Browser.tape(.Begin(TapeStep { context: context.clone(), ..taped_step("", call, value) })) }
+priv fn trace_context_step(context: str, call: str, value: str = "") needs { Browser } {
+    if Browser.is_tracing() { Browser.note_trace(.Begin(TraceStep { context: context.clone(), ..traced_step("", call, value) })) }
 }
 
-/// Notes that a call begins, whose commands are all its own until `tape_over`.
-priv fn tape_call(session: str, call: str, value: str = "") needs { Browser } {
-    if Browser.is_taping() { Browser.tape(.Begin(TapeStep { held: true, ..taped_step(session, call, value) })) }
+/// Notes that a call begins, whose commands are all its own until `trace_over`.
+priv fn trace_call(session: str, call: str, value: str = "") needs { Browser } {
+    if Browser.is_tracing() { Browser.note_trace(.Begin(TraceStep { held: true, ..traced_step(session, call, value) })) }
 }
 
 /// The same for a call about a context and not a page.
-priv fn tape_context_call(context: str, call: str, value: str = "") needs { Browser } {
-    if Browser.is_taping() { Browser.tape(.Begin(TapeStep { held: true, context: context.clone(), ..taped_step("", call, value) })) }
+priv fn trace_context_call(context: str, call: str, value: str = "") needs { Browser } {
+    if Browser.is_tracing() { Browser.note_trace(.Begin(TraceStep { held: true, context: context.clone(), ..traced_step("", call, value) })) }
 }
 
 /// Notes how a call has ended, and passes that on.
-priv fn tape_over<T>(move r: Result<T, Error>) -> T needs { Browser } fails { Error } {
+priv fn trace_over<T>(move r: Result<T, Error>) -> T needs { Browser } fails { Error } {
     match move r {
         .Ok(value) => {
-            if Browser.is_taping() { Browser.tape(.End(.None)) }
+            if Browser.is_tracing() { Browser.note_trace(.End(.None)) }
             value
         },
         .Err(e) => {
-            if Browser.is_taping() { Browser.tape(.End(.Some(e.message()))) }
+            if Browser.is_tracing() { Browser.note_trace(.End(.Some(e.message()))) }
             fail e
         },
     }
 }
 
 /// Notes that the step has failed for good, and gives the error back.
-priv fn tape_failed(move e: Error) -> Error needs { Browser } {
-    if Browser.is_taping() { Browser.tape(.Failed { why: e.message(), last: true }) }
+priv fn trace_failed(move e: Error) -> Error needs { Browser } {
+    if Browser.is_tracing() { Browser.note_trace(.Failed { why: e.message(), last: true }) }
     e
 }
 
 // ---- Taking it in ----
 
-priv fn studio_note(mut m: Mux, move note: TapeNote, now: f64, wall: f64) {
-    m.studio.now = now
+priv fn tracer_note(mut m: Mux, move note: TraceNote, now: f64, wall: f64) {
+    m.tracer.now = now
     match move note {
-        .Started(tape) => {
-            let context = tape.context.clone()
-            m.studio.tapes.retain({ old => old.context != context })
-            m.studio.tapes.push(Tape { clock: now, wall, ..tape })
-            m.studio.on = true
+        .Started(trace) => {
+            let context = trace.context.clone()
+            m.tracer.traces.retain({ old => old.context != context })
+            m.tracer.traces.push(ContextTrace { clock: now, wall, ..trace })
+            m.tracer.on = true
         },
         .Cleared { context, title, name } => {
-            let .Some(i) = tape_of(m.studio, context) else { return }
-            m.studio.tapes[i] = Tape {
+            let .Some(i) = trace_of(m.tracer, context) else { return }
+            m.tracer.traces[i] = ContextTrace {
                 context,
-                options: TraceRecording { name, ..m.studio.tapes[i].options.clone() },
+                options: TraceRecording { name, ..m.tracer.traces[i].options.clone() },
                 clock: now,
                 wall,
                 title,
@@ -443,99 +443,99 @@ priv fn studio_note(mut m: Mux, move note: TapeNote, now: f64, wall: f64) {
             }
         },
         .Over(context) => {
-            m.studio.tapes.retain({ tape => tape.context != context })
-            if m.studio.tapes.is_empty() { m.studio = Studio { count: m.studio.count, reels: std.mem.take(mut m.studio.reels) } }
+            m.tracer.traces.retain({ trace => trace.context != context })
+            if m.tracer.traces.is_empty() { m.tracer = TraceRecorder { count: m.tracer.count, page_videos: std.mem.take(mut m.tracer.page_videos) } }
         },
         .Begin(step) => begin_step(mut m, move step),
         .End(why) => {
-            if m.studio.depth == 0 { return }
-            m.studio.depth -= 1
-            if m.studio.depth > 0 { return }
-            m.studio.inner = false
+            if m.tracer.depth == 0 { return }
+            m.tracer.depth -= 1
+            if m.tracer.depth > 0 { return }
+            m.tracer.inner = false
             // It can end before any command of it.
-            if m.studio.next.is_some() { settle_step(mut m, "") }
-            end_step(mut m.studio, why ?? "")
+            if m.tracer.next.is_some() { settle_step(mut m, "") }
+            end_step(mut m.tracer, why ?? "")
         },
-        .Hold => { m.studio.depth += 1 },
+        .Hold => { m.tracer.depth += 1 },
         .Release => {
-            m.studio.depth = m.studio.depth.saturating_sub(1)
-            if m.studio.depth == 0 { m.studio.inner = false }
+            m.tracer.depth = m.tracer.depth.saturating_sub(1)
+            if m.tracer.depth == 0 { m.tracer.inner = false }
         },
         .Param { name, value } => {
             // It is about a call within the step, not about the step.
-            if m.studio.inner { return }
-            let step = running(mut m.studio)
+            if m.tracer.inner { return }
+            let step = running(mut m.tracer)
             if step is .Some(found) {
                 found.params.push((name, value))
-                put_back(mut m.studio, found)
+                put_back(mut m.tracer, found)
             }
         },
         .Failed { why, last } => {
-            if m.studio.depth > 0 { return }
-            if m.studio.next.is_some() { settle_step(mut m, "") }
-            if running(mut m.studio) is .Some(step) {
+            if m.tracer.depth > 0 { return }
+            if m.tracer.next.is_some() { settle_step(mut m, "") }
+            if running(mut m.tracer) is .Some(step) {
                 step.error = why
                 step.failed = step.failed || last
                 step.end = now
-                put_back(mut m.studio, step)
+                put_back(mut m.tracer, step)
             }
         },
         .WaitOver { mark, why } => end_wait(mut m, mark, why),
         .OfHandle { action, whole } => {
             // A part of a longer call is no step.
-            if m.studio.depth > 0 { return }
-            if running(mut m.studio) is .Some(step) { put_back(mut m.studio, handle_step(step, action, whole)) }
+            if m.tracer.depth > 0 { return }
+            if running(mut m.tracer) is .Some(step) { put_back(mut m.tracer, handle_step(step, action, whole)) }
         },
         .Group { context, step } => {
             cut_step(mut m)
-            let .Some(i) = tape_of(m.studio, context) else { return }
-            m.studio.count += 1
-            let group = innermost(m.studio.tapes[i])
-            m.studio.tapes[i].steps.push(TapeStep { number: m.studio.count, start: now, group, ..step })
-            m.studio.tapes[i].groups.push(m.studio.count)
+            let .Some(i) = trace_of(m.tracer, context) else { return }
+            m.tracer.count += 1
+            let group = innermost(m.tracer.traces[i])
+            m.tracer.traces[i].steps.push(TraceStep { number: m.tracer.count, start: now, group, ..step })
+            m.tracer.traces[i].groups.push(m.tracer.count)
         },
         .GroupEnd(context) => {
             cut_step(mut m)
-            let .Some(i) = tape_of(m.studio, context) else { return }
-            if is_in_test_step(m.studio.tapes[i]) { return }
-            let number = m.studio.tapes[i].groups.pop() ?? return
-            for step in mut m.studio.tapes[i].steps { if step.number == number { step.end = now } }
+            let .Some(i) = trace_of(m.tracer, context) else { return }
+            if is_in_test_step(m.tracer.traces[i]) { return }
+            let number = m.tracer.traces[i].groups.pop() ?? return
+            for step in mut m.tracer.traces[i].steps { if step.number == number { step.end = now } }
         },
         .Cut => cut_step(mut m),
-        .Looked { session, frames, took } => studio_looked(mut m, session, move frames, took),
-        .ReelBegun { owner, session } => begin_reel(mut m, owner, session),
-        .ReelDropped { owner, target } => drop_reel(mut m.studio, owner, target),
-        .ReelsOver(owner) => m.studio.reels.retain({ reel => reel.owner != owner }),
-        .TestStep { context, id, step } => tape_test_step(mut m, context, id, step),
-        .TestStepEnd { id, at } => tape_test_step_end(mut m, id, at),
-        .TestStepFailed { id, why } => tape_test_step_failed(mut m, id, why),
+        .Looked { session, frames, took } => tracer_looked(mut m, session, move frames, took),
+        .VideoBegun { owner, session } => begin_page_video(mut m, owner, session),
+        .VideoDropped { owner, target } => drop_page_video(mut m.tracer, owner, target),
+        .VideosOver(owner) => m.tracer.page_videos.retain({ page_video => page_video.owner != owner }),
+        .TestStep { context, id, step } => trace_test_step(mut m, context, id, step),
+        .TestStepEnd { id, at } => trace_test_step_end(mut m, id, at),
+        .TestStepFailed { id, why } => trace_test_step_failed(mut m, id, why),
     }
 }
 
-priv fn tape_of(s: Studio, context: str) -> Option<u64> {
-    for i in 0..s.tapes.len() { if s.tapes[i].context == context { return .Some(i) } }
+priv fn trace_of(s: TraceRecorder, context: str) -> Option<u64> {
+    for i in 0..s.traces.len() { if s.traces[i].context == context { return .Some(i) } }
     .None
 }
 
 /// Takes the step that runs out, for a change. `put_back` returns it.
-priv fn running(mut s: Studio) -> Option<TapeStep> {
+priv fn running(mut s: TraceRecorder) -> Option<TraceStep> {
     if s.next.is_some() { std.mem.replace(mut s.next, .None) } else { std.mem.replace(mut s.open, .None) }
 }
 
-priv fn put_back(mut s: Studio, move step: TapeStep) { if step.number == 0 { s.next = .Some(step) } else { s.open = .Some(step) } }
+priv fn put_back(mut s: TraceRecorder, move step: TraceStep) { if step.number == 0 { s.next = .Some(step) } else { s.open = .Some(step) } }
 
 /// The number of the group that a step begins in.
-priv fn innermost(t: Tape) -> u64 { if t.groups.is_empty() { 0 } else { t.groups[t.groups.len() - 1] } }
+priv fn innermost(t: ContextTrace) -> u64 { if t.groups.is_empty() { 0 } else { t.groups[t.groups.len() - 1] } }
 
 priv fn end_wait(mut m: Mux, mark: str, why: str) {
-    if m.studio.open is .Some(step) && step.mark == mark {
-        m.studio.depth = 0
-        end_step(mut m.studio, why)
+    if m.tracer.open is .Some(step) && step.mark == mark {
+        m.tracer.depth = 0
+        end_step(mut m.tracer, why)
     }
-    for tape in mut m.studio.tapes {
-        for step in mut tape.steps {
+    for trace in mut m.tracer.traces {
+        for step in mut trace.steps {
             if step.mark != mark { continue }
-            step.end = m.studio.now
+            step.end = m.tracer.now
             step.error = why.clone()
             // The mark has done its work.
             step.mark = ""
@@ -544,48 +544,48 @@ priv fn end_wait(mut m: Mux, mark: str, why: str) {
 }
 
 /// Writes how a dialog was answered, which happens in the middle of the call that has opened it.
-priv fn studio_answers(mut m: Mux, session: str, answer: Answer, now: f64) {
+priv fn tracer_answers(mut m: Mux, session: str, answer: Answer, now: f64) {
     let .Dialog { accept, text } = answer else { return }
     let owner = owner_of(m.life, session)
     let .Some(at) = life_page(m.life, owner) else { return }
     let context = m.life.pages[at].context.clone()
-    let .Some(i) = tape_of(m.studio, context) else { return }
-    m.studio.count += 1
-    let params: Vec<(str, str)> = if text is .Some(words) { [("promptText", tape_value(words))] } else { [] }
-    let group = innermost(m.studio.tapes[i])
-    m.studio.tapes[i].steps.push(TapeStep {
+    let .Some(i) = trace_of(m.tracer, context) else { return }
+    m.tracer.count += 1
+    let params: Vec<(str, str)> = if text is .Some(words) { [("promptText", trace_value(words))] } else { [] }
+    let group = innermost(m.tracer.traces[i])
+    m.tracer.traces[i].steps.push(TraceStep {
         call: "Dialog.${if accept { "accept" } else { "dismiss" }}", params, page: owner, context, target: m.life.pages[at].page.target.clone(),
-        number: m.studio.count, group, start: now, end: now, fresh: false,
+        number: m.tracer.count, group, start: now, end: now, fresh: false,
     })
 }
 
 priv fn cut_step(mut m: Mux) {
-    m.studio.depth = 0
-    if m.studio.next.is_some() { settle_step(mut m, "") }
-    end_step(mut m.studio, "")
+    m.tracer.depth = 0
+    if m.tracer.next.is_some() { settle_step(mut m, "") }
+    end_step(mut m.tracer, "")
 }
 
-priv fn begin_step(mut m: Mux, move step: TapeStep) {
-    if m.studio.depth > 0 {
-        if step.held { m.studio.depth += 1 }
-        m.studio.inner = true
+priv fn begin_step(mut m: Mux, move step: TraceStep) {
+    if m.tracer.depth > 0 {
+        if step.held { m.tracer.depth += 1 }
+        m.tracer.inner = true
         return
     }
-    m.studio.inner = false
-    if m.studio.next.is_some() { settle_step(mut m, "") }
-    end_step(mut m.studio, "")
-    if step.held { m.studio.depth = 1 }
-    step.start = m.studio.now
-    step.end = m.studio.now
+    m.tracer.inner = false
+    if m.tracer.next.is_some() { settle_step(mut m, "") }
+    end_step(mut m.tracer, "")
+    if step.held { m.tracer.depth = 1 }
+    step.start = m.tracer.now
+    step.end = m.tracer.now
     let known = !step.page.is_empty() || !step.context.is_empty()
-    m.studio.next = .Some(step)
+    m.tracer.next = .Some(step)
     if known { settle_step(mut m, "") }
 }
 
 /// Puts the step that waits for its page with the context that this belongs to, or drops it when that
 /// one is not recorded. `session` is that of the first command.
 priv fn settle_step(mut m: Mux, session: str) {
-    let .Some(step) = std.mem.replace(mut m.studio.next, .None) else { return }
+    let .Some(step) = std.mem.replace(mut m.tracer.next, .None) else { return }
     if step.page.is_empty() && step.context.is_empty() { step.page = session.clone() }
     if !step.page.is_empty() {
         // A worker stands for its page.
@@ -594,54 +594,54 @@ priv fn settle_step(mut m: Mux, session: str) {
         step.context = m.life.pages[at].context.clone()
         step.target = m.life.pages[at].page.target.clone()
     }
-    let .Some(i) = tape_of(m.studio, step.context) else { return }
-    m.studio.count += 1
-    step.number = m.studio.count
-    step.group = innermost(m.studio.tapes[i])
-    if !step.page.is_empty() { tell_page(mut m.studio.tapes[i], step.page, step.target, step.start) }
-    m.studio.open = .Some(step)
+    let .Some(i) = trace_of(m.tracer, step.context) else { return }
+    m.tracer.count += 1
+    step.number = m.tracer.count
+    step.group = innermost(m.tracer.traces[i])
+    if !step.page.is_empty() { tell_page(mut m.tracer.traces[i], step.page, step.target, step.start) }
+    m.tracer.open = .Some(step)
 }
 
-priv fn end_step(mut s: Studio, why: str) {
+priv fn end_step(mut s: TraceRecorder, why: str) {
     let .Some(step) = std.mem.replace(mut s.open, .None) else { return }
     if step.held { step.end = s.now }
     if !why.is_empty() { step.error = why.clone() }
-    let .Some(i) = tape_of(s, step.context) else { return }
+    let .Some(i) = trace_of(s, step.context) else { return }
     // Chrome says it a moment later, which can be after the end of the recording.
-    if step.closes && step.error.is_empty() { tell_closed(mut s.tapes[i], step.target, step.end) }
-    s.tapes[i].steps.push(step)
+    if step.closes && step.error.is_empty() { tell_closed(mut s.traces[i], step.target, step.end) }
+    s.traces[i].steps.push(step)
 }
 
 /// Writes that a page is closed, once.
-priv fn tell_closed(mut t: Tape, target: str, at: f64) {
+priv fn tell_closed(mut t: ContextTrace, target: str, at: f64) {
     if t.closed.contains(target) { return }
     t.closed.push(target.clone())
     t.events.push("{\"type\":\"event\",\"time\":${thousandths(at)},\"class\":\"BrowserContext\",\"method\":\"pageClosed\",\"params\":{\"pageId\":\"page@$target\"}}")
 }
 
 /// Writes that there is a page, once.
-priv fn tell_page(mut t: Tape, session: str, target: str, at: f64) {
+priv fn tell_page(mut t: ContextTrace, session: str, target: str, at: f64) {
     if t.pages.any({ known => known.0 == session }) { return }
     t.pages.push((session.clone(), target.clone()))
     t.events.push("{\"type\":\"event\",\"time\":${thousandths(at)},\"class\":\"BrowserContext\",\"method\":\"page\",\"params\":{\"pageId\":\"page@$target\"}}")
 }
 
 /// A command is about to go to `session`. Returns the page to look at first, if the recording wants that.
-priv fn studio_command(mut m: Mux, session: str, method: str, params: str, now: f64) -> Option<(str, str)> {
-    m.studio.now = now
+priv fn tracer_command(mut m: Mux, session: str, method: str, params: str, now: f64) -> Option<(str, str)> {
+    m.tracer.now = now
     let page = owner_of(m.life, session)
-    let name = if m.studio.depth > 0 { "" } else { cdp_step(method) }
+    let name = if m.tracer.depth > 0 { "" } else { cdp_step(method) }
     if !name.is_empty() {
         // One call can tell the same to every page of its context.
-        let goes_on = if m.studio.open is .Some(step) { step.command == method && step.page != page } else { false }
+        let goes_on = if m.tracer.open is .Some(step) { step.command == method && step.page != page } else { false }
         if !goes_on && !session.contains("/") {
             begin_step(
                 mut m,
-                TapeStep {
+                TraceStep {
                     call: viewer_call(name, if page.is_empty() { .Context } else { .Page }),
                     params: [
                         ("command", json_string(method)),
-                        ("params", if params.len() > MAX_TAPED { tape_value(params) } else { params.clone() })
+                        ("params", if params.len() > MAX_TRACED { trace_value(params) } else { params.clone() })
                     ],
                     page: page.clone(),
                     context: if page.is_empty() { cdp_context_in(params) } else { "" },
@@ -651,32 +651,32 @@ priv fn studio_command(mut m: Mux, session: str, method: str, params: str, now: 
         }
     }
     if !page.is_empty() { settle_step(mut m, page) }
-    let .Some(step) = std.mem.replace(mut m.studio.open, .None) else { return .None }
+    let .Some(step) = std.mem.replace(mut m.tracer.open, .None) else { return .None }
     let wanted: Option<(str, str)> = .None
     if step.fresh && !step.page.is_empty() {
         step.fresh = false
-        if tape_of(m.studio, step.context) is .Some(i) && m.studio.tapes[i].options.snapshots {
+        if trace_of(m.tracer, step.context) is .Some(i) && m.tracer.traces[i].options.snapshots {
             wanted = .Some((step.page.clone(), step.target.clone()))
         }
     }
     if cdp_presses(method, params) && cdp_point(params) is .Some(point) { step.point = .Some(point) }
-    m.studio.open = .Some(step)
+    m.tracer.open = .Some(step)
     wanted
 }
 
 /// How a command ended. Only when it was a whole call by itself, that is how the call ended.
-priv fn studio_reply(mut m: Mux, method: str, why: str) {
-    let .Some(step) = std.mem.replace(mut m.studio.open, .None) else { return }
+priv fn tracer_reply(mut m: Mux, method: str, why: str) {
+    let .Some(step) = std.mem.replace(mut m.tracer.open, .None) else { return }
     if step.command == method || (step.command == ANY_COMMAND && !step.failed) {
         step.error = why.clone()
     } else if why.is_empty() && !step.failed && !step.held {
         step.error = ""
     }
-    m.studio.open = .Some(step)
+    m.tracer.open = .Some(step)
 }
 
 /// The wire was read.
-priv fn studio_tick(mut s: Studio, now: f64) {
+priv fn tracer_tick(mut s: TraceRecorder, now: f64) {
     s.now = now
     let .Some(step) = std.mem.replace(mut s.open, .None) else { return }
     if !step.failed { step.end = now }
@@ -685,52 +685,52 @@ priv fn studio_tick(mut s: Studio, now: f64) {
 
 /// How the page of `session` looks now. That is how it looked after the steps that have just ended, and
 /// before the one that has just begun.
-priv fn studio_looked(mut m: Mux, session: str, move frames: str, took: f64) {
+priv fn tracer_looked(mut m: Mux, session: str, move frames: str, took: f64) {
     let .Some(at) = life_page(m.life, session) else { return }
     let target = m.life.pages[at].page.target.clone()
-    let .Some(i) = tape_of(m.studio, m.life.pages[at].context) else { return }
+    let .Some(i) = trace_of(m.tracer, m.life.pages[at].context) else { return }
     let name = ""
     // A page that has not changed is written once.
-    let last = m.studio.tapes[i].looks.len()
+    let last = m.tracer.traces[i].looks.len()
     while last > 0 {
         last -= 1
-        if m.studio.tapes[i].looks[last].target != target { continue }
-        if m.studio.tapes[i].looks[last].frames == frames { name = m.studio.tapes[i].looks[last].name.clone() }
+        if m.tracer.traces[i].looks[last].target != target { continue }
+        if m.tracer.traces[i].looks[last].frames == frames { name = m.tracer.traces[i].looks[last].name.clone() }
         break
     }
     if name.is_empty() {
-        name = "look@${m.studio.tapes[i].looks.len() + 1}"
-        m.studio.tapes[i].looks.push(TapeLook { name: name.clone(), target: target.clone(), at: m.studio.now, took, frames })
+        name = "look@${m.tracer.traces[i].looks.len() + 1}"
+        m.tracer.traces[i].looks.push(TraceLook { name: name.clone(), target: target.clone(), at: m.tracer.now, took, frames })
     }
-    let n = m.studio.tapes[i].steps.len()
+    let n = m.tracer.traces[i].steps.len()
     while n > 0 {
         n -= 1
-        if m.studio.tapes[i].steps[n].target != target { continue }
-        if !m.studio.tapes[i].steps[n].after.is_empty() { break }
-        m.studio.tapes[i].steps[n].after = name.clone()
+        if m.tracer.traces[i].steps[n].target != target { continue }
+        if !m.tracer.traces[i].steps[n].after.is_empty() { break }
+        m.tracer.traces[i].steps[n].after = name.clone()
     }
-    let .Some(step) = std.mem.replace(mut m.studio.open, .None) else { return }
+    let .Some(step) = std.mem.replace(mut m.tracer.open, .None) else { return }
     if step.target == target && step.before.is_empty() { step.before = name }
-    m.studio.open = .Some(step)
+    m.tracer.open = .Some(step)
 }
 
 /// What an event of `session` says for the recording of its context.
-priv fn studio_hears(mut m: Mux, session: str, seen: Seen, news: News, now: f64) {
-    m.studio.now = now
+priv fn tracer_hears(mut m: Mux, session: str, seen: Seen, news: News, now: f64) {
+    m.tracer.now = now
     let owner = owner_of(m.life, session)
     if seen is .SessionGone { session: gone } {
-        for tape in mut m.studio.tapes {
-            for (known, target) in tape.pages.clone() { if known == gone { tell_closed(mut tape, target, now) } }
+        for trace in mut m.tracer.traces {
+            for (known, target) in trace.pages.clone() { if known == gone { tell_closed(mut trace, target, now) } }
         }
         return
     }
     let .Some(at) = life_page(m.life, owner) else { return }
-    let .Some(i) = tape_of(m.studio, m.life.pages[at].context) else { return }
+    let .Some(i) = trace_of(m.tracer, m.life.pages[at].context) else { return }
     let target = m.life.pages[at].page.target.clone()
     let line = event_line(seen, news, target, now)
     if line.is_empty() { return }
-    tell_page(mut m.studio.tapes[i], owner, target, now)
-    m.studio.tapes[i].events.push(line)
+    tell_page(mut m.tracer.traces[i], owner, target, now)
+    m.tracer.traces[i].events.push(line)
 }
 
 /// The line of the file for an event of a page, or nothing.
@@ -754,30 +754,30 @@ priv fn event_line(seen: Seen, news: News, target: str, now: f64) -> str {
 }
 
 /// The least time between two pictures that are kept, in seconds: 25 of them in a second.
-priv const FILM_PACE: f64 = 0.04
+priv const SCREENCAST_PACE: f64 = 0.04
 
 /// Puts a picture at the end. While they come faster than anybody can see, each takes the place of the
 /// one before, so that the last one of a movement is always there.
-priv fn keep_picture(mut film: Vec<FilmFrame>, move picture: FilmFrame) {
-    let mine = [i for i in 0..film.len() if film[i].target == picture.target]
+priv fn keep_picture(mut screencast: Vec<ScreencastFrame>, move picture: ScreencastFrame) {
+    let mine = [i for i in 0..screencast.len() if screencast[i].target == picture.target]
     let n = mine.len()
     // One that stood still for longer was to be seen, however soon it came after the one before.
-    let brief = n >= 2 && film[mine[n - 1]].at - film[mine[n - 2]].at < FILM_PACE && picture.at - film[mine[n - 1]].at < FILM_PACE
-    if brief { let _ = film.remove(mine[n - 1]) ?? return }
-    film.push(picture)
+    let brief = n >= 2 && screencast[mine[n - 1]].at - screencast[mine[n - 2]].at < SCREENCAST_PACE && picture.at - screencast[mine[n - 1]].at < SCREENCAST_PACE
+    if brief { let _ = screencast.remove(mine[n - 1]) ?? return }
+    screencast.push(picture)
 }
 
 /// Takes out what was recorded of a context. The recording goes on without it.
-priv fn studio_take(mut m: Mux, context: str) -> Option<Tape> {
-    let .Some(i) = tape_of(m.studio, context) else { return .None }
-    let fresh = Tape {
+priv fn tracer_take(mut m: Mux, context: str) -> Option<ContextTrace> {
+    let .Some(i) = trace_of(m.tracer, context) else { return .None }
+    let fresh = ContextTrace {
         context: context.clone(),
-        options: m.studio.tapes[i].options.clone(),
-        clock: m.studio.tapes[i].clock,
-        wall: m.studio.tapes[i].wall
+        options: m.tracer.traces[i].options.clone(),
+        clock: m.tracer.traces[i].clock,
+        wall: m.tracer.traces[i].wall
     }
-    let taken = std.mem.replace(mut m.studio.tapes[i], fresh)
+    let taken = std.mem.replace(mut m.tracer.traces[i], fresh)
     // Groups that nobody has ended last until now.
-    for step in mut taken.steps { if taken.groups.contains(step.number) { step.end = m.studio.now } }
+    for step in mut taken.steps { if taken.groups.contains(step.number) { step.end = m.tracer.now } }
     .Some(taken)
 }

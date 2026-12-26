@@ -112,8 +112,8 @@ pub fn Context.clear_cookies_where(c: Context, filter: CookieFilter) needs { Bro
         cookie_pattern(filter.domain_pattern)?,
         cookie_pattern(filter.path_pattern)?
     )
-    tape_context_call(c.id, "clear_cookies")
-    tape_over(try {
+    trace_context_call(c.id, "clear_cookies")
+    trace_over(try {
         for cookie in c.cookies()? {
             let fits = (filter.name ?? cookie.name) == cookie.name && (filter.domain ?? cookie.domain) == cookie.domain && (filter.path ?? cookie.path) == cookie.path
             if fits && cookie_fits(name, cookie.name) && cookie_fits(domain, cookie.domain) && cookie_fits(path, cookie.path) {

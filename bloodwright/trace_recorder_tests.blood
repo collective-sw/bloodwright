@@ -2,33 +2,33 @@
 
 namespace bloodwright
 
-fn a_tape(options: TraceRecording) -> Tape { Tape { context: "C1", options: options.clone(), clock: 1_000.0, wall: 1_800_000_000_000.0 } }
+fn a_trace(options: TraceRecording) -> ContextTrace { ContextTrace { context: "C1", options: options.clone(), clock: 1_000.0, wall: 1_800_000_000_000.0 } }
 
 @tag("unit")
 test "a call gets the name that the viewer knows, or its own" {
-    assert wait_step("click", "locator(\"#a\")") == TapeStep { call: "Frame.click", params: [("selector", "\"locator(\\\"#a\\\")\"")] }
-    assert wait_step("press", "\"Tab\"") == TapeStep { call: "Page.keyboardPress", params: [("key", "\"Tab\"")] }
+    assert wait_step("click", "locator(\"#a\")") == TraceStep { call: "Frame.click", params: [("selector", "\"locator(\\\"#a\\\")\"")] }
+    assert wait_step("press", "\"Tab\"") == TraceStep { call: "Page.keyboardPress", params: [("key", "\"Tab\"")] }
     assert wait_step("press", "locator(\"#a\")").call == "Frame.press"
-    assert wait_step("expect(Visible)", "locator(\"#a\")") == TapeStep { call: "Frame.expect", title: "expect(Visible)", params: [("selector", "\"locator(\\\"#a\\\")\"")] }
-    assert wait_step("wait_for_load_state", ".Load") == TapeStep { call: "Bloodwright.wait_for_load_state", params: [("state", "\"Load\"")] }
-    assert taped_step("S1/F1", "goto(url)", "http://h/\"") == TapeStep { call: "Frame.goto", params: [("url", "\"http://h/\\\"\"")], page: "S1", command: ANY_COMMAND }
-    assert taped_step("S1", "wait_for_request(url)", "**/a") == TapeStep { call: "Bloodwright.wait_for_request", title: "wait for request {url}", params: [("url", "\"**/a\"")], page: "S1", command: ANY_COMMAND }
+    assert wait_step("expect(Visible)", "locator(\"#a\")") == TraceStep { call: "Frame.expect", title: "expect(Visible)", params: [("selector", "\"locator(\\\"#a\\\")\"")] }
+    assert wait_step("wait_for_load_state", ".Load") == TraceStep { call: "Bloodwright.wait_for_load_state", params: [("state", "\"Load\"")] }
+    assert traced_step("S1/F1", "goto(url)", "http://h/\"") == TraceStep { call: "Frame.goto", params: [("url", "\"http://h/\\\"\"")], page: "S1", command: ANY_COMMAND }
+    assert traced_step("S1", "wait_for_request(url)", "**/a") == TraceStep { call: "Bloodwright.wait_for_request", title: "wait for request {url}", params: [("url", "\"**/a\"")], page: "S1", command: ANY_COMMAND }
     // Not an argument, but a part of the name.
-    let binding = taped_step("S1", "next_binding_call(\"f\")", "")
+    let binding = traced_step("S1", "next_binding_call(\"f\")", "")
     assert binding.title == "next binding call(\"f\")" && binding.params.is_empty()
 }
 
 @tag("unit")
 test "a long argument is cut between two characters" {
-    assert tape_value("é") == "\"é\""
-    let long = tape_value("a${"é".repeat(MAX_TAPED)}")
-    assert long.len() == MAX_TAPED + 4 && long.ends_with("é...\"")
+    assert trace_value("é") == "\"é\""
+    let long = trace_value("a${"é".repeat(MAX_TRACED)}")
+    assert long.len() == MAX_TRACED + 4 && long.ends_with("é...\"")
 }
 
 @tag("unit")
 test "a step is written with its group, its looks, its place and its error" {
-    let tape = a_tape(TraceRecording {})
-    let step = TapeStep {
+    let trace = a_trace(TraceRecording {})
+    let step = TraceStep {
         call: "Frame.click",
         params: [("selector", "\"a\"")],
         target: "T1",
@@ -43,12 +43,12 @@ test "a step is written with its group, its looks, its place and its error" {
         place: .Some(SourcePlace { file: "a.blood", line: 7 })
     }
     let lines: Vec<str> = []
-    step_lines(tape, step, mut lines)
+    step_lines(trace, step, mut lines)
     assert std.text.join(lines, "\n") == r#"{"type":"before","callId":"call@3","startTime":1000.5,"class":"Frame","method":"click","params":{"selector":"a"},"pageId":"page@T1","parentId":"call@2","beforeSnapshot":"look@1","stack":[{"file":"a.blood","line":7,"column":1}]}
 {"type":"input","callId":"call@3","point":{"x":1.5,"y":2.0}}
 {"type":"after","callId":"call@3","endTime":1010.25,"point":{"x":1.5,"y":2.0},"afterSnapshot":"look@2","error":{"name":"Error","message":"no \"a\""}}"#
     lines = []
-    step_lines(tape, TapeStep { call: "Bloodwright.wait_for_popup", number: 1, start: 5.0 }, mut lines)
+    step_lines(trace, TraceStep { call: "Bloodwright.wait_for_popup", number: 1, start: 5.0 }, mut lines)
     assert std.text.join(lines, "\n") == r#"{"type":"before","callId":"call@1","startTime":5.0,"class":"Bloodwright","method":"wait_for_popup","params":{},"title":"wait for popup"}
 {"type":"after","callId":"call@1","endTime":5.0}"#
 }
@@ -56,7 +56,7 @@ test "a step is written with its group, its looks, its place and its error" {
 @tag("unit")
 test "the first line of a trace says whose it is" {
     let context = Context { id: "C1", timeout_ms: 5000, options: ContextOptions { viewport: .Some(Viewport { width: 800, height: 600 }), base_url: "http://h/", test_id_attribute: "data-qa" } }
-    assert head_line(context, Tape { title: "Order \"1\"", ..a_tape(TraceRecording {}) })
+    assert head_line(context, ContextTrace { title: "Order \"1\"", ..a_trace(TraceRecording {}) })
         == r#"{"version":8,"type":"context-options","origin":"library","libraryName":"bloodwright","browserName":"chromium","sdkLanguage":"javascript","options":{"viewport":{"width":800,"height":600},"baseURL":"http://h/"},"wallTime":1800000000000.0,"monotonicTime":1000.0,"testIdAttributeName":"data-qa","contextId":"browser-context@C1","title":"Order \"1\""}"#
 }
 
@@ -68,53 +68,53 @@ test "what a page says becomes a line, and most events do not" {
     assert event_line(.Nothing, .Nothing, "T1", 1.0) == ""
 }
 
-fn a_picture(target: str, at: f64) -> FilmFrame { FilmFrame { target: target.clone(), at, width: 8, height: 6, data: "" } }
+fn a_picture(target: str, at: f64) -> ScreencastFrame { ScreencastFrame { target: target.clone(), at, width: 8, height: 6, data: "" } }
 
 @tag("unit")
 test "pictures that come too fast take the place of the last one, page by page" {
-    let film: Vec<FilmFrame> = []
+    let screencast: Vec<ScreencastFrame> = []
     let all: Vec<(str, f64)> = [("A", 1.0), ("A", 1.01), ("B", 1.011), ("A", 1.02), ("A", 1.03), ("A", 1.05), ("B", 1.06), ("A", 2.0)]
-    for (target, at) in all { keep_picture(mut film, a_picture(target, at)) }
-    assert ["${one.target} ${one.at}" for one in film] == ["A 1.0", "B 1.011", "A 1.05", "B 1.06", "A 2.0"]
+    for (target, at) in all { keep_picture(mut screencast, a_picture(target, at)) }
+    assert ["${one.target} ${one.at}" for one in screencast] == ["A 1.0", "B 1.011", "A 1.05", "B 1.06", "A 2.0"]
     // One that came at once and then stood still for long is not lost to the next.
-    let still: Vec<FilmFrame> = []
+    let still: Vec<ScreencastFrame> = []
     for at in [1.0f64, 1.01, 3.0] { keep_picture(mut still, a_picture("A", at)) }
     assert [one.at for one in still] == [1.0, 1.01, 3.0]
 }
 
 @tag("unit")
 test "pictures are asked for, read and answered" {
-    let ask = cdp_film_command("S1", FilmPlan { width: 800, height: 600, quality: 80 })
+    let ask = cdp_screencast_command("S1", ScreencastPlan { width: 800, height: 600, quality: 80 })
     assert ask.method == "Page.startScreencast" && ask.params == r#"{"format":"jpeg","quality":80,"maxWidth":800,"maxHeight":600}"#
     let .Some((picture, number)) = cdp_read_picture(r#"{"method":"Page.screencastFrame","params":{"data":"/9j/","metadata":{"offsetTop":0,"deviceWidth":1280,"deviceHeight":720,"timestamp":1800000000.25},"sessionId":4}}"#) else { assert "a picture" == ""; return }
     assert number == 4 && picture.at == 1_800_000_000.25 && picture.width == 1280 && picture.height == 720 && picture.data == "/9j/"
     assert cdp_seen_picture_command("S1", 4).params == r#"{"sessionId":4}"#
     assert cdp_read_picture("{}").is_none()
-    let tape = a_tape(TraceRecording {})
-    assert film_line(tape, FilmFrame { target: "T1", ..picture }) == r#"{"type":"screencast-frame","pageId":"page@T1","sha1":"page@T1-1800000000250.jpeg","width":1280,"height":720,"timestamp":1250.0,"frameSwapWallTime":1800000000250.0}"#
+    let trace = a_trace(TraceRecording {})
+    assert screencast_line(trace, ScreencastFrame { target: "T1", ..picture }) == r#"{"type":"screencast-frame","pageId":"page@T1","sha1":"page@T1-1800000000250.jpeg","width":1280,"height":720,"timestamp":1250.0,"frameSwapWallTime":1800000000250.0}"#
 }
 
 @tag("unit")
 test "nobody is asked for anything while nothing is recorded, and pages of others give no pictures" {
     provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
-        assert !Browser.is_taping()
-        tape_call("S1", "goto(url)", "x")
-        tape_wait("click", "locator(\"a\")")
-        assert (try tape_over<u64>(.Ok(1))) == .Ok(1)
-        Browser.tape(.Started(a_tape(TraceRecording {})))
-        assert Browser.is_taping()
+        assert !Browser.is_tracing()
+        trace_call("S1", "goto(url)", "x")
+        trace_wait("click", "locator(\"a\")")
+        assert (try trace_over<u64>(.Ok(1))) == .Ok(1)
+        Browser.note_trace(.Started(a_trace(TraceRecording {})))
+        assert Browser.is_tracing()
         // A step of a page that nobody records is dropped.
-        tape_call("S9", "goto(url)", "x")
-        assert (try tape_over<u64>(.Ok(1))) == .Ok(1)
-        let .Some(tape) = Browser.take_tape("C1") else { assert "a tape" == ""; return }
-        assert tape.steps.is_empty() && Browser.take_tape("C2").is_none()
-        Browser.tape(.Over("C1"))
-        assert !Browser.is_taping()
+        trace_call("S9", "goto(url)", "x")
+        assert (try trace_over<u64>(.Ok(1))) == .Ok(1)
+        let .Some(trace) = Browser.take_trace("C1") else { assert "a trace" == ""; return }
+        assert trace.steps.is_empty() && Browser.take_trace("C2").is_none()
+        Browser.note_trace(.Over("C1"))
+        assert !Browser.is_tracing()
         assert Wire.FakeControl.sent().is_empty()
     }
-    assert film_plan(PageState { session: "x" }).is_none()
-    assert film_plan(PageState { session: "x", taped: .Some(TapeState { options: TraceRecording {}, chunk: true }) }).is_none()
-    assert film_plan(PageState { session: "x", taped: .Some(TapeState { options: TraceRecording { screenshots: true }, chunk: true }) }) == .Some(FilmPlan { width: 800, height: 600, quality: 80 })
+    assert screencast_plan(PageState { session: "x" }).is_none()
+    assert screencast_plan(PageState { session: "x", tracing: .Some(TracingState { options: TraceRecording {}, chunk: true }) }).is_none()
+    assert screencast_plan(PageState { session: "x", tracing: .Some(TracingState { options: TraceRecording { screenshots: true }, chunk: true }) }) == .Some(ScreencastPlan { width: 800, height: 600, quality: 80 })
 }
 
 @tag("unit")
@@ -125,7 +125,7 @@ test "a call of an element handle has the class of handles" {
     // A call that Playwright has no name for keeps its own.
     assert handle_call_name("highlight") == "Bloodwright.highlight"
     let step = handle_step(wait_step("wait_for_state(Hidden)", "query(\"b\")"), "wait_for_state(Hidden)", true)
-    assert step == TapeStep { call: "ElementHandle.waitForElementState", params: [("element", "\"query(\\\"b\\\")\""), ("state", "\"Hidden\"")] }
+    assert step == TraceStep { call: "ElementHandle.waitForElementState", params: [("element", "\"query(\\\"b\\\")\""), ("state", "\"Hidden\"")] }
     assert handle_step(wait_step("query", "x"), "query", false).params == [("selector", "\"x\"")]
 }
 
@@ -145,8 +145,8 @@ test "a look says what it saw, and which frames must be asked themselves" {
 @tag("unit")
 test "steps are written in the order in which they began" {
     let context = Context { id: "C1", timeout_ms: 5000, options: ContextOptions {} }
-    let tape = Tape { steps: [TapeStep { call: "Dialog.accept", number: 2 }, TapeStep { call: "Frame.click", number: 1 }], ..a_tape(TraceRecording {}) }
-    let text = trace_text(context, tape)
+    let trace = ContextTrace { steps: [TraceStep { call: "Dialog.accept", number: 2 }, TraceStep { call: "Frame.click", number: 1 }], ..a_trace(TraceRecording {}) }
+    let text = trace_text(context, trace)
     assert text.contains("Frame") && text.contains("Dialog")
     assert (index_of(text, "Frame") ?? 0) < (index_of(text, "Dialog") ?? 0)
 }
@@ -154,19 +154,19 @@ test "steps are written in the order in which they began" {
 @tag("unit")
 test "what a call within a step says of itself is not added to the step" {
     let m = Mux { last_id: 0, events: [], crashed: [], pages: [] }
-    studio_note(mut m, .Started(a_tape(TraceRecording {})), 1.0, 1.0)
-    studio_note(mut m, .Begin(TapeStep { held: true, context: "C1", ..taped_step("", "goto(url)", "http://h/") }), 2.0, 2.0)
-    studio_note(mut m, .Param { name: "own", value: "\"1\"" }, 2.0, 2.0)
+    tracer_note(mut m, .Started(a_trace(TraceRecording {})), 1.0, 1.0)
+    tracer_note(mut m, .Begin(TraceStep { held: true, context: "C1", ..traced_step("", "goto(url)", "http://h/") }), 2.0, 2.0)
+    tracer_note(mut m, .Param { name: "own", value: "\"1\"" }, 2.0, 2.0)
     // A wait for a locator that the call makes on its way.
-    studio_note(mut m, .Begin(wait_step("click", "locator(\"#a\")")), 3.0, 3.0)
-    studio_note(mut m, .Param { name: "value", value: "\"inner\"" }, 3.0, 3.0)
-    let .Some(step) = running(mut m.studio) else { assert false; return }
+    tracer_note(mut m, .Begin(wait_step("click", "locator(\"#a\")")), 3.0, 3.0)
+    tracer_note(mut m, .Param { name: "value", value: "\"inner\"" }, 3.0, 3.0)
+    let .Some(step) = running(mut m.tracer) else { assert false; return }
     assert [name.clone() for (name, _) in step.params] == ["url", "own"]
-    put_back(mut m.studio, step)
-    studio_note(mut m, .End(.None), 4.0, 4.0)
+    put_back(mut m.tracer, step)
+    tracer_note(mut m, .End(.None), 4.0, 4.0)
     // The next step is one of its own again.
-    studio_note(mut m, .Begin(TapeStep { context: "C1", ..wait_step("click", "locator(\"#b\")") }), 5.0, 5.0)
-    studio_note(mut m, .Param { name: "value", value: "\"mine\"" }, 5.0, 5.0)
-    let .Some(next) = running(mut m.studio) else { assert false; return }
+    tracer_note(mut m, .Begin(TraceStep { context: "C1", ..wait_step("click", "locator(\"#b\")") }), 5.0, 5.0)
+    tracer_note(mut m, .Param { name: "value", value: "\"mine\"" }, 5.0, 5.0)
+    let .Some(next) = running(mut m.tracer) else { assert false; return }
     assert [name.clone() for (name, _) in next.params] == ["selector", "value"]
 }

@@ -34,7 +34,7 @@ pub fn Worker.url(w: Worker) -> str { w.url.clone() }
 /// Runs a JavaScript expression in the worker, awaits it if it is a promise, and decodes its JSON
 /// value, as `Page.eval` does.
 pub fn Worker.eval<T: std.Json>(w: Worker, expression: str) -> T needs { Browser } fails { Error } {
-    tape_step(w.session, "worker_eval(expression)", expression)
+    trace_step(w.session, "worker_eval(expression)", expression)
     let value = worker_evaluate(w, expression)?
     try { std.json.decode<T>(value ?? "null")? } catch {
         bad => fail .Decode { detail: if value.is_none() { "expected ${bad.expected}, found undefined" } else { bad.format() } },
@@ -43,7 +43,7 @@ pub fn Worker.eval<T: std.Json>(w: Worker, expression: str) -> T needs { Browser
 
 /// Runs JavaScript statements in the worker and ignores the value.
 pub fn Worker.run(w: Worker, script: str) needs { Browser } fails { Error } {
-    tape_step(w.session, "worker_eval(expression)", script)
+    trace_step(w.session, "worker_eval(expression)", script)
     try { cdp_run(w.session, script, COMMAND_TIMEOUT_MS)? } catch { e => fail of_worker(e) }
 }
 
@@ -86,9 +86,9 @@ pub fn Worker.events(w: Worker, kind: EventKind) -> Vec<Event> needs { Browser }
 ///
 /// It has a memory of its own: what a wait of the page has returned, this returns too.
 pub fn Worker.wait_for_event(w: Worker, kind: EventKind) -> Event needs { Browser } fails { Error } {
-    let hunt = hunt_in_worker(w, "wait_for_event", kind)?
-    let (serial, event) = next_untold(mut hunt)?
-    picked(hunt, serial, event)
+    let waiting = event_wait_in_worker(w, "wait_for_event", kind)?
+    let (serial, event) = next_untold(mut waiting)?
+    picked(waiting, serial, event)
     event
 }
 

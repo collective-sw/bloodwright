@@ -97,9 +97,9 @@ priv fn clear_overlays(w: Wait, session: str) needs { Browser } fails { Error } 
         if !overlay_shows(w, overlay.locator)? { continue }
         Browser.change_page(session, .OverlayUsed(overlay.id))
         // What it does is a part of the step that it is in the way of.
-        if Browser.is_taping() { Browser.tape(.Hold) }
+        if Browser.is_tracing() { Browser.note_trace(.Hold) }
         let r = try run_overlay(w, overlay)
-        if Browser.is_taping() { Browser.tape(.Release) }
+        if Browser.is_tracing() { Browser.note_trace(.Release) }
         // After a failure too, so that the next action has its handlers.
         Browser.change_page(session, .OverlayOver)
         r?

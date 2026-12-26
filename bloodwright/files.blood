@@ -14,7 +14,7 @@ pub fn Locator.set_input_files(l: Locator, paths: Vec<str>) needs { Browser, std
     // Before the page learns anything, because Chrome takes a path that leads nowhere as an empty file.
     let choice = read_choice(locator_target(l), paths)?
     let wait = locator_wait(l, "set_input_files")
-    tape_param("set_input_files", std.text.join(paths, ", "))
+    trace_param("set_input_files", std.text.join(paths, ", "))
     if choice.paths.is_empty() {
         // Chrome sends no events when it is told to choose nothing.
         let _ = wait_ready(mut wait, l.session, chain_js(l, .One, "$FILE_INPUT_JS($GIVE_FILES)", "[]"))?
@@ -148,8 +148,8 @@ pub fn FileChooser.element(c: FileChooser) -> JsHandle needs { Browser } fails {
 /// Chooses these files, or one folder, by the rules of `Locator.set_input_files`. No paths take away
 /// what was chosen.
 pub fn FileChooser.set_files(c: FileChooser, paths: Vec<str>) needs { Browser, std.sys.Fs } fails { Error } {
-    tape_call(c.session, "set_input_files")
-    tape_over(try choose_for(c, paths))?
+    trace_call(c.session, "set_input_files")
+    trace_over(try choose_for(c, paths))?
 }
 
 priv fn choose_for(c: FileChooser, paths: Vec<str>) needs { Browser, std.sys.Fs } fails { Error } {
@@ -164,8 +164,8 @@ priv fn choose_for(c: FileChooser, paths: Vec<str>) needs { Browser, std.sys.Fs 
 }
 
 pub fn FileChooser.set_file_data(c: FileChooser, files: Vec<FileData>) needs { Browser } fails { Error } {
-    tape_call(c.session, "set_input_files")
-    tape_over(try { give_chosen(c.element()?, file_rows(files))? })?
+    trace_call(c.session, "set_input_files")
+    trace_over(try { give_chosen(c.element()?, file_rows(files))? })?
 }
 
 priv const CHOOSER: str = "file chooser"

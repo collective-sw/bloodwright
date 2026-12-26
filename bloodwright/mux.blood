@@ -22,7 +22,7 @@ priv struct Mux {
     raw: Vec<RawEvents> = [],
     life: Life = Life {},
     answers: Vec<(str, Answer)> = [],
-    studio: Studio = Studio {}
+    tracer: TraceRecorder = TraceRecorder {}
 }
 
 /// The unread events of a session that belongs to the user, as in `CdpSession`.
@@ -256,9 +256,9 @@ priv fn mux_see(mut m: Mux, session: str, move seen: Seen) -> Vec<Command> {
         m.pages[i].joined = joined.clone()
         if !joined.is_empty() {
             let by_all = page_index(mut m, joined)
-            if m.pages[by_all].filmed.is_some() { begin_reel(mut m, joined, m.life.pages[before].page.session.clone()) }
-            let plan = film_plan(m.pages[by_all])
-            if plan is .Some(wanted) { commands.push(cdp_film_command(m.life.pages[before].page.session, wanted)) }
+            if m.pages[by_all].video.is_some() { begin_page_video(mut m, joined, m.life.pages[before].page.session.clone()) }
+            let plan = screencast_plan(m.pages[by_all])
+            if plan is .Some(wanted) { commands.push(cdp_screencast_command(m.life.pages[before].page.session, wanted)) }
         }
     }
     commands

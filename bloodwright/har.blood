@@ -43,7 +43,7 @@ priv struct Archive { entries: Vec<Recorded>, not_found: WhenMissing }
 /// Bodies can be in the file or in files beside it. A `.zip` has all of it in one, as
 /// `HarRecording.path` and Playwright write it.
 pub fn Page.route_from_har(p: Page, path: str, options: HarOptions = HarOptions {}) needs { Browser, std.sys.Fs } fails { Error } {
-    tape_step(p.session, "route(har)", path)
+    trace_step(p.session, "route(har)", path)
     if options.update {
         if p.context.is_empty() { fail bad_har(path, "update needs a page of a context, because Context.close_and_save writes the file") }
         return start_recording("route_from_har", "$CONTEXT_KEY${p.context}", split_session(p.session).0, updated_har(path, options))?
@@ -54,7 +54,7 @@ pub fn Page.route_from_har(p: Page, path: str, options: HarOptions = HarOptions 
 
 /// The same for every page of the context, also for those to come.
 pub fn Context.route_from_har(c: Context, path: str, options: HarOptions = HarOptions {}) needs { Browser, std.sys.Fs } fails { Error } {
-    tape_context_step(c.id, "route(har)", path)
+    trace_context_step(c.id, "route(har)", path)
     if options.update { return start_recording("route_from_har", settings_key(c), "", updated_har(path, options))? }
     let route = har_route(path, options)?
     let key = settings_key(c)

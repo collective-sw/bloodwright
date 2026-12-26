@@ -2,7 +2,7 @@
 
 namespace e2e
 
-/// Loads a film and gives its length, its size, and a function that tells the color at a place and a moment.
+/// Loads a video and gives its length, its size, and a function that tells the color at a place and a moment.
 const PLAYER: str = r#"async data => {
     const film = document.body.appendChild(document.createElement('video'))
     film.muted = true
@@ -41,7 +41,7 @@ const PLAYER: str = r#"async data => {
 }"#
 
 /// The length in milliseconds, the width and the height.
-fn load_film(player: bloodwright.Page, path: str) -> Vec<f64> needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+fn load_video(player: bloodwright.Page, path: str) -> Vec<f64> needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
     let bytes = std.sys.Fs.read(path) ?? fail bloodwright.Error.Decode { detail: "there is no file $path" }
     player.eval<Vec<f64>>("($PLAYER)('${std.enc.base64_str(bytes, .Standard)}')")?
 }
@@ -75,7 +75,7 @@ test "a video is a WebM file that a browser plays, with the real times and its l
         assert bloodwright.contexts().is_empty()
 
         let player = bloodwright.new_context()?.new_page()?
-        let shape = load_film(player, video.path())?
+        let shape = load_video(player, video.path())?
         assert shape[1] == 800.0 && shape[2] == 400.0
         let whole = (end - red).to_f64() / 1_000_000.0
         assert shape[0] >= whole - 100.0
@@ -114,17 +114,17 @@ test "a WebM video has room for every size of its page, and each page has its ow
         context.close_and_save()?
 
         let player = bloodwright.new_context()?.new_page()?
-        let wide = load_film(player, "${folder.path()}/wide.webm")?
+        let wide = load_video(player, "${folder.path()}/wide.webm")?
         // Even numbers, because the encoder takes no others.
         assert wide[1] == 400.0 && wide[2] == 200.0
-        let both = load_film(player, video.path())?
+        let both = load_video(player, video.path())?
         assert both[1] == 400.0 && both[2] == 400.0
         // The second size fills half of the picture, from the top left. The rest is grey.
         assert player.eval<str>("color(film.duration - 0.02, 50, 390)")? == "255,0,0"
         assert player.eval<str>("color(film.duration - 0.02, 350, 50)")? == "153,153,153"
         // The first picture can be of the page before it was red.
         assert player.eval<str>("color(0, 350, 50)")? != "153,153,153"
-        let _ = load_film(player, of_kid.path())?
+        let _ = load_video(player, of_kid.path())?
         assert player.eval<str>("color(film.duration - 0.02, 50, 50)")? == "0,0,255"
         assert std.sys.Fs.stat(of_kid.path())?.mode % 512 == 384
     }

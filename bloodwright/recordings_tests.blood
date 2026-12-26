@@ -18,7 +18,7 @@ test "a plan that records nothing tells Chrome nothing" {
         for plan in [RecordingPlan {}, RecordingPlan { trace: .OnFirstRetry, video: .OnFirstRetry }, RecordingPlan { trace: .OnFirstRetry, video: .OnFirstRetry, retry: 2 }] {
             let recordings = Context { id: "C1", timeout_ms: 100 }.start_recordings(plan)?
             let state = Browser.page_state(settings_key(Context { id: "C1", timeout_ms: 100 }))
-            assert state.taped.is_none() && state.filmed.is_none()
+            assert state.tracing.is_none() && state.video.is_none()
             assert recordings.finish(.Failed { folder: "/out" })? == []
         }
         assert Wire.FakeControl.sent().is_empty() && !std.sys.Fs.exists("/out")?

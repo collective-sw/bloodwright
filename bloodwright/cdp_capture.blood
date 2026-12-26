@@ -66,7 +66,7 @@ priv fn cdp_print(session: str, params: str) -> Vec<u8> needs { Browser } fails 
 // ---- Pictures for a video ----
 
 /// Asks a page for pictures of itself while it changes, as events. Each must be answered.
-priv fn cdp_film_command(session: str, plan: FilmPlan) -> Command {
+priv fn cdp_screencast_command(session: str, plan: ScreencastPlan) -> Command {
     Command {
         session: session.clone(),
         method: "Page.startScreencast",
@@ -79,23 +79,23 @@ priv fn cdp_film_command(session: str, plan: FilmPlan) -> Command {
     }
 }
 
-priv fn cdp_start_film(session: str, plan: FilmPlan) needs { Browser } fails { Error } {
-    let ask = cdp_film_command(session, plan)
+priv fn cdp_start_screencast(session: str, plan: ScreencastPlan) needs { Browser } fails { Error } {
+    let ask = cdp_screencast_command(session, plan)
     Browser.tell(ask.session, ask.method, ask.params)?
 }
 
-priv fn cdp_stop_film(session: str) needs { Browser } fails { Error } { Browser.tell(session, "Page.stopScreencast", "{}")? }
+priv fn cdp_stop_screencast(session: str) needs { Browser } fails { Error } { Browser.tell(session, "Page.stopScreencast", "{}")? }
 
 priv fn cdp_is_picture(method: str) -> bool { method == "Page.screencastFrame" }
 
 /// A picture of a page, still without the page, and the number under which Chrome waits for the answer.
-priv fn cdp_read_picture(event: str) -> Option<(FilmFrame, u64)> {
+priv fn cdp_read_picture(event: str) -> Option<(ScreencastFrame, u64)> {
     try {
         let params = std.json.Cursor.new(event).field("params")?
         let about = params.field("metadata")?
         let at = about.f64_or("timestamp", 0.0)?
         let (width, height) = (about.f64_or("deviceWidth", 0.0)?.to_u64(), about.f64_or("deviceHeight", 0.0)?.to_u64())
-        .Some((FilmFrame { target: "", at, width, height, data: params.field("data")?.as_str()? }, params.field("sessionId")?.as_u64()?))
+        .Some((ScreencastFrame { target: "", at, width, height, data: params.field("data")?.as_str()? }, params.field("sessionId")?.as_u64()?))
     } catch { std.json.Bad { .. } => .None }
 }
 

@@ -644,9 +644,9 @@ pub fn ContextRequest.fetch_request(r: ContextRequest, request: Request, call: A
 priv fn ask_shared(r: ContextRequest, name: str, method: str, url: str, call: ApiCall) -> ApiResponse
     needs { Http, Browser } fails { Error }
 {
-    tape_context_call(r.context, "fetch(url)", url)
-    tape_param("method", method)
-    tape_over(try ask_with_cookies(r, name, method, url, call))?
+    trace_context_call(r.context, "fetch(url)", url)
+    trace_param("method", method)
+    trace_over(try ask_with_cookies(r, name, method, url, call))?
 }
 
 priv fn ask_with_cookies(r: ContextRequest, name: str, method: str, url: str, call: ApiCall) -> ApiResponse

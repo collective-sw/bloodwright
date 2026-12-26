@@ -71,6 +71,6 @@ priv fn page_check_time(p: Page) -> u64 needs { Browser } {
 priv fn check_wait(l: Locator, action: str) -> Wait needs { Browser } {
     let ms = if l.chosen { l.timeout_ms } else { time_or(Browser.times(l.session).check_ms, l.timeout_ms) }
     let wait = Wait { heeds: heeds_overlays(l.session, action), ..wait_start(action, locator_target(l), ms) }
-    tape_handle(l, action)
+    trace_handle(l, action)
     wait
 }

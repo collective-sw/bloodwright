@@ -1,4 +1,4 @@
-// Videos of pages. The pictures come as `film.blood` says, and `webm.blood` or `movie.blood` makes them a file.
+// Videos of pages. The pictures come as `screencast.blood` says, and `webm.blood` or `mov.blood` makes them a file.
 
 namespace bloodwright
 
@@ -35,12 +35,12 @@ priv struct VideoState {
 }
 
 /// The pictures of one page so far. They stay in memory until they are written.
-priv struct Reel {
+priv struct PageVideo {
     /// The name of the context's settings.
     owner: str,
     session: str,
     target: str,
-    frames: Vec<FilmFrame> = [],
+    frames: Vec<ScreencastFrame> = [],
     /// The moment of the last picture on our clock, in milliseconds.
     heard: f64 = 0.0,
     /// How far our clock is ahead of the one that Chrome puts on its pictures: the least that a picture of
@@ -57,21 +57,21 @@ priv const VIDEO_SIDE: u64 = 800
 
 priv fn record_videos(c: Context, wanted: VideoRecording) needs { Browser } fails { Error } {
     if wanted.dir.is_empty() { fail .Protocol { method: "record_video", detail: "dir is empty; name a folder for the videos" } }
-    film_context(c, wanted)?
+    start_videos(c, wanted)?
 }
 
-/// Films every page of a context. Without `dir`, closing the context does not write the videos.
-priv fn film_context(c: Context, wanted: VideoRecording) needs { Browser } fails { Error } {
+/// Records a video of every page of a context. Without `dir`, closing the context does not write the videos.
+priv fn start_videos(c: Context, wanted: VideoRecording) needs { Browser } fails { Error } {
     let size = wanted.size ?? Viewport { width: VIDEO_SIDE, height: VIDEO_SIDE }
     check_viewport("record_video", size)?
     Browser.change_page(
         settings_key(c),
-        .Filmed(.Some(VideoState { dir: wanted.dir.clone(), width: size.width, height: size.height, format: wanted.format }))
+        .Video(.Some(VideoState { dir: wanted.dir.clone(), width: size.width, height: size.height, format: wanted.format }))
     )
     for session in Browser.page_state(settings_key(c)).members {
-        Browser.tape(.ReelBegun { owner: settings_key(c), session: session.clone() })
+        Browser.note_trace(.VideoBegun { owner: settings_key(c), session: session.clone() })
     }
-    film_pages(c)?
+    screencast_pages(c)?
 }
 
 /// The video of the page, or `None` when its context records none.
@@ -80,7 +80,7 @@ priv fn film_context(c: Context, wanted: VideoRecording) needs { Browser } fails
 pub fn Page.video(p: Page) -> Option<Video> needs { Browser } {
     let owner = Browser.page_state(p.session).joined
     if owner.is_empty() { return .None }
-    let .Some(state) = Browser.page_state(owner).filmed else { return .None }
+    let .Some(state) = Browser.page_state(owner).video else { return .None }
     .Some(Video { owner, target: p.target.clone(), file: video_path(state, p.target), format: state.format })
 }
 
@@ -103,8 +103,8 @@ pub fn Video.save_as(v: Video, path: str) needs { Browser, std.sys.Fs } fails { 
         fail .Protocol { method: "video.save_as", detail: "the path ${json_string(path)} names no file" }
     }
     await_picture(v.owner, v.target)?
-    let reels = Browser.reels(v.owner, v.target, true)
-    if reels.is_empty() {
+    let page_videos = Browser.page_videos(v.owner, v.target, true)
+    if page_videos.is_empty() {
         let bytes = try { std.sys.Fs.read(v.file)? } catch {
             std.sys.IoError { .. } => fail .Protocol {
                 method: "video.save_as",
@@ -113,7 +113,7 @@ pub fn Video.save_as(v: Video, path: str) needs { Browser, std.sys.Fs } fails { 
         }
         return write_video("video.save_as", path, bytes)?
     }
-    let .Some(bytes) = film_file(v.format, reels[0])? else {
+    let .Some(bytes) = video_file(v.format, page_videos[0])? else {
         fail .Protocol { method: "video.save_as", detail: "there is no video of the page yet: Chrome has not drawn it" }
     }
     write_video("video.save_as", path, bytes)?
@@ -121,7 +121,7 @@ pub fn Video.save_as(v: Video, path: str) needs { Browser, std.sys.Fs } fails { 
 
 /// Deletes the video: what was recorded so far, what would still come, and the file if there is one.
 pub fn Video.delete(v: Video) needs { Browser, std.sys.Fs } fails { Error } {
-    Browser.tape(.ReelDropped { owner: v.owner.clone(), target: v.target.clone() })
+    Browser.note_trace(.VideoDropped { owner: v.owner.clone(), target: v.target.clone() })
     if v.file.is_empty() || !(std.sys.Fs.exists(v.file) ?? false) { return }
     try { std.sys.Fs.remove(v.file)? } catch {
         std.sys.IoError { kind, .. } => fail .Protocol { method: "video.delete", detail: "could not delete ${v.file}: ${kind.message()}" },
@@ -151,37 +151,37 @@ priv fn write_video(call: str, path: str, bytes: Vec<u8>) needs { std.sys.Fs } f
 /// The files of the videos that a context still has to write.
 priv fn unsaved_videos(c: Context) -> Vec<str> needs { Browser } {
     let key = settings_key(c)
-    let .Some(state) = Browser.page_state(key).filmed else { return [] }
+    let .Some(state) = Browser.page_state(key).video else { return [] }
     if state.dir.is_empty() { return [] }
-    [video_path(state, target) for target in Browser.reel_names(key)]
+    [video_path(state, target) for target in Browser.page_video_names(key)]
 }
 
 /// Writes the videos of a context, each under its name. A page that Chrome never drew has none.
 priv fn save_videos(c: Context) needs { Browser, std.sys.Fs } fails { Error } {
     let key = settings_key(c)
-    let .Some(state) = Browser.page_state(key).filmed else { return }
+    let .Some(state) = Browser.page_state(key).video else { return }
     if state.dir.is_empty() { return }
-    let reels: Vec<Reel> = []
-    for target in Browser.reel_names(key) {
+    let page_videos: Vec<PageVideo> = []
+    for target in Browser.page_video_names(key) {
         await_picture(key, target)?
-        reels.append_move(Browser.reels(key, target, false))
+        page_videos.append_move(Browser.page_videos(key, target, false))
     }
-    for (target, bytes) in film_files(state.format, reels)? { write_video("close_and_save", video_path(state, target), bytes)? }
+    for (target, bytes) in video_files(state.format, page_videos)? { write_video("close_and_save", video_path(state, target), bytes)? }
 }
 
-/// The files of films, with the pages that they are of. A page that Chrome never drew has none.
-priv fn film_files(format: VideoFormat, reels: Vec<Reel>) -> Vec<(str, Vec<u8>)> needs { Browser } fails { Error } {
+/// The files of videos, with the pages that they are of. A page that Chrome never drew has none.
+priv fn video_files(format: VideoFormat, page_videos: Vec<PageVideo>) -> Vec<(str, Vec<u8>)> needs { Browser } fails { Error } {
     let files: Vec<(str, Vec<u8>)> = []
     if format == .MotionJpeg {
-        for reel in reels { if reel_file(reel) is .Some(bytes) { files.push((reel.target.clone(), bytes)) } }
+        for page_video in page_videos { if page_video_file(page_video) is .Some(bytes) { files.push((page_video.target.clone(), bytes)) } }
         return files
     }
-    if !reels.any({ reel => !reel.frames.is_empty() }) { return files }
+    if !page_videos.any({ page_video => !page_video.frames.is_empty() }) { return files }
     let encoder = open_encoder()?
     let encoded = try {
-        for reel in reels {
-            let data = [frame.data.clone() for frame in reel.frames]
-            if encode_webm(encoder, data, reel_times(reel))? is .Some(bytes) { files.push((reel.target.clone(), bytes)) }
+        for page_video in page_videos {
+            let data = [frame.data.clone() for frame in page_video.frames]
+            if encode_webm(encoder, data, page_video_times(page_video))? is .Some(bytes) { files.push((page_video.target.clone(), bytes)) }
         }
     }
     close_encoder(encoder)
@@ -189,23 +189,23 @@ priv fn film_files(format: VideoFormat, reels: Vec<Reel>) -> Vec<(str, Vec<u8>)>
     files
 }
 
-priv fn film_file(format: VideoFormat, reel: Reel) -> Option<Vec<u8>> needs { Browser } fails { Error } {
-    for (_, bytes) in film_files(format, [reel.clone()])? { return .Some(bytes.clone()) }
+priv fn video_file(format: VideoFormat, page_video: PageVideo) -> Option<Vec<u8>> needs { Browser } fails { Error } {
+    for (_, bytes) in video_files(format, [page_video.clone()])? { return .Some(bytes.clone()) }
     .None
 }
 
-/// How long each picture of a film is shown, in milliseconds. `over` is when the last one was still to be
+/// How long each picture of a video is shown, in milliseconds. `over` is when the last one was still to be
 /// seen.
-priv fn reel_times(reel: Reel) -> Vec<u64> {
+priv fn page_video_times(page_video: PageVideo) -> Vec<u64> {
     let times: Vec<u64> = []
-    let n = reel.frames.len()
+    let n = page_video.frames.len()
     if n == 0 { return times }
     // From the first picture on, so that no error adds up.
-    let start = reel.frames[0].at
-    let end = reel.frames[n - 1].at + std.num.max(reel.over - reel.heard, 0.0) / 1000.0
+    let start = page_video.frames[0].at
+    let end = page_video.frames[n - 1].at + std.num.max(page_video.over - page_video.heard, 0.0) / 1000.0
     let shown: u64 = 0
     for i in 0..n {
-        let until = ((if i + 1 < n { reel.frames[i + 1].at } else { end }) - start) * 1000.0
+        let until = ((if i + 1 < n { page_video.frames[i + 1].at } else { end }) - start) * 1000.0
         // Chrome can send two of the same moment.
         let ms = std.num.max(std.num.max(until, 0.0).round().to_u64().saturating_sub(shown), 1)
         shown += ms
@@ -214,68 +214,68 @@ priv fn reel_times(reel: Reel) -> Vec<u64> {
     times
 }
 
-/// The film of a page as Motion JPEG.
-priv fn reel_file(reel: Reel) -> Option<Vec<u8>> {
-    let times = reel_times(reel)
-    movie_file([MoviePicture {
-        jpeg: std.enc.base64_decode_vec(reel.frames[i].data, .Standard) ?? [],
+/// The video of a page as Motion JPEG.
+priv fn page_video_file(page_video: PageVideo) -> Option<Vec<u8>> {
+    let times = page_video_times(page_video)
+    mov_file([MovPicture {
+        jpeg: std.enc.base64_decode_vec(page_video.frames[i].data, .Standard) ?? [],
         ms: times[i]
     } for i in 0..times.len()])
 }
 
-priv fn begin_reel(mut m: Mux, owner: str, session: str) {
+priv fn begin_page_video(mut m: Mux, owner: str, session: str) {
     let .Some(at) = life_page(m.life, session) else { return }
-    m.studio.reels.push(Reel { owner: owner.clone(), session: session.clone(), target: m.life.pages[at].page.target.clone() })
+    m.tracer.page_videos.push(PageVideo { owner: owner.clone(), session: session.clone(), target: m.life.pages[at].page.target.clone() })
 }
 
 /// Keeps a picture for the video of its page.
-priv fn film_reel(mut s: Studio, owner: str, move picture: FilmFrame, now: f64) {
-    for reel in mut s.reels {
-        if reel.owner != owner || reel.target != picture.target { continue }
-        if reel.dropped { return }
+priv fn add_video_picture(mut s: TraceRecorder, owner: str, move picture: ScreencastFrame, now: f64) {
+    for page_video in mut s.page_videos {
+        if page_video.owner != owner || page_video.target != picture.target { continue }
+        if page_video.dropped { return }
         // The end of a video is counted from here. A picture that came late would make the video shorter
         // than the time that went by, so the moment is that of the picture and not that of its coming.
         let took = now - picture.at * 1000.0
-        reel.ahead = if reel.frames.is_empty() { took } else { std.num.min(reel.ahead, took) }
-        reel.heard = picture.at * 1000.0 + reel.ahead
-        keep_picture(mut reel.frames, move picture)
+        page_video.ahead = if page_video.frames.is_empty() { took } else { std.num.min(page_video.ahead, took) }
+        page_video.heard = picture.at * 1000.0 + page_video.ahead
+        keep_picture(mut page_video.frames, move picture)
         return
     }
 }
 
 /// The page is closed, and its last picture is the end of its video.
-priv fn end_reel(mut s: Studio, session: str, now: f64) {
-    for reel in mut s.reels { if reel.session == session && reel.over == 0.0 { reel.over = now } }
+priv fn end_page_video(mut s: TraceRecorder, session: str, now: f64) {
+    for page_video in mut s.page_videos { if page_video.session == session && page_video.over == 0.0 { page_video.over = now } }
 }
 
 /// Whether a page is open that has a video without a picture.
-priv fn lacks_picture(s: Studio, owner: str, target: str) -> bool {
-    s.reels.any({ reel => reel.owner == owner && reel.target == target && !reel.dropped && reel.over == 0.0 && reel.frames.is_empty() })
+priv fn lacks_picture(s: TraceRecorder, owner: str, target: str) -> bool {
+    s.page_videos.any({ page_video => page_video.owner == owner && page_video.target == target && !page_video.dropped && page_video.over == 0.0 && page_video.frames.is_empty() })
 }
 
-priv fn drop_reel(mut s: Studio, owner: str, target: str) {
-    s.reels.retain({ reel => reel.owner != owner || reel.target != target })
-    s.reels.push(Reel { owner: owner.clone(), session: "", target: target.clone(), dropped: true })
+priv fn drop_page_video(mut s: TraceRecorder, owner: str, target: str) {
+    s.page_videos.retain({ page_video => page_video.owner != owner || page_video.target != target })
+    s.page_videos.push(PageVideo { owner: owner.clone(), session: "", target: target.clone(), dropped: true })
 }
 
 /// The pages of a context of which there is a video.
-priv fn reel_names(s: Studio, owner: str) -> Vec<str> { [reel.target.clone() for reel in s.reels if reel.owner == owner && !reel.dropped] }
+priv fn page_video_names(s: TraceRecorder, owner: str) -> Vec<str> { [page_video.target.clone() for page_video in s.page_videos if page_video.owner == owner && !page_video.dropped] }
 
 /// The video of a page up to now. Without `keep`, it is taken out.
-priv fn reels_of(mut s: Studio, owner: str, target: str, keep: bool, now: f64) -> Vec<Reel> {
-    let found: Vec<Reel> = []
-    for reel in mut s.reels {
-        if reel.owner != owner || reel.target != target || reel.dropped { continue }
-        let frames = if keep { reel.frames.clone() } else { std.mem.take(mut reel.frames) }
-        found.push(Reel {
+priv fn page_videos_of(mut s: TraceRecorder, owner: str, target: str, keep: bool, now: f64) -> Vec<PageVideo> {
+    let found: Vec<PageVideo> = []
+    for page_video in mut s.page_videos {
+        if page_video.owner != owner || page_video.target != target || page_video.dropped { continue }
+        let frames = if keep { page_video.frames.clone() } else { std.mem.take(mut page_video.frames) }
+        found.push(PageVideo {
             owner: owner.clone(),
-            session: reel.session.clone(),
+            session: page_video.session.clone(),
             target: target.clone(),
             frames,
-            heard: reel.heard,
-            over: if reel.over == 0.0 { now } else { reel.over }
+            heard: page_video.heard,
+            over: if page_video.over == 0.0 { now } else { page_video.over }
         })
     }
-    if !keep { s.reels.retain({ reel => reel.owner != owner || reel.target != target }) }
+    if !keep { s.page_videos.retain({ page_video => page_video.owner != owner || page_video.target != target }) }
     found
 }
