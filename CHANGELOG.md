@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0
+
 The first release. It is pinned to Blood 0.0.23.
 
 The aim of this work is to cover as much of Playwright's API for Chrome as Blood allows. Of its 530 members, 473 are done, 37 partly, and 20 are not built.
