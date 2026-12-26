@@ -105,9 +105,7 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     fn pause(ms: u64) fails { Error } {
         try { live_pause(mux, ms, true, { _ => Reply.Continue })? } catch { e => fail lost_during(mux, e, "pause") }
     }
-    fn page_state(session: str) -> PageState {
-        std.sync.Shared.with_mutex(mux) { mut m => mux_page_state(mut m, split_session(session).0) }
-    }
+    fn page_state(session: str) -> PageState { live_page_state(mux, session, false) }
     fn change_page(session: str, move change: PageChange) {
         std.sync.Shared.with_mutex(mux) { mut m => mux_change_page(mut m, split_session(session).0, move change) }
     }
@@ -538,6 +536,13 @@ priv fn send_answer(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, ans
 // ---- For the recordings of tape.blood ------------------------------------------------------------
 
 priv fn live_taping(mux: std.sync.Shared<std.sync.Mutex<Mux>>) -> bool { std.sync.Shared.with_mutex(mux) { mut m => m.studio.on } }
+
+/// What is remembered of the page. `asks`: a `RouteHandler` is there for its routes.
+priv fn live_page_state(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, asks: bool) -> PageState {
+    let state = std.sync.Shared.with_mutex(mux) { mut m => mux_page_state(mut m, split_session(session).0) }
+    state.asks = asks
+    state
+}
 
 /// The clock in milliseconds, with their parts.
 priv fn exact_ms() -> f64 needs { std.sys.Clock } { exact_ms_of(std.sys.Clock.now()) }

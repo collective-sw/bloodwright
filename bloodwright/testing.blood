@@ -84,23 +84,8 @@ pub layer Browser.InTest: Browser needs { Browser, Test, std.sys.Fs } {
         let now = Browser.now_ms()
         if Test.limit() is .Some(limit) && limit.left_ms == 0 { now.saturating_add(AHEAD_MS) } else { now }
     }
-    fn tell(session: str, method: str, params: str) fails { Error } { Browser.tell(session, method, params)? }
-    fn take_events(session: str) -> Vec<str> { Browser.take_events(session) }
-    fn page_state(session: str) -> PageState { Browser.page_state(session) }
-    fn change_page(session: str, move change: PageChange) { Browser.change_page(session, move change) }
-    fn exchanges(session: str, query: TrafficQuery) -> Vec<Exchange> { Browser.exchanges(session, query) }
-    fn change_life(move change: LifeChange) { Browser.change_life(move change) }
-    fn events(query: EventQuery) -> Vec<Event> { Browser.events(query) }
-    fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)> { Browser.untold_events(query, after) }
-    fn times(key: str) -> Times { Browser.times(key) }
-    fn engine(name: str) -> Option<str> { Browser.engine(name) }
     fn test_rules() -> TestRules { rules_of(Test.state()) }
     fn context_apart(id: str) { Test.change(.Apart(id.clone())) }
-    fn is_stepping() -> bool { Browser.is_stepping() }
-    fn stepping() -> Option<Inspector> { Browser.stepping() }
-    fn owns_browser() -> bool { Browser.owns_browser() }
-    fn launch_proxy() -> Option<Proxy> { Browser.launch_proxy() }
-    fn is_taping() -> bool { Browser.is_taping() }
     fn tape(move note: TapeNote) {
         tell_steps()
         let begun = match note { .Started(tape) => tape.context.clone(), .Cleared { context, .. } => context.clone(), _ => "" }
@@ -109,19 +94,8 @@ pub layer Browser.InTest: Browser needs { Browser, Test, std.sys.Fs } {
     }
     fn context_opened(c: Context) fails { Error } { record_opened(c)? }
     fn context_closing(c: Context) { end_closing(c) }
-    fn look_at(page: str, target: str) fails { Error } { Browser.look_at(page, target)? }
-    fn take_tape(context: str) -> Option<Tape> { Browser.take_tape(context) }
-    fn reels(owner: str, target: str, keep: bool) -> Vec<Reel> { Browser.reels(owner, target, keep) }
-    fn reel_names(owner: str) -> Vec<str> { Browser.reel_names(owner) }
-    fn lacks_picture(owner: str, target: str) -> bool { Browser.lacks_picture(owner, target) }
-    fn next_event(query: EventQuery) -> Option<Event> { Browser.next_event(query) }
-    fn frames(session: str) -> Vec<FrameState> { Browser.frames(session) }
-    fn pages(context: str) -> Vec<Page> { Browser.pages(context) }
-    fn origin(session: str) -> (str, Option<Page>) { Browser.origin(session) }
-    fn workers(source: EventSource) -> Vec<Worker> { Browser.workers(source) }
-    fn scope(session: str) -> Option<(str, u64)> { Browser.scope(session) }
-    fn contexts() -> Vec<ContextLife> { Browser.contexts() }
-    fn is_lost() -> bool { Browser.is_lost() }
+    // All else is as the browser under this one has it.
+    ..
 }
 
 /// How long after the end of a limit the page is still asked, for a last look.

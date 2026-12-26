@@ -89,6 +89,8 @@ priv struct Studio {
     open: Option<TapeStep> = .None,
     /// How many `tape_call` have not ended.
     depth: u64 = 0,
+    /// A call within the running one has begun. It is no step, so what it says of itself is not kept.
+    inner: bool = false,
     count: u64 = 0,
     now: f64 = 0.0,
     /// The videos, which are there without a tape too.
@@ -433,13 +435,19 @@ priv fn studio_note(mut m: Mux, move note: TapeNote, now: f64, wall: f64) {
             if m.studio.depth == 0 { return }
             m.studio.depth -= 1
             if m.studio.depth > 0 { return }
+            m.studio.inner = false
             // It can end before any command of it.
             if m.studio.next.is_some() { settle_step(mut m, "") }
             end_step(mut m.studio, why ?? "")
         },
         .Hold => { m.studio.depth += 1 },
-        .Release => { m.studio.depth = m.studio.depth.saturating_sub(1) },
+        .Release => {
+            m.studio.depth = m.studio.depth.saturating_sub(1)
+            if m.studio.depth == 0 { m.studio.inner = false }
+        },
         .Param { name, value } => {
+            // It is about a call within the step, not about the step.
+            if m.studio.inner { return }
             let step = running(mut m.studio)
             if step is .Some(found) {
                 found.params.push((name, value))
@@ -544,8 +552,10 @@ priv fn cut_step(mut m: Mux) {
 priv fn begin_step(mut m: Mux, move step: TapeStep) {
     if m.studio.depth > 0 {
         if step.held { m.studio.depth += 1 }
+        m.studio.inner = true
         return
     }
+    m.studio.inner = false
     if m.studio.next.is_some() { settle_step(mut m, "") }
     end_step(mut m.studio, "")
     if step.held { m.studio.depth = 1 }
