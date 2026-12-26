@@ -96,7 +96,7 @@ test "the errors of a command line say what is wrong" {
 
 test "the help names every option that the reader knows, and has no dashes as pauses" {
     for name in ["--grep", "--grep-invert", "--project", "--no-deps", "--shard", "--last-failed", "--only-changed", "--test-list", "--test-list-invert", "--list", "--retries", "--repeat-each", "--workers", "--timeout", "--global-timeout", "-x", "--max-failures", "--forbid-only", "--fail-on-flaky-tests", "--pass-with-no-tests", "--update-snapshots", "--trace", "--headed", "--debug", "--shared-browser", "--reporter", "--ui", "--ui-host", "--ui-port", "--no-open", "show-report", "--fully-parallel", "--ignore-snapshots", "--output", "--quiet", "--config", "--help", "--version"] {
-        assert HELP.contains(name)
+        assert HELP.contains("$name ") || HELP.contains("$name,") || HELP.contains("$name\n") || HELP.contains("$name=")
     }
     assert !HELP.contains("—") && !HELP.contains("–") && !HELP.contains(" - ")
 }

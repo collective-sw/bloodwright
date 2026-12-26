@@ -71,7 +71,7 @@ test "files go to the input by its object, which is let go after a failure too" 
         provide { std.sys.Clock.Test, std.sys.MemFs, Wire.Fake(move script), Browser.Live } {
             std.sys.Fs.write("/a b.txt", [120])?
             let r = try test_page().locator("#f").set_input_files(["/a b.txt"])
-            assert r.is_err() != refusal.is_empty()
+            assert message(move r) == if refusal.is_empty() { "no error" } else { "DOM.setFileInputFiles failed: No" }
             assert input_params()? == [r#"{"files":["/a b.txt"],"objectId":"o1"}"#, r#"{"objectId":"o1"}"#]
         }
     }

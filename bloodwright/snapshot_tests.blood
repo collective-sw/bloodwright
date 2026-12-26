@@ -108,7 +108,7 @@ test "a file that cannot be read or written is named" {
         assert message(try expect_snapshot("menu", "x", in_shots())) == "snapshot menu: could not read /shots/menu.txt: Is a directory"
         std.sys.Fs.write("/file", [1])?
         let r = try expect_snapshot("menu", "x", SnapshotOptions { dir: "/file" })
-        assert r.err() is .Some(.Snapshot { .. })
+        assert message(move r) == "snapshot menu: could not read /file/menu.txt: Not a directory"
     }
 }
 

@@ -276,7 +276,8 @@ test "test_info knows the test" {
             name: "guests > list > sorts", title: "sorts", title_path: ["guests", "list", "sorts"], project: "phone", retry: 1, timeout_ms: 25_000, expected_status: .Failed,
             output_dir: "test-results/guests-list-sorts", snapshot_dir: "/shots", annotations: [Annotation { kind: "fail" }], attachments: [], soft_failures: ["x"],
         }
-        let _ = attempt_test("s", TestOptions { snapshot_dir: "/mine" }) { => try { expect_equal("path", snapshot_path("a.png"), "/mine/a.png")? } }
+        let own = attempt_test("s", TestOptions { snapshot_dir: "/mine" }) { => try { expect_equal("path", snapshot_path("a.png"), "/mine/a.png")? } }
+        assert own.status == .Passed && own.error == ""
     }
 }
 
