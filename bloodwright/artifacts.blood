@@ -142,7 +142,8 @@ priv fn keep_page(plan: TestPlan, page: Page, number: u64, failed: bool, retry: 
     let answers = known.is_some()
     let url = known ?? "it does not answer"
     let title = if answers { ask_page(page, "document.title") ?? "" } else { "" }
-    let errors = ["${if thrown.name.is_empty() { "" } else { "${thrown.name}: " }}${thrown.message}" for thrown in errors_in(Browser.events(query_page(page, .PageError)))]
+    let thrown_errors = errors_in(Browser.events(query_page(page, .PageError)))
+    let errors = ["${if thrown.name.is_empty() { "" } else { "${thrown.name}: " }}${thrown.message}" for thrown in thrown_errors]
     let said = messages_in(Browser.events(query_page(page, .Console)))
     if failed {
         let lines: Vec<str> = ["page $number: ${quoted(url)}${if title.is_empty() { "" } else { " ${json_string(quoted(title))}" }}"]
@@ -167,7 +168,7 @@ priv fn keep_page(plan: TestPlan, page: Page, number: u64, failed: bool, retry: 
             }
         }
         let log: Vec<str> = ["address: $url", "title: $title", "", "errors:"]
-        for thrown in errors_in(Browser.events(query_page(page, .PageError))) {
+        for thrown in thrown_errors {
             log.push(if thrown.stack.is_empty() { thrown.message.clone() } else { thrown.stack.clone() })
         }
         log.push("")

@@ -121,6 +121,8 @@ pub fn CodeRecorder.inspect(move r: CodeRecorder, options: CodeOptions = CodeOpt
 
 priv fn open_inspector(move r: CodeRecorder, options: CodeOptions, whole: bool) -> Inspector needs { Browser } fails { Error } {
     let context = open_context(ContextOptions {})?
+    let id = context.id.clone()
+    errdefer dispose_quietly(id)
     Browser.context_apart(context.id)
     let page = context.new_page()?
     page.expose_function(INSPECTOR_CALL)?

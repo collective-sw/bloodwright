@@ -187,7 +187,7 @@ priv fn seat_worker(folder: str, path: str, number: u64, kind: str, name: str) -
 /// Looks up the test `t`. Reads the file of the runner the first time.
 priv fn find_whereabouts(mut c: SeatCell, t: TestState) -> Whereabouts needs { std.sys.Fs } {
     sit_down(mut c, t)
-    if c.known is .Some(w) { if w.facts.name.is_empty() == false || t.name.is_empty() { return w.clone() } }
+    if c.known is .Some(w) { if !w.facts.name.is_empty() || t.name.is_empty() { return w.clone() } }
     let w = Whereabouts {
         repeat: std.num.parse_u64(c.words.repeat) ?? 0,
         worker: std.num.parse_u64(c.words.worker) ?? 0,

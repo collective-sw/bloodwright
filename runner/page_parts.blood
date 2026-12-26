@@ -159,7 +159,7 @@ const bloodwright = (() => {
             const file = files.get(whole(value, from).replace(/#.*/, ""))
             return file ? `data:${file.type};base64,${file.data}` : ""
         }
-        const css = (text, from) => text.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]*))\s*\)/g, (_, a, b, c) => `url("${inline(a ?? b ?? c, from)}")`)
+        const css = (text, from) => text.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]*))\s*\)/g, (_, a, b, c) => `url("${inline(a ?? b ?? c, from).replace(/["\n]/g, m => m === "\n" ? "\\a " : "\\\"")}")`)
         const style = text => { const e = doc.createElement("style"); e.textContent = text; return e }
         const build = (node, space, into) => {
             if (typeof node === "string") { into.append(doc.createTextNode(node)); return }

@@ -164,6 +164,10 @@ priv fn first_click(w: Wait, session: str, mouse: MouseAt, options: ClickOptions
         return ""
     }
     let asked = try ask_guard(session, PRESSED_JS, answer_time(w))
+    if asked is .Err(e) && !is_context_lost(e) {
+        // A failure must not leave the button down.
+        mouse_button(w, session, mouse, false, 1) ?? {}
+    }
     let pressed_on = match move asked {
         .Ok(name) => name,
         .Err(e) => if is_context_lost(e) { "another page" } else { fail e },

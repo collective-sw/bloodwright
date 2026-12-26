@@ -35,7 +35,7 @@ pub fn PausedRoute.fetch_with(r: PausedRoute, options: FetchOptions = FetchOptio
     let body: Vec<u8> = if held.case.changes.post_data is .Some(own) {
         own.clone()
     } else {
-        std.bytes.of_str(paused_body(held.case.paused.raw) ?? "")
+        paused_bytes(held.case.paused.raw) ?? []
     }
     let key = Browser.page_state(r.session).joined
     let client = ContextRequest {

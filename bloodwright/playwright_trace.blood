@@ -94,8 +94,9 @@ pub fn Tracing.stop(t: Tracing, path: str = "") needs { Browser, std.sys.Fs } fa
     Browser.change_page(key, .Taped(.None))
     Browser.change_page(key, .Recorder(.TraceOver))
     Browser.tape(.Over(t.context.id.clone()))
-    if state.options.screenshots { rest_film(t.context)? }
+    let rested: Result<(), Error> = if state.options.screenshots { try rest_film(t.context) } else { .Ok(()) }
     written?
+    rested?
 }
 
 /// Puts the steps from now on into a group with this name, until `group_end`. Groups can be in groups.

@@ -98,21 +98,22 @@ pub fn Page.reload_with(p: Page, options: NavigationOptions) -> Option<Response>
 ///
 /// `None` also for a step inside the document, and when Chrome had kept the page whole.
 pub fn Page.go_back_with(p: Page, options: NavigationOptions) -> Option<Response> needs { Browser } fails { Error } {
-    step_with(p, "go_back", true, options)?
+    step_with(p, "go_back", options)?
 }
 
 pub fn Page.go_forward_with(p: Page, options: NavigationOptions) -> Option<Response> needs { Browser } fails { Error } {
-    step_with(p, "go_forward", false, options)?
+    step_with(p, "go_forward", options)?
 }
 
-priv fn step_with(p: Page, action: str, back: bool, options: NavigationOptions) -> Option<Response> needs { Browser } fails { Error } {
+priv fn step_with(p: Page, action: str, options: NavigationOptions) -> Option<Response> needs { Browser } fails { Error } {
+    let back = action == "go_back"
     let history = cdp_history(p.session)?
     if back && history.currentIndex == 0 { fail .Protocol { method: action.clone(), detail: "this is the first page of the history" } }
     if !back && history.currentIndex + 1 >= history.entries.len() {
         fail .Protocol { method: action.clone(), detail: "this is the last page of the history" }
     }
     let entry = history.entries[if back { history.currentIndex - 1 } else { history.currentIndex + 1 }].clone()
-    tape_call(p.session, if back { "go_back" } else { "go_forward" })
+    tape_call(p.session, action)
     tape_over(try {
         let trip = Trip { can_stay: true, ..trip_start(p, p.target, action, entry.url, options)? }
         cdp_go_to_entry(p.session, entry.id)?
