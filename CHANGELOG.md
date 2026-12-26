@@ -39,6 +39,10 @@ The aim of this work is to cover as much of Playwright's API for Chrome as Blood
 
 - Text is matched as Playwright matches it: against the text in the document, shown or not. `by_text` can therefore find more than in 0.1. `filter_visible()` narrows it.
 - `press` only needs the element to take the focus. It no longer waits until nothing covers it.
+- `focus` waits for an element that was just turned off. Before, it could return at once when that element still had the focus.
+- A video leaves out a picture that shows the page as it was before it got its size. Chrome can send one on a slow machine, and the video then had a size that no page had.
+- `bloodwright-test` stops its tests on Linux too when the run is stopped. `blood test` leaves them running there when it gets TERM, so the runner now stops them itself.
+- The length of a video is counted from the moment of its last picture. Before, a picture that came late made the video shorter than the time that went by.
 - `Locator.press` and `Page.press` take combinations such as `Control+A`.
 - `hover` and the other pointer actions leave the mouse where it is for the raw mouse calls that follow.
 - The calls on a page that take a selector use the first match, as in Playwright. `strict: true` makes several matches an error.

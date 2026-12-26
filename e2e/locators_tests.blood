@@ -226,10 +226,10 @@ test "wait_for_text waits for a text that changes, and quotes the last one" {
         page.run("setTimeout(() => { state.textContent = 'Almost' }, 60); setTimeout(() => { state.textContent = 'All done now' }, 200)")?
         page.locator("#state").wait_for_text("done")?
         assert page.locator("#state").text()? == "All done now"
-        let short = page.with_timeout(100)
+        let short = page.clone().with_timeout(100)
         assert message(try short.locator("#state").wait_for_text("DONE")).starts_with("wait_for_text locator(\"#state\"): timed out after 100ms; element text was \"All done now\", not \"DONE\" (checked ")
         // A text of characters that take two units each in JavaScript is cut between them.
-        short.run("state.textContent = '🧪'.repeat(5000)")?
+        page.run("state.textContent = '🧪'.repeat(5000)")?
         let tubes = ""
         for _ in 0..200u64 { tubes.push("🧪") }
         assert message(try short.locator("#state").wait_for_text("x")).contains("element text was \"$tubes...\", not \"x\"")

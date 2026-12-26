@@ -124,6 +124,15 @@ fn with_site(body: |u16| -> () fails E) needs { http.App, std.tasks.Tasks, std.s
     }
 }
 
+/// Says what the error of a test was before it goes on, which `blood test` does not: of an error that a
+/// test returns it names only the type. For the body of a test, as `telling(try { .. })?`.
+fn telling(move r: Result<(), bloodwright.Error>) needs { std.r#test.Asserts } fails { bloodwright.Error } {
+    if r is .Err(e) {
+        std.r#test.fail_msg(e.message())
+        fail e
+    }
+}
+
 @tag("chrome")
 test "the site answers, and nobody listens there afterwards" {
     provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {

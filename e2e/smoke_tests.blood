@@ -138,11 +138,11 @@ test "a wrong executable fails at once with Error.Launch and the reason" {
 @tag("chrome")
 test "a program that never reports an address fails after start_timeout_ms" {
     provide { std.sys.Host } {
-        let options = bloodwright.LaunchOptions { executable: "/usr/bin/yes", start_timeout_ms: 300 }
+        let options = bloodwright.LaunchOptions { executable: "e2e/pages/silent.sh", start_timeout_ms: 300 }
         let r: Result<str, bloodwright.Error> = try {
             provide { bloodwright.Wire.Launch(move options), bloodwright.Browser.Live } { bloodwright.version()? }
         }
-        assert r == .Err(.Launch { detail: "/usr/bin/yes did not report a DevTools address within 300ms" })
+        assert r == .Err(.Launch { detail: "e2e/pages/silent.sh did not report a DevTools address within 300ms" })
     }
 }
 

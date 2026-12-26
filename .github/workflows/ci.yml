@@ -1,8 +1,10 @@
 # Verifies the library on every pull request and on every push to main. One job needs no browser. The
-# other one runs the tests in Chrome, and then the check scripts of tools/ that start programs.
+# others start Chrome: one runs the tests, and the rest run the check scripts of tools/ that start
+# programs. They do not need each other, so they run side by side, each on a machine of its own.
 #
-# Both run on macOS on Apple silicon, the only system that Bloodwright has been tested on. Left out are
-# tools/soak.sh, which takes too long, and tools/bench.sh, whose times mean little on a shared machine.
+# All run on Linux, because GitHub has such a machine ready at once and a job on macOS waits for many
+# minutes. Left out are tools/soak.sh, which takes too long, and tools/bench.sh, whose times mean little
+# on a shared machine.
 # Every action is pinned to a commit. The tag it had then is in the comment after it.
 name: ci
 
@@ -22,16 +24,17 @@ concurrency:
 
 env:
   # The build of chrome-headless-shell that the README names, from Chrome for Testing. Change both lines
-  # together. The second one is what `shasum -a 256` says of the mac-arm64 archive.
+  # together. The second one is what `shasum -a 256` says of the linux64 archive. For mac-arm64 it is
+  # b08e7beaf02a19e2ee5ed6955f9c3853ab9176cd5bb57ba87afbb82e9f81cc29.
   CHROME_VERSION: 159.0.8154.6
-  CHROME_SHA256: b08e7beaf02a19e2ee5ed6955f9c3853ab9176cd5bb57ba87afbb82e9f81cc29
+  CHROME_SHA256: 77a6442fd3c8acd3bef9e1067fc26f5ef464277d22f0e8cb58dc3e4077a3e458
   # Blood remembers the tests that passed. Here they always run.
   BLOOD_NO_VERDICT_CACHE: '1'
 
 jobs:
   library:
     name: Check, lint and unit tests
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -50,40 +53,26 @@ jobs:
 
   chrome:
     name: Tests in Chrome
-    runs-on: macos-15
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: anomalyco/blood/.github/actions/setup-blood@0d07ddcf89721ce27cff19f8a346029fc0f28937 # v0.0.22
-      # A fresh machine has none of the packages that package.lock names, and blood does nothing without them.
-      - name: Fetch the packages
-        run: blood pkg fetch
-      - name: Look for Chrome in the cache
-        id: chrome-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: ./.github/actions/blood-and-chrome
         with:
-          path: ~/chrome-headless-shell-mac-arm64
-          key: chrome-headless-shell-mac-arm64-${{ env.CHROME_VERSION }}-${{ env.CHROME_SHA256 }}
-      - name: Download Chrome
-        if: steps.chrome-cache.outputs.cache-hit != 'true'
-        run: |
-          archive="$RUNNER_TEMP/chrome.zip"
-          curl -fsSL --retry 3 -o "$archive" "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/mac-arm64/chrome-headless-shell-mac-arm64.zip"
-          echo "$CHROME_SHA256  $archive" | shasum -a 256 -c -
-          unzip -q "$archive" -d "$HOME"
-      - name: Use this Chrome
-        run: |
-          chrome="$HOME/chrome-headless-shell-mac-arm64/chrome-headless-shell"
-          "$chrome" --version
-          echo "BLOODWRIGHT_CHROME=$chrome" >> "$GITHUB_ENV"
+          chrome-version: ${{ env.CHROME_VERSION }}
+          chrome-sha256: ${{ env.CHROME_SHA256 }}
 
       # Each test starts a browser of its own, and a browser is several programs. With a test for each
       # core the runner has more to do than it can, and tests that watch the time fail. So two at a time.
+      #
+      # The longest test takes 10 seconds on a laptop, and a runner is several times slower. `blood test`
+      # ends a test after 30 seconds if nothing else is said, which is too near.
       - name: Tests in Chrome
         id: tests
         continue-on-error: true
         env:
           BLOOD_JOBS: '2'
+          BLOOD_TEST_TIMEOUT_MS: '90000'
         run: blood test --tag chrome 2>&1 | tee "$RUNNER_TEMP/chrome-tests.log"
         shell: bash -eo pipefail {0}
       # A test that failed runs once more, without the others. If it passes then, it is named in a
@@ -97,6 +86,7 @@ jobs:
         timeout-minutes: 10
         env:
           BLOOD_JOBS: '1'
+          BLOOD_TEST_TIMEOUT_MS: '90000'
           BLOODWRIGHT_OUTPUT: ${{ runner.temp }}/test-results
         run: |
           failed=$(sed -n "s/^  rerun: blood test '\(.*\)' --engine.*/\1/p" "$RUNNER_TEMP/chrome-tests.log")
@@ -122,12 +112,44 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # The longest of the check scripts, in two halves. The first one runs every part that the second one
+  # does not name, so a new part of the script is not forgotten here.
+  runner:
+    name: The test runner (${{ matrix.half }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - half: first half
+            parts: --not groups once helpers passing
+          - half: second half
+            parts: groups once helpers passing
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/blood-and-chrome
+        with:
+          chrome-version: ${{ env.CHROME_VERSION }}
+          chrome-sha256: ${{ env.CHROME_SHA256 }}
+      # The words are those of the matrix above, and each is an argument of its own.
+      - name: The test runner
+        run: tools/runner-check.sh ${{ matrix.parts }}
+
+  scripts:
+    name: Check scripts in Chrome
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/blood-and-chrome
+        with:
+          chrome-version: ${{ env.CHROME_VERSION }}
+          chrome-sha256: ${{ env.CHROME_SHA256 }}
       - name: What failing tests print and leave behind
         run: tools/check-test-helpers.sh
       - name: No browser and no profile is left behind
         run: tools/leak-check.sh
-      - name: The test runner
-        run: tools/runner-check.sh
       - name: Reporters, show-report and UI mode
         run: tools/reports-check.sh
       - name: The code recorder

@@ -60,6 +60,19 @@ fn read_movie(path: str) -> Movie needs { std.sys.Fs } fails { std.sys.IoError }
 
 fn filmed(dir: str) -> bloodwright.ContextOptions { bloodwright.ContextOptions { viewport: .Some(bloodwright.Viewport { width: 800, height: 400 }), record_video: .Some(bloodwright.VideoRecording { dir: dir.clone(), format: .MotionJpeg, size: .Some(bloodwright.Viewport { width: 400, height: 400 }) }) } }
 
+/// Waits until the video of a page has a picture of this size, for at most five seconds. Chrome sends one
+/// when it has drawn the page, and how long that takes depends on the machine. `path` is a file to use.
+fn await_size(page: bloodwright.Page, video: bloodwright.Video, path: str, size: (u64, u64)) needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    for _ in 0..100 {
+        video.save_as(path)?
+        match try read_movie(path) {
+            .Ok(movie) => if movie.sizes.contains(size) { return },
+            .Err(_) => {},
+        }
+        page.wait_ms(50)?
+    }
+}
+
 @tag("chrome")
 test "every page of a context is a video, with the times at which it changed" {
     provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
@@ -86,8 +99,8 @@ test "every page of a context is a video, with the times at which it changed" {
         page.run("window.kid = open('about:blank')")?
         let kid = page.wait_for_popup()?
         kid.set_content("<h1>Kid</h1>")?
-        kid.wait_ms(100)?
         let .Some(of_kid) = kid.video() else { assert "a video of the pop up" == ""; return }
+        await_size(kid, of_kid, "${folder.path()}/kid.mov", (400, 200))?
         kid.close()?
         assert !std.sys.Fs.exists(video.path())?
         context.close_and_save()?
@@ -160,15 +173,15 @@ test "a video and a film strip share their pictures, and a page of another size 
         let page = context.new_page()?
         page.set_content(DANCE)?
         page.run("box.className = 'run'")?
-        page.wait_ms(200)?
+        let .Some(video) = page.video() else { assert "a video" == ""; return }
+        await_size(page, video, "${folder.path()}/wide.mov", (400, 200))?
         context.tracing().start(bloodwright.TraceRecording { screenshots: true })?
         page.set_viewport(400, 800)?
-        page.wait_ms(200)?
+        await_size(page, video, "${folder.path()}/tall.mov", (200, 400))?
         context.tracing().stop("${folder.path()}/film.zip")?
         // The video goes on without the film strip.
         page.set_viewport(300, 300)?
-        page.wait_ms(200)?
-        let .Some(video) = page.video() else { assert "a video" == ""; return }
+        await_size(page, video, "${folder.path()}/square.mov", (300, 300))?
         context.close_and_save()?
         assert trace_lines(unzipped("${folder.path()}/film.zip")?)?.any({ line => line.r#type == "screencast-frame" })
         let sizes = read_movie(video.path())?.sizes
@@ -191,7 +204,7 @@ test "a page that stands still is in its video, also after it got another size" 
             video.save_as("${folder.path()}/$i.mov")?
             page.set_viewport(200, 400)?
             // A picture is on its way for a moment.
-            page.wait_ms(200)?
+            await_size(page, video, "${folder.path()}/$i-tall.mov", (200, 400))?
             context.close_and_save()?
             assert read_movie(video.path())?.sizes.contains((200, 400))
         }

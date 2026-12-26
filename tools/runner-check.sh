@@ -3,11 +3,14 @@
 # docs name: exit codes, retries, projects, shards, reports, a web server, signals. Prints one
 # line for each check and exits with 1 unless all are right and nothing is left running.
 # Needs python3 for the web server and to read JSON. With BLOODWRIGHT_CHROME it also tests the
-# shared browser. A word as argument runs only the parts whose name has it.
+# shared browser. Words as arguments run only the parts whose name has one of them. After `--not`
+# they name the parts to leave out.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 repo=$PWD
-only=${1:-}
+leave_out=0
+if [ "${1:-}" = "--not" ]; then leave_out=1; shift; fi
+only=$*
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/bloodwright-runner.XXXXXX") || exit 1
 work=$(cd "$work" && pwd -P)
@@ -40,7 +43,10 @@ config() { printf '%s\n' "$1" >bloodwright.config.json; }
 fresh() { rm -rf "$work/state" test-results bloodwright-report blob-report bloodwright.config.json; mkdir "$work/state"; }
 part() {
     fresh
-    case "$1" in *"$only"*) echo "== $1"; return 0 ;; esac
+    named=0
+    for word in $only; do case "$1" in *"$word"*) named=1 ;; esac; done
+    # Without words, every part runs.
+    if [ -z "$only" ] || [ "$named" -ne "$leave_out" ]; then echo "== $1"; return 0; fi
     return 1
 }
 alive() { kill -0 "$1" 2>/dev/null; }
@@ -469,8 +475,9 @@ if part "workers"; then
     touch "$state/fail-a"
     run --workers 1 --retries 1 "seat >"
     # The order of the tests is that of blood test. Up to the failure it is worker 0, then 1, and 2 for the retry.
+    # When the failure is the last test, nothing ran in worker 1, and the retry is the first to get it.
     before=$(grep -n '^FAIL' "$work/out" | head -1 | cut -d: -f1)
-    expected=$(python3 -I -c "n=$before-1; print(*[0]*n, *[1]*(4-n), 2)")
+    expected=$(python3 -I -c "n=$before-1; print(*[0]*n, *[1]*(4-n), 2 if n < 4 else 1)")
     is "$(notes workers)" "$expected" "a failure and a retry start a new worker"
     fresh
     config '{"fullyParallel": false}'
@@ -608,7 +615,7 @@ if part "helpers"; then
         is "$(left --internal-)" "" "no process is left after $how"
         [ $how = KILL ] || is "$(find . -name .run)" "" "nor what the tests shared"
     done
-    is "$(stat -f %Lp test-results/.run 2>/dev/null || stat -c %a test-results/.run)" "700" "what is left after KILL is for this user only"
+    is "$(stat -c %a test-results/.run 2>/dev/null || stat -f %Lp test-results/.run)" "700" "what is left after KILL is for this user only"
     run "live > ends"
     is "$(find . -name .run)" "" "and the next run deletes it"
 fi

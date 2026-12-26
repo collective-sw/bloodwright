@@ -73,26 +73,27 @@ test "force acts at once on what is not ready, and trial does not act at all" {
         let context = bloodwright.new_context()?
         let page = context.new_page()?
         page.set_content(RECORDER)?
-        let quick = page.with_timeout(60)
+        // The short time is only for what must run out of it.
+        let quick = page.clone().with_timeout(60)
         assert before_count(message(try quick.locator("#under").click())) == "click locator(\"#under\"): timed out after 60ms; element was covered by <div#over>"
-        assert click_with(quick.locator("#under"), bloodwright.ClickOptions { force: true }, "0, 1")? == "mousedown over, mouseup over, click over"
+        assert click_with(page.locator("#under"), bloodwright.ClickOptions { force: true }, "0, 1")? == "mousedown over, mouseup over, click over"
         assert before_count(message(try quick.locator("#off").click())) == "click locator(\"#off\"): timed out after 60ms; element was disabled"
-        quick.locator("#off").click(bloodwright.ClickOptions { force: true })?
+        page.locator("#off").click(bloodwright.ClickOptions { force: true })?
         // Even force needs a place to click.
-        quick.run("pad.hidden = true; document.getElementById('pad').style.display = 'none'")?
+        page.run("pad.hidden = true; document.getElementById('pad').style.display = 'none'")?
         assert before_count(message(try quick.locator("#pad").click(bloodwright.ClickOptions { force: true }))) == "click locator(\"#pad\"): timed out after 60ms; element was hidden: <div#pad> is not displayed"
-        quick.run("pad.style.display = ''; pad.hidden = false; pad.style.display = 'block'")?
+        page.run("pad.style.display = ''; pad.hidden = false; pad.style.display = 'block'")?
         let trial = bloodwright.ClickOptions { trial: true }
-        assert click_with(quick.locator("#pad"), trial, "0")?.is_empty()
-        quick.locator("#pad").dblclick(trial)?
-        quick.locator("#pad").hover(bloodwright.HoverOptions { trial: true })?
-        assert quick.eval<u64>("log.length + moves.length")? == 0
+        assert click_with(page.locator("#pad"), trial, "0")?.is_empty()
+        page.locator("#pad").dblclick(trial)?
+        page.locator("#pad").hover(bloodwright.HoverOptions { trial: true })?
+        assert page.eval<u64>("log.length + moves.length")? == 0
         // Nor does it keep the next click from the page, wherever that goes.
-        quick.run("window.through = 0; over.onclick = () => { through++ }")?
-        quick.locator("#pad").click(trial)?
-        quick.mouse_click(130.0, 280.0)?
-        assert quick.eval<u64>("through")? == 1
-        assert quick.eval<str>("said(0, 1)")? == "mousedown over, mouseup over, click over"
+        page.run("window.through = 0; over.onclick = () => { through++ }")?
+        page.locator("#pad").click(trial)?
+        page.mouse_click(130.0, 280.0)?
+        assert page.eval<u64>("through")? == 1
+        assert page.eval<str>("said(0, 1)")? == "mousedown over, mouseup over, click over"
         assert before_count(message(try quick.locator("#under").click(trial))) == "click locator(\"#under\"): timed out after 60ms; element was covered by <div#over>"
         context.close()?
     }
@@ -137,16 +138,17 @@ test "fill, clear, check and select_option take force" {
         let context = bloodwright.new_context()?
         let page = context.new_page()?
         page.set_content("<input id=t value=old readonly><input id=c type=checkbox><input id=r type=checkbox style='position: absolute; left: 200px; top: 200px; width: 40px; height: 40px; margin: 0'><div id=lid style='position: absolute; left: 190px; top: 190px; width: 25px; height: 25px'></div><select id=s disabled><option>a<option>b</select><textarea id=a>text</textarea>")?
-        let page = page.with_timeout(60)
+        // The short time is only for what must run out of it.
+        let quick = page.clone().with_timeout(60)
         let force = bloodwright.ForceOptions { force: true }
-        assert before_count(message(try page.locator("#t").clear())) == "clear locator(\"#t\"): timed out after 60ms; element was readonly"
+        assert before_count(message(try quick.locator("#t").clear())) == "clear locator(\"#t\"): timed out after 60ms; element was readonly"
         page.locator("#a").clear()?
         assert page.locator("#a").value()?.is_empty()
         page.locator("#a").fill("new", force)?
         assert page.locator("#a").value()? == "new"
         // One without a size counts as hidden, but takes text.
         page.set_content(page.eval<str>("document.body.innerHTML + '<input id=z style=\"width: 0; height: 0; padding: 0; border: 0\">'")?)?
-        assert (try page.locator("#z").fill("x")).is_err()
+        assert (try quick.locator("#z").fill("x")).is_err()
         page.locator("#z").fill("x", force)?
         assert page.locator("#z").value()? == "x"
         page.locator("#s").select_option("b", force)?
@@ -155,14 +157,14 @@ test "fill, clear, check and select_option take force" {
         let r = page.locator("#r")
         r.check(bloodwright.CheckOptions { position: .Some(bloodwright.Point { x: 35.0, y: 35.0 }) })?
         assert r.is_checked()?
-        assert before_count(message(try r.uncheck(bloodwright.CheckOptions { position: .Some(bloodwright.Point { x: 5.0, y: 5.0 }) }))) == "uncheck locator(\"#r\"): timed out after 60ms; element was covered by <div#lid>"
+        assert before_count(message(try quick.locator("#r").uncheck(bloodwright.CheckOptions { position: .Some(bloodwright.Point { x: 5.0, y: 5.0 }) }))) == "uncheck locator(\"#r\"): timed out after 60ms; element was covered by <div#lid>"
         r.set_checked(false)?
         assert !r.is_checked()?
         r.set_checked(true, bloodwright.CheckOptions { trial: true })?
         assert !r.is_checked()?
         r.set_checked(true)?
         assert r.is_checked()?
-        assert before_count(message(try page.locator("#none").set_checked(true))) == "set_checked locator(\"#none\"): timed out after 60ms; element was missing"
+        assert before_count(message(try quick.locator("#none").set_checked(true))) == "set_checked locator(\"#none\"): timed out after 60ms; element was missing"
         context.close()?
     }
 }

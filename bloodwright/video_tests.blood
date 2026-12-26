@@ -21,6 +21,19 @@ fn hex_between(bytes: Vec<u8>, name: str, after: u64, len: u64) -> str {
     "none"
 }
 
+/// A picture of `width` by `height` that Chrome sends for a page of `page_width` by `page_height`.
+fn shaped_picture(width: u64, height: u64, page_width: u64, page_height: u64) -> FilmFrame { FilmFrame { target: "T1", at: 1.0, width: page_width, height: page_height, data: std.enc.base64_str(tiny_jpeg(width, height), .Standard) } }
+
+@tag("unit")
+test "a picture of the page as it was before it got its size is told apart by its shape" {
+    // A page of 800 by 400 where a picture may be 401 by 401, and one that is smaller than that.
+    assert picture_fits(shaped_picture(401, 201, 800, 400)) && picture_fits(shaped_picture(400, 200, 800, 400)) && picture_fits(shaped_picture(200, 400, 200, 400))
+    // What Chrome had drawn was still 800 by 600, and then 800 by 400 for a page of 200 by 400.
+    assert !picture_fits(shaped_picture(268, 201, 800, 400)) && !picture_fits(shaped_picture(200, 100, 200, 400))
+    // Without a size of the page, and without a JPEG, there is nothing to compare.
+    assert picture_fits(shaped_picture(268, 201, 0, 0)) && picture_fits(FilmFrame { target: "T1", at: 1.0, width: 800, height: 400, data: "/9j/" })
+}
+
 @tag("unit")
 test "a JPEG says how large it is, and other bytes do not" {
     assert jpeg_size(tiny_jpeg(640, 360)) == .Some((640, 360))
@@ -56,6 +69,20 @@ test "the last picture is shown until the page was closed, and no error adds up"
     // 1 ms at least, then 101 and 200 since the start, and 800 more.
     assert hex_between(file, "stts", 4, 36) == "000000040000000100000001000000010000006400000001000000630000000100000320"
     assert reel_file(Reel { owner: "c", session: "S1", target: "T1" }).is_none()
+}
+
+@tag("unit")
+test "a picture that comes late does not make its video shorter" {
+    let studio = Studio { reels: [Reel { owner: "c", session: "S1", target: "T1" }] }
+    // The first takes 10 ms to come and the second 400 ms, on a clock that is 1000 s behind ours.
+    film_reel(mut studio, "c", reel_picture(4, 4, 1.0), 1_001_010.0)
+    film_reel(mut studio, "c", reel_picture(4, 4, 2.0), 1_002_400.0)
+    let early = reels_of(mut studio, "c", "T1", true, 1_002_500.0)
+    assert early[0].heard == 1_002_010.0 && reel_times(early[0]) == [1_000, 490]
+    // One that comes sooner than any before it says more exactly how far the clocks are apart.
+    film_reel(mut studio, "c", reel_picture(4, 4, 3.0), 1_003_004.0)
+    let late = reels_of(mut studio, "c", "T1", true, 1_003_500.0)
+    assert late[0].heard == 1_003_004.0 && reel_times(late[0]) == [1_000, 1_000, 496]
 }
 
 @tag("unit")
