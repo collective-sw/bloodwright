@@ -235,3 +235,16 @@ test "an answer from a file has the type of its name" {
         assert message(try Fulfillment.file("/none")).starts_with("fulfillment.file failed: cannot read \"/none\": ")
     }
 }
+
+test "the answer to the browser's own question names the site, whatever headers the fulfillment has" {
+    let question = Paused { id: "1", method: "OPTIONS", url: "https://api.test/items", origin: .Some("https://app.test"), asks_for: .Some(("POST", "content-type")), redirected: false }
+    let own = Fulfillment { headers: [("Access-Control-Allow-Origin", "*")], body: std.bytes.of_str("{}") }
+    let .Give { status, headers, body } = give(question, own) else { assert false; return }
+    assert status == 204
+    assert body.is_empty()
+    assert headers == [("Access-Control-Allow-Origin", "https://app.test"), ("Access-Control-Allow-Credentials", "true"), ("Access-Control-Allow-Methods", "POST"), ("Access-Control-Allow-Headers", "content-type")]
+    // The answer to the request itself keeps the header of the test, and gets no second one.
+    let asked = Paused { asks_for: .None, method: "POST", ..question }
+    let .Give { headers: sent, .. } = give(asked, own) else { assert false; return }
+    assert sent == [("Access-Control-Allow-Origin", "*")]
+}

@@ -343,7 +343,7 @@ priv fn log_event(text: str) -> str {
 priv fn take_lines(mut h: Heard) -> Vec<str> {
     let view = h.bytes.view_of()
     let end: u64 = 0
-    for i in h.seen..view.len() { if view[i] == 10 { end = i + 1 } }
+    for i in h.seen..view.len() { if view[i] == '\n' { end = i + 1 } }
     let size = view.len()
     if end == 0 { h.seen = size; return [] }
     let lines: Vec<str> = [l.clone() for l in std.text.from_utf8_lossy(view[0..end - 1]).split("\n")]
@@ -352,6 +352,15 @@ priv fn take_lines(mut h: Heard) -> Vec<str> {
     h.seen = rest.len()
     h.bytes = move rest
     lines
+}
+
+/// The line that the child did not end, if it left one. For a child that is over.
+priv fn take_rest(mut h: Heard) -> Option<str> {
+    if h.bytes.is_empty() { return .None }
+    let rest = std.text.from_utf8_lossy(h.bytes.view_of()).clone()
+    h.bytes.clear()
+    h.seen = 0
+    .Some(rest)
 }
 
 /// Reads what the child has printed. Returns whether there was anything.
@@ -419,6 +428,9 @@ priv fn has_ended(mut shop: Shop, mut job: Job) -> bool needs { std.sys.Clock } 
     }
     // What was still in the pipes.
     while hear_job(mut shop, mut job) {}
+    // A child that dies in the middle of a line leaves it without an end, and it is often the line that says why.
+    if take_rest(mut job.out) is .Some(line) { hear_line(mut shop, mut job, line) }
+    if take_rest(mut job.err) is .Some(line) { hear_text(mut shop, mut job, line) }
     if !job.lists {
         let w = new_event("done")
         w.field_u64("run", shop.runs)
@@ -464,8 +476,8 @@ priv fn look_at_sources(mut shop: Shop) -> Vec<str> needs { std.sys.Fs, std.sys.
     let folders: Vec<str> = [""]
     while !folders.is_empty() {
         let folder = folders.pop() ?? ""
-        for entry in std.sys.Fs.list("${shop.root}/$folder") ?? [] {
-            let path = if folder.is_empty() { entry.name.clone() } else { "$folder/${entry.name}" }
+        for entry in std.sys.Fs.list(std.path.join(shop.root, folder)) ?? [] {
+            let path = std.path.join(folder, entry.name)
             if entry.name.starts_with(".") || entry.name == "node_modules" { continue }
             if entry.kind is .Dir { folders.push(path); continue }
             if !entry.name.ends_with(".blood") { continue }

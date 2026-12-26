@@ -245,7 +245,7 @@ test "closed pages, pop ups and frames of other sites are recorded with their bo
             context.close_and_save()?
             let log = har_at(path)?
             assert [row.request.url.split("/")[3].clone() for row in log.entries] == ["outer", "fair", "fair.js", "vote?for=caf%C3%A9&n=1", "fair?popup", "fair.js"]
-            assert [row.request.url.clone() for row in log.entries if row.response.content.text.is_none()] == Vec.new<str>()
+            assert [row.request.url.clone() for row in log.entries if row.response.content.text.is_none()].is_empty()
             assert row_of(log, "/fair")?.response.content.text == .Some(FAIR) && row_of(log, "?popup")?.response.content.text == .Some(FAIR)
             assert [one.title.clone() for one in log.pages ?? []] == ["Outer", "Fair"]
             assert row_of(log, "/fair")?.pageref == .Some("page_1") && row_of(log, "?popup")?.pageref == .Some("page_2")

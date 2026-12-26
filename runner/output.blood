@@ -80,7 +80,7 @@ priv fn failure_text(v: std.json.Value) -> str {
 priv fn new_results(folder: str, mut seen: Set<str>) -> Vec<TestFile> needs { std.sys.Fs } {
     let out: Vec<TestFile> = []
     for entry in std.sys.Fs.list(folder) ?? [] {
-        let place = "$folder/${entry.name}"
+        let place = std.path.join(folder, entry.name)
         if !(entry.kind is .Dir) || seen.contains(place) { continue }
         let text = std.sys.Fs.read_text("$place/result.json") ?? ""
         if text.is_empty() { continue }
@@ -94,15 +94,15 @@ priv fn new_results(folder: str, mut seen: Set<str>) -> Vec<TestFile> needs { st
 priv fn open_run_folder(folder: str) needs { std.sys.Fs } fails { Trouble } {
     try {
         std.sys.Fs.make_dir_all(folder)?
-        std.sys.write_text("$folder/$RUN_MARK", "Made by bloodwright-test. The next run deletes this folder.\n")?
+        std.sys.write_text(std.path.join(folder, RUN_MARK), "Made by bloodwright-test. The next run deletes this folder.\n")?
     } catch { e => fail io_trouble("cannot make the output folder $folder", e) }
 }
 
 /// Deletes the folders of earlier runs in `output`: those with our mark, and nothing else.
 priv fn clear_output(output: str) needs { std.sys.Fs } fails { Trouble } {
     for entry in std.sys.Fs.list(output) ?? [] {
-        let folder = "$output/${entry.name}"
-        if !(entry.kind is .Dir) || !(std.sys.Fs.exists("$folder/$RUN_MARK") ?? false) { continue }
+        let folder = std.path.join(output, entry.name)
+        if !(entry.kind is .Dir) || !(std.sys.Fs.exists(std.path.join(folder, RUN_MARK)) ?? false) { continue }
         try { std.sys.Fs.remove_tree(folder)? } catch { e => fail io_trouble("cannot delete the output of the last run", e) }
     }
 }
@@ -120,13 +120,13 @@ priv fn write_last_run(output: str, report: Report) needs { std.sys.Fs } fails {
     }
     try {
         std.sys.Fs.make_dir_all(output)?
-        std.sys.write_text("$output/$LAST_RUN", std.json.Writer.finish(move w))?
+        std.sys.write_text(std.path.join(output, LAST_RUN), std.json.Writer.finish(move w))?
     } catch { e => fail io_trouble("cannot write $output/$LAST_RUN", e) }
 }
 
 /// The ids of the tests that failed in the last run. Empty when there was none.
 priv fn read_last_failed(output: str) -> Vec<str> needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("$output/$LAST_RUN") ?? "{}"
+    let text = std.sys.Fs.read_text(std.path.join(output, LAST_RUN)) ?? "{}"
     let v = (try std.json.Value.parse(text)).ok() ?? std.json.Value.Null
     [id.as_str() ?? "" for id in items(v, "failedTests")]
 }

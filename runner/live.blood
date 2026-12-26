@@ -49,7 +49,7 @@ priv fn look_for_results(mut live: Live, cases: Vec<Case>) -> (Vec<u64>, Vec<(u6
     let begun: Vec<u64> = []
     let ended: Vec<(u64, TestFile)> = []
     for entry in std.sys.Fs.list(live.folder) ?? [] {
-        let place = "${live.folder}/${entry.name}"
+        let place = std.path.join(live.folder, entry.name)
         if !(entry.kind is .Dir) || live.done.contains(place) { continue }
         let .Some(file) = read_result(place, std.sys.Fs.read_text("$place/result.json") ?? "") else { continue }
         let case = case_for(file, cases, live.index_of)

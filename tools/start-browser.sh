@@ -16,6 +16,10 @@ if [ -z "${BLOODWRIGHT_CHROME:-}" ]; then
     exit 1
 fi
 profile=$(mktemp -d "${TMPDIR:-/tmp}/bloodwright-shared.XXXXXX") || exit 1
+# The path is printed between single quotes for `eval`, so it must not hold one.
+case "$profile" in
+    *"'"*) rmdir "$profile"; echo "start-browser: TMPDIR must not contain a single quote" >&2; exit 1 ;;
+esac
 log="$profile/bloodwright.log"
 
 # Keep these in step with chrome_flags in bloodwright/launch.blood.

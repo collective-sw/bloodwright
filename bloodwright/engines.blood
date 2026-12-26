@@ -27,7 +27,7 @@ pub fn register_selector(name: str, script: str) needs { Browser } fails { Error
     let plain = !name.is_empty()
     for i in 0..name.len() {
         let c = name.byte(i)
-        let fits = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 45
+        let fits = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
         if !fits { plain = false }
     }
     if !plain { fail .Protocol { method: call, detail: "the name ${json_string(quoted(name))} may only have the characters a-z, A-Z, 0-9, _ and -" } }

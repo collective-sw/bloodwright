@@ -678,7 +678,9 @@ priv fn life_workers(l: Life, source: EventSource) -> Vec<Worker> {
             .Context(id) => kid.kind == .ServiceWorker && kid.context == id,
             .Worker(session) => kid.kind != .Frame && kid.session == session,
         }
-        if fits { found.push(Worker { session: kid.session.clone(), url: kid.url.clone(), timeout_ms: DEFAULT_TIMEOUT_MS }) }
+        // As `target_attached` tells of a worker: with the time that its page gives.
+        let timeout_ms = if life_page(l, kid.page) is .Some(i) { l.pages[i].page.timeout_ms } else { DEFAULT_TIMEOUT_MS }
+        if fits { found.push(Worker { session: kid.session.clone(), url: kid.url.clone(), timeout_ms }) }
     }
     found
 }

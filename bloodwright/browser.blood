@@ -446,7 +446,7 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
         return ended
     }
     if cdp_is_picture(method) {
-        let answer = std.sync.Shared.with_mutex(mux) { mut m => mux_films(mut m, session, frame, now.to_f64() / 1_000_000.0) }
+        let answer = std.sync.Shared.with_mutex(mux) { mut m => mux_films(mut m, session, frame, exact_ms_of(now)) }
         if answer is .Some(one) {
             send_told(mux, one.session, one.method, one.params)?
             return .None
@@ -463,9 +463,9 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
     let now_ms = now / NS_PER_MS
     let answer = std.sync.Shared.with_mutex(mux) { mut m =>
         let page = owner_of(m.life, session)
-        if m.studio.on { studio_hears(mut m, session, seen, news, now.to_f64() / 1_000_000.0) }
+        if m.studio.on { studio_hears(mut m, session, seen, news, exact_ms_of(now)) }
         let needed = mux_hear(mut m, page, news.clone(), now_ms)
-        if m.studio.on && needed is .Some(wanted) { studio_answers(mut m, session, wanted, now.to_f64() / 1_000_000.0) }
+        if m.studio.on && needed is .Some(wanted) { studio_answers(mut m, session, wanted, exact_ms_of(now)) }
         needed
     }
     // The answer goes to the session that asked, which can be that of a frame of the page.
@@ -479,7 +479,7 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
     std.sync.Shared.with_mutex(mux) { mut m =>
         if ended is .Some(end) {
             mux_end_session(mut m, end)
-            end_reel(mut m.studio, end.session, now.to_f64() / 1_000_000.0)
+            end_reel(mut m.studio, end.session, exact_ms_of(now))
         }
         // Nobody looks for the events of a frame or a worker.
         if !of_kid { mux_keep_event(mut m, owner.clone(), frame.clone()) }
@@ -497,9 +497,12 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
 priv fn answer_due(mux: std.sync.Shared<std.sync.Mutex<Mux>>, now: u64, asking: bool, handler: Request -> Reply) -> u64 needs { Wire } fails { Error } {
     let now_ms = now / NS_PER_MS
     let due = std.sync.Shared.with_mutex(mux) { mut m =>
-        if m.studio.on { studio_tick(mut m.studio, now.to_f64() / 1_000_000.0) }
+        if m.studio.on { studio_tick(mut m.studio, exact_ms_of(now)) }
         mux_due(mut m, now_ms)
     }
+    // `due.answers` are out of the mux already. A faulty handler must not keep the ones after it from
+    // being sent, so its fault waits until all of them are.
+    let fault: Option<Error> = .None
     for (session, first) in due.answers {
         let next: Option<Answer> = .Some(first.clone())
         if !asking && first is .Ask { .. } {
@@ -510,8 +513,9 @@ priv fn answer_due(mux: std.sync.Shared<std.sync.Mutex<Mux>>, now: u64, asking: 
         while next is .Some(.Ask { request, case }) {
             let reply = handler(request)
             if handler_fault(reply) is .Some(why) {
-                send_answer(mux, session, .Request { id: case.paused.id.clone(), verdict: .Refuse(.Failed) })?
-                fail .Protocol { method: "the answer of the RouteHandler", detail: "${request.method} ${quoted(request.url)}: $why" }
+                if fault.is_none() { fault = .Some(.Protocol { method: "the answer of the RouteHandler", detail: "${request.method} ${quoted(request.url)}: $why" }) }
+                next = .Some(.Request { id: case.paused.id.clone(), verdict: .Refuse(.Failed) })
+                continue
             }
             // What is remembered of a frame is remembered with its page.
             next = std.sync.Shared.with_mutex(mux) { mut m =>
@@ -521,6 +525,7 @@ priv fn answer_due(mux: std.sync.Shared<std.sync.Mutex<Mux>>, now: u64, asking: 
         }
         if next is .Some(ready) { send_answer(mux, session, ready)? }
     }
+    if fault is .Some(e) { fail e }
     due.next_ms.saturating_mul(NS_PER_MS)
 }
 
@@ -535,7 +540,10 @@ priv fn send_answer(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, ans
 priv fn live_taping(mux: std.sync.Shared<std.sync.Mutex<Mux>>) -> bool { std.sync.Shared.with_mutex(mux) { mut m => m.studio.on } }
 
 /// The clock in milliseconds, with their parts.
-priv fn exact_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1_000_000.0 }
+priv fn exact_ms() -> f64 needs { std.sys.Clock } { exact_ms_of(std.sys.Clock.now()) }
+
+/// Nanoseconds as milliseconds, with what is left over.
+priv fn exact_ms_of(ns: u64) -> f64 { ns.to_f64() / 1_000_000.0 }
 
 priv fn live_tape(mux: std.sync.Shared<std.sync.Mutex<Mux>>, move note: TapeNote) needs { std.sys.Clock } {
     let now = exact_ms()
