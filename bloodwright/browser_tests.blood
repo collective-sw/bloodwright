@@ -100,6 +100,15 @@ test "an unreadable frame fails the call at once" {
 }
 
 @tag("unit")
+test "a frame that is not JSON fails the call at once" {
+    let script: Vec<Canned> = [Canned { method: "Page.enable", events: ["not json"], result: "{}" }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        assert message(try Browser.call("", "Page.enable", "{}", 5000)) == "Page.enable failed: expected an object, found Token.Other at byte 0"
+        assert Browser.now_ms() == 0
+    }
+}
+
+@tag("unit")
 test "a call with no reply fails after exactly its timeout" {
     provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
         std.sys.Clock.sleep(std.time.millis(70))
