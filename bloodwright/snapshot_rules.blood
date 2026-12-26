@@ -29,7 +29,6 @@ priv enum UpdateMode {
     Nothing,
 }
 
-/// What a project says about snapshots.
 @derive(Eq, Show)
 priv struct SnapshotRules {
     /// `snapshotPathTemplate`, and those of `toHaveScreenshot` and `toMatchAriaSnapshot`.
@@ -54,7 +53,6 @@ priv struct SnapshotRules {
 @derive(Copy, Eq, Show)
 priv struct PictureRules { threshold: Option<f64> = .None, max_diff_pixels: Option<u64> = .None, max_diff_pixel_ratio: Option<f64> = .None }
 
-/// The times of the checks.
 @derive(Eq, Show)
 priv struct CheckTimes {
     timeout_ms: Option<u64> = .None,
@@ -80,8 +78,6 @@ pub struct TestRules {
     priv owner: SnapshotOwner = SnapshotOwner {},
 }
 
-// ---- Reading them ----------------------------------------------------------------------------------
-
 priv fn unknown_setting(name: str) -> Error { bad_project("there is no setting ${json_string(quoted(name))}") }
 
 /// One of a few words, or an error that lists them.
@@ -94,7 +90,13 @@ priv fn read_share(name: str, v: std.json.Cursor) -> f64 fails { Error, std.json
 }
 
 priv fn update_named(said: str) -> UpdateMode fails { Error } {
-    match said { "all" => .All, "changed" => .Changed, "missing" => .Missing, "none" => .Nothing, _ => fail not_a_word("updateSnapshots", said, "all, changed, missing or none") }
+    match said {
+        "all" => .All,
+        "changed" => .Changed,
+        "missing" => .Missing,
+        "none" => .Nothing,
+        _ => fail not_a_word("updateSnapshots", said, "all, changed, missing or none")
+    }
 }
 
 /// The section `expect` of a project.
@@ -111,7 +113,9 @@ priv fn read_expect(v: std.json.Cursor, mut rules: SnapshotRules, mut times: Che
                 let inner = one
                 while inner.next_field()? is .Some(field) {
                     let name = std.text.from_utf8_lossy(field.key_raw)
-                    if !read_picture_rule("expect.toMatchSnapshot", name, field.value, mut rules.images)? { fail unknown_setting("expect.toMatchSnapshot.$name") }
+                    if !read_picture_rule("expect.toMatchSnapshot", name, field.value, mut rules.images)? {
+                        fail unknown_setting("expect.toMatchSnapshot.$name")
+                    }
                 }
             },
             "tomatchariasnapshot" => {
@@ -122,7 +126,9 @@ priv fn read_expect(v: std.json.Cursor, mut rules: SnapshotRules, mut times: Che
                         "pathtemplate" => { rules.aria_template = read_template("expect.toMatchAriaSnapshot.pathTemplate", field.value)? },
                         "children" => {
                             let said = field.value.as_str()?
-                            if said != "contain" && said != "equal" && said != "deep-equal" { fail not_a_word("expect.toMatchAriaSnapshot.children", said, "contain, equal or deep-equal") }
+                            if said != "contain" && said != "equal" && said != "deep-equal" {
+                                fail not_a_word("expect.toMatchAriaSnapshot.children", said, "contain, equal or deep-equal")
+                            }
                             rules.children = said
                         },
                         _ => fail unknown_setting("expect.toMatchAriaSnapshot.$name"),
@@ -158,17 +164,33 @@ priv fn read_screenshot_rules(v: std.json.Cursor, mut rules: SnapshotRules) fail
         if read_picture_rule(section, name, one, mut rules.screenshots)? { continue }
         match plain_name(name) {
             "animations" => {
-                rules.allow_motion = match one.as_str()? { "allow" => true, "disabled" => false, other => fail not_a_word("$section.animations", other, "disabled or allow") }
+                rules.allow_motion = match one.as_str()? {
+                    "allow" => true,
+                    "disabled" => false,
+                    other => fail not_a_word("$section.animations", other, "disabled or allow")
+                }
             },
             "caret" => {
-                rules.show_caret = match one.as_str()? { "initial" => true, "hide" => false, other => fail not_a_word("$section.caret", other, "hide or initial") }
+                rules.show_caret = match one.as_str()? {
+                    "initial" => true,
+                    "hide" => false,
+                    other => fail not_a_word("$section.caret", other, "hide or initial")
+                }
             },
             "scale" => {
-                rules.scale = match one.as_str()? { "css" => .Some(.Css), "device" => .Some(.Device), other => fail not_a_word("$section.scale", other, "css or device") }
+                rules.scale = match one.as_str()? {
+                    "css" => .Some(.Css),
+                    "device" => .Some(.Device),
+                    other => fail not_a_word("$section.scale", other, "css or device")
+                }
             },
             "stylepath" => {
                 rules.style_path = []
-                if one.kind()? == .Str { rules.style_path.push(one.as_str()?) } else { while one.next_elem()? is .Some(path) { rules.style_path.push(path.as_str()?) } }
+                if one.kind()? == .Str {
+                    rules.style_path.push(one.as_str()?)
+                } else {
+                    while one.next_elem()? is .Some(path) { rules.style_path.push(path.as_str()?) }
+                }
             },
             "pathtemplate" => { rules.screenshot_template = read_template("$section.pathTemplate", one)? },
             _ => fail unknown_setting("$section.$name"),
@@ -187,10 +209,11 @@ priv fn read_picture_rule(section: str, name: str, v: std.json.Cursor, mut rules
     true
 }
 
-// ---- Where a baseline is ---------------------------------------------------------------------------
-
 /// What a template can have in braces.
-priv const TEMPLATE_WORDS: Vec<str> = ["testDir", "snapshotDir", "testFilePath", "testFileDir", "testFileName", "testName", "arg", "ext", "projectName", "platform", "snapshotSuffix"]
+priv const TEMPLATE_WORDS: Vec<str> = [
+    "testDir", "snapshotDir", "testFilePath", "testFileDir", "testFileName", "testName", "arg", "ext", "projectName",
+    "platform", "snapshotSuffix"
+]
 
 /// The word in the braces, and the one character that may stand before it: `{-projectName}`.
 priv fn template_word(inside: str) -> Option<(str, str)> {
@@ -249,12 +272,20 @@ priv fn template_value(word: str, values: TemplateValues) -> Result<str, str> {
     let test_dir = if values.test_dir.is_empty() { "." } else { values.test_dir.clone() }
     match word {
         "testDir" => .Ok(test_dir),
-        "snapshotDir" => if values.dir.is_empty() { .Err("{snapshotDir} is not known; set SnapshotOptions.dir or BLOODWRIGHT_SNAPSHOT_DIR") } else { .Ok(values.dir.clone()) },
+        "snapshotDir" => if values.dir.is_empty() {
+            .Err("{snapshotDir} is not known; set SnapshotOptions.dir or BLOODWRIGHT_SNAPSHOT_DIR")
+        } else {
+            .Ok(values.dir.clone())
+        },
         "arg" => .Ok(values.arg.clone()),
         "ext" => .Ok(values.ext.clone()),
         "projectName" => .Ok(if values.project.is_empty() { "" } else { slug(values.project) }),
         "platform" | "snapshotSuffix" => .Ok(platform_name()),
-        "testName" => if values.owner.name.is_empty() { .Err("{testName} is not known here; give the call the options of test_snapshots()") } else { .Ok(slug(values.owner.name)) },
+        "testName" => if values.owner.name.is_empty() {
+            .Err("{testName} is not known here; give the call the options of test_snapshots()")
+        } else {
+            .Ok(slug(values.owner.name))
+        },
         _ => {
             if values.owner.file.is_empty() { return .Err("{$word} is not known; set TestOptions.file, and give a call without a page the options of test_snapshots()") }
             let path = std.path.normalize(values.owner.file)
@@ -279,8 +310,6 @@ priv fn template_for(rules: SnapshotRules, kind: SnapshotKind) -> str {
         _ => rules.template.clone(),
     }
 }
-
-// ---- What a call says goes first -------------------------------------------------------------------
 
 /// `options` with what the project says where they say nothing. What is as in `SnapshotOptions {}` says
 /// nothing.
@@ -317,7 +346,9 @@ priv fn with_style_files(name: str, options: SnapshotOptions) -> SnapshotOptions
     if options.style_path.is_empty() { return options.clone() }
     let sheets: Vec<str> = []
     for path in options.style_path {
-        sheets.push(try { std.sys.Fs.read_text(path)? } catch { _ => fail .Snapshot { name: name.clone(), detail: "could not read the style sheet $path of style_path" } })
+        sheets.push(try { std.sys.Fs.read_text(path)? } catch { _ =>
+            fail .Snapshot { name: name.clone(), detail: "could not read the style sheet $path of style_path" }
+        })
     }
     // Last, so that the style of the call wins.
     if !options.style.is_empty() { sheets.push(options.style.clone()) }

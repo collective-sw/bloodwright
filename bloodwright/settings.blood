@@ -17,7 +17,6 @@ pub struct HttpCredentials {
     pub always: bool = false,
 }
 
-/// The settings of one page, or of a context for all of its pages.
 @derive(Eq, Show)
 priv struct Settings {
     headers: Vec<(str, str)> = [],
@@ -58,7 +57,6 @@ priv fn join_context(session: str, context: str) needs { Browser } fails { Error
     if has.no_workers { cdp_add_init_script(session, NO_WORKERS_JS)? }
 }
 
-/// The setting that has changed.
 @derive(Copy, Eq)
 priv enum Setting { Stops, Headers, Offline, AnyCertificate, BypassCsp, NoWorkers }
 
@@ -123,8 +121,6 @@ priv fn refresh_stops(session: str) needs { Browser } fails { Error } {
     Browser.change_page(session, .Stops(stops))
 }
 
-// ---- Headers -----------------------------------------------------------------------------------------
-
 /// Sends these headers along with every request of the page from now on, in place of those of an
 /// earlier call. With an empty list, no more.
 ///
@@ -149,7 +145,9 @@ pub fn Context.set_extra_http_headers(c: Context, headers: Vec<(str, str)>) need
 
 /// Chrome would stop the whole page for a header that belongs to the connection.
 priv fn extra_fault(headers: Vec<(str, str)>) -> Option<str> {
-    for (name, _) in headers { if is_connection_header(name) { return .Some("the header $name belongs to the connection and cannot be set") } }
+    for (name, _) in headers {
+        if is_connection_header(name) { return .Some("the header $name belongs to the connection and cannot be set") }
+    }
     headers_fault(headers)
 }
 
@@ -159,8 +157,6 @@ priv fn send_headers(session: str) needs { Browser } fails { Error } {
     for (name, value) in page.settings.headers { all = with_header(all, name, value) }
     cdp_set_extra_headers(session, all)?
 }
-
-// ---- The rest, for a context ---------------------------------------------------------------------------
 
 /// Cuts every page of the context off from the network, or connects it again. Routes still answer.
 pub fn Context.set_offline(c: Context, offline: bool) needs { Browser } fails { Error } {
@@ -224,7 +220,6 @@ priv fn origin_of(url: str) -> str {
     if site.ends_with(usual) { site[0..site.len() - usual.len()].clone() } else { site }
 }
 
-/// What a server gets that asks for a password.
 @derive(Eq, Show)
 priv enum Login { Give { username: str, password: str }, Refuse, Default }
 
@@ -251,8 +246,6 @@ priv fn mux_login(mut m: Mux, session: str, asked: AuthAsked) -> Answer {
     .Login { id: asked.id.clone(), login }
 }
 
-// ---- Routes for all pages of a context -----------------------------------------------------------------
-
 /// As `Page.route`, for every page of the context, also for those to come. The routes of a page come
 /// first, whenever they were set.
 pub fn Context.route(c: Context, pattern: str, reply: Reply, options: RouteOptions = RouteOptions {}) needs { Browser } fails { Error } {
@@ -265,7 +258,9 @@ pub fn Context.route(c: Context, pattern: str, reply: Reply, options: RouteOptio
 }
 
 /// As `Page.route_manual`. Each held request is given by `next_route` of the page that has sent it.
-pub fn Context.route_manual(c: Context, pattern: str, options: RouteOptions = RouteOptions {}) needs { Browser } fails { Error } { c.route(pattern, .Hold, options)? }
+pub fn Context.route_manual(c: Context, pattern: str, options: RouteOptions = RouteOptions {}) needs { Browser } fails { Error } {
+    c.route(pattern, .Hold, options)?
+}
 
 /// Takes back the route of the context that was set for `pattern`, which must be written the same.
 pub fn Context.unroute(c: Context, pattern: str) needs { Browser } fails { Error } {

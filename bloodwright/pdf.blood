@@ -1,5 +1,3 @@
-// Printing a page to PDF.
-
 namespace bloodwright
 
 /// A sheet of paper, upright. `Inches` is any other one.
@@ -10,7 +8,6 @@ pub enum Paper { Letter, Legal, Tabloid, Ledger, A0, A1, A2, A3, A4, A5, A6, Inc
 @derive(Copy, Eq, Show)
 pub struct Margins { pub top: f64 = 0.0, pub right: f64 = 0.0, pub bottom: f64 = 0.0, pub left: f64 = 0.0 }
 
-/// How `Page.pdf_with` prints.
 pub struct PdfOptions {
     pub paper: Paper = .Letter,
     pub landscape: bool = false,
@@ -34,7 +31,6 @@ pub struct PdfOptions {
     pub tagged: bool = false,
 }
 
-/// A PDF, as bytes ready to be written to a file.
 pub struct Pdf { pub bytes: Vec<u8> }
 
 /// The page as it is printed: with its styles for `print`, on Letter paper without margins.
@@ -42,9 +38,10 @@ pub struct Pdf { pub bytes: Vec<u8> }
 /// `Page.emulate_media` with `.Screen` prints what the screen shows. Only a headless browser prints.
 pub fn Page.pdf(p: Page) -> Pdf needs { Browser } fails { Error } { p.pdf_with(PdfOptions {})? }
 
-/// Prints the page as `pdf` does, set up by `options`.
 pub fn Page.pdf_with(p: Page, options: PdfOptions) -> Pdf needs { Browser } fails { Error } {
-    if !(options.scale >= 0.1 && options.scale <= 2.0) { fail .Protocol { method: "pdf", detail: "a scale of ${options.scale} is not from 0.1 to 2" } }
+    if !(options.scale >= 0.1 && options.scale <= 2.0) {
+        fail .Protocol { method: "pdf", detail: "a scale of ${options.scale} is not from 0.1 to 2" }
+    }
     let bytes = try { cdp_print(p.session, pdf_params(options))? } catch {
         // Chrome's words, under the name of our call.
         Error.Protocol { detail, .. } => fail .Protocol { method: "pdf", detail },

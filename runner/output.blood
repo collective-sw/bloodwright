@@ -44,7 +44,12 @@ priv fn whole_ms(v: std.json.Value, key: str) -> Option<u64> {
 }
 
 priv fn read_steps(v: std.json.Value) -> Vec<Step> {
-    [Step { title: said(s, ["name", "title"]), duration_ms: whole_ms(s, "duration_ms") ?? 0, error: said(s, ["error"]), steps: read_steps(s) } for s in items(v, "steps")]
+    [Step {
+        title: said(s, ["name", "title"]),
+        duration_ms: whole_ms(s, "duration_ms") ?? 0,
+        error: said(s, ["error"]),
+        steps: read_steps(s)
+    } for s in items(v, "steps")]
 }
 
 /// Reads the text of a `result.json` in `folder`. `.None` when it is not one.
@@ -56,7 +61,11 @@ priv fn read_result(folder: str, text: str) -> Option<TestFile> {
     for a in items(v, "attachments") {
         let path = said(a, ["path"])
         if path.is_empty() { continue }
-        attachments.push(Attachment { name: said(a, ["name"]), content_type: said(a, ["content_type", "contentType"]), path: std.path.join(folder, path) })
+        attachments.push(Attachment {
+            name: said(a, ["name"]),
+            content_type: said(a, ["content_type", "contentType"]),
+            path: std.path.join(folder, path)
+        })
     }
     .Some(TestFile {
         folder: folder.clone(),
@@ -67,7 +76,10 @@ priv fn read_result(folder: str, text: str) -> Option<TestFile> {
         soft_failures: [failure_text(f) for f in items(v, "soft_failures")],
         steps: read_steps(v),
         attachments,
-        annotations: [Annotation { kind: said(a, ["type", "kind"]), description: said(a, ["description"]) } for a in items(v, "annotations")],
+        annotations: [Annotation {
+            kind: said(a, ["type", "kind"]),
+            description: said(a, ["description"])
+        } for a in items(v, "annotations")],
     })
 }
 

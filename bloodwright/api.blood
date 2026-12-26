@@ -1,24 +1,26 @@
-// Requests to servers without a page: a client with cookies, redirects and passwords, and one that
-// shares its cookies with a context of the browser.
-//
-// `Http` is the connection: one request, one answer. Everything else is done here, so that a test can
-// put `Http.Fake` in its place.
+// `Http` is one request and one answer. Cookies, redirects and passwords are handled here, so that
+// a test can put `Http.Fake` in its place.
 
 namespace bloodwright
 
-// ---- The connection ------------------------------------------------------------------------------
+// ---- The connection ----
 
-/// Sends single requests to servers.
 pub service Http {
-    /// Sends one request and returns its answer, whatever its status. A redirect is an answer.
+    /// Returns the answer whatever its status. A redirect is an answer.
     fn send(request: HttpRequest) -> HttpAnswer fails { HttpFailure }
     /// Milliseconds since 1970.
     fn now_ms() -> u64
 }
 
-/// One request, with everything that is sent but what belongs to the connection.
 @derive(Eq, Show)
-pub struct HttpRequest { pub method: str, pub url: str, pub headers: Vec<(str, str)>, pub body: Vec<u8>, pub timeout_ms: u64, pub way: HttpWay = HttpWay {} }
+pub struct HttpRequest {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    pub timeout_ms: u64,
+    pub way: HttpWay = HttpWay {}
+}
 
 @derive(Eq, Show)
 pub struct HttpAnswer {
@@ -29,21 +31,17 @@ pub struct HttpAnswer {
     pub words: Option<str> = .None,
 }
 
-/// Why there was no answer.
 @derive(Eq, Show)
 pub enum HttpFailure {
     TimedOut,
-    /// The connection was there, and broke.
     Broken { detail: str },
     Refused { detail: str },
 }
 
-/// The largest answer that is read.
 priv const MAX_ANSWER_BYTES: u64 = 256 * 1024 * 1024
 
-/// The real connection: HTTP/1.1, over TLS 1.3 for https. The certificate of a server must be good, unless
-/// a request says that any will do. For a test server with an authority of its own, a `std.sys.TlsRoots`
-/// with that is the better way.
+/// HTTP/1.1, over TLS 1.3 for https. The certificate of a server must be good, unless a request
+/// says that any will do.
 pub layer Http.Live: Http needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     fn send(request: HttpRequest) -> HttpAnswer fails { HttpFailure } { http_send(request)? }
     fn now_ms() -> u64 { std.sys.Clock.wall().ns.to_u64() / NS_PER_MS }
@@ -56,7 +54,7 @@ priv layer NearLookup: http.HostLookup needs { http.HostLookup } {
     }
 }
 
-/// Bytes that are not UTF-8, each as the letter that it is in Latin-1.
+/// Decodes bytes that are not UTF-8 as Latin-1.
 priv fn latin(bytes: Vec<u8>) -> str {
     let out: Vec<u8> = []
     for byte in bytes {
@@ -72,7 +70,9 @@ priv fn http_failure(e: http.ClientError) -> HttpFailure {
     match e {
         .Request { kind: .Timeout { .. }, .. } => .TimedOut,
         .Request { kind: .Transport { detail }, .. } | .Request { kind: .BodyRead { detail }, .. } => .Broken { detail: detail.clone() },
-        .Request { kind: .Connect { detail }, .. } | .Request { kind: .InvalidUrl { detail }, .. } => .Refused { detail: std.text.ascii_lower_str(detail) },
+        .Request { kind: .Connect { detail }, .. } | .Request { kind: .InvalidUrl { detail }, .. } => .Refused {
+            detail: std.text.ascii_lower_str(detail)
+        },
         .Request { kind: .Dns { host, detail }, .. } => .Refused { detail: "no address for ${json_string(host)}: $detail" },
         .Request { kind: .Tls { detail, .. }, .. } => .Refused { detail: "the secure connection failed: $detail" },
         .Request { .. } => .Refused { detail: e.describe() },
@@ -80,7 +80,7 @@ priv fn http_failure(e: http.ClientError) -> HttpFailure {
     }
 }
 
-/// Reads what the code under test sent to an `Http.Fake`.
+/// What the code under test sent to an `Http.Fake`.
 pub service Http.FakeControl {
     /// Every request so far, oldest first.
     fn requests() -> Vec<HttpRequest>
@@ -112,15 +112,13 @@ pub layer Http.Fake(move script: Vec<Result<HttpAnswer, HttpFailure>>): Http, Ht
     fn requests() -> Vec<HttpRequest> { std.sync.Shared.with_mutex(cell) { mut f => f.seen.clone() } }
 }
 
-// ---- Asking a server ---------------------------------------------------------------------------------
+// ---- Asking a server ----
 
-/// How `new_api_context` sets up a client.
 @derive(Eq, Show)
 pub struct ApiOptions {
     /// What a relative URL is taken from, by the rules for links: from "http://127.0.0.1:8080/api/", the
     /// URL "events" is "/api/events" and "/events" is "/events".
     pub base_url: str = "",
-    /// Sent with every request.
     pub headers: Vec<(str, str)> = [],
     pub credentials: Option<HttpCredentials> = .None,
     /// For a whole call, with its redirects. Unlike in Playwright, 0 is no time at all, and not no limit.
@@ -141,16 +139,14 @@ pub struct ApiOptions {
     /// A proxy with http:// or socks5:// that all requests go through. `None`: none, and in a client of a context that
     /// of the context.
     pub proxy: Option<Proxy> = .None,
-    /// What it shows to servers that ask for a certificate of the client.
     pub client_certificates: Vec<ClientCertificate> = [],
 }
 
-/// What one request has beside its URL. What is `None` is as in `ApiOptions`.
+/// What is `None` is as in `ApiOptions`.
 @derive(Eq, Show)
 pub struct ApiCall {
     /// On top of those of the client. One with the same name takes its place.
     pub headers: Vec<(str, str)> = [],
-    /// Put at the end of the URL.
     pub params: Vec<(str, str)> = [],
     pub body: ApiBody = ApiBody.Empty,
     pub timeout_ms: Option<u64> = .None,
@@ -161,7 +157,7 @@ pub struct ApiCall {
     pub fail_on_status: Option<bool> = .None,
 }
 
-/// What a request carries. Each has its `Content-Type`, which one in `headers` replaces.
+/// Each kind has its `Content-Type`, which one in `headers` replaces.
 @derive(Eq, Show)
 pub enum ApiBody {
     Empty,
@@ -175,24 +171,27 @@ pub enum ApiBody {
     Multipart(Vec<ApiPart>),
 }
 
-/// `value` as JSON.
 pub fn ApiBody.json<T: std.Json>(value: T) -> ApiBody { .Json(std.json.encode(value)) }
 
-/// One field of a `Multipart` body.
 @derive(Eq, Show)
 pub struct ApiPart { pub name: str, pub value: Vec<u8>, pub file_name: str = "", pub content_type: str = "" }
 
-/// A field with a text.
 pub fn ApiPart.text(name: str, value: str) -> ApiPart { ApiPart { name: name.clone(), value: std.bytes.of_str(value) } }
 
-/// A field with a file, by its name and the type that this stands for.
+/// The content type is taken from the name of the file.
 pub fn ApiPart.file(name: str, path: str) -> ApiPart needs { std.sys.Fs } fails { Error } {
-    let value = try { std.sys.Fs.read(path)? } catch { e => fail .Protocol { method: "ApiPart file", detail: "cannot read ${json_string(path)}: ${std.text.ascii_lower_str(e.kind.message())}" } }
+    let value = try { std.sys.Fs.read(path)? } catch { e =>
+        fail .Protocol { method: "ApiPart file", detail: "cannot read ${json_string(path)}: ${std.text.ascii_lower_str(e.kind.message())}" }
+    }
     let parts = path.split("/")
-    ApiPart { name: name.clone(), value, file_name: parts[parts.len() - 1].clone(), content_type: std.mime.from_path(path) ?? "application/octet-stream" }
+    ApiPart {
+        name: name.clone(),
+        value,
+        file_name: parts[parts.len() - 1].clone(),
+        content_type: std.mime.from_path(path) ?? "application/octet-stream"
+    }
 }
 
-/// The answer to an API request. All of it is there.
 pub struct ApiResponse {
     /// Where it came from, after all redirects.
     pub url: str,
@@ -210,7 +209,6 @@ impl std.Show for ApiResponse {
 /// What the server says beside the status, such as "Not Found". It can be nothing.
 pub fn ApiResponse.status_text(r: ApiResponse) -> str { r.words.clone() ?? http.reason(r.status.to_u16()).clone() }
 
-/// Whether the status is from 200 to 299.
 pub fn ApiResponse.ok(r: ApiResponse) -> bool { r.status >= 200 && r.status <= 299 }
 
 /// The headers with names in small letters, each once.
@@ -219,7 +217,7 @@ pub fn ApiResponse.headers(r: ApiResponse) -> Vec<(str, str)> { joined_headers(r
 /// The headers as the server has sent them.
 pub fn ApiResponse.headers_array(r: ApiResponse) -> Vec<(str, str)> { r.headers.clone() }
 
-/// The value of one header. The name can have capitals.
+/// The name can have capitals.
 pub fn ApiResponse.header_value(r: ApiResponse, name: str) -> Option<str> { value_of(r.headers, name) }
 
 /// Every value of one header, for one that is there several times, such as `set-cookie`.
@@ -237,13 +235,10 @@ pub fn ApiResponse.json<T: std.Json>(r: ApiResponse) -> T fails { Error } {
     try { std.json.decode<T>(body)? } catch { bad => fail .Decode { detail: "the body of ${r.url}: ${bad.format()}" } }
 }
 
-/// Fails unless the status is from 200 to 299, and says what the server has answered.
 pub fn ApiResponse.expect_ok(r: ApiResponse) fails { Error } { if !r.ok() { fail unwanted("expect_ok", r) } }
 
-/// Fails if the status is from 200 to 299.
 pub fn ApiResponse.expect_not_ok(r: ApiResponse) fails { Error } { if r.ok() { fail unwanted("expect_not_ok", r) } }
 
-/// Lets go of the body. The compiler sees to it that nobody uses the answer after that.
 pub fn ApiResponse.dispose(move r: ApiResponse) { let _ = move r }
 
 priv fn unwanted(call: str, r: ApiResponse) -> Error {
@@ -252,9 +247,8 @@ priv fn unwanted(call: str, r: ApiResponse) -> Error {
     .Protocol { method: call.clone(), detail: "${r.method} ${r.url} answered ${r.status}${if words.is_empty() { "" } else { " $words" }}${if text.is_empty() { "" } else { ": ${quoted(text)}" }}" }
 }
 
-/// A client for the API of a server, with cookies of its own. It has nothing to do with the browser.
-///
-/// A plain value. It lasts as long as its variable, and `dispose` ends it before that.
+/// A client for the API of a server, with cookies of its own. It has nothing to do with the
+/// browser.
 pub struct ApiContext {
     priv options: ApiOptions,
     priv jar: Vec<Cookie> = [],
@@ -268,16 +262,19 @@ pub struct ApiContext {
     priv trips: Vec<ApiTrip> = [],
 }
 
-/// One request that a server has answered, redirects too. The times are in milliseconds since 1970.
+/// Times are in milliseconds since 1970.
 priv struct ApiTrip { request: HttpRequest, answer: HttpAnswer, start_ms: u64, end_ms: u64, redirect: bool = false }
 
-/// A new client.
 pub fn new_api_context(options: ApiOptions = ApiOptions {}) -> ApiContext fails { Error } {
-    if !options.base_url.is_empty() && !is_web(options.base_url) { fail api_fault("new_api_context", "the base URL ${json_string(options.base_url)} does not begin with http:// or https://") }
+    if !options.base_url.is_empty() && !is_web(options.base_url) {
+        fail api_fault("new_api_context", "the base URL ${json_string(options.base_url)} does not begin with http:// or https://")
+    }
     if extra_fault(options.headers) is .Some(why) { fail api_fault("new_api_context", why) }
     let jar = options.cookies.clone()
     if !options.storage_state.is_empty() {
-        let more = try { read_state(options.storage_state)? } catch { std.json.Bad { .. } => fail api_fault("new_api_context", "the storage state is not JSON text with a list of cookies") }
+        let more = try { read_state(options.storage_state)? } catch {
+            std.json.Bad { .. } => fail api_fault("new_api_context", "the storage state is not JSON text with a list of cookies")
+        }
         for cookie in more { jar.push(cookie.clone()) }
     }
     if options.proxy is .Some(proxy) {
@@ -288,7 +285,11 @@ pub fn new_api_context(options: ApiOptions = ApiOptions {}) -> ApiContext fails 
     if !is_line(options.user_agent) { fail api_fault("new_api_context", "the user agent has a line break or a control character") }
     let api = ApiContext { options: options.clone(), jar }
     if !options.user_agent.is_empty() { api.agent = options.user_agent.clone() }
-    if !options.storage_state.is_empty() { api.origins = try { read_origins(options.storage_state)? } catch { std.json.Bad { .. } => fail api_fault("new_api_context", "the origins of the storage state are not a list") } }
+    if !options.storage_state.is_empty() {
+        api.origins = try { read_origins(options.storage_state)? } catch {
+            std.json.Bad { .. } => fail api_fault("new_api_context", "the origins of the storage state are not a list")
+        }
+    }
     api
 }
 
@@ -307,24 +308,36 @@ priv fn is_web(url: str) -> bool {
     small.starts_with("http://") || small.starts_with("https://")
 }
 
-/// Asks for `url`.
-pub fn ApiContext.get(mut a: ApiContext, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http } fails { Error } { ask_server(mut a, "api.get", "GET", url, call)? }
-pub fn ApiContext.post(mut a: ApiContext, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http } fails { Error } { ask_server(mut a, "api.post", "POST", url, call)? }
-pub fn ApiContext.put(mut a: ApiContext, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http } fails { Error } { ask_server(mut a, "api.put", "PUT", url, call)? }
-pub fn ApiContext.patch(mut a: ApiContext, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http } fails { Error } { ask_server(mut a, "api.patch", "PATCH", url, call)? }
-pub fn ApiContext.delete(mut a: ApiContext, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http } fails { Error } { ask_server(mut a, "api.delete", "DELETE", url, call)? }
-/// Asks for the headers alone.
-pub fn ApiContext.head(mut a: ApiContext, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http } fails { Error } { ask_server(mut a, "api.head", "HEAD", url, call)? }
-/// Sends a request with any method, such as "OPTIONS", "PROPFIND" or one of the server's own. It goes out in
-/// capitals.
-pub fn ApiContext.fetch(mut a: ApiContext, method: str, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http } fails { Error } { ask_server(mut a, "api.fetch", method, url, call)? }
+pub fn ApiContext.get(mut a: ApiContext, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http } fails { Error } {
+    ask_server(mut a, "api.get", "GET", url, call)?
+}
+pub fn ApiContext.post(mut a: ApiContext, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http } fails { Error } {
+    ask_server(mut a, "api.post", "POST", url, call)?
+}
+pub fn ApiContext.put(mut a: ApiContext, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http } fails { Error } {
+    ask_server(mut a, "api.put", "PUT", url, call)?
+}
+pub fn ApiContext.patch(mut a: ApiContext, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http } fails { Error } {
+    ask_server(mut a, "api.patch", "PATCH", url, call)?
+}
+pub fn ApiContext.delete(mut a: ApiContext, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http } fails { Error } {
+    ask_server(mut a, "api.delete", "DELETE", url, call)?
+}
+pub fn ApiContext.head(mut a: ApiContext, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http } fails { Error } {
+    ask_server(mut a, "api.head", "HEAD", url, call)?
+}
+/// Any method, such as "OPTIONS" or "PROPFIND". It goes out in capitals.
+pub fn ApiContext.fetch(mut a: ApiContext, method: str, url: str, call: ApiCall = ApiCall {}) -> ApiResponse
+    needs { Http } fails { Error }
+{ ask_server(mut a, "api.fetch", method, url, call)? }
 
-/// The cookies that it has now.
 pub fn ApiContext.cookies(a: ApiContext) -> Vec<Cookie> { a.jar.clone() }
 
 /// Sends a request that a page has sent once more: its method, URL, headers and body. What `call` has
 /// takes their place. The cookies are those of this client.
-pub fn ApiContext.fetch_request(mut a: ApiContext, request: Request, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http, Browser } fails { Error } {
+pub fn ApiContext.fetch_request(mut a: ApiContext, request: Request, call: ApiCall = ApiCall {}) -> ApiResponse
+    needs { Http, Browser } fails { Error }
+{
     ask_server(mut a, "api.fetch", request.method, request.url, call_of(request, call)?)?
 }
 
@@ -343,7 +356,6 @@ pub fn ApiContext.save_storage_state(a: ApiContext, path: str) needs { std.sys.F
     }
 }
 
-/// Forgets its cookies and settings. The compiler sees to it that nobody uses it after that.
 pub fn ApiContext.dispose(move a: ApiContext) { let _ = move a }
 
 priv fn state_row(c: Cookie) -> str {
@@ -368,10 +380,11 @@ priv fn read_state(text: str) -> Vec<Cookie> fails { std.json.Bad } {
     all
 }
 
-/// Sends a request and those that its redirects lead to.
 priv fn ask_server(mut a: ApiContext, name: str, first_method: str, url: str, call: ApiCall) -> ApiResponse needs { Http } fails { Error } {
     // CONNECT would be a request to a proxy.
-    if !is_token(first_method) || std.text.ascii_upper_str(first_method) == "CONNECT" { fail api_fault(name, "${json_string(quoted(first_method))} is not a method that can be sent") }
+    if !is_token(first_method) || std.text.ascii_upper_str(first_method) == "CONNECT" {
+        fail api_fault(name, "${json_string(quoted(first_method))} is not a method that can be sent")
+    }
     if extra_fault(call.headers) is .Some(why) { fail api_fault(name, why) }
     let method = std.text.ascii_upper_str(first_method)
     let target = api_url(name, a.options.base_url, url, call.params)?
@@ -391,17 +404,35 @@ priv fn ask_server(mut a: ApiContext, name: str, first_method: str, url: str, ca
     let known_to = ""
     loop {
         let now = Http.now_ms()
-        if now >= deadline { fail .Timeout { action: name.clone(), target: quoted(target), waited_ms: timeout_ms, last: "there was no answer yet" } }
+        if now >= deadline {
+            fail .Timeout { action: name.clone(), target: quoted(target), waited_ms: timeout_ms, last: "there was no answer yet" }
+        }
         let login = login_for(a.options.credentials, target)
         let sent = headers.clone()
-        if value_of(sent, "cookie").is_none() && cookies_for(a.jar, target, now / 1000) is .Some(cookies) { sent.push(("Cookie", cookies.clone())) }
-        if value_of(sent, "authorization").is_none() && login is .Some((word, always)) && (always || known_to == origin_of(target)) { sent.push(("Authorization", word.clone())) }
+        if value_of(sent, "cookie").is_none() && cookies_for(a.jar, target, now / 1000) is .Some(cookies) {
+            sent.push(("Cookie", cookies.clone()))
+        }
+        if value_of(sent, "authorization").is_none() && login is .Some((word, always)) && (always || known_to == origin_of(target)) {
+            sent.push(("Authorization", word.clone()))
+        }
         let asks = value_of(sent, "authorization").is_none()
-        let request = HttpRequest { method: method.clone(), url: target.clone(), headers: sent, body: body.clone(), timeout_ms: deadline - now, way: way_to(a.options, target) }
+        let request = HttpRequest {
+            method: method.clone(),
+            url: target.clone(),
+            headers: sent,
+            body: body.clone(),
+            timeout_ms: deadline - now,
+            way: way_to(a.options, target)
+        }
         let r = try Http.send(request)
         let answer = match move r {
             .Ok(answer) => answer,
-            .Err(.TimedOut) => fail .Timeout { action: name.clone(), target: quoted(target), waited_ms: timeout_ms, last: "there was no answer yet" },
+            .Err(.TimedOut) => fail .Timeout {
+                action: name.clone(),
+                target: quoted(target),
+                waited_ms: timeout_ms,
+                last: "there was no answer yet"
+            },
             .Err(.Broken { detail }) => {
                 if retries >= call.max_retries { fail api_fault(name, "${quoted(target)}: the connection broke: $detail") }
                 retries += 1
@@ -410,7 +441,13 @@ priv fn ask_server(mut a: ApiContext, name: str, first_method: str, url: str, ca
             .Err(.Refused { detail }) => fail api_fault(name, "${quoted(target)}: $detail"),
         }
         if a.records {
-            a.trips.push(ApiTrip { request: request.clone(), answer: answer.clone(), start_ms: now, end_ms: Http.now_ms(), redirect: is_redirect(answer.status) && most > 0 && value_of(answer.headers, "location").is_some() })
+            a.trips.push(ApiTrip {
+                request: request.clone(),
+                answer: answer.clone(),
+                start_ms: now,
+                end_ms: Http.now_ms(),
+                redirect: is_redirect(answer.status) && most > 0 && value_of(answer.headers, "location").is_some()
+            })
         }
         for row in values_of(answer.headers, "set-cookie") {
             let after = Http.now_ms() / 1000
@@ -425,7 +462,14 @@ priv fn ask_server(mut a: ApiContext, name: str, first_method: str, url: str, ca
         }
         let next: Option<str> = if is_redirect(answer.status) && most > 0 { value_of(answer.headers, "location") } else { .None }
         let .Some(location) = next else {
-            let response = ApiResponse { url: target, status: answer.status, method, headers: answer.headers.clone(), body: answer.body.clone(), words: answer.words.clone() }
+            let response = ApiResponse {
+                url: target,
+                status: answer.status,
+                method,
+                headers: answer.headers.clone(),
+                body: answer.body.clone(),
+                words: answer.words.clone()
+            }
             if (call.fail_on_status ?? a.options.fail_on_status) && response.status >= 400 { fail unwanted(name, response) }
             return response
         }
@@ -457,7 +501,9 @@ priv fn call_of(request: Request, call: ApiCall) -> ApiCall needs { Browser } fa
     for (name, value) in request.headers() {
         let small = std.text.ascii_lower_str(name)
         // Those of the connection are made anew, and the cookies are those of the client.
-        if !small.starts_with(":") && !is_connection_header(small) && small != "cookie" && small != "accept-encoding" { headers.push((name.clone(), value.clone())) }
+        if !small.starts_with(":") && !is_connection_header(small) && small != "cookie" && small != "accept-encoding" {
+            headers.push((name.clone(), value.clone()))
+        }
     }
     for (name, value) in call.headers { headers = with_header(headers, name, value) }
     all.headers = headers
@@ -489,7 +535,9 @@ priv fn api_url(name: str, base: str, url: str, params: Vec<(str, str)>) -> str 
         if base.is_empty() || url.contains("://") { fail api_fault(name, "${json_string(quoted(url))} is not a URL with http:// or https://${if base.is_empty() { ", and there is no base URL" } else { "" }}") }
         base.clone()
     }
-    let resolved = try { std.url.resolve(whole, url)?.href() } catch { std.Malformed { .. } => fail api_fault(name, "${json_string(quoted(url))} is not a URL") }
+    let resolved = try { std.url.resolve(whole, url)?.href() } catch {
+        std.Malformed { .. } => fail api_fault(name, "${json_string(quoted(url))} is not a URL")
+    }
     if index_of(resolved, "#") is .Some(at) { resolved = resolved[0..at].clone() }
     if !params.is_empty() { resolved = "$resolved${if resolved.contains("?") { "&" } else { "?" }}${form_text(params)}" }
     resolved
@@ -549,7 +597,7 @@ priv fn holds(bytes: Vec<u8>, part: Vec<u8>) -> bool {
     false
 }
 
-// ---- With the cookies of a context -----------------------------------------------------------------------
+// ---- With the cookies of a context ----
 
 /// A client that shares its cookies with a context of the browser: what a page has got goes along, and
 /// what the server sets is there for the pages.
@@ -558,40 +606,61 @@ priv fn holds(bytes: Vec<u8>, part: Vec<u8>) -> bool {
 /// `User-Agent` of the browser. Routes do not see its requests, and `requests` does not show them.
 pub struct ContextRequest { priv context: str, priv options: ApiOptions }
 
-/// A client with the cookies of the context. `options` come on top of what the context has.
-pub fn Context.request(c: Context, options: ApiOptions = ApiOptions {}) -> ContextRequest { ContextRequest { context: c.id.clone(), options: options.clone() } }
+/// `options` come on top of what the context has.
+pub fn Context.request(c: Context, options: ApiOptions = ApiOptions {}) -> ContextRequest {
+    ContextRequest { context: c.id.clone(), options: options.clone() }
+}
 
-/// A client with the cookies of the context that the page belongs to.
 pub fn Page.request(p: Page, options: ApiOptions = ApiOptions {}) -> ContextRequest needs { Browser } {
     let key = Browser.page_state(p.session).joined
     ContextRequest { context: if key.is_empty() { "" } else { key[CONTEXT_KEY.len()..key.len()].clone() }, options: options.clone() }
 }
 
-pub fn ContextRequest.get(r: ContextRequest, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http, Browser } fails { Error } { ask_shared(r, "request.get", "GET", url, call)? }
-pub fn ContextRequest.post(r: ContextRequest, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http, Browser } fails { Error } { ask_shared(r, "request.post", "POST", url, call)? }
-pub fn ContextRequest.put(r: ContextRequest, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http, Browser } fails { Error } { ask_shared(r, "request.put", "PUT", url, call)? }
-pub fn ContextRequest.patch(r: ContextRequest, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http, Browser } fails { Error } { ask_shared(r, "request.patch", "PATCH", url, call)? }
-pub fn ContextRequest.delete(r: ContextRequest, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http, Browser } fails { Error } { ask_shared(r, "request.delete", "DELETE", url, call)? }
-pub fn ContextRequest.head(r: ContextRequest, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http, Browser } fails { Error } { ask_shared(r, "request.head", "HEAD", url, call)? }
-/// Sends a request with any method, as `ApiContext.fetch`.
-pub fn ContextRequest.fetch(r: ContextRequest, method: str, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http, Browser } fails { Error } { ask_shared(r, "request.fetch", method, url, call)? }
-/// Sends a request that a page has sent once more, as `ApiContext.fetch_request`.
-pub fn ContextRequest.fetch_request(r: ContextRequest, request: Request, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http, Browser } fails { Error } { ask_shared(r, "request.fetch", request.method, request.url, call_of(request, call)?)? }
+pub fn ContextRequest.get(r: ContextRequest, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http, Browser } fails { Error } {
+    ask_shared(r, "request.get", "GET", url, call)?
+}
+pub fn ContextRequest.post(r: ContextRequest, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http, Browser } fails { Error } {
+    ask_shared(r, "request.post", "POST", url, call)?
+}
+pub fn ContextRequest.put(r: ContextRequest, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http, Browser } fails { Error } {
+    ask_shared(r, "request.put", "PUT", url, call)?
+}
+pub fn ContextRequest.patch(r: ContextRequest, url: str, call: ApiCall = ApiCall {}) -> ApiResponse
+    needs { Http, Browser } fails { Error }
+{ ask_shared(r, "request.patch", "PATCH", url, call)? }
+pub fn ContextRequest.delete(r: ContextRequest, url: str, call: ApiCall = ApiCall {}) -> ApiResponse
+    needs { Http, Browser } fails { Error }
+{ ask_shared(r, "request.delete", "DELETE", url, call)? }
+pub fn ContextRequest.head(r: ContextRequest, url: str, call: ApiCall = ApiCall {}) -> ApiResponse needs { Http, Browser } fails { Error } {
+    ask_shared(r, "request.head", "HEAD", url, call)?
+}
+pub fn ContextRequest.fetch(r: ContextRequest, method: str, url: str, call: ApiCall = ApiCall {}) -> ApiResponse
+    needs { Http, Browser } fails { Error }
+{ ask_shared(r, "request.fetch", method, url, call)? }
+pub fn ContextRequest.fetch_request(r: ContextRequest, request: Request, call: ApiCall = ApiCall {}) -> ApiResponse
+    needs { Http, Browser } fails { Error }
+{ ask_shared(r, "request.fetch", request.method, request.url, call_of(request, call)?)? }
 
-priv fn ask_shared(r: ContextRequest, name: str, method: str, url: str, call: ApiCall) -> ApiResponse needs { Http, Browser } fails { Error } {
+priv fn ask_shared(r: ContextRequest, name: str, method: str, url: str, call: ApiCall) -> ApiResponse
+    needs { Http, Browser } fails { Error }
+{
     tape_context_call(r.context, "fetch(url)", url)
     tape_param("method", method)
     tape_over(try ask_with_cookies(r, name, method, url, call))?
 }
 
-priv fn ask_with_cookies(r: ContextRequest, name: str, method: str, url: str, call: ApiCall) -> ApiResponse needs { Http, Browser } fails { Error } {
+priv fn ask_with_cookies(r: ContextRequest, name: str, method: str, url: str, call: ApiCall) -> ApiResponse
+    needs { Http, Browser } fails { Error }
+{
     let client = new_api_context(r.options)?
     client.jar = cdp_context_cookies(r.context)?
     if r.options.user_agent.is_empty() { client.agent = cdp_user_agent()? }
     let owner = "$CONTEXT_KEY${r.context}"
     if !r.context.is_empty() {
         let settings = Browser.page_state(owner).settings
-        for (key, value) in settings.headers { if value_of(client.options.headers, key).is_none() { client.options.headers.push((key.clone(), value.clone())) } }
+        for (key, value) in settings.headers {
+            if value_of(client.options.headers, key).is_none() { client.options.headers.push((key.clone(), value.clone())) }
+        }
         if client.options.credentials.is_none() { client.options.credentials = settings.credentials.clone() }
         if client.options.ignore_https_errors.is_none() { client.options.ignore_https_errors = .Some(settings.any_certificate) }
         if client.options.proxy.is_none() { client.options.proxy = settings.proxy.clone() }

@@ -1,8 +1,5 @@
-// Addresses that are relative to the `base_url` of a context.
-
 namespace bloodwright
 
-/// Whether `url` names its scheme, as "https://a/" and "about:blank" do.
 priv fn has_scheme(url: str) -> bool {
     for i in 0..url.len() {
         let c = url.byte(i)
@@ -28,7 +25,6 @@ priv fn end_at(url: str, from: u64, ends: str) -> u64 {
     url.len()
 }
 
-/// Where the scheme and the host of `base` end.
 priv fn end_of_site(base: str) -> u64 { end_at(base, (base.find("://") ?? 0) + 3, "/?#") }
 
 /// The address `url` stands for on a page of `base`, as in a link. Chrome takes care of the dots in

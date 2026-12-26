@@ -58,7 +58,16 @@ fn read_movie(path: str) -> Movie needs { std.sys.Fs } fails { std.sys.IoError }
     movie
 }
 
-fn filmed(dir: str) -> bloodwright.ContextOptions { bloodwright.ContextOptions { viewport: .Some(bloodwright.Viewport { width: 800, height: 400 }), record_video: .Some(bloodwright.VideoRecording { dir: dir.clone(), format: .MotionJpeg, size: .Some(bloodwright.Viewport { width: 400, height: 400 }) }) } }
+fn filmed(dir: str) -> bloodwright.ContextOptions {
+    bloodwright.ContextOptions {
+        viewport: .Some(bloodwright.Viewport { width: 800, height: 400 }),
+        record_video: .Some(bloodwright.VideoRecording {
+            dir: dir.clone(),
+            format: .MotionJpeg,
+            size: .Some(bloodwright.Viewport { width: 400, height: 400 })
+        })
+    }
+}
 
 /// Waits until the video of a page has a picture of this size, for at most five seconds. Chrome sends one
 /// when it has drawn the page, and how long that takes depends on the machine. `path` is a file to use.

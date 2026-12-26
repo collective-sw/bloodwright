@@ -30,7 +30,12 @@ priv fn make_lines(cases: Vec<Case>, picked: Vec<u64>) -> Vec<Line> {
     let of_unit: Map<str, u64> = Map.new()
     // In the order of the source, and not in that of the names. The tests of a serial group are together.
     let sorted = picked.clone()
-    sorted.sort_by({ (a: u64, b: u64) -> std.Ordering => match cases[a].file.cmp(cases[b].file) { .Equal => cases[a].line.cmp(cases[b].line), other => other } })
+    sorted.sort_by({
+        (a: u64, b: u64) -> std.Ordering => match cases[a].file.cmp(cases[b].file) {
+            .Equal => cases[a].line.cmp(cases[b].line),
+            other => other
+        }
+    })
     let taken: Set<u64> = Set.new()
     for first in sorted {
         let block = cases[first].block

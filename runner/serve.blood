@@ -108,7 +108,9 @@ priv fn parse_request(bytes: [u8]) -> Parsed {
 
 priv fn open_site(host: str, port: u16) -> Site needs { std.sys.Net } fails { Trouble } {
     let address = local_address(host, port)?
-    let listener = try { std.sys.Net.listen(address, std.sys.ListenOptions {})? } catch { e => fail Trouble { message: "cannot listen on $host, port $port: ${e.kind.message()}" } }
+    let listener = try { std.sys.Net.listen(address, std.sys.ListenOptions {})? } catch { e =>
+        fail Trouble { message: "cannot listen on $host, port $port: ${e.kind.message()}" }
+    }
     let mine = std.sys.Net.local_port(listener) ?? port
     std.sys.Net.set_nonblocking(listener, true) ?? ()
     Site { listener: move listener, host: if host == "::1" { "[::1]" } else { host.clone() }, port: mine, peers: std.Vec.new_linear() }
@@ -150,7 +152,18 @@ priv fn pump(mut site: Site) -> bool needs { std.sys.Net, std.sys.Clock } {
         match try std.sys.Net.accept_nonblocking(site.listener) {
             .Ok(fd) => {
                 moved = true
-                std.Vec.push_linear(mut site.peers, Peer { fd: move fd, heard: std.bytes.Bytes.new(), request: .None, reply: std.bytes.Bytes.new(), sent: 0, since: std.sys.Clock.now(), over: false })
+                std.Vec.push_linear(
+                    mut site.peers,
+                    Peer {
+                        fd: move fd,
+                        heard: std.bytes.Bytes.new(),
+                        request: .None,
+                        reply: std.bytes.Bytes.new(),
+                        sent: 0,
+                        since: std.sys.Clock.now(),
+                        over: false
+                    }
+                )
             },
             .Err(_) => break,
         }
@@ -271,7 +284,10 @@ priv fn file_reply(path: str, kind: str, request: Request) -> Reply needs { std.
     defer std.sys.Fs.close_quiet(move fd)
     let stat = std.sys.Fs.stat_fd(fd) ?? return gone
     if !(stat.kind is .File) { return gone }
-    let headers: Vec<(str, str)> = [("Accept-Ranges", "bytes"), ("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'")]
+    let headers: Vec<(str, str)> = [
+        ("Accept-Ranges", "bytes"),
+        ("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'")
+    ]
     let (from, to, status): (u64, u64, u64) = (0, stat.len, 200)
     if wanted_range(value_for(request.headers, "range"), stat.len) is .Some((a, b)) {
         if a >= b { return Reply { status: 416, headers: [("Content-Range", "bytes */${stat.len}")] } }

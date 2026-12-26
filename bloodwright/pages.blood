@@ -3,8 +3,6 @@
 
 namespace bloodwright
 
-// ---- Pop ups -------------------------------------------------------------------------------------
-
 /// The next page that this one has opened, by `window.open`, a link with a `target` or a form. Waits
 /// for it if it is not there yet.
 ///
@@ -61,7 +59,6 @@ pub fn Page.is_closed(p: Page) -> bool needs { Browser } fails { Error } {
     }
 }
 
-/// Waits until the page is closed.
 pub fn Page.wait_for_close(p: Page) needs { Browser } fails { Error } {
     if p.is_closed()? { return }
     let _ = next_logged(p, "wait_for_close", query_page(p, .Close))?
@@ -84,8 +81,6 @@ pub fn Page.context(p: Page) -> Context needs { Browser } {
 ///
 /// With a `WeakRef` in the page, a test can show that an object is not kept.
 pub fn Page.request_gc(p: Page) needs { Browser } fails { Error } { cdp_collect_garbage(p.session)? }
-
-// ---- Contexts ------------------------------------------------------------------------------------
 
 /// The open pages of the context, oldest first, with the pop ups among them.
 pub fn Context.pages(c: Context) -> Vec<Page> needs { Browser } fails { Error } {
@@ -116,7 +111,6 @@ pub fn Context.with_navigation_timeout(move c: Context, ms: u64) -> Context {
 /// browser.
 pub fn contexts() -> Vec<Context> needs { Browser } { [one.context.clone() for one in Browser.contexts()] }
 
-/// Whether the browser is still there.
 pub fn is_connected() -> bool needs { Browser } fails { Error } {
     match try Browser.pause(EVENT_WAIT_MS) {
         .Ok(_) => !Browser.is_lost(),
@@ -129,6 +123,8 @@ pub fn is_connected() -> bool needs { Browser } fails { Error } {
 pub fn wait_for_disconnect(timeout_ms: u64) needs { Browser } fails { Error } {
     let deadline = Browser.now_ms().saturating_add(timeout_ms)
     while is_connected()? {
-        if Browser.now_ms() >= deadline { fail .Timeout { action: "wait_for_disconnect", target: "", waited_ms: timeout_ms, last: "the browser was still connected" } }
+        if Browser.now_ms() >= deadline {
+            fail .Timeout { action: "wait_for_disconnect", target: "", waited_ms: timeout_ms, last: "the browser was still connected" }
+        }
     }
 }

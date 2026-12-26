@@ -1,5 +1,3 @@
-// The frames of a page, whatever site they are from and whatever process Chrome runs them in.
-
 namespace bloodwright
 
 /// The document of a page or of an `<iframe>` in it.
@@ -50,17 +48,19 @@ pub fn Frame.document(f: Frame) -> Page {
     if f.id == f.page.target { f.page.clone() } else { Page { session: frame_session(f.page.session, f.id), ..f.page.clone() } }
 }
 
-/// The page that the frame is in.
 pub fn Frame.page(f: Frame) -> Page { f.page.clone() }
 
-/// The same frame with another default timeout for what is done in it.
 pub fn Frame.with_timeout(move f: Frame, ms: u64) -> Frame { Frame { page: f.page.clone().with_timeout(ms), ..f } }
 
 /// The `name` attribute that the frame had when its document came. Empty when it has none.
-pub fn Frame.name(f: Frame) -> str needs { Browser } fails { Error } { if frame_now(f)? is .Some(state) { state.name.clone() } else { f.name.clone() } }
+pub fn Frame.name(f: Frame) -> str needs { Browser } fails { Error } {
+    if frame_now(f)? is .Some(state) { state.name.clone() } else { f.name.clone() }
+}
 
 /// The URL of the frame now, or the last one that it had.
-pub fn Frame.url(f: Frame) -> str needs { Browser } fails { Error } { if frame_now(f)? is .Some(state) { state.url.clone() } else { f.url.clone() } }
+pub fn Frame.url(f: Frame) -> str needs { Browser } fails { Error } {
+    if frame_now(f)? is .Some(state) { state.url.clone() } else { f.url.clone() }
+}
 
 /// Whether the frame was taken out of the page, or the page is closed.
 pub fn Frame.is_detached(f: Frame) -> bool needs { Browser } fails { Error } { frame_now(f)?.is_none() }
@@ -72,13 +72,10 @@ pub fn Frame.parent(f: Frame) -> Option<Frame> needs { Browser } fails { Error }
     .None
 }
 
-/// The frames directly in this one.
 pub fn Frame.children(f: Frame) -> Vec<Frame> needs { Browser } fails { Error } {
     settle_any(f.page)?
     [frame_value(f.page, state) for state in Browser.frames(f.page.session) if state.parent == f.id]
 }
-
-// ---- What a page can do too ----------------------------------------------------------------------
 
 /// Waits until a new frame has a document that scripts can run in.
 priv fn await_scripts(f: Frame) -> Page needs { Browser } fails { Error } {
@@ -93,18 +90,16 @@ priv fn await_scripts(f: Frame) -> Page needs { Browser } fails { Error } {
     }
 }
 
-/// Runs a JavaScript expression in the frame and decodes its value, as `Page.eval` does.
 pub fn Frame.eval<T: std.Json>(f: Frame, expression: str) -> T needs { Browser } fails { Error } { await_scripts(f)?.eval<T>(expression)? }
 
-/// Runs JavaScript statements in the frame and ignores the value.
 pub fn Frame.run(f: Frame, script: str) needs { Browser } fails { Error } { await_scripts(f)?.run(script)? }
 
-/// Runs a JavaScript expression in the frame and keeps its value there.
-pub fn Frame.eval_handle(f: Frame, expression: str) -> JsHandle needs { Browser } fails { Error } { await_scripts(f)?.eval_handle(expression)? }
+pub fn Frame.eval_handle(f: Frame, expression: str) -> JsHandle needs { Browser } fails { Error } {
+    await_scripts(f)?.eval_handle(expression)?
+}
 
 pub fn Frame.title(f: Frame) -> str needs { Browser } fails { Error } { await_scripts(f)?.title()? }
 
-/// The HTML of the frame, with its doctype.
 pub fn Frame.content(f: Frame) -> str needs { Browser } fails { Error } { await_scripts(f)?.content()? }
 
 /// Replaces the document of the frame with `html` and waits until it has loaded.
@@ -118,7 +113,6 @@ pub fn Frame.set_content(f: Frame, html: str) needs { Browser } fails { Error } 
 /// Sends the frame to `url` and waits for its `load` event.
 pub fn Frame.goto(f: Frame, url: str) needs { Browser } fails { Error } { let _ = f.goto_with(url, NavigationOptions {})? }
 
-/// Sends the frame to `url` as `Page.goto_with` does the page.
 pub fn Frame.goto_with(f: Frame, url: str, options: NavigationOptions) -> Option<Response> needs { Browser } fails { Error } {
     navigate_frame(f.document(), f.id, url, options)?
 }
@@ -127,10 +121,8 @@ pub fn Frame.goto_with(f: Frame, url: str, options: NavigationOptions) -> Option
 /// the whole page.
 pub fn Frame.wait_for_load_state(f: Frame, state: LoadState) needs { Browser } fails { Error } { f.document().wait_for_load_state(state)? }
 
-/// Waits until the URL of the frame contains `part`, as `Page.wait_for_url`.
 pub fn Frame.wait_for_url(f: Frame, part: str) needs { Browser } fails { Error } { f.document().wait_for_url(part)? }
 
-/// Waits until a JavaScript expression in the frame is truthy, as `Page.wait_for_function`.
 pub fn Frame.wait_for_function(f: Frame, js: str) needs { Browser } fails { Error } { f.document().wait_for_function(js)? }
 
 pub fn Frame.add_script_tag(f: Frame, tag: ScriptTag) needs { Browser } fails { Error } { await_scripts(f)?.add_script_tag(tag)? }
@@ -140,14 +132,10 @@ pub fn Frame.add_style_tag(f: Frame, tag: StyleTag) needs { Browser } fails { Er
 /// By CSS selector, in the frame. `document` has the other ways to find.
 pub fn Frame.locator(f: Frame, css: str) -> Locator { f.document().locator(css) }
 
-/// By visible text, in the frame, as `Page.by_text`.
 pub fn Frame.by_text(f: Frame, text: str) -> Locator { f.document().by_text(text) }
 
-/// By ARIA role, in the frame, as `Page.by_role`.
 pub fn Frame.by_role(f: Frame, role: str) -> Locator { f.document().by_role(role) }
 
-/// By label, in the frame, as `Page.by_label`.
 pub fn Frame.by_label(f: Frame, text: str) -> Locator { f.document().by_label(text) }
 
-/// By `data-testid` attribute, in the frame.
 pub fn Frame.by_test_id(f: Frame, id: str) -> Locator { f.document().by_test_id(id) }

@@ -220,7 +220,7 @@ priv fn frame_above(page: str, frame: str, up: u64) -> str needs { Browser } {
     found
 }
 
-// ---- From the text of a locator to the locator -------------------------------------------------
+// ---- From the text of a locator to the locator ----
 
 /// The locator that `code` writes, as `Locator.suggest` gives it and as it stands in a test:
 /// `by_role("button").named("Save")`, or with `page.` before it.
@@ -237,7 +237,9 @@ pub fn Page.locator_from_code(p: Page, code: str) -> Locator fails { Error } {
 
 priv struct CodeReader { text: str, at: u64 }
 
-priv fn reader_error(r: CodeReader, why: str) -> Error { .Selector { target: json_string(r.text), detail: "$why at character ${r.at + 1}" } }
+priv fn reader_error(r: CodeReader, why: str) -> Error {
+    .Selector { target: json_string(r.text), detail: "$why at character ${r.at + 1}" }
+}
 
 priv fn peek(r: CodeReader) -> u8 { if r.at < r.text.len() { r.text.byte(r.at) } else { 0 } }
 
@@ -327,7 +329,13 @@ priv fn read_finder(mut r: CodeReader, name: str) -> Option<By> fails { Error } 
     let (kind, how) = split_how(name)
     if !(kind is "by_text" | "by_label" | "by_alt_text" | "by_placeholder" | "by_title") { return .None }
     let words = words_of(how, read_text(mut r)?)
-    .Some(match kind { "by_text" => .Words(words), "by_label" => .Label(words), "by_alt_text" => .Alt(words), "by_placeholder" => .Placeholder(words), _ => .Title(words) })
+    .Some(match kind {
+        "by_text" => .Words(words),
+        "by_label" => .Label(words),
+        "by_alt_text" => .Alt(words),
+        "by_placeholder" => .Placeholder(words),
+        _ => .Title(words)
+    })
 }
 
 /// `by_label_exact` is `by_label` and `exact`.
@@ -368,7 +376,9 @@ priv fn read_text(mut r: CodeReader) -> str fails { Error } {
         r.at += 1
         let next = peek(r)
         if c == '$' {
-            if next == '{' || (is_name_byte(next) && !(next >= '0' && next <= '9')) { fail reader_error(r, "a locator here cannot use a variable; write $$$$ for a dollar sign") }
+            if next == '{' || (is_name_byte(next) && !(next >= '0' && next <= '9')) {
+                fail reader_error(r, "a locator here cannot use a variable; write $$$$ for a dollar sign")
+            }
             parts.push("$$")
             if next == '$' { r.at += 1 }
         } else { parts.push(read_escape(mut r)?) }

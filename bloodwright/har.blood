@@ -7,13 +7,11 @@ namespace bloodwright
 /// What becomes of a request that is not in the HAR file.
 @derive(Copy, Eq, Show)
 pub enum WhenMissing {
-    /// It fails.
     Abort,
     /// The routes before have the say, and the server in the end.
     Fallback,
 }
 
-/// How a HAR file is used.
 @derive(Eq, Show)
 pub struct HarOptions {
     /// The requests that it is for, as in `route`. `unroute` takes the same text.
@@ -28,7 +26,6 @@ pub struct HarOptions {
     pub update_minimal: bool = true,
 }
 
-/// One request of the file, with its answer.
 @derive(Eq, Show)
 priv struct Recorded { method: str, url: str, headers: Vec<(str, str)>, post_data: Option<Vec<u8>>, answer: Fulfillment }
 
@@ -71,7 +68,11 @@ priv fn updated_har(path: str, options: HarOptions) -> HarRecording {
 
 priv fn har_route(path: str, options: HarOptions) -> Route needs { std.sys.Fs } fails { Error } {
     let pattern = read_pattern("route_from_har", options.url)?
-    let source = if is_zip(path) { unpack_har(path)? } else { HarSource { named: path.clone(), har: path.clone(), folder: std.path.parent(path) ?? ".", archive: .None } }
+    let source = if is_zip(path) {
+        unpack_har(path)?
+    } else {
+        HarSource { named: path.clone(), har: path.clone(), folder: std.path.parent(path) ?? ".", archive: .None }
+    }
     let text = std.text.from_utf8_slice(har_file(source, source.har)?) ?? fail bad_har(path, "it is not UTF-8 text")
     let found = try { read_har(text)? } catch {
         std.json.Bad { .. } => fail bad_har(path, "it is not a HAR file, with a log and its entries"),
@@ -94,7 +95,14 @@ priv struct HarSource { named: str, har: str, folder: str, archive: Option<zip.A
 /// fill the memory.
 priv const MAX_UNPACKED: u64 = 1024 * 1024 * 1024
 
-priv fn unpack_limits() -> zip.Options { zip.Options { max_entry_bytes: MAX_UNPACKED, max_inflated_bytes: MAX_UNPACKED, max_inflate_bytes: MAX_UNPACKED, ..zip.Options.default() } }
+priv fn unpack_limits() -> zip.Options {
+    zip.Options {
+        max_entry_bytes: MAX_UNPACKED,
+        max_inflated_bytes: MAX_UNPACKED,
+        max_inflate_bytes: MAX_UNPACKED,
+        ..zip.Options.default()
+    }
+}
 
 priv fn unpack_har(path: str) -> HarSource needs { std.sys.Fs } fails { Error } {
     let bytes = read_near(path, path)?
@@ -106,14 +114,21 @@ priv fn unpack_har(path: str) -> HarSource needs { std.sys.Fs } fails { Error } 
 
 /// The file may name what lies beside it, and nothing else.
 priv fn har_body(source: HarSource, file: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    if file.starts_with("/") || file.split("/").contains("..") { fail bad_har(source.named, "the body ${json_string(file)} is not in the folder of the file") }
+    if file.starts_with("/") || file.split("/").contains("..") {
+        fail bad_har(source.named, "the body ${json_string(file)} is not in the folder of the file")
+    }
     har_file(source, std.path.join(source.folder, file))?
 }
 
 priv fn bad_har(path: str, why: str) -> Error { .Protocol { method: "route_from_har", detail: "${json_string(path)}: $why" } }
 
 priv fn har_file(source: HarSource, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    if source.archive is .Some(archive) { return zip.Archive.bytes(archive, path, unpack_limits()) ?? fail bad_har(source.named, "cannot read ${json_string(path)} in the zip file") }
+    if source.archive is .Some(archive) {
+        return zip.Archive.bytes(archive, path, unpack_limits()) ?? fail bad_har(
+            source.named,
+            "cannot read ${json_string(path)} in the zip file"
+        )
+    }
     read_near(source.har, path)?
 }
 
@@ -151,7 +166,16 @@ priv fn read_har(text: str) -> Vec<(Recorded, BodyFiles)> fails { std.json.Bad, 
             posted_file = posted.str_or("_file", "")?
             if posted.opt_str("text")? is .Some(body) { post_data = .Some(har_bytes(posted, body)?) }
         }
-        found.push((Recorded { method: request.field("method")?.as_str()?, url: request.field("url")?.as_str()?, headers: har_headers(request)?, post_data, answer }, BodyFiles { answer: file, posted: posted_file }))
+        found.push((
+            Recorded {
+                method: request.field("method")?.as_str()?,
+                url: request.field("url")?.as_str()?,
+                headers: har_headers(request)?,
+                post_data,
+                answer
+            },
+            BodyFiles { answer: file, posted: posted_file }
+        ))
     }
     found
 }
@@ -231,7 +255,9 @@ priv fn form_mark(headers: Vec<(str, str)>) -> str {
     if kind.contains("multipart/form-data") { cut(cut(kind, "boundary=").1, ";").0 } else { "" }
 }
 
-priv fn paused_body(raw: str) -> Option<str> { try { kept(raw)?.field("request")?.opt_str("postData")? } catch { std.json.Bad { .. } => .None } }
+priv fn paused_body(raw: str) -> Option<str> {
+    try { kept(raw)?.field("request")?.opt_str("postData")? } catch { std.json.Bad { .. } => .None }
+}
 
 /// The body of a stopped request: its bytes, or its text when Chrome tells only that.
 priv fn paused_bytes(raw: str) -> Option<Vec<u8>> {

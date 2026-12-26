@@ -6,8 +6,6 @@
 
 namespace bloodwright
 
-// ---- Mouse -----------------------------------------------------------------------------------
-
 /// Moves the mouse to a place in the visible part of the page, in CSS pixels from its top left.
 ///
 /// Returns when the page has seen the move, which can take until it paints its next frame, at most
@@ -33,7 +31,6 @@ pub fn Page.mouse_move_steps(p: Page, x: f64, y: f64, steps: u64) needs { Browse
     }
 }
 
-/// How `mouse_click`, `mouse_down` and `mouse_up` go about it.
 @derive(Copy)
 pub struct MouseOptions {
     pub button: MouseButton = .Left,
@@ -46,10 +43,13 @@ pub struct MouseOptions {
 
 /// Presses a button, the left one unless `options` say more, where the mouse is. It stays down until
 /// `mouse_up`.
-pub fn Page.mouse_down(p: Page, options: MouseOptions = MouseOptions {}) needs { Browser } fails { Error } { turn_button(p, "mouse_down", options, true)? }
+pub fn Page.mouse_down(p: Page, options: MouseOptions = MouseOptions {}) needs { Browser } fails { Error } {
+    turn_button(p, "mouse_down", options, true)?
+}
 
-/// Lets go of a button where the mouse is.
-pub fn Page.mouse_up(p: Page, options: MouseOptions = MouseOptions {}) needs { Browser } fails { Error } { turn_button(p, "mouse_up", options, false)? }
+pub fn Page.mouse_up(p: Page, options: MouseOptions = MouseOptions {}) needs { Browser } fails { Error } {
+    turn_button(p, "mouse_up", options, false)?
+}
 
 /// Moves the mouse to a place and clicks there, once with the left button unless `options` say more,
 /// whatever is there.
@@ -106,15 +106,24 @@ priv fn held_button(buttons: u64) -> str {
     if buttons % 2 == 1 { "left" } else if buttons % 4 >= 2 { "right" } else if buttons > 0 { "middle" } else { "none" }
 }
 
-/// Sends a mouse event for the mouse as it is remembered.
 priv fn send_mouse(p: Page, action: str, kind: str, button: str, clicks: u64) needs { Browser } fails { Error } {
     let state = Browser.page_state(p.session)
-    try { cdp_button_event(p.session, kind, state.mouse_x, state.mouse_y, button, buttons_down(state), clicks, modifier_bits(state.held), page_time(p))? } catch {
+    try {
+        cdp_button_event(
+            p.session,
+            kind,
+            state.mouse_x,
+            state.mouse_y,
+            button,
+            buttons_down(state),
+            clicks,
+            modifier_bits(state.held),
+            page_time(p)
+        )?
+    } catch {
         e => fail tape_failed(timed_out(e, action, "", page_time(p), NO_REPLY)),
     }
 }
-
-// ---- Keyboard --------------------------------------------------------------------------------
 
 /// The keys that change what others do: name, `code`, Windows key code and Chrome's bit.
 priv fn modifier_keys() -> Vec<(str, str, u64, u64)> {
@@ -154,7 +163,9 @@ priv fn read_chord(name: str) -> Chord fails { Error } {
     let parts = if on_plus { name[0..name.len() - 2].clone().split("+") } else { name.split("+") }
     let key = if on_plus { "+" } else { parts.pop() ?? "" }
     for part in parts {
-        if modifier_bit(part) == 0 { fail .Selector { target: "press(${json_string(name)})", detail: "${json_string(part)} is not Shift, Control, Alt or Meta" } }
+        if modifier_bit(part) == 0 {
+            fail .Selector { target: "press(${json_string(name)})", detail: "${json_string(part)} is not Shift, Control, Alt or Meta" }
+        }
     }
     // An unknown key is told with the whole name.
     let _ = try { find_any_key(key)? } catch {
@@ -212,7 +223,6 @@ pub fn Page.key_down(p: Page, key: str) needs { Browser } fails { Error } {
     send_key(wait_start("key_down", json_string(key), page_time(p)), p, key, true)?
 }
 
-/// Lets go of a key.
 pub fn Page.key_up(p: Page, key: str) needs { Browser } fails { Error } {
     let _ = find_named(key, "key_up")?
     if modifier_bit(key) > 0 { Browser.change_page(p.session, .KeyFree(key.clone())) }

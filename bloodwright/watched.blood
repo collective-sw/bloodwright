@@ -6,7 +6,6 @@ namespace bloodwright
 /// Whether `PWDEBUG` asks for a pause: any value but "0" and "false" does.
 priv fn asks_for_debug(said: str) -> bool { !said.is_empty() && said != "0" && said != "false" }
 
-/// How the browser of `ChromeTest` starts.
 priv fn launch_of(s: ProjectSettings, pwdebug: str) -> LaunchOptions {
     // Nobody can press a button without a window.
     let debug = s.debug || asks_for_debug(pwdebug)
@@ -27,7 +26,9 @@ priv fn is_headless_shell(path: str) -> bool { path.contains("headless-shell") |
 /// `BLOODWRIGHT_CHROME` names a shell where the tests usually run without one.
 priv fn with_a_window(options: LaunchOptions) -> LaunchOptions needs { std.sys.Process, std.sys.Env } fails { Error } {
     if options.headless { return options.clone() }
-    if options.channel == "chromium-headless-shell" { fail .Launch { detail: "the channel \"chromium-headless-shell\" has no window; name another, such as \"chrome\"" } }
+    if options.channel == "chromium-headless-shell" {
+        fail .Launch { detail: "the channel \"chromium-headless-shell\" has no window; name another, such as \"chrome\"" }
+    }
     if !options.channel.is_empty() || !is_headless_shell(std.sys.Env.var_non_empty("BLOODWRIGHT_CHROME") ?? "") { return options.clone() }
     // A library that is fetched may not put another environment in the place of its caller's, so the name is left out by hand.
     let executable = find_chrome_from(options, .None) ?? fail .Launch { detail: "BLOODWRIGHT_CHROME is a headless shell, which has no window, and no other Chrome was found; install Chrome, or set channel" }

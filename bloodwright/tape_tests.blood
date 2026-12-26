@@ -28,7 +28,20 @@ test "a long argument is cut between two characters" {
 @tag("unit")
 test "a step is written with its group, its looks, its place and its error" {
     let tape = a_tape(TraceRecording {})
-    let step = TapeStep { call: "Frame.click", params: [("selector", "\"a\"")], target: "T1", number: 3, group: 2, start: 1_000.5, end: 1_010.25, error: "no \"a\"", point: .Some((1.5, 2.0)), before: "look@1", after: "look@2", place: .Some(SourcePlace { file: "a.blood", line: 7 }) }
+    let step = TapeStep {
+        call: "Frame.click",
+        params: [("selector", "\"a\"")],
+        target: "T1",
+        number: 3,
+        group: 2,
+        start: 1_000.5,
+        end: 1_010.25,
+        error: "no \"a\"",
+        point: .Some((1.5, 2.0)),
+        before: "look@1",
+        after: "look@2",
+        place: .Some(SourcePlace { file: "a.blood", line: 7 })
+    }
     let lines: Vec<str> = []
     step_lines(tape, step, mut lines)
     assert std.text.join(lines, "\n") == r#"{"type":"before","callId":"call@3","startTime":1000.5,"class":"Frame","method":"click","params":{"selector":"a"},"pageId":"page@T1","parentId":"call@2","beforeSnapshot":"look@1","stack":[{"file":"a.blood","line":7,"column":1}]}

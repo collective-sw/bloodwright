@@ -11,7 +11,7 @@
 
 namespace bloodwright
 
-// ---- What a test provides ------------------------------------------------------------------------
+// ---- What a test provides ----
 
 /// The running test: its name, its steps, what was attached to it, and how long it may take.
 pub service Test {
@@ -26,7 +26,9 @@ pub service Test {
     fn whereabouts() -> Whereabouts
 }
 
-priv fn new_test_cell() -> std.sync.Shared<std.sync.Mutex<TestState>> needs { std.sys.Env } { std.sync.Shared.new_mutex(TestState { setup: read_setup() }) }
+priv fn new_test_cell() -> std.sync.Shared<std.sync.Mutex<TestState>> needs { std.sys.Env } {
+    std.sync.Shared.new_mutex(TestState { setup: read_setup() })
+}
 
 priv fn free_test_cell(move cell: std.sync.Shared<std.sync.Mutex<TestState>>) { std.sync.Shared.release_mutex(move cell) }
 
@@ -115,7 +117,9 @@ pub layer Wire.Usual: Wire
     defer stop(move cell)
 
     fn send(frame: str) fails { Error } { std.sync.Shared.with_mutex(cell) { mut browser => ws_send(mut browser.ws, frame)? } }
-    fn recv(deadline_ns: u64) -> Option<str> fails { Error } { std.sync.Shared.with_mutex(cell) { mut browser => ws_recv(mut browser.ws, deadline_ns)? } }
+    fn recv(deadline_ns: u64) -> Option<str> fails { Error } {
+        std.sync.Shared.with_mutex(cell) { mut browser => ws_recv(mut browser.ws, deadline_ns)? }
+    }
     fn owns_browser() -> bool { std.sync.Shared.with_mutex(cell) { mut browser => browser.chrome.is_some() } }
 }
 
@@ -129,7 +133,9 @@ priv const NO_BROWSER: str = "this test has no browser; provide ChromeTest in pl
 /// The place of a browser in a test that needs none, such as one of an API. Waiting works. Whatever asks
 /// the browser fails.
 pub layer Browser.Nowhere: Browser needs { std.sys.Clock } {
-    fn call(session: str, method: str, params: str, timeout_ms: u64) -> str fails { Error } { fail .Protocol { method: method.clone(), detail: NO_BROWSER } }
+    fn call(session: str, method: str, params: str, timeout_ms: u64) -> str fails { Error } {
+        fail .Protocol { method: method.clone(), detail: NO_BROWSER }
+    }
     fn tell(session: str, method: str, params: str) fails { Error } { fail .Protocol { method: method.clone(), detail: NO_BROWSER } }
     fn pause(ms: u64) { std.sys.Clock.sleep(std.time.nanos(ms.saturating_mul(NS_PER_MS))) }
     fn now_ms() -> u64 { std.sys.Clock.now() / NS_PER_MS }
@@ -171,7 +177,7 @@ pub bundle TestTools = { std.sys.Host, Browser.Live, Browser.InTest, Test.Live, 
 /// All that a test without a browser needs, such as one of an API.
 pub bundle ApiTest = { std.sys.Host, Browser.Nowhere, Browser.InTest, Test.Live, Http.Live }
 
-// ---- The state of a test -------------------------------------------------------------------------
+// ---- The state of a test ----
 
 /// What the environment says about the test run.
 @derive(Eq, Show)
@@ -232,7 +238,12 @@ priv fn first_limit(limits: Vec<Limit>, now: u64) -> Option<TimeLimit> {
         if sooner { first = .Some(one.clone()) }
     }
     let .Some(limit) = first else { return .None }
-    .Some(TimeLimit { what: limit.what.clone(), allowed_ms: limit.allowed_ms, left_ms: limit.ends.saturating_sub(now), over_ms: now.saturating_sub(limit.ends) })
+    .Some(TimeLimit {
+        what: limit.what.clone(),
+        allowed_ms: limit.allowed_ms,
+        left_ms: limit.ends.saturating_sub(now),
+        over_ms: now.saturating_sub(limit.ends)
+    })
 }
 
 /// The limit that ends first, if it is over.
@@ -249,7 +260,6 @@ pub enum TestStatus { Passed, Failed, Skipped }
 @derive(Eq, Show)
 pub struct Annotation { pub kind: str, pub description: str = "" }
 
-/// A file that belongs to a test.
 @derive(Eq, Show)
 pub struct Attachment {
     pub name: str,
@@ -363,7 +373,6 @@ pub enum TestChange {
     Over,
 }
 
-/// How a step has ended.
 @derive(Copy, Eq, Show)
 pub enum StepOutcome { Done, Failed, Skipped }
 
@@ -396,15 +405,54 @@ priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
     match move change {
         .Begin(start) => {
             let setup = t.setup.clone()
-            let TestStart { name, retry, allowed_ms, folder, writes, snapshot_dir, annotations, file, rules, checks, watched, trace, video, video_size } = move start
-            t = TestState { setup, name, running: true, began: now, retry, folder, writes, snapshot_dir, annotations, file, rules, checks, watched, trace, video, video_size }
+            let TestStart {
+                name,
+                retry,
+                allowed_ms,
+                folder,
+                writes,
+                snapshot_dir,
+                annotations,
+                file,
+                rules,
+                checks,
+                watched,
+                trace,
+                video,
+                video_size
+            } = move start
+            t = TestState {
+                setup,
+                name,
+                running: true,
+                began: now,
+                retry,
+                folder,
+                writes,
+                snapshot_dir,
+                annotations,
+                file,
+                rules,
+                checks,
+                watched,
+                trace,
+                video,
+                video_size
+            }
             allow(mut t, allowed_ms)
         },
         .StepBegins { name, boxed, timeout_ms, place } => {
             explain_steps(mut t, CAUGHT)
             let at = t.steps.len()
             let parent: Option<u64> = if t.open.is_empty() { .None } else { .Some(t.open[t.open.len() - 1]) }
-            if timeout_ms > 0 && !t.watched { t.limits.push(Limit { what: "the step ${json_string(name)}", allowed_ms: timeout_ms, ends: now.saturating_add(timeout_ms), step: .Some(at) }) }
+            if timeout_ms > 0 && !t.watched {
+                t.limits.push(Limit {
+                    what: "the step ${json_string(name)}",
+                    allowed_ms: timeout_ms,
+                    ends: now.saturating_add(timeout_ms),
+                    step: .Some(at)
+                })
+            }
             if t.taped { t.news.push(.Began { id: at, name: name.clone(), place: place.clone(), at: now }) }
             t.steps.push(TestStep { name, parent, boxed, began: now, place })
             t.open.push(at)
@@ -481,9 +529,8 @@ priv fn failed_steps(steps: Vec<TestStep>) -> Vec<str> {
     names
 }
 
-// ---- Steps ---------------------------------------------------------------------------------------
+// ---- Steps ----
 
-/// How `step` runs its body.
 pub struct StepOptions {
     /// Reports a failure as that of this step, and leaves the steps inside it out of the report.
     pub boxed: bool = false,
@@ -517,7 +564,7 @@ pub fn step_if(condition: bool, name: str, options: StepOptions = StepOptions {}
     Test.change(.StepEnds(.Done))
 }
 
-// ---- The test itself -----------------------------------------------------------------------------
+// ---- The test itself ----
 
 /// How a test runs. What is `None` is as the project says, and then as the comment says.
 pub struct TestOptions {
@@ -562,7 +609,6 @@ pub struct TestOptions {
     pub pause: PauseOptions = PauseOptions {},
 }
 
-/// What came of a test.
 @derive(Eq, Show)
 pub struct TestResult {
     pub name: str,
@@ -618,7 +664,10 @@ pub fn attempt_page_test(name: str, options: TestOptions = TestOptions {}, body:
     needs { Test, Browser, std.sys.Fs }
 {
     let plan = match move try begin_test(name, options) { .Ok(plan) => plan, .Err(e) => return finish_test(TestPlan {}, .Err(e), .None) }
-    let context = match move try open_test_context(plan.settings) { .Ok(context) => context, .Err(e) => return finish_test(plan, .Err(e), .None) }
+    let context = match move try open_test_context(plan.settings) {
+        .Ok(context) => context,
+        .Err(e) => return finish_test(plan, .Err(e), .None)
+    }
     let opened = try {
         let page = context.new_page()?
         if plan.settings.debug { page.pause(options.pause)? }
@@ -659,13 +708,23 @@ priv fn begin_test(name: str, options: TestOptions) -> TestPlan needs { Test, Br
     let folder = std.path.join(if setup.output.is_empty() { USUAL_OUTPUT } else { setup.output }, slug(name))
     let start = TestStart {
         name: name.clone(), retry: 0, allowed_ms: options.timeout_ms ?? patience_for(setup, name) / 6 * 5, folder, writes: wanted.is_some(),
-        snapshot_dir: if !options.snapshot_dir.is_empty() { options.snapshot_dir.clone() } else if !setup.snapshots.is_empty() { setup.snapshots.clone() } else { USUAL_SNAPSHOTS },
+        snapshot_dir: if !options.snapshot_dir.is_empty() {
+            options.snapshot_dir.clone()
+        } else if !setup.snapshots.is_empty() {
+            setup.snapshots.clone()
+        } else {
+            USUAL_SNAPSHOTS
+        },
         annotations: options.annotations.clone(), file: options.file.clone(),
     }
     // The test has begun before anything can go wrong, so that this is told as a failure of the test.
     Test.change(.Begin(start.clone()))
     if name.is_empty() { fail .Check { detail: "a test needs a name" } }
-    if !setup.retry.is_empty() { start.retry = std.num.parse_u64(setup.retry) ?? fail .Check { detail: "BLOODWRIGHT_RETRY must be a number, not ${json_string(quoted(setup.retry))}" } }
+    if !setup.retry.is_empty() {
+        start.retry = std.num.parse_u64(setup.retry) ?? fail .Check {
+            detail: "BLOODWRIGHT_RETRY must be a number, not ${json_string(quoted(setup.retry))}"
+        }
+    }
     let project = read_project(setup.settings)?
     project.debug = project.debug || setup.debug
     let settings = with_options(project, options)
@@ -686,15 +745,28 @@ priv fn begin_test(name: str, options: TestOptions) -> TestPlan needs { Test, Br
     let writes = start.writes
     Test.change(.Begin(start))
     if writes { prepare_folder()? }
-    let picture = ShotOptions { full_page: options.picture.full_page || settings.full_page, omit_background: options.picture.omit_background || settings.omit_background, ..options.picture.clone() }
-    TestPlan { settings, screenshot, page_files, picture, others: [one.context.id.clone() for one in Browser.contexts()], pause: options.pause.clone() }
+    let picture = ShotOptions {
+        full_page: options.picture.full_page || settings.full_page,
+        omit_background: options.picture.omit_background || settings.omit_background,
+        ..options.picture.clone()
+    }
+    TestPlan {
+        settings,
+        screenshot,
+        page_files,
+        picture,
+        others: [one.context.id.clone() for one in Browser.contexts()],
+        pause: options.pause.clone()
+    }
 }
 
 /// How long the files may take, and then closing the context.
 priv const WRAP_UP_MS: u64 = 4_000
 
 /// Ends the test: finds out what came of it, keeps the files that are wanted, and writes the report.
-priv fn finish_test(plan: TestPlan, move outcome: Result<(), Error>, own: Option<Context>) -> TestResult needs { Test, Browser, std.sys.Fs } {
+priv fn finish_test(plan: TestPlan, move outcome: Result<(), Error>, own: Option<Context>) -> TestResult
+    needs { Test, Browser, std.sys.Fs }
+{
     Test.change(.BodyEnds)
     let state = Test.state()
     let ended = verdict(state, overdue(move outcome, state.late_step, state.late))
@@ -705,7 +777,11 @@ priv fn finish_test(plan: TestPlan, move outcome: Result<(), Error>, own: Option
     let failed = ended.status == .Failed
     let notes: Vec<str> = []
     let pages: Vec<Page> = []
-    for one in Browser.contexts() { if !plan.others.contains(one.context.id) && !state.apart.contains(one.context.id) { for page in Browser.pages(one.context.id) { pages.push(page.clone()) } } }
+    for one in Browser.contexts() {
+        if !plan.others.contains(one.context.id) && !state.apart.contains(one.context.id) {
+            for page in Browser.pages(one.context.id) { pages.push(page.clone()) }
+        }
+    }
     for i in 0..pages.len() { keep_page(plan, pages[i], i + 1, failed, state.retry, mut notes) }
     if plan.settings.debug {
         Test.change(.WrapUp(0))
@@ -753,7 +829,12 @@ priv fn overdue(move outcome: Result<(), Error>, late_step: Option<TimeLimit>, l
     match move outcome {
         .Ok(_) => .Err(time_is_up(over)),
         .Err(.Timeout { action, target, last, .. }) if action != over.what =>
-            .Err(.Timeout { action: over.what.clone(), target: "", waited_ms: over.allowed_ms, last: "$action${if target.is_empty() { "" } else { " $target" }} went on${if last.is_empty() { "" } else { ": $last" }}" }),
+            .Err(.Timeout {
+                action: over.what.clone(),
+                target: "",
+                waited_ms: over.allowed_ms,
+                last: "$action${if target.is_empty() { "" } else { " $target" }} went on${if last.is_empty() { "" } else { ": $last" }}"
+            }),
         .Err(e) => .Err(e),
     }
 }
@@ -768,7 +849,11 @@ priv fn verdict(state: TestState, outcome: Result<(), Error>) -> TestVerdict {
     let broke = !error.is_empty() || !state.soft.is_empty()
     if state.expected == .Failed {
         if broke { return TestVerdict { status: .Passed } }
-        return TestVerdict { status: .Failed, error: "it was expected to fail, but passed", message: "${state.name}: it was expected to fail, but passed" }
+        return TestVerdict {
+            status: .Failed,
+            error: "it was expected to fail, but passed",
+            message: "${state.name}: it was expected to fail, but passed"
+        }
     }
     if !broke { return TestVerdict { status: .Passed } }
     let lines: Vec<str> = []
@@ -791,7 +876,7 @@ priv fn add_fault(mut v: TestVerdict, why: str) {
     v.error = why.clone()
 }
 
-// ---- What a test says about itself ---------------------------------------------------------------
+// ---- What a test says about itself ----
 
 /// Ends the test here and counts it as skipped. Use it as `if phone { skip("no menu on a phone")? }`.
 ///
@@ -826,7 +911,9 @@ pub fn slow(reason: str = "") needs { Test } {
 pub fn set_test_timeout(ms: u64) needs { Test } { Test.change(.Allow(ms)) }
 
 /// Adds a note to the report of the test, such as `annotate("issue", "https://..")`.
-pub fn annotate(kind: str, description: str = "") needs { Test } { Test.change(.Annotate(Annotation { kind: kind.clone(), description: description.clone() })) }
+pub fn annotate(kind: str, description: str = "") needs { Test } {
+    Test.change(.Annotate(Annotation { kind: kind.clone(), description: description.clone() }))
+}
 
 /// What there is to know about the running test.
 @derive(Eq, Show)

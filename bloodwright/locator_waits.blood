@@ -1,5 +1,4 @@
-// The waits and reads that 0.2 adds. The waits that `expect` has a check for are that check under
-// their own name.
+// The waits that `expect` has a check for are that check under their own name.
 
 namespace bloodwright
 
@@ -11,54 +10,77 @@ pub struct Rect { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
 /// The JSON array of a name and a value that is JSON already.
 priv fn pair_js(name: str, value: str) -> str { "[${json_string(name)},$value]" }
 
-// ---- Waits -----------------------------------------------------------------------------------
-
 /// Waits until the element is hidden or not there at all.
 ///
 /// Hidden is the opposite of what `wait_for` waits for. Several matches are `Error.Selector`.
-pub fn Locator.wait_for_hidden(l: Locator) needs { Browser } fails { Error } { expect_as(l, "wait_for_hidden", .Hidden, ExpectOptions {}, true)? }
+pub fn Locator.wait_for_hidden(l: Locator) needs { Browser } fails { Error } {
+    expect_as(l, "wait_for_hidden", .Hidden, ExpectOptions {}, true)?
+}
 
 /// Waits until the element exists, visible or not.
-pub fn Locator.wait_for_attached(l: Locator) needs { Browser } fails { Error } { expect_as(l, "wait_for_attached", .Attached, ExpectOptions {}, true)? }
+pub fn Locator.wait_for_attached(l: Locator) needs { Browser } fails { Error } {
+    expect_as(l, "wait_for_attached", .Attached, ExpectOptions {}, true)?
+}
 
-/// Waits until the element is not in the document any more.
-pub fn Locator.wait_for_detached(l: Locator) needs { Browser } fails { Error } { expect_as(l, "wait_for_detached", .Attached, ExpectOptions {}, false)? }
+pub fn Locator.wait_for_detached(l: Locator) needs { Browser } fails { Error } {
+    expect_as(l, "wait_for_detached", .Attached, ExpectOptions {}, false)?
+}
 
 /// Waits until exactly `n` elements match. Zero is a count too.
-pub fn Locator.wait_for_count(l: Locator, n: u64) needs { Browser } fails { Error } { expect_as(l, "wait_for_count", .Count(n), ExpectOptions {}, true)? }
+pub fn Locator.wait_for_count(l: Locator, n: u64) needs { Browser } fails { Error } {
+    expect_as(l, "wait_for_count", .Count(n), ExpectOptions {}, true)?
+}
 
 /// Waits until the element has the attribute `name` with exactly this `value`.
-pub fn Locator.wait_for_attr(l: Locator, name: str, value: str) needs { Browser } fails { Error } { expect_as(l, "wait_for_attr", .AttrIs(name.clone(), value.clone()), ExpectOptions {}, true)? }
+pub fn Locator.wait_for_attr(l: Locator, name: str, value: str) needs { Browser } fails { Error } {
+    expect_as(l, "wait_for_attr", .AttrIs(name.clone(), value.clone()), ExpectOptions {}, true)?
+}
 
 /// Waits until the current value of a form control is exactly `want`.
-pub fn Locator.wait_for_value(l: Locator, want: str) needs { Browser } fails { Error } { expect_as(l, "wait_for_value", .Value(want.clone()), ExpectOptions {}, true)? }
+pub fn Locator.wait_for_value(l: Locator, want: str) needs { Browser } fails { Error } {
+    expect_as(l, "wait_for_value", .Value(want.clone()), ExpectOptions {}, true)?
+}
 
 /// Waits until the element's text is `want` and nothing more, in the same case.
 ///
 /// Line breaks and runs of space count as one space, on both sides.
-pub fn Locator.wait_for_text_exact(l: Locator, want: str) needs { Browser } fails { Error } { expect_as(l, "wait_for_text_exact", .Text(want.clone()), ExpectOptions {}, true)? }
+pub fn Locator.wait_for_text_exact(l: Locator, want: str) needs { Browser } fails { Error } {
+    expect_as(l, "wait_for_text_exact", .Text(want.clone()), ExpectOptions {}, true)?
+}
 
 /// Waits until a part of the element's text matches a pattern, as in `Page.by_text_matching`.
-pub fn Locator.wait_for_text_matching(l: Locator, pattern: str) needs { Browser } fails { Error } { expect_as(l, "wait_for_text_matching", .TextMatching(pattern.clone()), ExpectOptions {}, true)? }
+pub fn Locator.wait_for_text_matching(l: Locator, pattern: str) needs { Browser } fails { Error } {
+    expect_as(l, "wait_for_text_matching", .TextMatching(pattern.clone()), ExpectOptions {}, true)?
+}
 
 /// Waits until the JavaScript property `name` of the element is `want`, compared as JSON:
 /// `wait_for_property("paused", true)`.
-pub fn Locator.wait_for_property<T: std.Json>(l: Locator, name: str, want: T) needs { Browser } fails { Error } { expect_as(l, "wait_for_property", property_is(name, want), ExpectOptions {}, true)? }
+pub fn Locator.wait_for_property<T: std.Json>(l: Locator, name: str, want: T) needs { Browser } fails { Error } {
+    expect_as(l, "wait_for_property", property_is(name, want), ExpectOptions {}, true)?
+}
 
 /// Waits until a JavaScript expression about the element is truthy. The element is `el` in it:
 /// `wait_for_function("el === document.activeElement")`.
 ///
 /// For all that has no wait of its own. What the expression throws is `Error.Script` at once.
-pub fn Locator.wait_for_function(l: Locator, js: str) needs { Browser } fails { Error } { let _ = await_element(l, "wait_for_function", look_for_result(js), "")? }
+pub fn Locator.wait_for_function(l: Locator, js: str) needs { Browser } fails { Error } {
+    let _ = await_element(l, "wait_for_function", look_for_result(js), "")?
+}
 
 /// Waits until any part of the element is in the visible part of the page. Does not scroll to it.
-pub fn Locator.wait_in_viewport(l: Locator) needs { Browser } fails { Error } { expect_as(l, "wait_in_viewport", .InViewport, ExpectOptions {}, true)? }
+pub fn Locator.wait_in_viewport(l: Locator) needs { Browser } fails { Error } {
+    expect_as(l, "wait_in_viewport", .InViewport, ExpectOptions {}, true)?
+}
 
 /// Waits until at least this part of the element's area, from 0 to 1, is in the visible part of the page.
-pub fn Locator.wait_in_viewport_ratio(l: Locator, least: f64) needs { Browser } fails { Error } { expect_as(l, "wait_in_viewport_ratio", .InViewportRatio(least), ExpectOptions {}, true)? }
+pub fn Locator.wait_in_viewport_ratio(l: Locator, least: f64) needs { Browser } fails { Error } {
+    expect_as(l, "wait_in_viewport_ratio", .InViewportRatio(least), ExpectOptions {}, true)?
+}
 
 /// Waits until no part of the element is in the visible part of the page. It must exist.
-pub fn Locator.wait_outside_viewport(l: Locator) needs { Browser } fails { Error } { let _ = await_element(l, "wait_outside_viewport", LOOK_IN_VIEWPORT, "none")? }
+pub fn Locator.wait_outside_viewport(l: Locator) needs { Browser } fails { Error } {
+    let _ = await_element(l, "wait_outside_viewport", LOOK_IN_VIEWPORT, "none")?
+}
 
 /// Waits until a JavaScript expression is truthy. Awaits it if it is a promise.
 ///
@@ -68,7 +90,9 @@ pub fn Page.wait_for_function(p: Page, js: str) needs { Browser } fails { Error 
 
 /// Waits until a part of the page's URL matches a JavaScript regular expression, which can start
 /// with `(?i)`, and the document is parsed, as `wait_for_url` does.
-pub fn Page.wait_for_url_matching(p: Page, pattern: str) needs { Browser } fails { Error } { await_page(p, "wait_for_url_matching", pattern, url_matching_js(pattern))? }
+pub fn Page.wait_for_url_matching(p: Page, pattern: str) needs { Browser } fails { Error } {
+    await_page(p, "wait_for_url_matching", pattern, url_matching_js(pattern))?
+}
 
 /// Waits until a part of the page's title matches a pattern, as in `wait_for_url_matching`.
 pub fn Page.wait_for_title_matching(p: Page, pattern: str) needs { Browser } fails { Error } {
@@ -79,8 +103,6 @@ priv fn await_page(p: Page, action: str, target: str, js: str) needs { Browser }
     let wait = wait_start(action, json_string(target), page_time(p))
     let _ = wait_ready(mut wait, p.session, js)?
 }
-
-// ---- Reads -----------------------------------------------------------------------------------
 
 /// Where the element is and how big. Waits until it is displayed.
 ///
@@ -115,16 +137,22 @@ pub fn Locator.eval<T: std.Json>(l: Locator, js: str) -> T needs { Browser } fai
 pub fn Locator.run(l: Locator, script: str) needs { Browser } fails { Error } { let _ = await_element(l, "run", look_run(script), "")? }
 
 /// Whether the element is hidden or missing right now. Does not wait.
-pub fn Locator.is_hidden(l: Locator) -> bool needs { Browser } fails { Error } { look_now(l, "is_hidden", .Every, LOOK_HIDDEN)?.state == "ready" }
+pub fn Locator.is_hidden(l: Locator) -> bool needs { Browser } fails { Error } {
+    look_now(l, "is_hidden", .Every, LOOK_HIDDEN)?.state == "ready"
+}
 
 /// Whether any part of the element is in the visible part of the page right now. Does not wait.
 ///
 /// No match is `false`.
-pub fn Locator.is_in_viewport(l: Locator) -> bool needs { Browser } fails { Error } { look_now(l, "is_in_viewport", .One, LOOK_IN_VIEWPORT)?.state == "ready" }
+pub fn Locator.is_in_viewport(l: Locator) -> bool needs { Browser } fails { Error } {
+    look_now(l, "is_in_viewport", .One, LOOK_IN_VIEWPORT)?.state == "ready"
+}
 
 /// All the text in the element as the document has it (`textContent`): not trimmed, also what is not
 /// displayed, and without what is in shadow roots. `text` gives what a person sees.
-pub fn Locator.text_content(l: Locator) -> str needs { Browser } fails { Error } { await_element(l, "text_content", "el => ({ value: el.textContent })", "")?.value ?? "" }
+pub fn Locator.text_content(l: Locator) -> str needs { Browser } fails { Error } {
+    await_element(l, "text_content", "el => ({ value: el.textContent })", "")?.value ?? ""
+}
 
 /// `text_content` of every match right now, in document order. Does not wait.
 pub fn Locator.all_text_contents(l: Locator) -> Vec<str> needs { Browser } fails { Error } {
@@ -132,7 +160,9 @@ pub fn Locator.all_text_contents(l: Locator) -> Vec<str> needs { Browser } fails
 }
 
 /// The HTML in the element (`innerHTML`).
-pub fn Locator.inner_html(l: Locator) -> str needs { Browser } fails { Error } { await_element(l, "inner_html", "el => ({ value: el.innerHTML })", "")?.value ?? "" }
+pub fn Locator.inner_html(l: Locator) -> str needs { Browser } fails { Error } {
+    await_element(l, "inner_html", "el => ({ value: el.innerHTML })", "")?.value ?? ""
+}
 
 /// Runs a JavaScript expression about all matches right now, which are the array `els` in it, and
 /// decodes its JSON value. Does not wait: `els` can be empty.

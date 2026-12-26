@@ -28,7 +28,6 @@ Options:
 It ends when you close the recorded pages or the browser.
 "#
 
-/// Everything that the command line says.
 @derive(Eq, Show)
 struct Options {
     help: bool = false,
@@ -111,17 +110,25 @@ fn set_option(mut o: Options, name: str, value: str) fails { Misused } {
             let parts = value.split(",")
             let sides: Vec<u64> = []
             for part in parts { sides.push(std.num.parse_u64(part.trim()) ?? 0) }
-            if sides.len() != 2 || sides.contains(0) { fail Misused { why: "$value is not a size; write it as in --viewport-size \"800,600\"" } }
+            if sides.len() != 2 || sides.contains(0) {
+                fail Misused { why: "$value is not a size; write it as in --viewport-size \"800,600\"" }
+            }
             o.viewport = .Some(bloodwright.Viewport { width: sides[0], height: sides[1] })
         },
         "--color-scheme" => {
-            o.color_scheme = .Some(match value { "light" => .Light, "dark" => .Dark, _ => fail Misused { why: "$value is not a color scheme; use light or dark" } })
+            o.color_scheme = .Some(match value {
+                "light" => .Light,
+                "dark" => .Dark,
+                _ => fail Misused { why: "$value is not a color scheme; use light or dark" }
+            })
         },
         "--geolocation" => {
             let parts = value.split(",")
             let place: Vec<f64> = []
             for part in parts { if (try std.num.parse_f64(part.trim())) is .Ok(number) { place.push(number) } }
-            if parts.len() != 2 || place.len() != 2 { fail Misused { why: "$value is not a place; write it as in --geolocation \"37.819722,-122.478611\"" } }
+            if parts.len() != 2 || place.len() != 2 {
+                fail Misused { why: "$value is not a place; write it as in --geolocation \"37.819722,-122.478611\"" }
+            }
             o.geolocation = .Some(bloodwright.Geolocation { latitude: place[0], longitude: place[1] })
         },
         "--lang" => { o.lang = value.clone() },
@@ -173,7 +180,14 @@ fn context_options(o: Options) -> bloodwright.ContextOptions {
 }
 
 fn code_options(o: Options) -> bloodwright.CodeOptions {
-    bloodwright.CodeOptions { name: o.name.clone(), package: o.package.clone(), device: o.device.clone(), context: context_options(o), storage_path: o.load_storage.clone(), channel: o.channel.clone() }
+    bloodwright.CodeOptions {
+        name: o.name.clone(),
+        package: o.package.clone(),
+        device: o.device.clone(),
+        context: context_options(o),
+        storage_path: o.load_storage.clone(),
+        channel: o.channel.clone()
+    }
 }
 
 /// An address as a person writes it: "localhost:3000" is a server.

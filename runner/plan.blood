@@ -93,7 +93,14 @@ priv fn make_plan(args: Args, config: Config, root: str, cores: u64, in_ci: bool
         shared = with_member(shared, "baseURL", .Str { value: "http://localhost:${config.servers[0].port}" })
     }
     let listed: Vec<ProjectConfig> = []
-    for p in config.projects { listed.push(ProjectConfig { name: p.name.clone(), dependencies: p.dependencies.clone(), teardown: p.teardown.clone(), own: p.own.clone() }) }
+    for p in config.projects {
+        listed.push(ProjectConfig {
+            name: p.name.clone(),
+            dependencies: p.dependencies.clone(),
+            teardown: p.teardown.clone(),
+            own: p.own.clone()
+        })
+    }
     if listed.is_empty() { listed.push(ProjectConfig { name: "" }) }
     let order = project_order(listed, args.projects, args.no_deps)?
     let projects: Vec<Project> = []
@@ -109,7 +116,9 @@ priv fn make_plan(args: Args, config: Config, root: str, cores: u64, in_ci: bool
         if args.headed { options = with_member(options, "headless", .Bool { value: false }) }
         if args.debug { options = with_member(options, "debug", .Bool { value: true }) }
         // For `{testDir}` in the template of the snapshot paths. Without it that is the folder of the run.
-        if own.test_dir.is_some() || common.test_dir.is_some() { options = with_member(options, "testDir", .Str { value: below(root, text_of(own.test_dir, common.test_dir, ".")) }) }
+        if own.test_dir.is_some() || common.test_dir.is_some() {
+            options = with_member(options, "testDir", .Str { value: below(root, text_of(own.test_dir, common.test_dir, ".")) })
+        }
         if args.ignore_snapshots { options = with_member(options, "ignoreSnapshots", .Bool { value: true }) }
         if !snapshots.is_empty() { options = with_member(options, "updateSnapshots", .Str { value: snapshots.clone() }) }
         let greps = either(own.grep, common.grep)
@@ -123,7 +132,10 @@ priv fn make_plan(args: Args, config: Config, root: str, cores: u64, in_ci: bool
             retries: args.retries ?? (own.retries ?? (common.retries ?? 0)),
             repeat_each: args.repeat_each ?? (own.repeat_each ?? (common.repeat_each ?? 1)),
             timeout_ms: first_of(args.timeout, first_of(own.timeout, common.timeout)),
-            workers: fewer(parse_workers(text_of(args.workers, common.workers, "0"), cores)?, parse_workers(text_of(own.workers, .None, "0"), cores)?),
+            workers: fewer(
+                parse_workers(text_of(args.workers, common.workers, "0"), cores)?,
+                parse_workers(text_of(own.workers, .None, "0"), cores)?
+            ),
             options,
             metadata: own.metadata.clone(),
             grep: patterns(greps)?,
@@ -221,8 +233,12 @@ priv fn project_order(all: Vec<ProjectConfig>, wanted: Vec<str>, no_deps: bool) 
     let index_of: Map<str, u64> = Map.new()
     for i in 0..all.len() { index_of.insert(all[i].name.clone(), i) }
     for p in all {
-        for d in p.dependencies { if !index_of.contains(d) { fail Trouble { message: "project \"${p.name}\" depends on \"$d\", which is not a project" } } }
-        if !p.teardown.is_empty() && !index_of.contains(p.teardown) { fail Trouble { message: "project \"${p.name}\" has the teardown \"${p.teardown}\", which is not a project" } }
+        for d in p.dependencies {
+            if !index_of.contains(d) { fail Trouble { message: "project \"${p.name}\" depends on \"$d\", which is not a project" } }
+        }
+        if !p.teardown.is_empty() && !index_of.contains(p.teardown) {
+            fail Trouble { message: "project \"${p.name}\" has the teardown \"${p.teardown}\", which is not a project" }
+        }
     }
     let chosen: Vec<bool> = [wanted.is_empty() for _ in 0..all.len()]
     for name in wanted {
@@ -230,7 +246,13 @@ priv fn project_order(all: Vec<ProjectConfig>, wanted: Vec<str>, no_deps: bool) 
         for i in 0..all.len() { if wildcard_fits(name, all[i].name) { chosen[i] = true; found = true } }
         if !found {
             let names: Vec<str> = ["\"${p.name}\"" for p in all if !p.name.is_empty()]
-            fail Trouble { message: if names.is_empty() { "no project fits \"$name\", because the config has no projects" } else { "no project fits \"$name\"; there are ${std.text.join(names, ", ")}" } }
+            fail Trouble {
+                message: if names.is_empty() {
+                    "no project fits \"$name\", because the config has no projects"
+                } else {
+                    "no project fits \"$name\"; there are ${std.text.join(names, ", ")}"
+                }
+            }
         }
     }
     let out: Vec<(u64, bool)> = []
@@ -261,7 +283,17 @@ priv fn project_order(all: Vec<ProjectConfig>, wanted: Vec<str>, no_deps: bool) 
     result
 }
 
-priv fn visit(all: Vec<ProjectConfig>, index_of: Map<str, u64>, chosen: Vec<bool>, no_deps: bool, i: u64, mut state: Vec<u64>, mut out: Vec<(u64, bool)>) fails { Trouble } {
+priv fn visit(
+    all: Vec<ProjectConfig>,
+    index_of: Map<str, u64>,
+    chosen: Vec<bool>,
+    no_deps: bool,
+    i: u64,
+    mut state: Vec<u64>,
+    mut out: Vec<(u64, bool)>
+)
+    fails { Trouble }
+{
     if state[i] == 2 { return }
     if state[i] == 1 { fail Trouble { message: "project \"${all[i].name}\" depends on itself" } }
     state[i] = 1
@@ -302,7 +334,9 @@ priv fn pick_reporters(named: Vec<str>, configured: Vec<ReporterSpec>, in_ci: bo
     let speaks = false
     for r in out {
         if r.name == UI_EVENTS || (is_program(r.name) && prints_itself(r)) { speaks = true }
-        if !REPORTERS.contains(r.name) && r.name != UI_EVENTS && !is_program(r.name) { fail Trouble { message: "there is no reporter \"${r.name}\"; there are ${std.text.join(REPORTERS, ", ")}, and the path of a program, such as ./my-reporter" } }
+        if !REPORTERS.contains(r.name) && r.name != UI_EVENTS && !is_program(r.name) {
+            fail Trouble { message: "there is no reporter \"${r.name}\"; there are ${std.text.join(REPORTERS, ", ")}, and the path of a program, such as ./my-reporter" }
+        }
         if r.name == "list" || r.name == "line" || r.name == "dot" || r.name == "null" { speaks = true }
         if (r.name == "json" || r.name == "junit") && report_file(r, "outputFile").is_empty() { speaks = true }
     }

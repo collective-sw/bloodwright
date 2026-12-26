@@ -396,7 +396,9 @@ test "API requests: a server that asks who is there" {
                 std.sys.TlsRoots.Test.set_pem(std.bytes.of_str(papers.authority))
                 assert careful.get("$site/")?.text()?.starts_with("ada GET / ")
             }?
-            assert refusal(try bloodwright.new_api_context(bloodwright.ApiOptions { client_certificates: [bloodwright.ClientCertificate { origin: "https://a.test/x", cert: "", key: "" }] })).contains("is not the origin of a client certificate")
+            assert refusal(try bloodwright.new_api_context(bloodwright.ApiOptions {
+                client_certificates: [bloodwright.ClientCertificate { origin: "https://a.test/x", cert: "", key: "" }]
+            })).contains("is not the origin of a client certificate")
             assert refusal(try bloodwright.new_api_context(bloodwright.ApiOptions { client_certificates: [bloodwright.ClientCertificate { origin: "https://a.test", cert: "x", key: "" }] })).contains("is not PEM text with certificates")
             assert refusal(try bloodwright.new_api_context(bloodwright.ApiOptions { client_certificates: [bloodwright.ClientCertificate { origin: "https://a.test", cert: papers.site.clone(), key: "x" }] })).contains("private key")
             assert !"${bloodwright.ClientCertificate { origin: "https://a.test", cert: "", key: "secret" }}".contains("secret")

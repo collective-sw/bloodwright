@@ -29,10 +29,14 @@ pub fn main() -> u8 {
 fn check_browser(o: Options) needs { std.sys.Process, std.sys.Env } fails { Misused, bloodwright.Error } {
     if o.headless { return }
     let path = bloodwright.chrome_path(launch_options(o))?
-    if path.contains("headless-shell") || path.contains("headless_shell") { fail Misused { why: "$path has no window; name a full Chrome with --channel or --executable" } }
+    if path.contains("headless-shell") || path.contains("headless_shell") {
+        fail Misused { why: "$path has no window; name a full Chrome with --channel or --executable" }
+    }
 }
 
-fn record(o: Options, moves: Vec<Move>) needs { bloodwright.Browser, std.sys.Fs, std.sys.Stdio } fails { bloodwright.Error, std.sys.IoError } {
+fn record(o: Options, moves: Vec<Move>)
+    needs { bloodwright.Browser, std.sys.Fs, std.sys.Stdio } fails { bloodwright.Error, std.sys.IoError }
+{
     let options = context_options(o)
     options.accept_downloads = true
     if !o.load_storage.is_empty() { options.storage_state = .Some(bloodwright.load_storage_state(o.load_storage)?) }
@@ -47,19 +51,25 @@ fn record(o: Options, moves: Vec<Move>) needs { bloodwright.Browser, std.sys.Fs,
     // The browser can go at any moment, and that is a normal end.
     let finished = if ended.is_ok() { try finish(mut i, context, o) } else { ended }
     match finished {
-        .Err(.Closed { .. }) => if !o.save_storage.is_empty() { std.sys.Stdio.eprintln("bloodwright-codegen: the browser was closed before its storage could be read. Close the recorded pages first.") },
+        .Err(.Closed { .. }) => if !o.save_storage.is_empty() {
+            std.sys.Stdio.eprintln("bloodwright-codegen: the browser was closed before its storage could be read. Close the recorded pages first.")
+        },
         .Err(e) => fail e.clone(),
         .Ok(_) => {},
     }
 }
 
-fn finish(mut i: bloodwright.Inspector, context: bloodwright.Context, o: Options) needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+fn finish(mut i: bloodwright.Inspector, context: bloodwright.Context, o: Options)
+    needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error }
+{
     i.recorder.stop()?
     if !o.save_storage.is_empty() { context.storage_state()?.save(o.save_storage)? }
 }
 
 /// Records until the recorded pages are closed. `Error.Closed`: the browser is.
-fn follow(mut i: bloodwright.Inspector, page: bloodwright.Page, o: Options, moves: Vec<Move>, mut written: str) needs { bloodwright.Browser, std.sys.Fs, std.sys.Stdio } fails { bloodwright.Error } {
+fn follow(mut i: bloodwright.Inspector, page: bloodwright.Page, o: Options, moves: Vec<Move>, mut written: str)
+    needs { bloodwright.Browser, std.sys.Fs, std.sys.Stdio } fails { bloodwright.Error }
+{
     if !o.url.is_empty() {
         let there = try i.recorder.goto(page, full_address(o.url))
         match there {

@@ -149,7 +149,6 @@ pub fn Check.to_string(c: Check) -> str {
 
 priv fn strings_js(texts: Vec<str>) -> str { "[${std.text.join([json_string(text) for text in texts], ", ")}]" }
 
-/// How `expect` compares texts.
 @derive(Copy)
 pub struct ExpectOptions {
     pub ignore_case: bool = false,
@@ -214,12 +213,18 @@ priv fn check_look(check: Check, options: ExpectOptions) -> Look {
         .Text(text) => text_look("exact", text, options),
         .ContainsText(text) => text_look("has", text, options),
         .TextMatching(pattern) => text_look("pattern", pattern, options),
-        .Value(value) => if options.ignore_case { string_look(Source { kind: "value" }, "same", value, options) } else { Look { reach: .One, js: LOOK_FOR_VALUE, arg: value.clone() } },
+        .Value(value) => if options.ignore_case {
+            string_look(Source { kind: "value" }, "same", value, options)
+        } else {
+            Look { reach: .One, js: LOOK_FOR_VALUE, arg: value.clone() }
+        },
         .ValueMatching(pattern) => string_look(Source { kind: "value" }, "pattern", pattern, options),
         .Values(values) => Look { reach: .One, js: LOOK_FOR_VALUES, arg: list_js("same", values, options) },
         .ValuesMatching(patterns) => Look { reach: .One, js: LOOK_FOR_VALUES, arg: list_js("pattern", patterns, options) },
         .Attr(name) => string_look(Source { kind: "attribute", name: name.clone() }, "has", "", options),
-        .AttrIs(name, value) => if options.ignore_case { string_look(Source { kind: "attribute", name: name.clone() }, "same", value, options) } else {
+        .AttrIs(name, value) => if options.ignore_case {
+            string_look(Source { kind: "attribute", name: name.clone() }, "same", value, options)
+        } else {
             Look { reach: .One, js: LOOK_FOR_ATTR, arg: pair_js(name, json_string(value)) }
         },
         .AttrMatching(name, pattern) => string_look(Source { kind: "attribute", name: name.clone() }, "pattern", pattern, options),
@@ -286,7 +291,9 @@ priv fn string_look(source: Source, how: str, text: str, options: ExpectOptions)
     Look { reach: .One, js: LOOK_FOR_STRING, arg: "[\"${source.kind}\",${json_string(source.name)},${check_words_js(how, text, options)}]", roles }
 }
 
-priv fn every_look(source: str, mode: str, list: str) -> Look { Look { reach: .Every, js: LOOK_FOR_LIST, arg: "[\"$source\",\"$mode\",$list]" } }
+priv fn every_look(source: str, mode: str, list: str) -> Look {
+    Look { reach: .Every, js: LOOK_FOR_LIST, arg: "[\"$source\",\"$mode\",$list]" }
+}
 
 priv fn text_source(options: ExpectOptions) -> str { if options.use_inner_text { "shown" } else { "texts" } }
 
@@ -294,14 +301,18 @@ priv fn text_source(options: ExpectOptions) -> str { if options.use_inner_text {
 priv fn check_words_js(how: str, text: str, options: ExpectOptions) -> str {
     let (want, flags) = if how == "pattern" { split_pattern(text) } else { (text.clone(), "") }
     let all = if options.ignore_case && !flags.contains("i") { "${flags}i" } else { flags }
-    if all.is_empty() && how != "pattern" { "[\"$how\",${json_string(want)}]" } else { "[\"$how\",${json_string(want)},${json_string(all)}]" }
+    if all.is_empty() && how != "pattern" {
+        "[\"$how\",${json_string(want)}]"
+    } else {
+        "[\"$how\",${json_string(want)},${json_string(all)}]"
+    }
 }
 
 priv fn list_js(how: str, texts: Vec<str>, options: ExpectOptions) -> str {
     "[${std.text.join([check_words_js(how, text, options) for text in texts], ",")}]"
 }
 
-// ---- JavaScript ------------------------------------------------------------------------------
+// ---- JavaScript ----
 
 /// Ready when `look` is not. Tells what `look` saw.
 priv const OPPOSITE_JS: str = r#"(look => async (it, arg, tools) => {
@@ -389,7 +400,7 @@ priv const LOOK_FOR_VALUES: str = r#"(el, arg, { cut, matcher }) => {
   return { state: "other list", what, detail, value: JSON.stringify(wanted.map(([how, want, flags = ""]) => how === "pattern" ? `/${want}/${flags}` : want)) };
 }"#
 
-// ---- States right now ------------------------------------------------------------------------
+// ---- States right now ----
 
 /// Whether a checkbox, a radio button or a switch is checked. Waits only until the element exists,
 /// as do `is_disabled`, `is_editable` and `is_enabled`.
@@ -401,7 +412,6 @@ pub fn Locator.is_disabled(l: Locator) -> bool needs { Browser } fails { Error }
 /// Whether the element is enabled and not `readonly`. What can never be edited is `Error.Selector`.
 pub fn Locator.is_editable(l: Locator) -> bool needs { Browser } fails { Error } { ask_state(l, "is_editable", "editable")? }
 
-/// Whether the element is not disabled.
 pub fn Locator.is_enabled(l: Locator) -> bool needs { Browser } fails { Error } { ask_state(l, "is_enabled", "enabled")? }
 
 priv fn ask_state(l: Locator, action: str, state: str) -> bool needs { Browser } fails { Error } {
@@ -414,7 +424,7 @@ priv const ASK_JS: str = r#"(look => (el, arg, tools) => {
   return now.state === "unusable" ? now : { value: now.state ? "no" : "yes" };
 })"#
 
-// ---- The page --------------------------------------------------------------------------------
+// ---- The page ----
 
 /// What `Page.expect` can wait for. All of them also wait until the document is parsed.
 @derive(std.Eq, std.Show)
@@ -447,7 +457,6 @@ pub fn Page.expect(p: Page, check: PageCheck, options: ExpectOptions = ExpectOpt
     expect_page(p, "expect(${quoted(check.to_string())})", check, options, true)?
 }
 
-/// Waits until `check` does not hold for the page.
 pub fn Page.expect_not(p: Page, check: PageCheck, options: ExpectOptions = ExpectOptions {}) needs { Browser } fails { Error } {
     expect_page(p, "expect_not(${quoted(check.to_string())})", check, options, false)?
 }

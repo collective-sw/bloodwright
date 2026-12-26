@@ -27,9 +27,25 @@ test "network headers find their step of a redirect, early or late" {
     let hop = r#","redirectResponse":{"status":302,"headers":{"Location":"/b"}}"#
     let cases: Vec<Vec<str>> = [
         // As Chrome mostly sends them.
-        [told_sent("1", "http://h/a", ""), told_headers("1", true, "q1"), told_headers("1", false, "a1"), told_sent("1", "http://h/b", "$hop,\"redirectHasExtraInfo\":true"), told_headers("1", true, "q2"), told_headers("1", false, "a2"), told_answer("1", true)],
+        [
+            told_sent("1", "http://h/a", ""),
+            told_headers("1", true, "q1"),
+            told_headers("1", false, "a1"),
+            told_sent("1", "http://h/b", "$hop,\"redirectHasExtraInfo\":true"),
+            told_headers("1", true, "q2"),
+            told_headers("1", false, "a2"),
+            told_answer("1", true)
+        ],
         // Those of the first step are before the request, and those of the last after the answer.
-        [told_headers("1", true, "q1"), told_sent("1", "http://h/a", ""), told_sent("1", "http://h/b", "$hop,\"redirectHasExtraInfo\":true"), told_headers("1", false, "a1"), told_headers("1", true, "q2"), told_answer("1", true), told_headers("1", false, "a2")],
+        [
+            told_headers("1", true, "q1"),
+            told_sent("1", "http://h/a", ""),
+            told_sent("1", "http://h/b", "$hop,\"redirectHasExtraInfo\":true"),
+            told_headers("1", false, "a1"),
+            told_headers("1", true, "q2"),
+            told_answer("1", true),
+            told_headers("1", false, "a2")
+        ],
     ]
     for events in cases {
         provide { std.sys.Clock.Test, Wire.Fake(after_events(events, settled(4))), Browser.Live } {
@@ -119,7 +135,11 @@ test "times count from when Chrome began, and sizes from what went over the netw
 @tag("unit")
 test "bodies: the exact commands, and base64" {
     let posted = event("Network.requestWillBeSent", r#""requestId":"1","loaderId":"L1","request":{"url":"http://h/a","method":"POST","headers":{},"hasPostData":true}"#)
-    let answers: Vec<Canned> = [Canned { method: "Network.getRequestPostData", events: [], result: r#"{"postData":"AP8=","base64Encoded":true}"# }, Canned { method: "Network.getResponseBody", events: [], result: r#"{"body":"AP8B","base64Encoded":true}"# }, Canned { method: "Network.getResponseBody", events: [], result: r#"{"body":"zoë","base64Encoded":false}"# }]
+    let answers: Vec<Canned> = [
+        Canned { method: "Network.getRequestPostData", events: [], result: r#"{"postData":"AP8=","base64Encoded":true}"# },
+        Canned { method: "Network.getResponseBody", events: [], result: r#"{"body":"AP8B","base64Encoded":true}"# },
+        Canned { method: "Network.getResponseBody", events: [], result: r#"{"body":"zoë","base64Encoded":false}"# }
+    ]
     provide { std.sys.Clock.Test, Wire.Fake(after_events([posted, told_answer("1", false), ended("1")], answers)), Browser.Live } {
         let page = test_page().with_timeout(50)
         let _ = Browser.call("S1", "Page.enable", "{}", 100)?

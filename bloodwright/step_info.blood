@@ -2,7 +2,6 @@
 
 namespace bloodwright
 
-/// The step that is under way.
 @derive(Eq, Show)
 pub struct StepInfo {
     pub title: str,
@@ -46,7 +45,9 @@ pub fn skippable_step(name: str, options: StepOptions = StepOptions {}, body: ()
 /// goes on after it. `skip` ends the whole test.
 pub fn skip_step(reason: str = "") needs { Test } fails { Error } {
     let t = Test.state()
-    if !t.open.any({ id => t.steps[id].skippable }) { fail .Check { detail: "skip_step is for the body of skippable_step; to skip the whole test, use skip" } }
+    if !t.open.any({ id => t.steps[id].skippable }) {
+        fail .Check { detail: "skip_step is for the body of skippable_step; to skip the whole test, use skip" }
+    }
     Test.change(.LeaveStep(reason.clone()))
     fail .Skipped { reason: reason.clone() }
 }

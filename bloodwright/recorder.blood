@@ -231,7 +231,7 @@ priv fn recorder_script(mode: str, test_id: str) -> str {
     "$named$RECORDER_JS(${json_string(mode)}, $WITH_TOOLS_JS($PROBE_JS, $PICK_JS, $ROLES_JS))"
 }
 
-// ---- What was recorded -------------------------------------------------------------------------
+// ---- What was recorded ----
 
 /// Something that a person did in a page, or that came of it.
 @derive(Eq, Show)
@@ -307,10 +307,16 @@ pub enum RecorderTool {
 }
 
 priv fn tool_word(tool: RecorderTool) -> str {
-    match tool { .Record => "record", .Off => "off", .Pick => "pick", .ExpectVisible => "visible", .ExpectText => "text", .ExpectValue => "value" }
+    match tool {
+        .Record => "record",
+        .Off => "off",
+        .Pick => "pick",
+        .ExpectVisible => "visible",
+        .ExpectText => "text",
+        .ExpectValue => "value"
+    }
 }
 
-/// How to record.
 @derive(Copy, Eq, Show)
 pub struct RecorderOptions {
     /// What the mouse does to start with.
@@ -384,7 +390,7 @@ priv struct PersonTold {
 @derive(std.Json)
 priv struct ToldChoice { value: str, index: Option<u64> }
 
-// ---- Recording ---------------------------------------------------------------------------------
+// ---- Recording ----
 
 /// Records what a person does in the pages of the context, those that are open and those to come, in all
 /// their frames and pop ups. `CodeRecorder.poll` reads it, and `CodeRecorder.stop` ends it.
@@ -393,7 +399,11 @@ priv struct ToldChoice { value: str, index: Option<u64> }
 /// The pages work as without it and cannot see it. A context has one recorder at a time.
 pub fn Context.record(c: Context, options: RecorderOptions = RecorderOptions {}) -> CodeRecorder needs { Browser } fails { Error } {
     let r = CodeRecorder { context: c.clone(), tool: options.tool, resting: if options.tool is .Record { .Record } else { .Off } }
-    let commands = cdp_recorder_commands(CALL_BINDING, RECORDER_WORLD, recorder_script(tool_word(options.tool), c.options.test_id_attribute))
+    let commands = cdp_recorder_commands(
+        CALL_BINDING,
+        RECORDER_WORLD,
+        recorder_script(tool_word(options.tool), c.options.test_id_attribute)
+    )
     Browser.change_life(.Recording { context: c.id.clone(), commands: commands.clone(), tabs: false })
     let open = Browser.pages(c.id)
     for page in open {
@@ -401,7 +411,15 @@ pub fn Context.record(c: Context, options: RecorderOptions = RecorderOptions {})
     }
     if options.follow_tabs { Browser.change_life(.Recording { context: c.id.clone(), commands, tabs: true }) }
     // These were there before, however they came.
-    for page in open { r.pages.push(RecordedPage { page: page.clone(), fresh: false, quiet: true, downloads: downloads_of(page), index: place_in_history(page) ?? 0 }) }
+    for page in open {
+        r.pages.push(RecordedPage {
+            page: page.clone(),
+            fresh: false,
+            quiet: true,
+            downloads: downloads_of(page),
+            index: place_in_history(page) ?? 0
+        })
+    }
     r.poll()?
     for one in mut r.pages { one.quiet = false }
     r
@@ -441,7 +459,12 @@ pub fn CodeRecorder.poll(mut r: CodeRecorder) needs { Browser } fails { Error } 
             .BindingCall(call) => hear_person(mut r, call)?,
             .Popup(page) => if !r.pages.any({ one => one.page.session == page.session }) { add_page(mut r, page, true) },
             .Dialog(asked) => {
-                if asked.kind != "beforeunload" { let page = page_number(mut r, asked.page); note(mut r, RecordedAction { page, kind: .Dialog { kind: asked.kind.clone(), message: asked.message.clone() } }) }
+                if asked.kind != "beforeunload" {
+                    let page = page_number(mut r, asked.page); note(
+                        mut r,
+                        RecordedAction { page, kind: .Dialog { kind: asked.kind.clone(), message: asked.message.clone() } }
+                    )
+                }
             },
             _ => {},
         }
@@ -461,7 +484,6 @@ pub fn CodeRecorder.watch(mut r: CodeRecorder, ms: u64) needs { Browser } fails 
     r.poll()?
 }
 
-/// What was recorded so far.
 pub fn CodeRecorder.actions(r: CodeRecorder) -> Vec<RecordedAction> { r.actions.clone() }
 
 /// The locator that `RecorderTool.Pick` was used on last, as code. Empty when there is none.
@@ -523,7 +545,7 @@ pub fn CodeRecorder.stop(mut r: CodeRecorder) needs { Browser } fails { Error } 
     r.use_tool(.Off)?
 }
 
-// ---- From what is told to actions --------------------------------------------------------------
+// ---- From what is told to actions ----
 
 /// Adds an action, or a part of the one before.
 priv fn note(mut r: CodeRecorder, move action: RecordedAction) {
@@ -587,7 +609,9 @@ priv fn meet_closes(mut r: CodeRecorder) needs { Browser } {
 
 priv fn hear_person(mut r: CodeRecorder, call: BindingCall) needs { Browser } fails { Error } {
     let json: str = if call.args.is_empty() { "null" } else { call.args[0].clone() }
-    let told = try { std.json.decode<PersonTold>(json)? } catch { bad => fail .Decode { detail: "what the recorder told: ${bad.format()}" } }
+    let told = try { std.json.decode<PersonTold>(json)? } catch { bad =>
+        fail .Decode { detail: "what the recorder told: ${bad.format()}" }
+    }
     let page = page_number(mut r, call.page)
     match told.kind {
         "hello" => return greet(mut r, page, call, told)?,
@@ -613,7 +637,10 @@ priv fn hear_person(mut r: CodeRecorder, call: BindingCall) needs { Browser } fa
         "fill" => .Fill(told.value.clone()),
         "set" => .SetValue(told.value.clone()),
         "press" => .Press(told.key.clone()),
-        "select" => .Select([if one.index is .Some(i) { OptionChoice.Index(i) } else { OptionChoice.Value(one.value.clone()) } for one in told.choices], told.several),
+        "select" => .Select(
+            [if one.index is .Some(i) { OptionChoice.Index(i) } else { OptionChoice.Value(one.value.clone()) } for one in told.choices],
+            told.several
+        ),
         "check" => .Check,
         "uncheck" => .Uncheck,
         "files" => .Files(told.files.clone()),
@@ -673,7 +700,12 @@ priv fn greet(mut r: CodeRecorder, page: u64, call: BindingCall, told: PersonTol
     let session = r.pages[page].page.session.clone()
     // The frames that have a process of their own can come before the page that they are in.
     r.documents.retain({ one => one.session != call.session || (one.scope != call.scope && !told.main) })
-    let document = RecordedDocument { page: session, session: call.session.clone(), scope: call.scope, into: if told.rest { way_into(call, 0) } else { "" } }
+    let document = RecordedDocument {
+        page: session,
+        session: call.session.clone(),
+        scope: call.scope,
+        into: if told.rest { way_into(call, 0) } else { "" }
+    }
     if set_mode(document, r.tool)? { r.documents.push(document) }
     // The scripts of a recording that is over still come with each document, after the first.
     if told.how == "again" { return }

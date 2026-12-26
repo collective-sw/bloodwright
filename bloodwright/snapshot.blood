@@ -7,7 +7,6 @@
 
 namespace bloodwright
 
-/// Where snapshots are and how they are taken and compared.
 pub struct SnapshotOptions {
     /// The folder of the baselines. Empty: `$BLOODWRIGHT_SNAPSHOT_DIR`.
     pub dir: str = "",
@@ -64,7 +63,10 @@ pub fn Page.expect_not_screenshot(p: Page, name: str, options: SnapshotOptions =
     let baseline = read_unwanted(place)?
     let shot = shot_of_snapshot(with_style_files(name, place.options)?)
     check_subject(.Page(p.clone()), shot)?
-    let wait = Wait { heeds: heeds_overlays(p.session, "expect_not_screenshot"), ..wait_start("expect_not_screenshot", json_string(name), page_check_time(p)) }
+    let wait = Wait {
+        heeds: heeds_overlays(p.session, "expect_not_screenshot"),
+        ..wait_start("expect_not_screenshot", json_string(name), page_check_time(p))
+    }
     await_other(.Page(p.clone()), wait, shot, baseline, place.options.compare)?
 }
 
@@ -75,7 +77,10 @@ priv fn read_unwanted_file(place: Place, call: str) -> Vec<u8> needs { std.sys.F
     let stored = std.bytes.Bytes.new()
     match try std.sys.Fs.read_into(place.baseline, mut stored) {
         .Ok(_) => stored.into_vec(),
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => fail .Snapshot { name: place.name.clone(), detail: "there is no baseline ${place.baseline}, and $call does not write one" },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => fail .Snapshot {
+            name: place.name.clone(),
+            detail: "there is no baseline ${place.baseline}, and $call does not write one"
+        },
         .Err(e) => fail .Snapshot { name: place.name.clone(), detail: "could not read ${place.baseline}: ${e.kind.message()}" },
     }
 }
@@ -88,8 +93,9 @@ priv fn read_unwanted(place: Place) -> Unwanted needs { std.sys.Fs } fails { Err
     }
 }
 
-/// Takes pictures until one differs from the baseline.
-priv fn await_other(s: Subject, move wait: Wait, shot: Shot, baseline: Unwanted, options: CompareOptions) needs { Browser } fails { Error } {
+priv fn await_other(s: Subject, move wait: Wait, shot: Shot, baseline: Unwanted, options: CompareOptions)
+    needs { Browser } fails { Error }
+{
     let page = page_of(s)
     defer undress(page, shot)
     loop {
@@ -100,7 +106,10 @@ priv fn await_other(s: Subject, move wait: Wait, shot: Shot, baseline: Unwanted,
         if !compare(baseline.image, taken, options).equal { return }
         match try wait_retry(mut wait, "") {
             .Ok(_) => {},
-            .Err(.Timeout { waited_ms, .. }) => fail .Snapshot { name: baseline.name.clone(), detail: "the image looked like the baseline ${baseline.path} for ${waited_ms}ms, and it should not" },
+            .Err(.Timeout { waited_ms, .. }) => fail .Snapshot {
+                name: baseline.name.clone(),
+                detail: "the image looked like the baseline ${baseline.path} for ${waited_ms}ms, and it should not"
+            },
             .Err(e) => fail e,
         }
     }
@@ -112,7 +121,9 @@ priv fn await_other(s: Subject, move wait: Wait, shot: Shot, baseline: Unwanted,
 /// `BLOODWRIGHT_UPDATE_SNAPSHOTS=1` it writes a missing baseline, replaces one that differs, and
 /// does not fail. A mismatch writes the expected image, the actual one and their difference to
 /// `SnapshotOptions.results_dir`.
-pub fn Png.expect_snapshot(p: Png, name: str, options: SnapshotOptions = SnapshotOptions {}) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+pub fn Png.expect_snapshot(p: Png, name: str, options: SnapshotOptions = SnapshotOptions {})
+    needs { std.sys.Fs, std.sys.Env } fails { Error }
+{
     let place = find_place(name, ".png", options, .Snapshot)?
     if place.ignored { return }
     settle_image(place, p)?
@@ -120,7 +131,9 @@ pub fn Png.expect_snapshot(p: Png, name: str, options: SnapshotOptions = Snapsho
 
 /// Fails unless `text` equals the baseline `<name>.txt`, to the last byte. The error shows the
 /// lines that differ. Missing baselines, updates and mismatches go as in `Png.expect_snapshot`.
-pub fn expect_snapshot(name: str, text: str, options: SnapshotOptions = SnapshotOptions {}) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+pub fn expect_snapshot(name: str, text: str, options: SnapshotOptions = SnapshotOptions {})
+    needs { std.sys.Fs, std.sys.Env } fails { Error }
+{
     let place = find_place(name, ".txt", options, .Snapshot)?
     if place.ignored { return }
     let actual: [u8] = text
@@ -149,7 +162,10 @@ pub fn Locator.expect_aria_snapshot(l: Locator, name: str, options: SnapshotOpti
         return
     }
     let .Some(stored) = load_baseline(place, "")? else { return }
-    let template = std.text.from_utf8_slice(stored) ?? fail .Snapshot { name: place.name.clone(), detail: "the baseline ${place.baseline} is not text" }
+    let template = std.text.from_utf8_slice(stored) ?? fail .Snapshot {
+        name: place.name.clone(),
+        detail: "the baseline ${place.baseline} is not text"
+    }
     match try l.expect(.AriaSnapshot(template.clone())) {
         .Ok(_) => if place.update != .All { return },
         .Err(.Timeout { last, .. }) if last.starts_with("the aria snapshot was") => {},
@@ -175,18 +191,29 @@ pub fn Locator.expect_not_aria_snapshot(l: Locator, name: str, options: Snapshot
 {
     let place = find_place(name, ".aria.yml", owned(options), .Aria)?
     if place.ignored { return }
-    let template = std.text.from_utf8_slice(read_unwanted_file(place, "expect_not_aria_snapshot")?) ?? fail .Snapshot { name: place.name.clone(), detail: "the baseline ${place.baseline} is not text" }
+    let template = std.text.from_utf8_slice(read_unwanted_file(place, "expect_not_aria_snapshot")?) ?? fail .Snapshot {
+        name: place.name.clone(),
+        detail: "the baseline ${place.baseline} is not text"
+    }
     match try l.expect_not(.AriaSnapshot(template.clone())) {
         .Ok(_) => {},
-        .Err(.Timeout { waited_ms, last, .. }) if last.starts_with("the aria snapshot was") => fail .Snapshot { name: place.name.clone(), detail: "the aria snapshot fitted the baseline ${place.baseline} for ${waited_ms}ms, and it should not" },
-        .Err(.Selector { detail, .. }) if detail.starts_with("not an aria snapshot") => fail .Snapshot { name: place.name.clone(), detail: "the baseline ${place.baseline} is ${detail}" },
+        .Err(.Timeout { waited_ms, last, .. }) if last.starts_with("the aria snapshot was") => fail .Snapshot {
+            name: place.name.clone(),
+            detail: "the aria snapshot fitted the baseline ${place.baseline} for ${waited_ms}ms, and it should not"
+        },
+        .Err(.Selector { detail, .. }) if detail.starts_with("not an aria snapshot") => fail .Snapshot {
+            name: place.name.clone(),
+            detail: "the baseline ${place.baseline} is ${detail}"
+        },
         .Err(e) => fail e.clone(),
     }
 }
 
 /// Fails unless `bytes` equal the baseline `<name>.bin`. Missing baselines, updates and mismatches
 /// go as in `Png.expect_snapshot`, but there is no file with the difference.
-pub fn expect_bytes_snapshot(name: str, bytes: [u8], options: SnapshotOptions = SnapshotOptions {}) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+pub fn expect_bytes_snapshot(name: str, bytes: [u8], options: SnapshotOptions = SnapshotOptions {})
+    needs { std.sys.Fs, std.sys.Env } fails { Error }
+{
     let place = find_place(name, ".bin", options, .Snapshot)?
     if place.ignored { return }
     let .Some(stored) = load_baseline(place, bytes)? else { return }
@@ -196,11 +223,20 @@ pub fn expect_bytes_snapshot(name: str, bytes: [u8], options: SnapshotOptions = 
     reject(place, "the bytes differ from the baseline from position $same on (${bytes.len()} bytes, expected ${stored.len()})", stored, bytes, .None)?
 }
 
-// ---- Baselines and result files --------------------------------------------------------------
+// ---- Baselines and result files ----
 
 /// The files of one snapshot, whether this run may replace its baseline, and what the call and the project
 /// come to together. `ignored`: the project has no snapshots, so there is nothing to do.
-priv struct Place { name: str, baseline: str, results: str, stem: str, ending: str, update: UpdateMode, options: SnapshotOptions, ignored: bool }
+priv struct Place {
+    name: str,
+    baseline: str,
+    results: str,
+    stem: str,
+    ending: str,
+    update: UpdateMode,
+    options: SnapshotOptions,
+    ignored: bool
+}
 
 priv fn Place.replaces(p: Place) -> bool { p.update == .All || p.update == .Changed }
 
@@ -215,19 +251,46 @@ priv fn find_place(name: str, ending: str, options: SnapshotOptions, kind: Snaps
     let rules = read_project(std.sys.Env.var_non_empty("BLOODWRIGHT_PROJECT_OPTIONS") ?? "")?.snapshots
     let own = ruled(options, rules, kind)
     let update = update_mode(name, rules.update)?
-    if rules.ignored { return Place { name: name.clone(), baseline: "", results: "", stem, ending: ending.clone(), update, options: own, ignored: true } }
+    if rules.ignored {
+        return Place { name: name.clone(), baseline: "", results: "", stem, ending: ending.clone(), update, options: own, ignored: true }
+    }
     let template = template_for(rules, kind)
     let said_dir = !options.dir.is_empty() && !options.owner.lends_dir
     // A call that names a folder is not sent to another one.
     if !template.is_empty() && (!said_dir || template.contains("snapshotDir}")) {
-        let values = TemplateValues { owner: options.owner.clone(), test_dir: rules.test_dir.clone(), dir, project: std.sys.Env.var_non_empty("BLOODWRIGHT_PROJECT") ?? "", arg: stem.clone(), ext: ending.clone() }
-        let baseline = match fill_template(template, values) { .Ok(path) => path.clone(), .Err(why) => fail .Snapshot { name: name.clone(), detail: "$template: $why" } }
-        let results = if options.results_dir.is_empty() { std.path.join(std.path.parent(baseline) ?? "", "failures") } else { options.results_dir.clone() }
+        let values = TemplateValues {
+            owner: options.owner.clone(),
+            test_dir: rules.test_dir.clone(),
+            dir,
+            project: std.sys.Env.var_non_empty("BLOODWRIGHT_PROJECT") ?? "",
+            arg: stem.clone(),
+            ext: ending.clone()
+        }
+        let baseline = match fill_template(template, values) {
+            .Ok(path) => path.clone(),
+            .Err(why) => fail .Snapshot { name: name.clone(), detail: "$template: $why" }
+        }
+        let results = if options.results_dir.is_empty() {
+            std.path.join(std.path.parent(baseline) ?? "", "failures")
+        } else {
+            options.results_dir.clone()
+        }
         return Place { name: name.clone(), baseline, results, stem, ending: ending.clone(), update, options: own, ignored: false }
     }
-    if dir.is_empty() { fail .Snapshot { name: name.clone(), detail: "no snapshot folder; set SnapshotOptions.dir or BLOODWRIGHT_SNAPSHOT_DIR" } }
+    if dir.is_empty() {
+        fail .Snapshot { name: name.clone(), detail: "no snapshot folder; set SnapshotOptions.dir or BLOODWRIGHT_SNAPSHOT_DIR" }
+    }
     let results = if options.results_dir.is_empty() { std.path.join(dir, "failures") } else { options.results_dir.clone() }
-    Place { name: name.clone(), baseline: std.path.join(dir, "$stem$ending"), results, stem, ending: ending.clone(), update, options: own, ignored: false }
+    Place {
+        name: name.clone(),
+        baseline: std.path.join(dir, "$stem$ending"),
+        results,
+        stem,
+        ending: ending.clone(),
+        update,
+        options: own,
+        ignored: false
+    }
 }
 
 /// Whether `name` stays in its folder and can be typed.
@@ -250,7 +313,9 @@ priv fn load_baseline(place: Place, actual: [u8]) -> Option<Vec<u8>> needs { std
         .Err(std.sys.IoError { kind: .NotFound, .. }) => {},
         .Err(e) => fail .Snapshot { name: place.name.clone(), detail: "could not read ${place.baseline}: ${e.kind.message()}" },
     }
-    if place.update == .Nothing { fail .Snapshot { name: place.name.clone(), detail: "there is no baseline ${place.baseline}, and this run writes none, because updateSnapshots is \"none\"" } }
+    if place.update == .Nothing {
+        fail .Snapshot { name: place.name.clone(), detail: "there is no baseline ${place.baseline}, and this run writes none, because updateSnapshots is \"none\"" }
+    }
     write_file(place, place.baseline, actual)?
     if place.replaces() { return .None }
     fail .Snapshot { name: place.name.clone(), detail: "there was no baseline, so this run wrote ${place.baseline}. Check it, keep it, and run again" }
@@ -285,7 +350,7 @@ priv fn write_file(place: Place, path: str, bytes: [u8]) needs { std.sys.Fs } fa
     }
 }
 
-// ---- Images ----------------------------------------------------------------------------------
+// ---- Images ----
 
 priv fn settle_image(place: Place, shot: Png) needs { std.sys.Fs } fails { Error } {
     let actual = shot.decode()?
@@ -310,7 +375,6 @@ priv fn settle_image(place: Place, shot: Png) needs { std.sys.Fs } fails { Error
     reject(place, image_difference(expected, actual, found), stored, shot.bytes, diff)?
 }
 
-/// The reason for a mismatch.
 priv fn image_difference(expected: Image, actual: Image, found: Comparison) -> str {
     let total = std.num.max(expected.width(), actual.width()) * std.num.max(expected.height(), actual.height())
     let count = "${found.different_pixels} of $total pixels (${percent(found.different_pixels, total)}) differ from the baseline"
@@ -326,10 +390,12 @@ priv fn percent(part: u64, total: u64) -> str {
     "${hundredths / 100}.${rest / 10}${rest % 10}%"
 }
 
-/// Takes screenshots until two in a row are the same.
 priv fn steady_screenshot(p: Page, name: str, shot: Shot) -> Png needs { Browser } fails { Error } {
     check_subject(.Page(p.clone()), shot)?
-    let wait = Wait { heeds: heeds_overlays(p.session, "expect_screenshot"), ..wait_start("expect_screenshot", json_string(name), page_check_time(p)) }
+    let wait = Wait {
+        heeds: heeds_overlays(p.session, "expect_screenshot"),
+        ..wait_start("expect_screenshot", json_string(name), page_check_time(p))
+    }
     defer undress(p, shot)
     let previous: Vec<u8> = []
     loop {
@@ -411,7 +477,6 @@ priv const FREEZE_JS: str = r#"(async (stopMotion, hideCaret, patience) => {
   return Promise.race([fonts, new Promise(done => (globalThis.__bloodwrightClock?.after ?? setTimeout)(done, patience, false))]);
 })"#
 
-/// Undoes `FREEZE_JS`.
 priv const THAW_JS: str = r#"(() => {
   const key = Symbol.for("bloodwright.held"), held = document[key];
   if (!held) return;
@@ -423,7 +488,7 @@ priv const THAW_JS: str = r#"(() => {
   }
 })()"#
 
-// ---- Text ------------------------------------------------------------------------------------
+// ---- Text ----
 
 /// The lines of two texts that differ, ready to print: `line 3:`, then `- ` and the expected lines,
 /// then `+ ` and the actual ones. `changed` counts a replaced line once.
@@ -500,7 +565,11 @@ priv fn common_lines(a: [str], b: [str]) -> Vec<(u64, u64)> {
         let j = b.len()
         while j > 0 {
             j -= 1
-            best[i * wide + j] = if a[i] == b[j] { best[(i + 1) * wide + j + 1] + 1 } else { std.num.max(best[(i + 1) * wide + j], best[i * wide + j + 1]) }
+            best[i * wide + j] = if a[i] == b[j] {
+                best[(i + 1) * wide + j + 1] + 1
+            } else {
+                std.num.max(best[(i + 1) * wide + j], best[i * wide + j + 1])
+            }
         }
     }
     let j: u64 = 0

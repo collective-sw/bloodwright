@@ -26,7 +26,9 @@ fn sent_to(method: str) -> Vec<str> needs { Wire.FakeControl } fails { std.json.
 @tag("unit")
 test "settings of a context reach its open pages and those to come, and cost nothing else" {
     let more: Vec<str> = []
-    for method in ["Network.setExtraHTTPHeaders", "Network.emulateNetworkConditions", "Security.setIgnoreCertificateErrors", "Page.setBypassCSP", "Page.addScriptToEvaluateOnNewDocument", "Fetch.enable"] { for _ in 0..3 { more.push(method.clone()) } }
+    for method in ["Network.setExtraHTTPHeaders", "Network.emulateNetworkConditions", "Security.setIgnoreCertificateErrors", "Page.setBypassCSP", "Page.addScriptToEvaluateOnNewDocument", "Fetch.enable"] {
+        for _ in 0..3 { more.push(method.clone()) }
+    }
     provide { std.sys.Clock.Test, Wire.Fake(with_pages(2, more)), Browser.Live } {
         let context = new_context()?
         let _ = context.new_page()?
@@ -57,7 +59,11 @@ test "a page of a context without settings gets no command for them" {
         let _ = new_context()?.new_page()?
         let sent = [std.json.Cursor.new(frame).field("method")?.as_str()? for frame in Wire.FakeControl.sent()]
         // Those of every page: the question for new pages, the page itself, and what the log of events needs.
-        assert sent == ["Target.createBrowserContext", "Target.setDiscoverTargets", "Target.createTarget", "Target.attachToTarget", "Page.enable", "Page.setLifecycleEventsEnabled", "Network.enable", "Runtime.enable", "Log.enable", "Target.setAutoAttach"]
+        assert sent == [
+            "Target.createBrowserContext", "Target.setDiscoverTargets", "Target.createTarget",
+            "Target.attachToTarget", "Page.enable", "Page.setLifecycleEventsEnabled", "Network.enable",
+            "Runtime.enable", "Log.enable", "Target.setAutoAttach"
+        ]
     }
 }
 

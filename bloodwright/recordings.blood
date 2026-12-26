@@ -19,7 +19,6 @@ pub enum RecordingMode {
     RetainOnFirstFailure,
 }
 
-/// What to record around a test.
 @derive(Eq, Show)
 pub struct RecordingPlan {
     pub trace: RecordingMode = .Off,
@@ -48,7 +47,6 @@ pub enum RecordingEnd {
 @derive(Eq, Show)
 pub struct RecordedFile { pub name: str, pub path: str, pub content_type: str }
 
-/// The recordings that run around a test, until `finish`.
 pub struct TestRecordings { priv context: Context, priv trace: RecordingMode, priv video: RecordingMode }
 
 /// Starts the recordings of `plan` for a context that was just opened. What the modes do not want this
@@ -58,8 +56,12 @@ pub struct TestRecordings { priv context: Context, priv trace: RecordingMode, pr
 pub fn Context.start_recordings(c: Context, plan: RecordingPlan) -> TestRecordings needs { Browser } fails { Error } {
     let (trace, video) = (started_mode(plan.trace, plan.retry), started_mode(plan.video, plan.retry))
     let owner = Browser.page_state(settings_key(c))
-    if trace != .Off && owner.taped.is_some() { fail .Protocol { method: "start_recordings", detail: "the context is recorded already; stop its tracing first" } }
-    if video != .Off && owner.filmed.is_some() { fail .Protocol { method: "start_recordings", detail: "the context has videos already, from record_video" } }
+    if trace != .Off && owner.taped.is_some() {
+        fail .Protocol { method: "start_recordings", detail: "the context is recorded already; stop its tracing first" }
+    }
+    if video != .Off && owner.filmed.is_some() {
+        fail .Protocol { method: "start_recordings", detail: "the context has videos already, from record_video" }
+    }
     // The size is looked at before anything runs.
     if video != .Off { film_context(c, VideoRecording { dir: "", size: plan.video_size, format: plan.video_format })? }
     if trace != .Off { c.tracing().start(TraceRecording { screenshots: true, snapshots: true, title: plan.title.clone() })? }
@@ -72,7 +74,11 @@ pub fn Context.start_recordings(c: Context, plan: RecordingPlan) -> TestRecordin
 /// Call it before the context is closed. What is dropped is never written, and then this does not fail.
 /// The recordings are over also when a file cannot be written. Only their owner can read the files.
 pub fn TestRecordings.finish(move r: TestRecordings, end: RecordingEnd) -> Vec<RecordedFile> needs { Browser, std.sys.Fs } fails { Error } {
-    let (folder, failed) = match end { .Passed { folder } => (folder.clone(), false), .Failed { folder } => (folder.clone(), true), .Drop => ("", false) }
+    let (folder, failed) = match end {
+        .Passed { folder } => (folder.clone(), false),
+        .Failed { folder } => (folder.clone(), true),
+        .Drop => ("", false)
+    }
     let drops = end is .Drop
     let (trace, video) = (!drops && is_kept(r.trace, failed), !drops && is_kept(r.video, failed))
     if (trace || video) && folder.is_empty() {
@@ -95,7 +101,9 @@ priv fn is_kept(mode: RecordingMode, failed: bool) -> bool {
     match mode { .Off => false, .On | .OnFirstRetry | .OnAllRetries => true, .RetainOnFailure | .RetainOnFirstFailure => failed }
 }
 
-priv fn end_both(r: TestRecordings, folder: str, trace: bool, video: bool) -> Vec<RecordedFile> needs { Browser, std.sys.Fs } fails { Error } {
+priv fn end_both(r: TestRecordings, folder: str, trace: bool, video: bool) -> Vec<RecordedFile>
+    needs { Browser, std.sys.Fs } fails { Error }
+{
     let files: Vec<RecordedFile> = []
     let zip_file = if trace { std.path.join(folder, "trace.zip") } else { "" }
     let traced: Result<(), Error> = if r.trace == .Off { .Ok(()) } else { try r.context.tracing().stop(zip_file) }
@@ -106,10 +114,11 @@ priv fn end_both(r: TestRecordings, folder: str, trace: bool, video: bool) -> Ve
     files
 }
 
-/// Ends the videos of a context, and writes them if they are wanted.
 priv fn end_film(c: Context, folder: str, wanted: bool) -> Vec<RecordedFile> needs { Browser, std.sys.Fs } fails { Error } {
     let key = settings_key(c)
-    let .Some(state) = Browser.page_state(key).filmed else { fail .Protocol { method: "recordings.finish", detail: "the videos are gone, because the context was closed before" } }
+    let .Some(state) = Browser.page_state(key).filmed else {
+        fail .Protocol { method: "recordings.finish", detail: "the videos are gone, because the context was closed before" }
+    }
     let written: Result<Vec<RecordedFile>, Error> = if wanted { try write_films(key, state.format, folder) } else { .Ok([]) }
     Browser.change_page(key, .Filmed(.None))
     Browser.tape(.ReelsOver(key.clone()))

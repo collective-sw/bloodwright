@@ -15,13 +15,31 @@ priv const MIN_ANSWER_MS: u64 = 1_000
 /// has looked and what it saw last. `heeds`: the handlers of `overlays.blood` run before each look.
 /// `steady`: the first two pauses are as long as the others. `waited_ms`: how much of the next pause
 /// the page has waited already, with `PATIENT_JS`.
-priv struct Wait { action: str, target: str, timeout_ms: u64, deadline: u64, pause_ms: u64 = 50, checks: u64, seen: str, heeds: bool = false, steady: bool = false, waited_ms: u64 = 0 }
+priv struct Wait {
+    action: str,
+    target: str,
+    timeout_ms: u64,
+    deadline: u64,
+    pause_ms: u64 = 50,
+    checks: u64,
+    seen: str,
+    heeds: bool = false,
+    steady: bool = false,
+    waited_ms: u64 = 0
+}
 
 /// Starts the clock. `target` is empty or reads like the call that made the locator.
 priv fn wait_start(action: str, target: str, timeout_ms: u64) -> Wait needs { Browser } {
     step_before(action, target)
     tape_wait(action, target)
-    Wait { action: action.clone(), target: target.clone(), timeout_ms, deadline: Browser.now_ms().saturating_add(timeout_ms), checks: 0, seen: "" }
+    Wait {
+        action: action.clone(),
+        target: target.clone(),
+        timeout_ms,
+        deadline: Browser.now_ms().saturating_add(timeout_ms),
+        checks: 0,
+        seen: ""
+    }
 }
 
 /// Runs the probe `js` until it is ready: at once, then after 20, 20 and from then on `pause_ms`.
@@ -50,7 +68,11 @@ priv fn wait_look(mut w: Wait, session: str, js: str, patient: bool) -> Probe ne
         let r = try look_across(w, session, js, patient)
         let unanswered = match move r {
             .Ok(probe) => return probe.clone(),
-            .Err(.Timeout { .. }) => if w.seen.is_empty() { "the page did not answer" } else { "${w.seen}, and then the page did not answer" },
+            .Err(.Timeout { .. }) => if w.seen.is_empty() {
+                "the page did not answer"
+            } else {
+                "${w.seen}, and then the page did not answer"
+            },
             .Err(e) => if is_context_lost(e) { "the page was navigating" } else { fail during(w, e, "") },
         }
         wait_retry(mut w, unanswered)?
@@ -112,7 +134,9 @@ priv fn look_in(w: Wait, session: str, js: str, patient: bool) -> Probe needs { 
 /// Asks `js` once, after the JavaScript `first`. With time `left` of the wait, the page waits by itself
 /// for a better answer.
 priv fn look_once(w: Wait, session: str, js: str, left: u64, first: str = "") -> Option<str> needs { Browser } fails { Error } {
-    if !first.is_empty() { return cdp_evaluate(session, "($first, ${if left > 0 { patient_js(w, js, left) } else { js.clone() }})", answer_time(w))? }
+    if !first.is_empty() {
+        return cdp_evaluate(session, "($first, ${if left > 0 { patient_js(w, js, left) } else { js.clone() }})", answer_time(w))?
+    }
     if left > 0 { cdp_evaluate(session, patient_js(w, js, left), answer_time(w))? } else { cdp_evaluate(session, js, answer_time(w))? }
 }
 
@@ -149,7 +173,12 @@ priv fn wait_retry(mut w: Wait, last: str) needs { Browser } fails { Error } {
     w.waited_ms = 0
     if now >= w.deadline && waited == 0 {
         let times = if w.checks == 1 { "time" } else { "times" }
-        fail tape_failed(Error.Timeout { action: w.action.clone(), target: w.target.clone(), waited_ms: w.timeout_ms, last: "$last (checked ${w.checks} $times)" })
+        fail tape_failed(Error.Timeout {
+            action: w.action.clone(),
+            target: w.target.clone(),
+            waited_ms: w.timeout_ms,
+            last: "$last (checked ${w.checks} $times)"
+        })
     }
     w.seen = last.clone()
     let pause = std.num.min(next_pause(w).saturating_sub(waited), w.deadline.saturating_sub(now))
@@ -167,7 +196,13 @@ priv fn read_probe(w: Wait, json: str) -> Probe needs { Browser } fails { Error 
         _ => return probe,
     }
     // A wait of the page has only its argument as target.
-    let target = if w.target.is_empty() { w.action.clone() } else if w.target.starts_with("\"") { "${w.action}(${w.target})" } else { w.target.clone() }
+    let target = if w.target.is_empty() {
+        w.action.clone()
+    } else if w.target.starts_with("\"") {
+        "${w.action}(${w.target})"
+    } else {
+        w.target.clone()
+    }
     fail tape_failed(Error.Selector { target, detail: why })
 }
 

@@ -63,7 +63,11 @@ priv fn ci_info() -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
         ])
     }
     if !env_text("JENKINS_URL").is_empty() && !env_text("BUILD_URL").is_empty() {
-        return texts_object([("commitHref", env_text("BUILD_URL")), ("commitHash", env_text("GIT_COMMIT")), ("branch", env_text("GIT_BRANCH"))])
+        return texts_object([
+            ("commitHref", env_text("BUILD_URL")),
+            ("commitHash", env_text("GIT_COMMIT")),
+            ("branch", env_text("GIT_BRANCH"))
+        ])
     }
     std.json.Value.Null
 }
@@ -81,10 +85,18 @@ priv fn git_text(root: str, words: Vec<str>) -> str needs { std.sys.Process } {
 /// The last commit, or null outside of a repository.
 priv fn commit_info(root: str) -> std.json.Value needs { std.sys.Process } {
     // The body comes last, because it alone can have more than one line.
-    let lines = git_text(root, ["log", "-1", "--no-show-signature", "--pretty=format:%H%n%h%n%s%n%an%n%ae%n%at%n%cn%n%ce%n%ct%n%B"]).split("\n")
+    let lines = git_text(
+        root,
+        ["log", "-1", "--no-show-signature", "--pretty=format:%H%n%h%n%s%n%an%n%ae%n%at%n%cn%n%ce%n%ct%n%B"]
+    ).split("\n")
     if lines.len() < 10 { return std.json.Value.Null }
     let body: Vec<str> = [lines[i].clone() for i in 9..lines.len()]
-    let out = texts_object([("shortHash", lines[1].clone()), ("hash", lines[0].clone()), ("subject", lines[2].clone()), ("body", std.text.join(body, "\n"))])
+    let out = texts_object([
+        ("shortHash", lines[1].clone()),
+        ("hash", lines[0].clone()),
+        ("subject", lines[2].clone()),
+        ("body", std.text.join(body, "\n"))
+    ])
     out = with_member(out, "author", person(lines[3], lines[4], lines[5]))
     out = with_member(out, "committer", person(lines[6], lines[7], lines[8]))
     with_member(out, "branch", .Str { value: git_text(root, ["rev-parse", "--abbrev-ref", "HEAD"]) })

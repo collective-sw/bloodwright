@@ -6,17 +6,17 @@
 
 namespace bloodwright
 
-/// Whether a session name is that of a frame.
 priv fn is_in_frame(session: str) -> bool { index_of(session, "/").is_some() }
 
-/// The frame `id` of the page behind `page`.
 priv fn known_frame(frames: Vec<FrameState>, id: str) -> FrameState fails { Error } {
     for state in frames { if state.id == id { return state.clone() } }
     fail cdp_context_lost()
 }
 
 /// The session of a frame, which for the main one is that of the page.
-priv fn session_of(page: str, state: FrameState) -> str { if state.parent.is_empty() { page.clone() } else { frame_session(page, state.id) } }
+priv fn session_of(page: str, state: FrameState) -> str {
+    if state.parent.is_empty() { page.clone() } else { frame_session(page, state.id) }
+}
 
 /// The frames around the document of `session` that have to be asked for their place, from the inside to
 /// the outside: each with the session of the document around it. Empty for the page itself.
@@ -50,7 +50,6 @@ priv fn frames_around(session: str) -> Vec<(str, str)> needs { Browser } fails {
     way
 }
 
-/// How many frames up the scripts of a document can look.
 priv const CLIMB_JS: str = "(() => { let steps = 0, view = window; for (; view.frameElement; steps++) view = view.parent; return steps })()"
 
 /// Where the places start that a look in `session` tells, in the window of the page. Does not scroll.
@@ -81,7 +80,9 @@ priv fn show_in_window(session: str, x: f64, y: f64) needs { Browser } fails { E
 /// into a frame of another site, and that one went away or stayed covered. All else fails.
 priv fn retry_in_frame(mut w: Wait, l: Locator, found: Probe, e: Error) needs { Browser } fails { Error } {
     if found.session != l.session {
-        if e is .Protocol { detail, .. } && detail == FRAME_COVERED { return wait_retry(mut w, "another element of the page covered the frame")? }
+        if e is .Protocol { detail, .. } && detail == FRAME_COVERED {
+            return wait_retry(mut w, "another element of the page covered the frame")?
+        }
         if is_context_lost(e) || is_detached_error(e) { return wait_retry(mut w, "the frame was going to another document")? }
     }
     fail during(w, e, NO_REPLY)

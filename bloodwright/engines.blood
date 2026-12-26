@@ -7,7 +7,10 @@
 namespace bloodwright
 
 /// The names that `locator` knows itself, and those of Playwright that mean something there.
-priv const TAKEN_ENGINES: [str; 13] = ["css", "xpath", "text", "id", "role", "nth", "visible", "data-testid", "data-test-id", "data-test", "_react", "_vue", "aria-ref"]
+priv const TAKEN_ENGINES: [str; 13] = [
+    "css", "xpath", "text", "id", "role", "nth", "visible", "data-testid", "data-test-id", "data-test", "_react",
+    "_vue", "aria-ref"
+]
 
 /// Adds a way to find elements, for all pages and frames of this browser connection.
 ///
@@ -36,7 +39,6 @@ pub fn register_selector(name: str, script: str) needs { Browser } fails { Error
     Browser.change_life(.EngineAdded { name: name.clone(), script: script.clone() })
 }
 
-/// As `register_selector`, with the script of the file at `path`.
 pub fn register_selector_file(name: str, path: str) needs { Browser, std.sys.Fs } fails { Error } {
     register_selector(name, tag_file("register_selector_file", path)?)?
 }

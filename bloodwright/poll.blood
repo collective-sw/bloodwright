@@ -16,12 +16,17 @@ pub struct PollOptions {
     pub message: str = "",
 }
 
-/// The tries of one call.
 priv struct Tries { call: str, message: str, intervals: Vec<u64>, timeout_ms: u64, deadline: u64, count: u64 = 0 }
 
 priv fn new_tries(call: str, options: PollOptions, usual_ms: u64) -> Tries needs { Browser } {
     let timeout_ms = options.timeout_ms ?? usual_ms
-    Tries { call: call.clone(), message: options.message.clone(), intervals: options.intervals_ms.clone(), timeout_ms, deadline: Browser.now_ms().saturating_add(timeout_ms) }
+    Tries {
+        call: call.clone(),
+        message: options.message.clone(),
+        intervals: options.intervals_ms.clone(),
+        timeout_ms,
+        deadline: Browser.now_ms().saturating_add(timeout_ms)
+    }
 }
 
 /// Pauses before the next try. When the time is up it fails, and `last` tells what the last try saw. The
@@ -32,14 +37,24 @@ priv fn next_try(mut t: Tries, last: str) needs { Browser } fails { Error } {
     let left = if t.timeout_ms == 0 { 0xFFFF_FFFF_FFFF } else { t.deadline.saturating_sub(now) }
     if left == 0 {
         let times = if t.count == 1 { "time" } else { "times" }
-        fail .Timeout { action: if t.message.is_empty() { t.call.clone() } else { "${t.message}: ${t.call}" }, target: "", waited_ms: t.timeout_ms, last: "$last (tried ${t.count} $times)" }
+        fail .Timeout {
+            action: if t.message.is_empty() { t.call.clone() } else { "${t.message}: ${t.call}" },
+            target: "",
+            waited_ms: t.timeout_ms,
+            last: "$last (tried ${t.count} $times)"
+        }
     }
     let pause = if t.intervals.is_empty() { 100 } else { t.intervals[std.num.min(t.count, t.intervals.len()) - 1] }
     // Without a pause, a page would never get to say anything.
     match try Browser.pause(std.num.min(std.num.max(pause, 1), left)) {
         .Ok(_) => {},
         // The test is over, or a step of it.
-        .Err(.Timeout { action, waited_ms, .. }) => fail .Timeout { action: action.clone(), target: "", waited_ms, last: "${t.call} went on: $last" },
+        .Err(.Timeout { action, waited_ms, .. }) => fail .Timeout {
+            action: action.clone(),
+            target: "",
+            waited_ms,
+            last: "${t.call} went on: $last"
+        },
         .Err(e) => fail e.clone(),
     }
 }
@@ -49,7 +64,9 @@ priv fn next_try(mut t: Tries, last: str) needs { Browser } fails { Error } {
 ///     bloodwright.poll({ n => n > 2 }) { page.eval<u64>("items.length")? }?
 ///
 /// A failure of `read` is not tried again. `to_pass` is for that.
-pub fn poll<T: std.Show>(holds: T -> bool, options: PollOptions = PollOptions {}, read: () -> T fails E) -> T needs { Browser } fails { Error, E } {
+pub fn poll<T: std.Show>(holds: T -> bool, options: PollOptions = PollOptions {}, read: () -> T fails E) -> T
+    needs { Browser } fails { Error, E }
+{
     let tries = new_tries("poll", options, Browser.test_rules().times.timeout_ms ?? DEFAULT_TIMEOUT_MS)
     loop {
         let value = read()?
@@ -58,8 +75,9 @@ pub fn poll<T: std.Show>(holds: T -> bool, options: PollOptions = PollOptions {}
     }
 }
 
-/// Reads a value again and again until it is `want`.
-pub fn poll_equal<T: std.Eq + std.Show>(want: T, options: PollOptions = PollOptions {}, read: () -> T fails E) needs { Browser } fails { Error, E } {
+pub fn poll_equal<T: std.Eq + std.Show>(want: T, options: PollOptions = PollOptions {}, read: () -> T fails E)
+    needs { Browser } fails { Error, E }
+{
     let tries = new_tries("poll_equal", options, Browser.test_rules().times.timeout_ms ?? DEFAULT_TIMEOUT_MS)
     loop {
         let value = read()?

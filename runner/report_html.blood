@@ -27,10 +27,14 @@ priv enum Shown {
 priv fn write_html(report: Report, folder: str, title: str, base: str = "") needs { std.sys.Fs } fails { Trouble } {
     let index = "$folder/index.html"
     if std.sys.Fs.exists(index) ?? false {
-        if !(std.sys.Fs.read_text(index) ?? "").contains(HTML_MARK) { fail Trouble { message: "$index is not a report of bloodwright-test, so it is not overwritten; choose another outputFolder" } }
+        if !(std.sys.Fs.read_text(index) ?? "").contains(HTML_MARK) {
+            fail Trouble { message: "$index is not a report of bloodwright-test, so it is not overwritten; choose another outputFolder" }
+        }
         // The files of the last report. Nothing else is ever put there.
         if std.sys.Fs.exists("$folder/data") ?? false {
-            try { std.sys.Fs.remove_tree("$folder/data")? } catch { e => fail io_trouble("cannot delete the files of the last html report", e) }
+            try { std.sys.Fs.remove_tree("$folder/data")? } catch { e =>
+                fail io_trouble("cannot delete the files of the last html report", e)
+            }
         }
     }
     let from = if base.is_empty() { "data/" } else if base.ends_with("/") { base.clone() } else { "$base/" }
@@ -169,7 +173,9 @@ priv fn html_about(metadata: str) -> str {
                 for (name, label) in [("buildHref", "CI job"), ("prHref", "Pull request"), ("commitHref", "Commit page")] {
                     let href = said(value, [name.clone()])
                     // An address from the environment, so only one that a browser opens as a page.
-                    if href.starts_with("https://") || href.starts_with("http://") { rows.push("<dt>$label</dt><dd><a href=\"${html_text(href)}\" rel=\"noreferrer\">${html_text(href)}</a></dd>") }
+                    if href.starts_with("https://") || href.starts_with("http://") {
+                        rows.push("<dt>$label</dt><dd><a href=\"${html_text(href)}\" rel=\"noreferrer\">${html_text(href)}</a></dd>")
+                    }
                 }
             },
             "gitDiff" => {},
@@ -181,7 +187,9 @@ priv fn html_about(metadata: str) -> str {
     "<details class=\"about\"><summary>About this run</summary><dl>$rows</dl>${if diff.is_empty() { "" } else { "<details><summary>Changes in the code</summary><pre>${html_text(diff)}</pre></details>" }}</details>\n"
 }
 
-priv fn about_row(name: str, value: str) -> str { if value.trim().is_empty() { "" } else { "<dt>${html_text(name)}</dt><dd>${html_text(value)}</dd>" } }
+priv fn about_row(name: str, value: str) -> str {
+    if value.trim().is_empty() { "" } else { "<dt>${html_text(name)}</dt><dd>${html_text(value)}</dd>" }
+}
 
 priv fn filter_button(key: str, label: str, count: u64) -> str {
     "<button type=\"button\" data-show=\"$key\" aria-pressed=\"${key == "all"}\">$label <b>$count</b></button>"
@@ -197,7 +205,9 @@ priv fn html_case(c: Case, shown: Map<str, Shown>) -> str {
     out.push(" <span class=\"time\">${show_ms(c.duration_ms())}</span></summary>\n<div class=\"body\">")
     if !c.file.is_empty() { out.push("<p class=\"place\">${html_text(c.file)}:${c.line}</p>\n") }
     if !c.skip_reason.is_empty() { out.push("<p>Skipped: ${html_text(c.skip_reason)}</p>\n") }
-    for a in c.attempts { if !(a.status is .Skipped) || !a.steps.is_empty() || !a.annotations.is_empty() { out.push(html_attempt(c, a, shown)) } }
+    for a in c.attempts {
+        if !(a.status is .Skipped) || !a.steps.is_empty() || !a.annotations.is_empty() { out.push(html_attempt(c, a, shown)) }
+    }
     out.push("</div></details>\n")
     out
 }
@@ -252,7 +262,11 @@ priv fn html_side(label: str, x: Attachment, how: Shown) -> str {
     match how {
         .Picture { data } => "<img alt=\"$label\" src=\"${html_text(data)}\">",
         .Written { href, text } => "<pre>${html_text(text)}</pre><a href=\"${html_text(href)}\" download>${html_text(x.name)}</a>",
-        .Linked { href } => if x.content_type.starts_with("image/") { "<img alt=\"$label\" src=\"${html_text(href)}\">" } else { "<a href=\"${html_text(href)}\" download>${html_text(x.name)}</a>" },
+        .Linked { href } => if x.content_type.starts_with("image/") {
+            "<img alt=\"$label\" src=\"${html_text(href)}\">"
+        } else {
+            "<a href=\"${html_text(href)}\" download>${html_text(x.name)}</a>"
+        },
         _ => "The file is not there any more.",
     }
 }

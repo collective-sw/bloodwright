@@ -11,11 +11,12 @@ priv struct FilmPlan { width: u64, height: u64, quality: u64 }
 priv fn film_plan(owner: PageState) -> Option<FilmPlan> {
     // A video keeps the size that it was asked for, also when there is a film strip.
     if owner.filmed is .Some(state) { return .Some(FilmPlan { width: state.width, height: state.height, quality: 90 }) }
-    if owner.taped is .Some(TapeState { options: TraceRecording { screenshots: true, .. }, .. }) { return .Some(FilmPlan { width: 800, height: 600, quality: 80 }) }
+    if owner.taped is .Some(TapeState { options: TraceRecording { screenshots: true, .. }, .. }) {
+        return .Some(FilmPlan { width: 800, height: 600, quality: 80 })
+    }
     .None
 }
 
-/// Asks the open pages of a context for pictures.
 priv fn film_pages(c: Context) needs { Browser } fails { Error } {
     let owner = Browser.page_state(settings_key(c))
     let .Some(plan) = film_plan(owner) else { return }
@@ -73,7 +74,9 @@ priv fn mux_films(mut m: Mux, session: str, frame: str, now: f64) -> Option<Comm
     }
     if life_page(m.life, session) is .Some(at) {
         let picture = FilmFrame { target: m.life.pages[at].page.target.clone(), ..picture }
-        if tape_of(m.studio, m.life.pages[at].context) is .Some(i) && m.studio.tapes[i].options.screenshots { keep_picture(mut m.studio.tapes[i].film, picture.clone()) }
+        if tape_of(m.studio, m.life.pages[at].context) is .Some(i) && m.studio.tapes[i].options.screenshots {
+            keep_picture(mut m.studio.tapes[i].film, picture.clone())
+        }
         if m.pages[owner].filmed.is_some() { film_reel(mut m.studio, context, picture, now) }
     }
     .Some(cdp_seen_picture_command(session, number))

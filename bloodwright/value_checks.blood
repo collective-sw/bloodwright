@@ -5,17 +5,14 @@
 
 namespace bloodwright
 
-/// Fails if the two are equal.
 pub fn expect_not_equal<T: std.Eq + std.Show>(what: str, got: T, unwanted: T) fails { Error } {
     if std.Eq.eq(got, unwanted) { fail .Check { detail: "$what: got ${std.text.show(got)}, and it should be something else" } }
 }
 
-/// Fails unless `text` has `part` in it.
 pub fn expect_contains(what: str, text: str, part: str) fails { Error } {
     if !text.contains(part) { fail .Check { detail: "$what: ${json_string(shortened(text))} has no ${json_string(part)} in it" } }
 }
 
-/// Fails unless one of `list` equals `item`.
 pub fn expect_item<T: std.Eq + std.Show>(what: str, list: Vec<T>, item: T) fails { Error } {
     for one in list { if std.Eq.eq(one, item) { return } }
     fail .Check { detail: "$what: ${std.text.show(item)} is not in ${shortened(std.text.show(list))}" }
@@ -27,17 +24,25 @@ pub fn expect_length<T: std.Show>(what: str, list: Vec<T>, want: u64) fails { Er
 }
 
 /// Fails unless `got` is more than `limit`. What compares with nothing, such as a NaN, fails.
-pub fn expect_above<T: std.Ord + std.Show>(what: str, got: T, limit: T) fails { Error } { check_order(what, got, limit, "above", [.Greater])? }
+pub fn expect_above<T: std.Ord + std.Show>(what: str, got: T, limit: T) fails { Error } {
+    check_order(what, got, limit, "above", [.Greater])?
+}
 
-pub fn expect_at_least<T: std.Ord + std.Show>(what: str, got: T, limit: T) fails { Error } { check_order(what, got, limit, "at least", [.Greater, .Equal])? }
+pub fn expect_at_least<T: std.Ord + std.Show>(what: str, got: T, limit: T) fails { Error } {
+    check_order(what, got, limit, "at least", [.Greater, .Equal])?
+}
 
 pub fn expect_below<T: std.Ord + std.Show>(what: str, got: T, limit: T) fails { Error } { check_order(what, got, limit, "below", [.Less])? }
 
-pub fn expect_at_most<T: std.Ord + std.Show>(what: str, got: T, limit: T) fails { Error } { check_order(what, got, limit, "at most", [.Less, .Equal])? }
+pub fn expect_at_most<T: std.Ord + std.Show>(what: str, got: T, limit: T) fails { Error } {
+    check_order(what, got, limit, "at most", [.Less, .Equal])?
+}
 
 priv fn check_order<T: std.Ord + std.Show>(what: str, got: T, limit: T, rule: str, wanted: Vec<std.Ordering>) fails { Error } {
     let ordered = !std.Ord.unordered(got) && !std.Ord.unordered(limit)
-    if !ordered || !wanted.contains(std.Ord.cmp(got, limit)) { fail .Check { detail: "$what: got ${std.text.show(got)}, which is not $rule ${std.text.show(limit)}" } }
+    if !ordered || !wanted.contains(std.Ord.cmp(got, limit)) {
+        fail .Check { detail: "$what: got ${std.text.show(got)}, which is not $rule ${std.text.show(limit)}" }
+    }
 }
 
 /// Fails unless the two are nearer than `within` to each other: `expect_close("the total", 0.1 + 0.2, 0.3)`.

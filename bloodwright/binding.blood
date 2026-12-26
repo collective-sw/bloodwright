@@ -52,7 +52,14 @@ priv fn read_call(page: Page, session: str, scope: u64, payload: str) -> Option<
         let args: Vec<str> = []
         let all = call.field("args")?
         while all.next_elem()? is .Some(one) { args.push(raw_json(one)?) }
-        .Some(BindingCall { name: call.field("name")?.as_str()?, args, page: page.clone(), id: call.field("id")?.as_u64()?, session: session.clone(), scope })
+        .Some(BindingCall {
+            name: call.field("name")?.as_str()?,
+            args,
+            page: page.clone(),
+            id: call.field("id")?.as_u64()?,
+            session: session.clone(),
+            scope
+        })
     } catch { std.json.Bad { .. } => .None }
 }
 
@@ -97,7 +104,6 @@ priv fn check_name(call: str, name: str) fails { Error } {
 
 priv fn expose_script(name: str) -> str { "$EXPOSE_JS(${json_string(name)})" }
 
-/// Runs a script that uses the binding in every document of the page, now and later.
 priv fn install_script(p: Page, script: str) needs { Browser } fails { Error } {
     cdp_add_binding(p.session, CALL_BINDING)?
     cdp_add_init_script(p.session, script)?
@@ -114,7 +120,6 @@ priv fn install_script(p: Page, script: str) needs { Browser } fails { Error } {
 
 priv fn is_detached_error(e: Error) -> bool { e is .Protocol { detail, .. } && detail == FRAME_DETACHED }
 
-/// Gives a page that is being opened the scripts of its context.
 priv fn add_context_scripts(p: Page, context: str) needs { Browser } fails { Error } {
     if context.is_empty() { return }
     for one in Browser.contexts() {
@@ -145,7 +150,9 @@ pub fn Context.add_init_script(c: Context, script: str) needs { Browser } fails 
 /// The next call that the page has made of the function `name`. Waits for it if it was not made yet.
 pub fn Page.next_binding_call(p: Page, name: str) -> BindingCall needs { Browser } fails { Error } {
     let query = EventQuery { about: name.clone(), ..query_page(whole_page(p), .BindingCall) }
-    let .BindingCall(call) = next_logged(p, "next_binding_call(${json_string(name)})", query)? else { fail wrong_event("next_binding_call") }
+    let .BindingCall(call) = next_logged(p, "next_binding_call(${json_string(name)})", query)? else {
+        fail wrong_event("next_binding_call")
+    }
     call.clone()
 }
 
@@ -155,7 +162,6 @@ pub fn BindingCall.arg<T: std.Json>(c: BindingCall, i: u64) -> T fails { Error }
     try { std.json.decode<T>(json)? } catch { bad => fail .Decode { detail: "argument $i of ${c.name}: ${bad.format()}" } }
 }
 
-/// The page that made the call.
 pub fn BindingCall.page(c: BindingCall) -> Page { c.page.clone() }
 
 /// The frame that made the call, or `None` when it shows another document by now.
@@ -168,12 +174,15 @@ pub fn BindingCall.frame(c: BindingCall) -> Option<Frame> needs { Browser } fail
 
 /// Lets the promise of the page give the value of `json`, which is JSON text: `"3"`, `"\"yes\""`.
 pub fn BindingCall.resolve(c: BindingCall, json: str) needs { Browser } fails { Error } {
-    if (try std.json.decode<std.json.Value>(json)) is .Err(bad) { fail .Protocol { method: "resolve", detail: "the answer is not JSON: ${bad.format()}" } }
+    if (try std.json.decode<std.json.Value>(json)) is .Err(bad) {
+        fail .Protocol { method: "resolve", detail: "the answer is not JSON: ${bad.format()}" }
+    }
     settle_call(c, "resolve", "true, $json")?
 }
 
-/// Lets the promise of the page fail with an `Error` that has this message.
-pub fn BindingCall.reject(c: BindingCall, message: str) needs { Browser } fails { Error } { settle_call(c, "reject", "false, ${json_string(message)}")? }
+pub fn BindingCall.reject(c: BindingCall, message: str) needs { Browser } fails { Error } {
+    settle_call(c, "reject", "false, ${json_string(message)}")?
+}
 
 priv fn settle_call(c: BindingCall, action: str, outcome: str) needs { Browser } fails { Error } {
     tape_step(c.page.session, "$action(name)", c.name)
@@ -181,7 +190,10 @@ priv fn settle_call(c: BindingCall, action: str, outcome: str) needs { Browser }
     match try cdp_run_in(c.session, c.scope, script) {
         .Ok(_) => {},
         .Err(.Script { .. }) => fail .Protocol { method: action.clone(), detail: "the call of ${c.name} was answered before" },
-        .Err(.Protocol { .. }) => fail .Protocol { method: action.clone(), detail: "the page that called ${c.name} has gone to another document" },
+        .Err(.Protocol { .. }) => fail .Protocol {
+            method: action.clone(),
+            detail: "the page that called ${c.name} has gone to another document"
+        },
         .Err(e) => fail e,
     }
 }

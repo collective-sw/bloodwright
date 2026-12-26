@@ -8,7 +8,6 @@
 
 namespace bloodwright
 
-/// Who shares the value.
 @derive(Copy, Eq, Show)
 pub enum OnceFor {
     /// The tests around this one: the group in the name of the test, or its file. A retry makes a new value,
@@ -36,7 +35,9 @@ pub fn once(name: str, share: OnceFor = .Group, body: () -> Result<str, Error>) 
     once_for(Test.state(), Test.whereabouts(), name, share, { => body() })?
 }
 
-priv fn once_for(state: TestState, w: Whereabouts, name: str, share: OnceFor, body: () -> Result<str, Error>) -> str needs { std.sys.Fs } fails { Error } {
+priv fn once_for(state: TestState, w: Whereabouts, name: str, share: OnceFor, body: () -> Result<str, Error>) -> str
+    needs { std.sys.Fs } fails { Error }
+{
     if name.is_empty() { fail .Check { detail: "once needs a name" } }
     if w.folder.is_empty() {
         return match body() { .Ok(value) => value, .Err(e) => fail e }
@@ -79,7 +80,11 @@ priv fn values_made(state: TestState, w: Whereabouts, name: str, share: OnceFor)
     for entry in std.sys.Fs.list(folder) ?? [] {
         if !entry.name.ends_with(".json") { continue }
         let known: Option<OnceNote> = try std.json.decode<OnceNote>(std.sys.Fs.read_text(std.path.join(folder, entry.name)) ?? "")
-        if known is .Some(note) { if note.done && note.failed.is_empty() { found.push((std.num.parse_u64(entry.name[0..entry.name.len() - 5]) ?? 0, note.value.clone())) } }
+        if known is .Some(note) {
+            if note.done && note.failed.is_empty() {
+                found.push((std.num.parse_u64(entry.name[0..entry.name.len() - 5]) ?? 0, note.value.clone()))
+            }
+        }
     }
     found.sort_by({ (a: (u64, str), b: (u64, str)) -> std.Ordering => a.0.cmp(b.0) })
     [value.clone() for (_, value) in found]
@@ -108,7 +113,9 @@ priv fn open_once(place: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } 
 }
 
 priv fn write_once(place: str, note: OnceNote) needs { std.sys.Fs } fails { Error } {
-    try { std.sys.Fs.write_atomic("$place.json", std.bytes.of_str(std.json.encode(note)))? } catch { e => fail output_fault("$place.json", e) }
+    try { std.sys.Fs.write_atomic("$place.json", std.bytes.of_str(std.json.encode(note)))? } catch { e =>
+        fail output_fault("$place.json", e)
+    }
 }
 
 /// How long the runner has to start a helper.

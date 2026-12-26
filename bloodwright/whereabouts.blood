@@ -38,7 +38,6 @@ pub struct RunConfig {
     pub metadata: str = "{}",
     /// The projects of this run, by name.
     pub projects: Vec<str> = [],
-    /// The version of the runner.
     pub version: str = "",
 }
 
@@ -117,7 +116,9 @@ priv struct SeatCell { words: RunnerWords, seats: Vec<Seat>, known: Option<Where
 /// `file` is locked as long as it is open.
 priv struct Seat { file: std.os.Fd, path: str, worker: u64, parallel: u64 }
 
-priv fn new_seat_cell() -> std.sync.Shared<std.sync.Mutex<SeatCell>> needs { std.sys.Env } { std.sync.Shared.new_mutex(SeatCell { words: read_runner_words(), seats: std.Vec.new_linear() }) }
+priv fn new_seat_cell() -> std.sync.Shared<std.sync.Mutex<SeatCell>> needs { std.sys.Env } {
+    std.sync.Shared.new_mutex(SeatCell { words: read_runner_words(), seats: std.Vec.new_linear() })
+}
 
 /// The process ends well, so the next test in this seat has the same worker.
 priv fn free_seat_cell(move cell: std.sync.Shared<std.sync.Mutex<SeatCell>>) needs { std.sys.Fs } {
@@ -187,7 +188,11 @@ priv fn seat_worker(folder: str, path: str, number: u64, kind: str, name: str) -
 priv fn find_whereabouts(mut c: SeatCell, t: TestState) -> Whereabouts needs { std.sys.Fs } {
     sit_down(mut c, t)
     if c.known is .Some(w) { if w.facts.name.is_empty() == false || t.name.is_empty() { return w.clone() } }
-    let w = Whereabouts { repeat: std.num.parse_u64(c.words.repeat) ?? 0, worker: std.num.parse_u64(c.words.worker) ?? 0, parallel: std.num.parse_u64(c.words.parallel) ?? 0 }
+    let w = Whereabouts {
+        repeat: std.num.parse_u64(c.words.repeat) ?? 0,
+        worker: std.num.parse_u64(c.words.worker) ?? 0,
+        parallel: std.num.parse_u64(c.words.parallel) ?? 0
+    }
     if !c.seats.is_empty() {
         if c.words.worker.is_empty() { w.worker = c.seats[0].worker }
         if c.words.parallel.is_empty() { w.parallel = c.seats[0].parallel }

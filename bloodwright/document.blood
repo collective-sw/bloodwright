@@ -1,5 +1,3 @@
-// What a document holds, and navigations with options.
-
 namespace bloodwright
 
 /// The HTML of the page as it is now, with its doctype.
@@ -7,12 +5,9 @@ pub fn Page.content(p: Page) -> str needs { Browser } fails { Error } { p.eval<s
 
 priv const CONTENT_JS: str = r#"(document.doctype ? new XMLSerializer().serializeToString(document.doctype) : "") + (document.documentElement?.outerHTML ?? "")"#
 
-/// A script to add to a page.
 @derive(Eq, Show)
 pub enum ScriptTag {
-    /// From this address.
     Url(str),
-    /// This JavaScript.
     Content(str),
     /// As `Url` and `Content`, as a module.
     ModuleUrl(str),
@@ -58,8 +53,6 @@ priv const ADD_TAG_JS: str = r#"((what, text, address, kind) => new Promise((don
   if (!address) done();
 }))"#
 
-// ---- Navigation with options ---------------------------------------------------------------------
-
 /// How far a navigation must have come before its call returns.
 @derive(Copy, Eq, Show)
 pub enum WaitUntil {
@@ -104,15 +97,20 @@ pub fn Page.reload_with(p: Page, options: NavigationOptions) -> Option<Response>
 /// Goes one step back in the history, as `go_back` does, and returns the answer of the server.
 ///
 /// `None` also for a step inside the document, and when Chrome had kept the page whole.
-pub fn Page.go_back_with(p: Page, options: NavigationOptions) -> Option<Response> needs { Browser } fails { Error } { step_with(p, "go_back", true, options)? }
+pub fn Page.go_back_with(p: Page, options: NavigationOptions) -> Option<Response> needs { Browser } fails { Error } {
+    step_with(p, "go_back", true, options)?
+}
 
-/// Goes one step forward in the history, as `go_back_with` goes back.
-pub fn Page.go_forward_with(p: Page, options: NavigationOptions) -> Option<Response> needs { Browser } fails { Error } { step_with(p, "go_forward", false, options)? }
+pub fn Page.go_forward_with(p: Page, options: NavigationOptions) -> Option<Response> needs { Browser } fails { Error } {
+    step_with(p, "go_forward", false, options)?
+}
 
 priv fn step_with(p: Page, action: str, back: bool, options: NavigationOptions) -> Option<Response> needs { Browser } fails { Error } {
     let history = cdp_history(p.session)?
     if back && history.currentIndex == 0 { fail .Protocol { method: action.clone(), detail: "this is the first page of the history" } }
-    if !back && history.currentIndex + 1 >= history.entries.len() { fail .Protocol { method: action.clone(), detail: "this is the last page of the history" } }
+    if !back && history.currentIndex + 1 >= history.entries.len() {
+        fail .Protocol { method: action.clone(), detail: "this is the last page of the history" }
+    }
     let entry = history.entries[if back { history.currentIndex - 1 } else { history.currentIndex + 1 }].clone()
     tape_call(p.session, if back { "go_back" } else { "go_forward" })
     tape_over(try {
@@ -133,7 +131,9 @@ pub fn Page.set_content_with(p: Page, html: str, until: WaitUntil) needs { Brows
         // Chrome answers once it has read all of it.
         .Commit | .DomContentLoaded => {
             let deadline = Browser.now_ms().saturating_add(page_time(p))
-            let _ = try { replace_document(p.session, html, deadline)? } catch { e => fail timed_out(e, "set_content", "", page_time(p), STILL_LOADING) }
+            let _ = try { replace_document(p.session, html, deadline)? } catch { e =>
+                fail timed_out(e, "set_content", "", page_time(p), STILL_LOADING)
+            }
         },
     }
 }
@@ -168,7 +168,16 @@ priv fn trip_start(p: Page, frame: str, action: str, target: str, options: Navig
     settle(whole_page(p))?
     let timeout_ms = options.timeout_ms ?? load_time(p)
     let before = if state_of(p, frame) is .Some(state) { state.loader.clone() } else { "" }
-    Trip { action: action.clone(), target: target.clone(), frame: frame.clone(), before, moves: moves_of(p, frame), until: options.until, timeout_ms, deadline: Browser.now_ms().saturating_add(timeout_ms) }
+    Trip {
+        action: action.clone(),
+        target: target.clone(),
+        frame: frame.clone(),
+        before,
+        moves: moves_of(p, frame),
+        until: options.until,
+        timeout_ms,
+        deadline: Browser.now_ms().saturating_add(timeout_ms)
+    }
 }
 
 priv fn navigate_frame(p: Page, frame: str, url: str, options: NavigationOptions) -> Option<Response> needs { Browser } fails { Error } {
@@ -205,7 +214,11 @@ priv fn trip_end(p: Page, trip: Trip) -> Option<Response> needs { Browser } fail
         if arrived && !state.failed.is_empty() { fail .Navigation { url: state.failed.clone(), detail: "Chrome could not load it" } }
         if arrived {
             if loader != .Some(state.loader.clone()) { loader = .Some(state.loader.clone()) }
-            let far = match trip.until { .Commit => true, .DomContentLoaded => state.ready || state.loaded, .Load | .NetworkIdle => state.loaded }
+            let far = match trip.until {
+                .Commit => true,
+                .DomContentLoaded => state.ready || state.loaded,
+                .Load | .NetworkIdle => state.loaded
+            }
             if far { break }
         } else if trip.can_stay && state.loader == trip.before && moves_of(p, trip.frame) != trip.moves {
             return .None
@@ -218,11 +231,20 @@ priv fn trip_end(p: Page, trip: Trip) -> Option<Response> needs { Browser } fail
         Browser.pause(EVENT_WAIT_MS)?
     }
     if trip.until == .NetworkIdle {
-        let wait = Wait { action: trip.action.clone(), target: trip.target.clone(), timeout_ms: trip.timeout_ms, deadline: trip.deadline, checks: 0, seen: "" }
+        let wait = Wait {
+            action: trip.action.clone(),
+            target: trip.target.clone(),
+            timeout_ms: trip.timeout_ms,
+            deadline: trip.deadline,
+            checks: 0,
+            seen: ""
+        }
         wait_idle(wait, whole_page(p))?
     }
     let .Some(document) = first_of(Browser.exchanges(p.session, .Document(loader ?? ""))) else { return .None }
     // Chrome has an answer for a local file too.
-    if document.status.is_none() || !(document.request.url.starts_with("http:") || document.request.url.starts_with("https:")) { return .None }
+    if document.status.is_none() || !(document.request.url.starts_with("http:") || document.request.url.starts_with("https:")) {
+        return .None
+    }
     .Some(answer_of(document))
 }

@@ -53,7 +53,17 @@ pub fn places_in(file: str, source: str) -> Vec<Place> {
         if rest.starts_with("test \"") && !raw.starts_with(" ") && !raw.starts_with("\t") {
             let titles = quoted_texts(rest)
             within = !titles.is_empty()
-            if !titles.is_empty() { out.push(Place { name: if space.is_empty() { titles[0].clone() } else { "$space.${titles[0]}" }, title: titles[0].clone(), file: file.clone(), line: number, tags: tags.clone(), column: line.len() - rest.len() + 1, timed }) }
+            if !titles.is_empty() {
+                out.push(Place {
+                    name: if space.is_empty() { titles[0].clone() } else { "$space.${titles[0]}" },
+                    title: titles[0].clone(),
+                    file: file.clone(),
+                    line: number,
+                    tags: tags.clone(),
+                    column: line.len() - rest.len() + 1,
+                    timed
+                })
+            }
         }
         // The helper of a test is called in the test, which ends with the brace at the first column.
         if raw.starts_with("}") { within = false }

@@ -123,7 +123,13 @@ test "checks wait as long as the project says, and as long as the test says afte
                 bloodwright.soft(try page.expect(.Title("U")))
             } }
             assert result.error == "" && result.soft_failures.len() == 7
-            for (i, ms) in [(0u64, 70u64), (1, 40), (2, 40), (3, 30), (4, 35), (5, 50), (6, 50)] { std.r#test.assert_eq_str(result.soft_failures[i], if result.soft_failures[i].contains("timed out after ${ms}ms") { "right" } else { "not $ms" }, "right") }
+            for (i, ms) in [(0u64, 70u64), (1, 40), (2, 40), (3, 30), (4, 35), (5, 50), (6, 50)] {
+                std.r#test.assert_eq_str(
+                    result.soft_failures[i],
+                    if result.soft_failures[i].contains("timed out after ${ms}ms") { "right" } else { "not $ms" },
+                    "right"
+                )
+            }
             let own = bloodwright.attempt_page_test("own", bloodwright.TestOptions { expect_timeout_ms: .Some(25) }) { page => try { page.locator("#gone").expect(.Visible)? } }
             assert own.error.contains("timed out after 25ms")
         }
@@ -332,7 +338,12 @@ test "the kept picture is taken as the test or the project says" {
         let settings = r#"{"viewport":{"width":200,"height":100},"pageFiles":"off","screenshot":{"mode":"on","omitBackground":true}}"#
         provide { bloodwright.ChromeTest, std.sys.Env.Overlay(project_env(dir, settings)?) } {
             for (name, full, height) in [("seen", false, 100u64), ("whole", true, 700)] {
-                let result = bloodwright.attempt_page_test(name, bloodwright.TestOptions { picture: bloodwright.ShotOptions { full_page: full } }) { page => try { page.set_content("<body style='margin:0'><div style='height:700px'></div>")? } }
+                let result = bloodwright.attempt_page_test(
+                    name,
+                    bloodwright.TestOptions { picture: bloodwright.ShotOptions { full_page: full } }
+                ) { page =>
+                    try { page.set_content("<body style='margin:0'><div style='height:700px'></div>")? }
+                }
                 assert result.error == ""
                 let image = bloodwright.Png { bytes: std.sys.Fs.read("${result.folder}/page-1.png")? }.decode()?
                 assert image.height() == height

@@ -15,7 +15,9 @@ priv struct Helper {
 }
 
 /// Starts what was asked for since the last look, and tells the tests how it went.
-priv fn look_after_helpers(plan: Plan, env: Vec<(str, str)>, mut helpers: Vec<Helper>, mut seen: Set<str>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+priv fn look_after_helpers(plan: Plan, env: Vec<(str, str)>, mut helpers: Vec<Helper>, mut seen: Set<str>)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs }
+{
     for entry in std.sys.Fs.list("${plan.run_folder}/helpers") ?? [] {
         if !entry.name.ends_with(".request") || seen.contains(entry.name) { continue }
         seen.insert(entry.name.clone())

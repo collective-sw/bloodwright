@@ -3,7 +3,6 @@
 
 namespace bloodwright
 
-/// What every public function needs: commands, events and time, for one browser.
 pub service Browser {
     /// Sends one CDP command and returns its `result` object as JSON text.
     fn call(session: str, method: str, params: str, timeout_ms: u64) -> str fails { Error }
@@ -35,20 +34,16 @@ pub service Browser {
     fn pages(context: str) -> Vec<Page>
     /// The context of a page, and the page that opened it if that is still open.
     fn origin(session: str) -> (str, Option<Page>)
-    /// The workers of a page, or the service workers of a context.
     fn workers(source: EventSource) -> Vec<Worker>
     /// The session and the id of the document that a page or a frame shows.
     fn scope(session: str) -> Option<(str, u64)>
-    /// The open contexts of this connection.
     fn contexts() -> Vec<ContextLife>
-    /// Whether the connection is gone.
     fn is_lost() -> bool
     /// The logged events that fit, that `next_event` would still give, and whose serial is more than
     /// `after`. `LifeChange.EventTold` marks one as given.
     fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)>
     /// The default times that count for a page, a frame or a context, as far as a test has set them.
     fn times(key: str) -> Times
-    /// The script of a selector engine.
     fn engine(name: str) -> Option<str>
     /// What the project of the running test says about checks and snapshots. Only `Browser.InTest` knows a
     /// test.
@@ -64,11 +59,9 @@ pub service Browser {
     fn stepping() -> Option<Inspector> { .None }
     /// Whether this connection has started the browser and is its only user.
     fn owns_browser() -> bool { false }
-    /// The proxy that the browser was launched with, by this connection.
     fn launch_proxy() -> Option<Proxy> { .None }
     /// Whether a context is recorded for the trace viewer of Playwright.
     fn is_taping() -> bool
-    /// Notes something for the recordings that run.
     fn tape(move note: TapeNote)
     /// Takes out what was recorded of a context since the last time.
     fn take_tape(context: str) -> Option<Tape>
@@ -87,7 +80,6 @@ priv fn shared_mux() -> std.sync.Shared<std.sync.Mutex<Mux>> { std.sync.Shared.n
 
 priv fn free_mux(move mux: std.sync.Shared<std.sync.Mutex<Mux>>) { std.sync.Shared.release_mutex(move mux) }
 
-/// The one real `Browser`: numbers commands, matches replies, keeps events.
 pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     let mux: std.sync.Shared<std.sync.Mutex<Mux>> = shared_mux()
     defer free_mux(move mux)
@@ -168,7 +160,9 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
         std.sync.Shared.with_mutex(mux) { mut m => reels_of(mut m.studio, owner, target, keep, now) }
     }
     fn reel_names(owner: str) -> Vec<str> { std.sync.Shared.with_mutex(mux) { mut m => reel_names(m.studio, owner) } }
-    fn lacks_picture(owner: str, target: str) -> bool { std.sync.Shared.with_mutex(mux) { mut m => lacks_picture(m.studio, owner, target) } }
+    fn lacks_picture(owner: str, target: str) -> bool {
+        std.sync.Shared.with_mutex(mux) { mut m => lacks_picture(m.studio, owner, target) }
+    }
 }
 
 /// As `closed_during`, and remembers that the connection is gone.
@@ -190,8 +184,9 @@ priv fn deadline_after(ms: u64) -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now().saturating_add(ms.saturating_mul(NS_PER_MS))
 }
 
-/// Sends one command and returns its id.
-priv fn send_command(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, params: str) -> u64 needs { Wire } fails { Error } {
+priv fn send_command(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, params: str) -> u64
+    needs { Wire } fails { Error }
+{
     let id = std.sync.Shared.with_mutex(mux) { mut m => mux_next_id(mut m) }
     Wire.send(encode_command(id, session, method, params))?
     id
@@ -236,7 +231,14 @@ priv const FRAME_DETACHED: str = "the frame is detached"
 
 /// `handler` is the `RouteHandler`, for the routes that want one.
 @inline
-priv fn live_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, params: str, timeout_ms: u64, handler: Request -> Reply) -> str
+priv fn live_call(
+    mux: std.sync.Shared<std.sync.Mutex<Mux>>,
+    session: str,
+    method: str,
+    params: str,
+    timeout_ms: u64,
+    handler: Request -> Reply
+) -> str
     needs { Wire, std.sys.Clock } fails { Error }
 {
     let taped = live_taping(mux)
@@ -258,7 +260,9 @@ priv fn live_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, metho
             },
             .Script => {
                 // These are the words of Chrome for a page that is on its way to another document.
-                let .Some(scope) = place.scope else { fail .Protocol { method: method.clone(), detail: "Cannot find default execution context" } }
+                let .Some(scope) = place.scope else {
+                    fail .Protocol { method: method.clone(), detail: "Cannot find default execution context" }
+                }
                 (place.session.clone(), cdp_in_scope(params, scope), true)
             },
             .Frame => (place.session.clone(), params.clone(), true),
@@ -274,7 +278,10 @@ priv fn live_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, metho
 priv fn in_frame(move r: Result<str, Error>) -> str fails { Error } {
     match move r {
         .Ok(reply) => reply,
-        .Err(.Protocol { method, detail }) if detail == PAGE_CLOSED || detail == "Session with given id not found." => fail .Protocol { method, detail: "Cannot find context with specified id" },
+        .Err(.Protocol { method, detail }) if detail == PAGE_CLOSED || detail == "Session with given id not found." => fail .Protocol {
+            method,
+            detail: "Cannot find context with specified id"
+        },
         .Err(e) => fail e,
     }
 }
@@ -296,10 +303,18 @@ priv const COVERED_WAIT_MS: u64 = 50
 /// Where the document that the locators count from starts, in the window of the page. When the mouse
 /// or a finger comes to it, this waits until nothing around the frame covers that point, for
 /// `timeout_ms`. A command that waits for nothing has 0, and gets the time of the page.
-priv fn reach_frame(mux: std.sync.Shared<std.sync.Mutex<Mux>>, place: Spot, method: str, params: str, timeout_ms: u64) -> (f64, f64) needs { Wire, std.sys.Clock } fails { Error } {
+priv fn reach_frame(mux: std.sync.Shared<std.sync.Mutex<Mux>>, place: Spot, method: str, params: str, timeout_ms: u64) -> (f64, f64)
+    needs { Wire, std.sys.Clock } fails { Error }
+{
     let frame = outer_frame(mux, place)?
     let look = cdp_is_approach(params)
-    let patience = std.sync.Shared.with_mutex(mux) { mut m => if life_page(m.life, place.page) is .Some(i) { time_or(life_times(m.life, place.page).timeout_ms, m.life.pages[i].page.timeout_ms) } else { DEFAULT_TIMEOUT_MS } }
+    let patience = std.sync.Shared.with_mutex(mux) { mut m =>
+        if life_page(m.life, place.page) is .Some(i) {
+            time_or(life_times(m.life, place.page).timeout_ms, m.life.pages[i].page.timeout_ms)
+        } else {
+            DEFAULT_TIMEOUT_MS
+        }
+    }
     let deadline = deadline_after(if timeout_ms > 0 { timeout_ms } else { patience })
     loop {
         if frame_corner(mux, place.page, frame, cdp_aim(params), look)? is .Some(corner) { return corner }
@@ -313,7 +328,9 @@ priv fn reach_frame(mux: std.sync.Shared<std.sync.Mutex<Mux>>, place: Spot, meth
 ///
 /// The locators look only at the document of the frame. So this first scrolls every `<iframe>` on
 /// the way until the point `aim` of the frame can be seen in the window.
-priv fn frame_corner(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, frame: str, aim: (f64, f64), look: bool) -> Option<(f64, f64)> needs { Wire, std.sys.Clock } fails { Error } {
+priv fn frame_corner(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, frame: str, aim: (f64, f64), look: bool) -> Option<(f64, f64)>
+    needs { Wire, std.sys.Clock } fails { Error }
+{
     let x: f64 = 0.0
     let y: f64 = 0.0
     let inner = frame.clone()
@@ -334,7 +351,9 @@ priv fn frame_corner(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, frame
         }
         x += dx
         y += dy
-        if look && !frame_is_at(mux, page, HeldFrame { holder: holder.clone(), frame: inner.clone(), owner: owner.clone() }, aim.0 + x, aim.1 + y)? { return .None }
+        if look && !frame_is_at(mux, page, HeldFrame { holder: holder.clone(), frame: inner.clone(), owner: owner.clone() }, aim.0 + x, aim.1 + y)? {
+            return .None
+        }
         if root.is_empty() { return .Some((x, y)) }
         inner = root
     }
@@ -344,7 +363,9 @@ priv fn frame_corner(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, frame
 priv struct HeldFrame { holder: str, frame: str, owner: str }
 
 /// Whether that frame, or one in it, is what the window of its holder shows at a point.
-priv fn frame_is_at(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, held: HeldFrame, x: f64, y: f64) -> bool needs { Wire, std.sys.Clock } fails { Error } {
+priv fn frame_is_at(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, held: HeldFrame, x: f64, y: f64) -> bool
+    needs { Wire, std.sys.Clock } fails { Error }
+{
     let ask = cdp_metrics_command(held.holder)
     let metrics = plain_call(mux, held.holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
     let hit = try { cdp_hit_command(held.holder, metrics, x, y)? } catch { bad => fail unexpected_reply(ask.method, bad) }
@@ -373,7 +394,15 @@ priv fn plain_pause(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ms: u64) needs { 
 /// One command to a session that Chrome knows by this name. `asking`: whether `handler` may be
 /// asked now.
 @inline
-priv fn page_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, params: str, timeout_ms: u64, asking: bool, handler: Request -> Reply) -> str
+priv fn page_call(
+    mux: std.sync.Shared<std.sync.Mutex<Mux>>,
+    session: str,
+    method: str,
+    params: str,
+    timeout_ms: u64,
+    asking: bool,
+    handler: Request -> Reply
+) -> str
     needs { Wire, std.sys.Clock } fails { Error }
 {
     let crashed = std.sync.Shared.with_mutex(mux) { mut m => m.crashed.contains(session) }
@@ -412,7 +441,9 @@ priv fn page_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, metho
 
 /// Reads the wire until `ms` have passed. No command is waiting, so every reply is a late one.
 @inline
-priv fn live_pause(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ms: u64, asking: bool, handler: Request -> Reply) needs { Wire, std.sys.Clock } fails { Error } {
+priv fn live_pause(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ms: u64, asking: bool, handler: Request -> Reply)
+    needs { Wire, std.sys.Clock } fails { Error }
+{
     let deadline = deadline_after(ms)
     loop {
         let now = std.sys.Clock.now()
@@ -433,7 +464,9 @@ priv fn live_pause(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ms: u64, asking: b
 /// life around it, noted for `answer_due` if the page stands still until it is answered, and buffered
 /// unless that is all it is for. Returns the session that it ended, if any. `now` is the time on the
 /// clock.
-priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, frame: str, now: u64) -> Option<SessionEnd> needs { Wire } fails { Error } {
+priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, frame: str, now: u64) -> Option<SessionEnd>
+    needs { Wire } fails { Error }
+{
     // What a user's own session hears, our session of the same page hears too.
     let raw = std.sync.Shared.with_mutex(mux) { mut m => mux_keep_raw(mut m, session, frame) }
     if raw {
@@ -451,9 +484,13 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
         }
     }
     let seen = cdp_seen(method, frame)
-    let of_kid = std.sync.Shared.with_mutex(mux) { mut m => is_kid(m.life, session) || (seen is .SessionGone { session: gone } && is_kid(m.life, gone)) }
+    let of_kid = std.sync.Shared.with_mutex(mux) { mut m =>
+        is_kid(m.life, session) || (seen is .SessionGone { session: gone } && is_kid(m.life, gone))
+    }
     // The log has the events of a page that `open_page` made, and of those that belong to it.
-    let of_page = std.sync.Shared.with_mutex(mux) { mut m => of_kid || if session.is_empty() { m.life.watching } else { life_page(m.life, session).is_some() } }
+    let of_page = std.sync.Shared.with_mutex(mux) { mut m =>
+        of_kid || if session.is_empty() { m.life.watching } else { life_page(m.life, session).is_some() }
+    }
     let commands = std.sync.Shared.with_mutex(mux) { mut m => mux_see(mut m, session, seen.clone()) }
     for one in commands { send_told(mux, one.session, one.method, one.params)? }
 
@@ -492,7 +529,9 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
 /// `handler` is the `RouteHandler`, for the routes that want one. It is never called while the lock
 /// is held.
 @inline
-priv fn answer_due(mux: std.sync.Shared<std.sync.Mutex<Mux>>, now: u64, asking: bool, handler: Request -> Reply) -> u64 needs { Wire } fails { Error } {
+priv fn answer_due(mux: std.sync.Shared<std.sync.Mutex<Mux>>, now: u64, asking: bool, handler: Request -> Reply) -> u64
+    needs { Wire } fails { Error }
+{
     let now_ms = now / NS_PER_MS
     let due = std.sync.Shared.with_mutex(mux) { mut m =>
         if m.studio.on { studio_tick(mut m.studio, exact_ms_of(now)) }
@@ -511,7 +550,12 @@ priv fn answer_due(mux: std.sync.Shared<std.sync.Mutex<Mux>>, now: u64, asking: 
         while next is .Some(.Ask { request, case }) {
             let reply = handler(request)
             if handler_fault(reply) is .Some(why) {
-                if fault.is_none() { fault = .Some(.Protocol { method: "the answer of the RouteHandler", detail: "${request.method} ${quoted(request.url)}: $why" }) }
+                if fault.is_none() {
+                    fault = .Some(.Protocol {
+                        method: "the answer of the RouteHandler",
+                        detail: "${request.method} ${quoted(request.url)}: $why"
+                    })
+                }
                 next = .Some(.Request { id: case.paused.id.clone(), verdict: .Refuse(.Failed) })
                 continue
             }
@@ -533,7 +577,7 @@ priv fn send_answer(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, ans
     let _ = send_command(mux, session, reply.method, reply.params)?
 }
 
-// ---- For the recordings of tape.blood ------------------------------------------------------------
+// ---- For the recordings of tape.blood ----
 
 priv fn live_taping(mux: std.sync.Shared<std.sync.Mutex<Mux>>) -> bool { std.sync.Shared.with_mutex(mux) { mut m => m.studio.on } }
 
@@ -544,10 +588,8 @@ priv fn live_page_state(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str,
     state
 }
 
-/// The clock in milliseconds, with their parts.
 priv fn exact_ms() -> f64 needs { std.sys.Clock } { exact_ms_of(std.sys.Clock.now()) }
 
-/// Nanoseconds as milliseconds, with what is left over.
 priv fn exact_ms_of(ns: u64) -> f64 { ns.to_f64() / 1_000_000.0 }
 
 priv fn live_tape(mux: std.sync.Shared<std.sync.Mutex<Mux>>, move note: TapeNote) needs { std.sys.Clock } {
@@ -560,7 +602,9 @@ priv fn live_tape(mux: std.sync.Shared<std.sync.Mutex<Mux>>, move note: TapeNote
 priv const LOOK_TIMEOUT_MS: u64 = 2_000
 
 /// Notes a command that a call of the test sends, and first looks at the page if a step begins with it.
-priv fn tape_command(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, params: str) needs { Wire, std.sys.Clock } fails { Error } {
+priv fn tape_command(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, params: str)
+    needs { Wire, std.sys.Clock } fails { Error }
+{
     let start = exact_ms()
     let wanted = std.sync.Shared.with_mutex(mux) { mut m => studio_command(mut m, session, method, params, start) }
     let .Some((page, target)) = wanted else { return }
@@ -591,12 +635,13 @@ priv fn look_all_over(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, targ
     if !lines.is_empty() { live_tape(mux, .Looked { session: page.clone(), frames: std.text.join(lines, "\n"), took: exact_ms() - start }) }
 }
 
-/// How long all looks at a page may still take together.
 priv fn look_time_left(start: f64) -> u64 needs { std.sys.Clock } { LOOK_TIMEOUT_MS.saturating_sub((exact_ms() - start).to_u64()) }
 
 /// A command of a look. Empty when the document is on its way to another one, or gone, or busy: the
 /// command of the test will tell.
-priv fn look_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ask: Command, start: f64) -> str needs { Wire, std.sys.Clock } fails { Error } {
+priv fn look_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ask: Command, start: f64) -> str
+    needs { Wire, std.sys.Clock } fails { Error }
+{
     let left = look_time_left(start)
     if left == 0 { return "" }
     match try plain_call(mux, ask.session, ask.method, ask.params, left) {
@@ -606,7 +651,9 @@ priv fn look_call(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ask: Command, start
     }
 }
 
-priv fn look_into(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, target: str, frame: str, start: f64) -> FrameLook needs { Wire, std.sys.Clock } fails { Error } {
+priv fn look_into(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, target: str, frame: str, start: f64) -> FrameLook
+    needs { Wire, std.sys.Clock } fails { Error }
+{
     let ask = cdp_look_command(page, look_js(target, frame))
     if !frame.is_empty() {
         let place = find_spot(mux, frame_session(page, frame))

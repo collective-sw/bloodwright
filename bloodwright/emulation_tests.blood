@@ -35,7 +35,21 @@ test "each option of a context is one command to its pages" {
         geolocation: .Some(Geolocation { latitude: 1.5, longitude: -2.0, accuracy: 3.0 }), permissions: [.Geolocation, .Camera],
         media: Media { media_type: .Some(.Print), more_contrast: .Some(true) }, java_script: false,
     }
-    provide { std.sys.Clock.Test, Wire.Fake(opening(["Browser.grantPermissions", "Emulation.setDeviceMetricsOverride", "Emulation.setTouchEmulationEnabled", "Emulation.setUserAgentOverride", "Emulation.setLocaleOverride", "Emulation.setTimezoneOverride", "Emulation.setEmulatedMedia", "Emulation.setScriptExecutionDisabled", "Emulation.setGeolocationOverride"])), Browser.Live } {
+    provide {
+        std.sys.Clock.Test,
+        Wire.Fake(opening([
+            "Browser.grantPermissions",
+            "Emulation.setDeviceMetricsOverride",
+            "Emulation.setTouchEmulationEnabled",
+            "Emulation.setUserAgentOverride",
+            "Emulation.setLocaleOverride",
+            "Emulation.setTimezoneOverride",
+            "Emulation.setEmulatedMedia",
+            "Emulation.setScriptExecutionDisabled",
+            "Emulation.setGeolocationOverride"
+        ])),
+        Browser.Live
+    } {
         let _ = new_context_with(options)?.new_page()?
         assert settings_sent()? == [
             r#"Browser.grantPermissions {"browserContextId":"C1","permissions":["geolocation","videoCapture"]}"#,
@@ -88,7 +102,9 @@ test "addresses are resolved as in a link" {
         ("https://h/x/", "wéb:c", "https://h/x/wéb:c"),
     ]
     for (base, url, expected) in cases { assert resolve_address(base, url) == expected }
-    for bad in ["localhost:3000", "http://", "http:///a", "ftp://h/", "/a"] { assert message(try check_base(bad)) == "new_context_with failed: the base_url ${json_string(bad)} is not a whole address; write it as in \"http://localhost:3000\"" }
+    for bad in ["localhost:3000", "http://", "http:///a", "ftp://h/", "/a"] {
+        assert message(try check_base(bad)) == "new_context_with failed: the base_url ${json_string(bad)} is not a whole address; write it as in \"http://localhost:3000\""
+    }
     check_base("https://a")?
 }
 

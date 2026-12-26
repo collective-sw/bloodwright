@@ -11,11 +11,9 @@ namespace bloodwright
 /// about requests. Those of a worker: `Console`, `PageError` and `WorkerClose`.
 @derive(Copy, Eq, Show)
 pub enum EventKind {
-    /// The page has written to the console.
     Console,
     /// The page, one of its frames or a worker has thrown, and nothing has caught it.
     PageError,
-    /// The page has opened another one.
     Popup,
     /// A page was opened in the context, by the test or by another page.
     Page,
@@ -56,7 +54,6 @@ pub enum EventKind {
     Recorded,
 }
 
-/// Something that has happened, with what there is to know about it.
 pub enum Event {
     Console(ConsoleMessage),
     PageError(PageError),
@@ -92,7 +89,6 @@ pub enum Event {
 @derive(Eq, Show)
 pub struct Location { pub url: str, pub line: u64, pub column: u64 }
 
-/// A message that a page has written to the console.
 pub struct ConsoleMessage {
     /// "log", "debug", "info", "warning", "error", "dir", "table", "trace", "assert" and the other
     /// kinds of `console`. What Chrome itself reports, such as a request that failed, is one too.
@@ -106,7 +102,6 @@ pub struct ConsoleMessage {
     priv worker: str,
 }
 
-/// An error that nothing in the page has caught.
 pub struct PageError {
     /// Without the name of the error. For a value that is not an `Error`, the value.
     pub message: str,
@@ -127,7 +122,6 @@ pub struct AskedDialog {
     priv page: Page,
 }
 
-/// The page that opened it.
 pub fn AskedDialog.page(d: AskedDialog) -> Page { d.page.clone() }
 
 /// The page it came from. `None` when it came from a service worker.
@@ -168,8 +162,13 @@ priv fn remote_json(session: str, value: RemoteValue) -> str needs { Browser } f
     let r = try cdp_call_on(session, value.object, "it => JSON.stringify(it) ?? null", true)
     match move r {
         // A JSON text in a JSON text.
-        .Ok(read) => try { std.json.decode<Option<str>>(read.json ?? "null")? ?? "null" } catch { bad => fail .Decode { detail: bad.format() } },
-        .Err(.Protocol { .. }) => fail .Protocol { method: "args", detail: "the page has gone on to another document, and its objects are gone" },
+        .Ok(read) => try { std.json.decode<Option<str>>(read.json ?? "null")? ?? "null" } catch { bad =>
+            fail .Decode { detail: bad.format() }
+        },
+        .Err(.Protocol { .. }) => fail .Protocol {
+            method: "args",
+            detail: "the page has gone on to another document, and its objects are gone"
+        },
         .Err(e) => fail e,
     }
 }
@@ -177,7 +176,7 @@ priv fn remote_json(session: str, value: RemoteValue) -> str needs { Browser } f
 /// The page that it happened on. `None` when it happened in a service worker.
 pub fn PageError.page(e: PageError) -> Option<Page> { e.page.clone() }
 
-// ---- The log of a page ---------------------------------------------------------------------------
+// ---- The log of a page ----
 
 /// How the call of a kind of event reads, for messages.
 /// As it is written in a call: `.Console`.
@@ -248,7 +247,12 @@ pub fn Page.wait_for_event(p: Page, kind: EventKind) -> Event needs { Browser } 
 ///
 /// For `.Request`, `.Response`, `.RequestFinished` and `.RequestFailed` together that is `forget_requests`.
 pub fn Page.forget_events(p: Page, kind: EventKind) needs { Browser } fails { Error } {
-    check_kind("forget_events", kind, is_page_kind(kind) && kind != .Dialog && kind != .Download, "the part of the log that can be forgotten")?
+    check_kind(
+        "forget_events",
+        kind,
+        is_page_kind(kind) && kind != .Dialog && kind != .Download,
+        "the part of the log that can be forgotten"
+    )?
     if news_of(kind).is_some() { return p.forget_requests()? }
     settle_any(p)?
     Browser.change_life(.ForgetEvents { page: p.session.clone(), kind })
@@ -262,10 +266,8 @@ priv fn check_kind(call: str, kind: EventKind, fits: bool, owner: str) fails { E
     if !fits { fail .Protocol { method: "$call(${kind_name(kind)})", detail: "$owner has no events of this kind" } }
 }
 
-/// A `Response` for a request that was answered.
 priv fn answer_of(one: Exchange) -> Response { Response { url: one.request.url.clone(), status: one.status ?? 0 } }
 
-/// Waits for the next entry of the log that fits `query`.
 priv fn next_logged(p: Page, action: str, query: EventQuery) -> Event needs { Browser } fails { Error } {
     tape_step(p.session, action)
     let deadline = Browser.now_ms().saturating_add(page_time(p))
@@ -302,7 +304,7 @@ priv fn event_text(event: Event) -> str {
     match event { .Console(said) => said.text.clone(), .PageError(thrown) => thrown.message.clone(), _ => "" }
 }
 
-// ---- Console and errors --------------------------------------------------------------------------
+// ---- Console and errors ----
 
 /// Every message on the console of the page so far, with those of its frames and workers.
 pub fn Page.console_messages(p: Page) -> Vec<ConsoleMessage> needs { Browser } fails { Error } { messages_in(p.events(.Console)?) }
@@ -317,7 +319,9 @@ priv fn messages_in(events: Vec<Event>) -> Vec<ConsoleMessage> {
 ///
 /// An empty `part` is any message. Each message is returned once.
 pub fn Page.wait_for_console(p: Page, part: str) -> ConsoleMessage needs { Browser } fails { Error } {
-    let .Console(message) = next_logged(p, "wait_for_console", EventQuery { text: part.clone(), ..query_page(p, .Console) })? else { fail wrong_event("wait_for_console") }
+    let .Console(message) = next_logged(p, "wait_for_console", EventQuery { text: part.clone(), ..query_page(p, .Console) })? else {
+        fail wrong_event("wait_for_console")
+    }
     message.clone()
 }
 
@@ -337,13 +341,17 @@ priv fn errors_in(events: Vec<Event>) -> Vec<PageError> {
 
 /// The next error whose message contains `part`. Waits for it if it has not happened yet.
 pub fn Page.wait_for_page_error(p: Page, part: str) -> PageError needs { Browser } fails { Error } {
-    let .PageError(thrown) = next_logged(p, "wait_for_page_error", EventQuery { text: part.clone(), ..query_page(p, .PageError) })? else { fail wrong_event("wait_for_page_error") }
+    let .PageError(thrown) = next_logged(p, "wait_for_page_error", EventQuery { text: part.clone(), ..query_page(p, .PageError) })? else {
+        fail wrong_event("wait_for_page_error")
+    }
     thrown.clone()
 }
 
-// ---- The log of a context ------------------------------------------------------------------------
+// ---- The log of a context ----
 
-priv fn is_context_kind(kind: EventKind) -> bool { kind is .Page | .Console | .PageError | .Dialog | .ServiceWorker | .Close || news_of(kind).is_some() }
+priv fn is_context_kind(kind: EventKind) -> bool {
+    kind is .Page | .Console | .PageError | .Dialog | .ServiceWorker | .Close || news_of(kind).is_some()
+}
 
 /// Everything of this kind that has happened in the context so far, oldest first, on all its pages.
 ///
@@ -387,7 +395,6 @@ priv fn next_in_context(c: Context, action: str, kind: EventKind) -> Event needs
     }
 }
 
-/// Reads what all pages of a context have sent up to now.
 priv fn settle_context(c: Context) needs { Browser } fails { Error } {
     // Chrome answers in order, but each page has a line of its own.
     for page in Browser.pages(c.id) { settle_any(page)? }

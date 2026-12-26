@@ -143,7 +143,19 @@ priv fn run_watched(plan: Plan, look: Look, watch: Watch) -> u8
     // What can fail the run comes before the programs are started, and after they have ended.
     let run_info = if report.cases.is_empty() { "" } else { write_run_info(plan, report)? }
     let programs = open_programs(plan.reporters, mut report)
-    let progress = Progress { report, reporters: plan.reporters.clone(), look, env: [], read: Set.new(), told: 0, failures: 0, halt: .None, asked: Set.new(), programs: move programs, begun: Set.new() }
+    let progress = Progress {
+        report,
+        reporters: plan.reporters.clone(),
+        look,
+        env: [],
+        read: Set.new(),
+        told: 0,
+        failures: 0,
+        halt: .None,
+        asked: Set.new(),
+        programs: move programs,
+        begun: Set.new()
+    }
     if !progress.report.cases.is_empty() {
         progress.env.push(("BLOODWRIGHT_RUN_INFO", run_info))
         tell_start(plan, progress)
@@ -212,7 +224,9 @@ priv fn empty_report(plan: Plan) -> Report needs { std.sys.Clock } {
 }
 
 /// Reads what the filters need from the disk and from git. `.Err`: the run was stopped meanwhile.
-priv fn narrowing(plan: Plan, watch: Watch) -> Result<Narrowing, Halt> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Trouble } {
+priv fn narrowing(plan: Plan, watch: Watch) -> Result<Narrowing, Halt>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Trouble }
+{
     let n = Narrowing {}
     if plan.last_failed { n.failed_ids = .Some(read_last_failed(plan.output)) }
     if plan.only_changed is .Some(since) {
@@ -231,9 +245,13 @@ priv fn narrowing(plan: Plan, watch: Watch) -> Result<Narrowing, Halt> needs { s
 
 /// The names of the tests that use what is in `files`, however far away. `blood test` knows. `.Err`: the
 /// run was stopped while it was asked.
-priv fn tests_that_use(root: str, files: Vec<str>, watch: Watch) -> Result<Vec<str>, Halt> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Trouble } {
+priv fn tests_that_use(root: str, files: Vec<str>, watch: Watch) -> Result<Vec<str>, Halt>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Trouble }
+{
     let words: Vec<str> = ["--list", "--all-reaching"]
-    for f in files { if f.ends_with(".blood") && !f.ends_with("package.blood") && (std.sys.Fs.exists("$root/$f") ?? false) { words.push(f.clone()) } }
+    for f in files {
+        if f.ends_with(".blood") && !f.ends_with("package.blood") && (std.sys.Fs.exists("$root/$f") ?? false) { words.push(f.clone()) }
+    }
     if words.len() == 2 { return .Ok([]) }
     match ask_and_wait(root, words, watch)? {
         .Done { verdict } => .Ok([t.name.clone() for t in listed_tests(verdict)]),
@@ -307,7 +325,9 @@ priv fn run_setup(plan: Plan, mut p: Progress, watch: Watch) -> bool
     let folder = "${plan.output}/setup"
     let file = "$folder/env"
     if (try open_run_folder(folder)) is .Err(e) { p.report.errors.push(e.message.clone()); return false }
-    if (try std.sys.write_text(file, "")) is .Err(e) { p.report.errors.push(io_trouble("cannot write $file", e).message.clone()); return false }
+    if (try std.sys.write_text(file, "")) is .Err(e) {
+        p.report.errors.push(io_trouble("cannot write $file", e).message.clone()); return false
+    }
     p.env.push(("BLOODWRIGHT_ENV_FILE", file.clone()))
     // The file is read again after every command, so what was read before goes first.
     let own = p.env.len()
@@ -396,7 +416,9 @@ priv fn run_projects(plan: Plan, mut p: Progress, watch: Watch)
             }
             run_group(plan, project, repeat, cases, mut p, watch)
         }
-        for c in p.report.cases { if c.project == project.name && c.outcome() is .Unexpected | .NotRun { broken.insert(project.name.clone()) } }
+        for c in p.report.cases {
+            if c.project == project.name && c.outcome() is .Unexpected | .NotRun { broken.insert(project.name.clone()) }
+        }
     }
 }
 
@@ -418,7 +440,16 @@ priv fn run_group(plan: Plan, project: Project, repeat: u64, cases: Vec<u64>, mu
         } else if p.report.cases[i].after { cleaners.push(i) } else { tests.push(i) }
     }
     let helpers: Vec<Helper> = std.Vec.new_linear()
-    run_lines(plan, project, repeat, make_lines(p.report.cases, tests), plan.max_failures > 0 && !is_teardown(plan, project), mut p, mut helpers, watch)
+    run_lines(
+        plan,
+        project,
+        repeat,
+        make_lines(p.report.cases, tests),
+        plan.max_failures > 0 && !is_teardown(plan, project),
+        mut p,
+        mut helpers,
+        watch
+    )
     // Also after too many failures: this is what cleans up. A group that has not begun has nothing to clean.
     cleaners.retain({ i => has_run(p.report.cases, tests, i) })
     if p.halt.is_none() { run_lines(plan, project, repeat, make_lines(p.report.cases, cleaners), false, mut p, mut helpers, watch) }
@@ -435,7 +466,16 @@ priv fn has_run(cases: Vec<Case>, tests: Vec<u64>, cleaner: u64) -> bool {
 priv fn retries_for(project: Project, c: Case) -> u64 { c.retries ?? project.retries }
 
 /// Makes one call after the other until every line is through. With `limited`, also until enough tests have failed.
-priv fn run_lines(plan: Plan, project: Project, repeat: u64, move lines: Vec<Line>, limited: bool, mut p: Progress, mut helpers: Vec<Helper>, watch: Watch)
+priv fn run_lines(
+    plan: Plan,
+    project: Project,
+    repeat: u64,
+    move lines: Vec<Line>,
+    limited: bool,
+    mut p: Progress,
+    mut helpers: Vec<Helper>,
+    watch: Watch
+)
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
 {
     while p.halt.is_none() && !(limited && is_over(plan, p)) {
@@ -447,7 +487,13 @@ priv fn run_lines(plan: Plan, project: Project, repeat: u64, move lines: Vec<Lin
         let moved = false
         for n in 0..ready.len() {
             let i = cases[n]
-            let turn = if p.report.cases[i].attempts.len() == before[n] { Turn.Missed } else if is_bad_now(p, i) { Turn.Bad } else { Turn.Good }
+            let turn = if p.report.cases[i].attempts.len() == before[n] {
+                Turn.Missed
+            } else if is_bad_now(p, i) {
+                Turn.Bad
+            } else {
+                Turn.Good
+            }
             if turn != .Missed { moved = true }
             if move_on(mut lines[ready[n]], turn, retries_for(project, p.report.cases[i])) { p.failures += 1 }
         }
@@ -470,7 +516,17 @@ priv fn is_bad_now(p: Progress, i: u64) -> bool {
 ///
 /// There is one call for many tests, and never two at the same time. A call of its own for each test would
 /// cost seconds in a workspace of some size: every choice of tests is linked to a program of its own.
-priv fn run_call(plan: Plan, project: Project, repeat: u64, retry: u64, cases: Vec<u64>, limited: bool, mut p: Progress, mut helpers: Vec<Helper>, watch: Watch)
+priv fn run_call(
+    plan: Plan,
+    project: Project,
+    repeat: u64,
+    retry: u64,
+    cases: Vec<u64>,
+    limited: bool,
+    mut p: Progress,
+    mut helpers: Vec<Helper>,
+    watch: Watch
+)
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
 {
     let folder = std.path.join(project.output, project.slug)
@@ -523,7 +579,9 @@ priv fn run_call(plan: Plan, project: Project, repeat: u64, retry: u64, cases: V
         let attempt = read_attempt(choice, file, took.lookup(choice.name) ?? 0)
         attempt.retry = retry
         attempt.started_ms = started_ms
-        if file is .Some(f) { if seats.lookup(f.name) is .Some((worker, seat)) { attempt.worker = .Some(worker); attempt.parallel = .Some(seat) } }
+        if file is .Some(f) {
+            if seats.lookup(f.name) is .Some((worker, seat)) { attempt.worker = .Some(worker); attempt.parallel = .Some(seat) }
+        }
         // `blood test` has the last word: a test can still fail after it has written its result.
         let told = live.told.lookup(i)
         if told != .Some(attempt.status) {
@@ -536,7 +594,9 @@ priv fn run_call(plan: Plan, project: Project, repeat: u64, retry: u64, cases: V
 }
 
 /// Tells the reporters about the tests that have begun or ended since the last look.
-priv fn tell_new(project: Project, retry: u64, started_ms: i64, mut live: Live, mut p: Progress) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+priv fn tell_new(project: Project, retry: u64, started_ms: i64, mut live: Live, mut p: Progress)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock }
+{
     let (begun, ended) = look_for_results(mut live, p.report.cases)
     for i in begun { tell_begin(mut p, i, retry, started_ms) }
     for (i, file) in ended {
@@ -552,11 +612,15 @@ priv fn tell_new(project: Project, retry: u64, started_ms: i64, mut live: Live, 
 
 /// After a call that was stopped: the tests that have ended keep their results. Those that ran are interrupted.
 /// With `all`, so are those of which nobody knows.
-priv fn keep_live(live: Live, cases: Vec<u64>, retry: u64, started_ms: i64, all: bool, mut p: Progress) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+priv fn keep_live(live: Live, cases: Vec<u64>, retry: u64, started_ms: i64, all: bool, mut p: Progress)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock }
+{
     for i in cases {
         let attempt = Attempt { retry, status: .Interrupted, started_ms, duration_ms: 0 }
         if live.told.lookup(i).is_some() {
-            for f in live.files { if case_for(f, p.report.cases, live.index_of) == .Some(i) { attempt = live_attempt(f, p.report.cases[i].timeout_ms) } }
+            for f in live.files {
+                if case_for(f, p.report.cases, live.index_of) == .Some(i) { attempt = live_attempt(f, p.report.cases[i].timeout_ms) }
+            }
             attempt.retry = retry
             attempt.started_ms = started_ms
         } else if all || live.begun.contains(i) { tell_test(mut p, i, attempt, false) } else { continue }
@@ -649,7 +713,11 @@ priv fn read_attempt(choice: Choice, file: Option<TestFile>, elapsed_ms: u64) ->
         // The test helpers write a file when a test begins, and again when it ends. With only the first, `blood test` alone knows how the test ended.
         let cut_off = !is_final(f)
         if f.duration_ms is .Some(ms) { if !cut_off { a.duration_ms = ms } }
-        if cut_off { if stop == "Failed" { a.errors.push(verdict_text(detail)) } } else if !f.error.is_empty() { a.errors.push(f.error.clone()) }
+        if cut_off {
+            if stop == "Failed" { a.errors.push(verdict_text(detail)) }
+        } else if !f.error.is_empty() {
+            a.errors.push(f.error.clone())
+        }
         for soft in f.soft_failures { if !soft.is_empty() && !a.errors.contains(soft) { a.errors.push(soft.clone()) } }
         if a.status is .Passed {
             if f.status == "skipped" { a.status = .Skipped }
@@ -680,7 +748,9 @@ priv fn without_marks(line: str) -> str {
     while i < line.len() {
         if line.byte(i) != '#' { i += 1; continue }
         let end = i + 1
-        while end < line.len() && ((line.byte(end) >= '0' && line.byte(end) <= '9') || (line.byte(end) >= 'a' && line.byte(end) <= 'f')) { end += 1 }
+        while end < line.len() && ((line.byte(end) >= '0' && line.byte(end) <= '9') || (line.byte(end) >= 'a' && line.byte(end) <= 'f')) {
+            end += 1
+        }
         if end - i > 12 { out.push(line[from..i]); from = end }
         i = end
     }
@@ -774,7 +844,15 @@ priv fn tell_end(plan: Plan, mut p: Progress) needs { std.sys.Fs, std.sys.Stdio,
 
 /// `programs`: those that have heard of the tests already. Without them, a run that is over is told from its
 /// begin, as `merge-reports` needs it.
-priv fn write_reports(reporters: Vec<ReporterSpec>, root: str, slow: Option<SlowTests>, quiet: bool, look: Look, mut report: Report, move programs: Option<Vec<Listener>>)
+priv fn write_reports(
+    reporters: Vec<ReporterSpec>,
+    root: str,
+    slow: Option<SlowTests>,
+    quiet: bool,
+    look: Look,
+    mut report: Report,
+    move programs: Option<Vec<Listener>>
+)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock }
 {
     let notes: Vec<str> = []
@@ -782,13 +860,25 @@ priv fn write_reports(reporters: Vec<ReporterSpec>, root: str, slow: Option<Slow
     for r in reporters {
         let written = match r.name {
             "json" => try write_or_say(json_report(report), report_target(r, "outputFile", "BLOODWRIGHT_JSON_OUTPUT_FILE"), root),
-            "junit" => try write_or_say(junit_report(report, junit_options(r, root)), report_target(r, "outputFile", "BLOODWRIGHT_JUNIT_OUTPUT_FILE"), root),
+            "junit" => try write_or_say(
+                junit_report(report, junit_options(r, root)),
+                report_target(r, "outputFile", "BLOODWRIGHT_JUNIT_OUTPUT_FILE"),
+                root
+            ),
             "html" => {
                 let folder = below(root, or_else(report_target(r, "outputFolder", "BLOODWRIGHT_HTML_OUTPUT_DIR"), "bloodwright-report"))
                 notes.push("HTML report: ${std.path.relative(root, folder)}/index.html")
-                try write_html(report, folder, report_file(r, "title"), report_target(r, "attachmentsBaseURL", "BLOODWRIGHT_HTML_ATTACHMENTS_BASE_URL"))
+                try write_html(
+                    report,
+                    folder,
+                    report_file(r, "title"),
+                    report_target(r, "attachmentsBaseURL", "BLOODWRIGHT_HTML_ATTACHMENTS_BASE_URL")
+                )
             },
-            "blob" => try write_blob(report, below(root, or_else(report_target(r, "outputDir", "BLOODWRIGHT_BLOB_OUTPUT_DIR"), "blob-report"))),
+            "blob" => try write_blob(
+                report,
+                below(root, or_else(report_target(r, "outputDir", "BLOODWRIGHT_BLOB_OUTPUT_DIR"), "blob-report"))
+            ),
             _ => Result<(), Trouble>.Ok(()),
         }
         if written is .Err(e) { report.errors.push(e.message.clone()) }

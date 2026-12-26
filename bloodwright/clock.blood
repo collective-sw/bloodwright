@@ -18,7 +18,6 @@ pub struct Clock {
     priv lone: bool = false,
 }
 
-/// What is remembered of the clock of a context.
 priv struct ClockMemory {
     /// The state of the clock as JavaScript, or empty: the pages have their own clock.
     state: str = "",
@@ -37,13 +36,17 @@ pub fn Context.clock(c: Context) -> Clock { Clock { owner: c.id.clone() } }
 /// The clock of the page, which it shares with the other pages of its context.
 ///
 /// A page that `bloodwright.new_page` opened has one of its own.
-pub fn Page.clock(p: Page) -> Clock { if p.context.is_empty() { Clock { owner: p.session.clone(), lone: true } } else { Clock { owner: p.context.clone() } } }
+pub fn Page.clock(p: Page) -> Clock {
+    if p.context.is_empty() { Clock { owner: p.session.clone(), lone: true } } else { Clock { owner: p.context.clone() } }
+}
 
 /// Puts the clock in place, and lets it flow from `time` on, in milliseconds since 1970 as
 /// `epoch_ms` gives them. `None`: from the real time on.
 ///
 /// Call it before the page loads. Timers that a page has started before stay real.
-pub fn Clock.install(c: Clock, time: Option<i64> = .None) needs { Browser } fails { Error } { turn(c, "install", "set", if time is .Some(ms) { "$ms" } else { "null" })? }
+pub fn Clock.install(c: Clock, time: Option<i64> = .None) needs { Browser } fails { Error } {
+    turn(c, "install", "set", if time is .Some(ms) { "$ms" } else { "null" })?
+}
 
 /// Moves on by `ms` milliseconds at once, as when a laptop is closed and opened again: a timer that
 /// was due in between fires once, however often it would have.
@@ -55,7 +58,6 @@ pub fn Clock.run_for(c: Clock, ms: u64) needs { Browser } fails { Error } { turn
 /// Moves on to `time` as `fast_forward` does, and stops there. `time` must not be in the past.
 pub fn Clock.pause_at(c: Clock, time: i64) needs { Browser } fails { Error } { turn(c, "pause_at", "pause", "$time")? }
 
-/// Lets the time flow again.
 pub fn Clock.resume(c: Clock) needs { Browser } fails { Error } { turn(c, "resume", "resume", "null")? }
 
 /// Makes `Date` say `time` from now on, whatever happens. Timers go on.
@@ -119,7 +121,6 @@ priv fn turn_clock(c: Clock, name: str, act: str, value: str) needs { Browser } 
     note_in_context(c.owner, if after.is_empty() { .ClockWaits(call) } else { .ClockIs(after) })
 }
 
-/// Gives a new page of the context the clock that the others have.
 priv fn start_clock(session: str, context: str, clock: ClockMemory) needs { Browser } fails { Error } {
     let state = clock.state.clone()
     if clock.waiting.is_empty() {
@@ -152,7 +153,6 @@ priv fn call_clock(owner: str, session: str, before: str, call: ClockCall) -> st
     }
 }
 
-/// Makes `state` what new documents of the page begin with.
 priv fn keep_clock(owner: str, session: str, state: str) needs { Browser } fails { Error } {
     let old = memory_of(owner).clock.scripts
     let id = cdp_add_replaceable_script(session, clock_js(state, "null, null"))?

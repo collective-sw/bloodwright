@@ -1,15 +1,12 @@
-// The files of a test: what its pages looked like, what was attached to it, and `result.json`.
-//
-// Every test has a folder of its own in the output folder, named after the test. Only this file writes
-// there. A test run without an output folder, and without a mode that wants files, writes nothing.
+// Every test has a folder of its own in the output folder, named after the test. Only this file
+// writes there. A test run without an output folder, and without a mode that wants files, writes
+// nothing.
 
 namespace bloodwright
 
-/// When a file about every page is kept.
 @derive(Copy, Eq, Show)
 pub enum ArtifactMode {
     Off,
-    /// After every test.
     On,
     /// After a test that has failed. One that was expected to fail and did has not.
     OnlyOnFailure,
@@ -21,9 +18,6 @@ priv fn is_wanted(mode: ArtifactMode, failed: bool, retry: u64) -> bool {
     match mode { .Off => false, .On => true, .OnlyOnFailure => failed, .OnFirstFailure => failed && retry == 0 }
 }
 
-// ---- Names and folders -----------------------------------------------------------------------------
-
-/// The longest name of a folder that is made of the name of a test.
 priv const MAX_SLUG: u64 = 80
 
 /// `name` as the name of a file: "the menu: opens" is "the-menu-opens". A name that is cut, or that has
@@ -51,7 +45,9 @@ priv fn slug(name: str) -> str {
 
 priv const RESULT_FILE: str = "result.json"
 
-priv fn output_fault(path: str, e: std.sys.IoError) -> Error { .Check { detail: "could not write $path: ${std.text.ascii_lower_str(e.kind.message())}" } }
+priv fn output_fault(path: str, e: std.sys.IoError) -> Error {
+    .Check { detail: "could not write $path: ${std.text.ascii_lower_str(e.kind.message())}" }
+}
 
 /// Writes a whole file or none of it, and the folders above it.
 priv fn write_output(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
@@ -67,7 +63,9 @@ priv fn prepare_folder() needs { Test, std.sys.Fs } fails { Error } {
     let state = Test.state()
     let report = std.path.join(state.folder, RESULT_FILE)
     // Only a folder that a test has made is ever deleted.
-    if std.sys.Fs.exists(report) ?? false { try { std.sys.Fs.remove_tree(state.folder)? } catch { e => fail output_fault(state.folder, e) } }
+    if std.sys.Fs.exists(report) ?? false {
+        try { std.sys.Fs.remove_tree(state.folder)? } catch { e => fail output_fault(state.folder, e) }
+    }
     let early = TestResult {
         name: state.name.clone(), status: .Failed, message: "", error: "the process ended before the test was over: by an assert that failed, by a crash, or by the time limit of blood test",
         soft_failures: [], duration_ms: 0, annotations: state.annotations.clone(), attachments: [], folder: "",
@@ -80,13 +78,13 @@ priv fn prepare_folder() needs { Test, std.sys.Fs } fails { Error } {
 /// `path` can have folders in it, and must stay in the folder of the test.
 pub fn output_path(path: str) -> str needs { Test, std.sys.Fs } fails { Error } {
     let steps = path.split("/")
-    if path.is_empty() || path.starts_with("/") || steps.contains("..") { fail .Check { detail: "output_path(${json_string(quoted(path))}): the path must stay in the folder of the test" } }
+    if path.is_empty() || path.starts_with("/") || steps.contains("..") {
+        fail .Check { detail: "output_path(${json_string(quoted(path))}): the path must stay in the folder of the test" }
+    }
     let whole = std.path.join(Test.state().folder, path)
     try { std.sys.Fs.make_dir_all(std.path.parent(whole) ?? ".")? } catch { e => fail output_fault(whole, e) }
     whole
 }
-
-// ---- Attachments -----------------------------------------------------------------------------------
 
 /// Attaches bytes to the test: `attach("bill", png.bytes, "image/png")?`. They become a file in the folder
 /// of the test. A test run that keeps no files only remembers the name.
@@ -94,14 +92,15 @@ pub fn attach(name: str, body: Vec<u8>, content_type: str = "application/octet-s
     keep_attachment(name, ending_of(content_type), body, content_type)?
 }
 
-/// Attaches a text to the test.
 pub fn attach_text(name: str, text: str, content_type: str = "text/plain") needs { Test, std.sys.Fs } fails { Error } {
     keep_attachment(name, ending_of(content_type), std.bytes.of_str(text), content_type)?
 }
 
 /// Attaches a copy of the file at `path` to the test. Without a `content_type`, the name of the file says it.
 pub fn attach_file(name: str, path: str, content_type: str = "") needs { Test, std.sys.Fs } fails { Error } {
-    let body = try { std.sys.Fs.read(path)? } catch { e => fail .Check { detail: "attach_file(${json_string(name)}): could not read $path: ${std.text.ascii_lower_str(e.kind.message())}" } }
+    let body = try { std.sys.Fs.read(path)? } catch { e =>
+        fail .Check { detail: "attach_file(${json_string(name)}): could not read $path: ${std.text.ascii_lower_str(e.kind.message())}" }
+    }
     let kind = if content_type.is_empty() { std.mime.from_path(path) ?? "application/octet-stream" } else { content_type.clone() }
     let parts = path.split("/")
     let file = parts[parts.len() - 1].split(".")
@@ -126,17 +125,16 @@ priv fn ending_of(content_type: str) -> str {
     }
 }
 
-// ---- What a page looked like ------------------------------------------------------------------------
-
 /// How long one question to a page may take after the test. A page that hangs is no reason to wait.
 priv const LAST_LOOK_MS: u64 = 1_500
 
-/// How many of its errors and messages the message of a failure shows, of each page.
 priv const MAX_SHOWN: u64 = 5
 
 /// Keeps the files about a page that are wanted, and adds to `notes` what it showed if the test failed.
 /// What cannot be had is told, and is no failure.
-priv fn keep_page(plan: TestPlan, page: Page, number: u64, failed: bool, retry: u64, mut notes: Vec<str>) needs { Test, Browser, std.sys.Fs } {
+priv fn keep_page(plan: TestPlan, page: Page, number: u64, failed: bool, retry: u64, mut notes: Vec<str>)
+    needs { Test, Browser, std.sys.Fs }
+{
     let picture = is_wanted(plan.screenshot, failed, retry)
     let files = is_wanted(plan.page_files, failed, retry)
     if !failed && !picture && !files { return }
@@ -169,11 +167,19 @@ priv fn keep_page(plan: TestPlan, page: Page, number: u64, failed: bool, retry: 
             }
         }
         let log: Vec<str> = ["address: $url", "title: $title", "", "errors:"]
-        for thrown in errors_in(Browser.events(query_page(page, .PageError))) { log.push(if thrown.stack.is_empty() { thrown.message.clone() } else { thrown.stack.clone() }) }
+        for thrown in errors_in(Browser.events(query_page(page, .PageError))) {
+            log.push(if thrown.stack.is_empty() { thrown.message.clone() } else { thrown.stack.clone() })
+        }
         log.push("")
         log.push("console:")
         for message in said { log.push("${message.kind}: ${message.text}${if message.location.url.is_empty() { "" } else { " (${message.location.url}:${message.location.line + 1})" }}") }
-        keep_file("page-$number.txt", "console of page $number", std.bytes.of_str("${std.text.join(log, "\n")}\n"), "text/plain", mut missing)
+        keep_file(
+            "page-$number.txt",
+            "console of page $number",
+            std.bytes.of_str("${std.text.join(log, "\n")}\n"),
+            "text/plain",
+            mut missing
+        )
     }
     for why in missing { notes.push("page $number: $why") }
 }
@@ -186,7 +192,6 @@ priv fn kept_picture(page: Page, options: ShotOptions) -> Vec<u8> needs { Browse
     page.clone().with_timeout(LAST_LOOK_MS).screenshot(options)?.bytes
 }
 
-/// A text from the page, if it answers.
 priv fn ask_page(page: Page, js: str) -> Option<str> needs { Browser } {
     let json = (cdp_evaluate(page.session, js, LAST_LOOK_MS) ?? .None) ?? return .None
     let text: Option<str> = std.json.decode<Option<str>>(json) ?? .None
@@ -199,8 +204,6 @@ priv fn keep_file(file: str, name: str, bytes: Vec<u8>, content_type: str, mut m
         .Err(e) => missing.push(e.message()),
     }
 }
-
-// ---- The report -------------------------------------------------------------------------------------
 
 priv fn write_result(state: TestState, result: TestResult) needs { std.sys.Fs } fails { Error } {
     write_output(std.path.join(state.folder, RESULT_FILE), std.bytes.of_str(result_json(state, result)))?
@@ -221,9 +224,10 @@ priv fn result_json(state: TestState, result: TestResult) -> str {
 }
 
 /// The steps of an attachment, in their order. Only one that was attached in a step has them.
-priv fn attached_in(one: Attachment) -> str { if one.steps.is_empty() { "" } else { ",\"steps\":[${std.text.join([json_string(name) for name in one.steps], ",")}]" } }
+priv fn attached_in(one: Attachment) -> str {
+    if one.steps.is_empty() { "" } else { ",\"steps\":[${std.text.join([json_string(name) for name in one.steps], ",")}]" }
+}
 
-/// The steps inside `parent`, with those inside of them.
 priv fn steps_json(steps: Vec<TestStep>, parent: Option<u64>) -> str {
     let rows: Vec<str> = []
     for i in 0..steps.len() {

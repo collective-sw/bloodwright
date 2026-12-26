@@ -69,7 +69,10 @@ test "a template makes the path of a baseline" {
     assert fill_template("{testDir}/{testFileDir}/{testFileName}/{arg}{-projectName}{ext}", bare) == .Ok("other_tests.blood/a.txt")
     assert fill_template("{snapshotDir}/{arg}", bare) == .Err("{snapshotDir} is not known; set SnapshotOptions.dir or BLOODWRIGHT_SNAPSHOT_DIR")
     assert fill_template("{testName}/{arg}", bare) == .Err("{testName} is not known here; give the call the options of test_snapshots()")
-    assert fill_template("{testFilePath}/{arg}", TemplateValues { owner: SnapshotOwner {}, test_dir: "", dir: "", project: "", arg: "a", ext: "" }) == .Err("{testFilePath} is not known; set TestOptions.file, and give a call without a page the options of test_snapshots()")
+    assert fill_template(
+        "{testFilePath}/{arg}",
+        TemplateValues { owner: SnapshotOwner {}, test_dir: "", dir: "", project: "", arg: "a", ext: "" }
+    ) == .Err("{testFilePath} is not known; set TestOptions.file, and give a call without a page the options of test_snapshots()")
 }
 
 @tag("unit")
@@ -106,7 +109,9 @@ test "baselines are where the template of the project says, unless the call name
 test "a template finds the file that the test says" {
     let env = rules_env(r#"{"testDir":"e2e","snapshotPathTemplate":"{testDir}/shots/{testFilePath}/{arg}{ext}"}"#)?
     provide { std.sys.Clock.Test, std.sys.Env.Fixed(move env), std.sys.MemFs, Browser.Nowhere, Browser.InTest, Test.Live } {
-        let result = attempt_test("t", TestOptions { file: "e2e/a_tests.blood" }) { => try { soft(try expect_snapshot("x", "1", test_snapshots())); expect_equal("path", snapshot_path_of(.Aria, "x")?, "e2e/shots/a_tests.blood/x.aria.yml")? } }
+        let result = attempt_test("t", TestOptions { file: "e2e/a_tests.blood" }) { =>
+            try { soft(try expect_snapshot("x", "1", test_snapshots())); expect_equal("path", snapshot_path_of(.Aria, "x")?, "e2e/shots/a_tests.blood/x.aria.yml")? }
+        }
         assert result.error == "" && result.soft_failures == ["snapshot x: there was no baseline, so this run wrote e2e/shots/a_tests.blood/x.txt. Check it, keep it, and run again"]
         assert attempt_test("t") { => try { expect_snapshot("x", "1", test_snapshots())? } }.error.ends_with(": {testFilePath} is not known; set TestOptions.file, and give a call without a page the options of test_snapshots()")
     }

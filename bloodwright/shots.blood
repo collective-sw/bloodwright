@@ -5,7 +5,6 @@
 
 namespace bloodwright
 
-/// How many pixels a picture has.
 @derive(Copy, Eq, Show)
 pub enum ShotScale {
     /// Those of the screen: with a `device_scale_factor` of 2, two for each CSS pixel.
@@ -24,13 +23,17 @@ priv const JPEG_QUALITY: u64 = 80
 ///
 /// The options are those of `Page.screenshot`. A JPEG has no transparent parts, so `omit_background`
 /// changes nothing.
-pub fn Page.screenshot_jpeg(p: Page, quality: u64 = JPEG_QUALITY, options: ShotOptions = ShotOptions {}) -> Jpeg needs { Browser } fails { Error } {
+pub fn Page.screenshot_jpeg(p: Page, quality: u64 = JPEG_QUALITY, options: ShotOptions = ShotOptions {}) -> Jpeg
+    needs { Browser } fails { Error }
+{
     check_quality(quality)?
     Jpeg { bytes: picture(.Page(p.clone()), Shot { quality: .Some(quality), ..shot_of(options) })? }
 }
 
 /// A JPEG of the element, as `Locator.screenshot` takes it. `quality` is from 0 to 100.
-pub fn Locator.screenshot_jpeg(l: Locator, quality: u64 = JPEG_QUALITY, options: ShotOptions = ShotOptions {}) -> Jpeg needs { Browser } fails { Error } {
+pub fn Locator.screenshot_jpeg(l: Locator, quality: u64 = JPEG_QUALITY, options: ShotOptions = ShotOptions {}) -> Jpeg
+    needs { Browser } fails { Error }
+{
     check_quality(quality)?
     Jpeg { bytes: picture(.Element(l.clone()), Shot { quality: .Some(quality), ..shot_of(options) })? }
 }
@@ -54,7 +57,6 @@ priv fn save_picture(bytes: Vec<u8>, path: str) needs { std.sys.Fs } fails { Err
     }
 }
 
-/// What a picture is of.
 priv enum Subject { Page(Page), Element(Locator) }
 
 /// Everything about how a picture is taken. `quality` is there for a JPEG.
@@ -87,7 +89,6 @@ priv fn shot_of_snapshot(o: SnapshotOptions) -> Shot {
 
 priv fn page_of(s: Subject) -> Page { whole_page(match s { .Page(p) => p, .Element(l) => l.owner }) }
 
-/// The one picture of `screenshot`.
 priv fn picture(s: Subject, shot: Shot) -> Vec<u8> needs { Browser } fails { Error } {
     check_subject(s, shot)?
     let page = page_of(s)
@@ -103,8 +104,12 @@ priv fn picture(s: Subject, shot: Shot) -> Vec<u8> needs { Browser } fails { Err
 priv fn check_subject(s: Subject, shot: Shot) fails { Error } {
     let page = page_of(s)
     let name = match s { .Page(_) => "screenshot", .Element(l) => locator_target(l) }
-    if s is .Element(_) && (shot.clip.is_some() || shot.full_page) { fail .Selector { target: name, detail: "clip and full_page are for a picture of a page, not of an element" } }
-    for hidden in shot.mask { if !same_page(page, hidden) { fail .Selector { target: name, detail: "a locator to mask belongs to another page" } } }
+    if s is .Element(_) && (shot.clip.is_some() || shot.full_page) {
+        fail .Selector { target: name, detail: "clip and full_page are for a picture of a page, not of an element" }
+    }
+    for hidden in shot.mask {
+        if !same_page(page, hidden) { fail .Selector { target: name, detail: "a locator to mask belongs to another page" } }
+    }
 }
 
 /// Gives the page and all its frames the style of the picture. Again and again does no harm.
@@ -165,10 +170,16 @@ priv fn shoot(s: Subject, mut wait: Wait, shot: Shot) -> Vec<u8> needs { Browser
         .Element(l) => {
             let seen = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_SHOT, ""))?
             // A locator can lead into a frame, so the place counts from where the element was found.
-            .Some(if is_in_frame(seen.session) { try { in_window(seen, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) } } else { seen })
+            .Some(if is_in_frame(seen.session) {
+                try { in_window(seen, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
+            } else { seen })
         },
         // The usual picture of a page needs no measures.
-        .Page(_) => if shot.clip.is_none() && !shot.full_page && shot.scale == .Device { .None } else { .Some(wait_ready(mut wait, session, area_js(shot))?) },
+        .Page(_) => if shot.clip.is_none() && !shot.full_page && shot.scale == .Device {
+            .None
+        } else {
+            .Some(wait_ready(mut wait, session, area_js(shot))?)
+        },
     }
     let .Some(found) = area else {
         if shot.quality.is_none() { return cdp_screenshot(session)? }
@@ -176,7 +187,9 @@ priv fn shoot(s: Subject, mut wait: Wait, shot: Shot) -> Vec<u8> needs { Browser
     }
     let part = found.rect ?? fail .Decode { detail: "the element has no box" }
     let zoom = (found.x ?? 1.0) / if shot.scale == .Css { found.y ?? 1.0 } else { 1.0 }
-    try { cdp_picture(session, .Some((part, zoom)), found.what == "beyond", shot.quality, answer_time(wait))? } catch { e => fail during(wait, e, "the browser had not drawn the page") }
+    try { cdp_picture(session, .Some((part, zoom)), found.what == "beyond", shot.quality, answer_time(wait))? } catch { e =>
+        fail during(wait, e, "the browser had not drawn the page")
+    }
 }
 
 /// What `LOOK_SHOT` said in a frame, as it is on the page: the frames around it are scrolled until the
@@ -241,7 +254,6 @@ priv const STYLE_JS: str = r#"(css => {
   return { state: "ready" };
 })"#
 
-/// Undoes `STYLE_JS`.
 priv const UNSTYLE_JS: str = r#"(() => {
   const key = Symbol.for("bloodwright.style"), dressed = document[key];
   delete document[key];

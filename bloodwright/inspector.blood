@@ -86,7 +86,6 @@ priv const INSPECTOR_HTML: str = r#"<!DOCTYPE html>
 </script>
 </html>"#
 
-/// What the page shows.
 @derive(std.Json, Eq)
 priv struct InspectorView { code: str, tool: str, recording: bool, locator: str, picks: u64, note: str, paused: bool, waiting: str }
 
@@ -95,7 +94,6 @@ priv enum StepChoice { Step, Resume }
 
 /// The window of a recording, from `CodeRecorder.inspect`. It does something only while `update` is called.
 pub struct Inspector {
-    /// The recording that it shows.
     pub recorder: CodeRecorder,
     priv context: Context,
     priv page: Page,
@@ -134,7 +132,6 @@ priv fn open_inspector(move r: CodeRecorder, options: CodeOptions, whole: bool) 
     i
 }
 
-/// How large the window of the inspector is.
 priv const INSPECTOR_WIDTH: i64 = 640
 priv const INSPECTOR_HEIGHT: i64 = 800
 
@@ -143,7 +140,11 @@ priv const INSPECTOR_HEIGHT: i64 = 800
 priv fn place_inspector(page: Page) needs { Browser } fails { Error } {
     if cdp_user_agent()?.contains("Headless") { return }
     let (window, was) = cdp_window_of(page.target)?
-    let edge = std.num.parse_i64(cdp_evaluate(split_session(page.session).0, "screen.availLeft + screen.availWidth", COMMAND_TIMEOUT_MS)? ?? "") ?? return
+    let edge = std.num.parse_i64(cdp_evaluate(
+        split_session(page.session).0,
+        "screen.availLeft + screen.availWidth",
+        COMMAND_TIMEOUT_MS
+    )? ?? "") ?? return
     let place = inspector_place(was, edge)
     cdp_place_window(window, place)?
 }
@@ -153,13 +154,16 @@ priv fn place_inspector(page: Page) needs { Browser } fails { Error } {
 priv fn inspector_place(was: WindowBounds, edge: i64) -> WindowBounds {
     let beside = was.left + was.width
     let left = if beside + INSPECTOR_WIDTH <= edge { beside } else if edge > INSPECTOR_WIDTH { edge - INSPECTOR_WIDTH } else { 0 }
-    WindowBounds { left, top: was.top, width: INSPECTOR_WIDTH, height: if was.height > 0 && was.height < INSPECTOR_HEIGHT { was.height } else { INSPECTOR_HEIGHT } }
+    WindowBounds {
+        left,
+        top: was.top,
+        width: INSPECTOR_WIDTH,
+        height: if was.height > 0 && was.height < INSPECTOR_HEIGHT { was.height } else { INSPECTOR_HEIGHT }
+    }
 }
 
-/// The page of the inspector.
 pub fn Inspector.page(i: Inspector) -> Page { i.page.clone() }
 
-/// The code that it shows.
 pub fn Inspector.code(i: Inspector) -> str {
     if i.whole { recorded_test(i.recorder.actions, i.options) } else { std.text.join(recorded_steps(i.recorder.actions), "\n") }
 }
@@ -205,7 +209,6 @@ priv fn show_view(mut i: Inspector) needs { Browser } fails { Error } {
     i.shown = .Some(view)
 }
 
-/// Does what a button says.
 priv fn obey(mut i: Inspector, call: BindingCall) needs { Browser } fails { Error } {
     let what = call.arg<str>(0)?
     let resting = i.recorder.resting
@@ -229,8 +232,6 @@ priv fn obey(mut i: Inspector, call: BindingCall) needs { Browser } fails { Erro
         _ => {},
     }
 }
-
-// ---- The boxes around what a locator finds -----------------------------------------------------
 
 /// Draws a box around each of `els`, and gives how many there are. The page can find the boxes in its document,
 /// and no event of the mouse can reach them.

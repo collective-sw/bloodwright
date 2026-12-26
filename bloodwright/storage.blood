@@ -44,7 +44,13 @@ priv fn read_storage(c: Context, options: StorageOptions) -> StorageState needs 
         page.goto("$origin/")?
         let items = page.eval<Vec<StorageItem>>("Object.entries(localStorage).map(([name, value]) => ({ name, value }))")?
         let indexed_db = if options.indexed_db { read_databases(page)? } else { "" }
-        if !items.is_empty() || !indexed_db.is_empty() { origins.push(OriginStorage { origin: origin.clone(), local_storage: [(item.name.clone(), item.value.clone()) for item in items], indexed_db }) }
+        if !items.is_empty() || !indexed_db.is_empty() {
+            origins.push(OriginStorage {
+                origin: origin.clone(),
+                local_storage: [(item.name.clone(), item.value.clone()) for item in items],
+                indexed_db
+            })
+        }
     }
     cdp_close_target(page.target)?
     StorageState { cookies, origins }
@@ -86,10 +92,17 @@ priv fn storage_site(url: str) -> Option<str> {
     .Some(url[0..end_of_site(url)].clone())
 }
 
-// ---- Files -------------------------------------------------------------------------------------
-
 @derive(std.Json)
-priv struct CookieEntry { name: str, value: str, domain: str, path: str = "/", expires: f64 = -1.0, httpOnly: bool = false, secure: bool = false, sameSite: str = "Lax" }
+priv struct CookieEntry {
+    name: str,
+    value: str,
+    domain: str,
+    path: str = "/",
+    expires: f64 = -1.0,
+    httpOnly: bool = false,
+    secure: bool = false,
+    sameSite: str = "Lax"
+}
 
 @derive(std.Json)
 priv struct StorageItem { name: str, value: str }
@@ -104,7 +117,10 @@ priv struct StorageFile { cookies: Vec<CookieEntry> = [], origins: Vec<OriginEnt
 pub fn StorageState.to_json(s: StorageState) -> str {
     let origins: Vec<str> = []
     for site in s.origins {
-        let one = std.json.encode(OriginEntry { origin: site.origin.clone(), localStorage: [StorageItem { name: name.clone(), value: value.clone() } for (name, value) in site.local_storage] })
+        let one = std.json.encode(OriginEntry {
+            origin: site.origin.clone(),
+            localStorage: [StorageItem { name: name.clone(), value: value.clone() } for (name, value) in site.local_storage]
+        })
         // The databases are JSON already.
         origins.push(if site.indexed_db.is_empty() { one } else { "${one[0..one.len() - 1]},\"indexedDB\":${site.indexed_db}}" })
     }
@@ -124,16 +140,33 @@ pub fn StorageState.to_json(s: StorageState) -> str {
 
 /// Reads what `StorageState.to_json` or Playwright wrote. Members it does not know are passed over.
 pub fn read_storage_state(json: str) -> StorageState fails { Error } {
-    let file = try { std.json.decode<StorageFile>(json)? } catch { bad => fail .Protocol { method: "read_storage_state", detail: "not a storage state: ${bad.format()}" } }
+    let file = try { std.json.decode<StorageFile>(json)? } catch { bad =>
+        fail .Protocol { method: "read_storage_state", detail: "not a storage state: ${bad.format()}" }
+    }
     let origins: Vec<OriginStorage> = []
     let databases = try { databases_in(json)? } catch { std.json.Bad { .. } => [] }
     for i in 0..file.origins.len() {
         let site = file.origins[i]
-        if storage_site(site.origin) != .Some(site.origin.clone()) { fail .Protocol { method: "read_storage_state", detail: "${json_string(quoted(site.origin))} is not a site; write it as in \"https://shop.test\"" } }
-        origins.push(OriginStorage { origin: site.origin.clone(), local_storage: [(item.name.clone(), item.value.clone()) for item in site.localStorage], indexed_db: if i < databases.len() { databases[i].clone() } else { "" } })
+        if storage_site(site.origin) != .Some(site.origin.clone()) {
+            fail .Protocol { method: "read_storage_state", detail: "${json_string(quoted(site.origin))} is not a site; write it as in \"https://shop.test\"" }
+        }
+        origins.push(OriginStorage {
+            origin: site.origin.clone(),
+            local_storage: [(item.name.clone(), item.value.clone()) for item in site.localStorage],
+            indexed_db: if i < databases.len() { databases[i].clone() } else { "" }
+        })
     }
     StorageState {
-        cookies: [read_cookie(CookieRow { name: row.name.clone(), value: row.value.clone(), domain: row.domain.clone(), path: row.path.clone(), httpOnly: row.httpOnly, secure: row.secure, sameSite: .Some(row.sameSite.clone()), expires: row.expires }) for row in file.cookies],
+        cookies: [read_cookie(CookieRow {
+            name: row.name.clone(),
+            value: row.value.clone(),
+            domain: row.domain.clone(),
+            path: row.path.clone(),
+            httpOnly: row.httpOnly,
+            secure: row.secure,
+            sameSite: .Some(row.sameSite.clone()),
+            expires: row.expires
+        }) for row in file.cookies],
         origins,
     }
 }

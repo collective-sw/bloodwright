@@ -1,5 +1,3 @@
-// Finding elements, reading them, waiting for them and acting on them.
-
 namespace bloodwright
 
 /// How a locator finds its element: one step of the way.
@@ -62,7 +60,16 @@ pub struct Step { priv by: By, priv index: Option<u64> }
 ///
 /// A plain value that makes no call to the browser until it is used. Unless `nth` picks a match,
 /// every use that needs one element fails with `Error.Selector` when several match.
-pub struct Locator { priv session: str, priv by: By, priv index: Option<u64>, priv timeout_ms: u64, priv before: Vec<Step> = [], priv owner: Page, priv about: str = "", priv chosen: bool = false }
+pub struct Locator {
+    priv session: str,
+    priv by: By,
+    priv index: Option<u64>,
+    priv timeout_ms: u64,
+    priv before: Vec<Step> = [],
+    priv owner: Page,
+    priv about: str = "",
+    priv chosen: bool = false
+}
 
 priv fn locate(p: Page, move by: By) -> Locator {
     Locator { session: p.session.clone(), by: move by, index: .None, timeout_ms: p.timeout_ms, owner: p.clone(), chosen: p.chosen }
@@ -96,7 +103,15 @@ pub fn Locator.last(l: Locator) -> Locator { then_by(l, .Last) }
 priv fn then_by(l: Locator, move by: By) -> Locator {
     let before = l.before.clone()
     before.push(Step { by: l.by.clone(), index: l.index })
-    Locator { session: l.session.clone(), by: move by, index: .None, timeout_ms: l.timeout_ms, before, owner: l.owner.clone(), chosen: l.chosen }
+    Locator {
+        session: l.session.clone(),
+        by: move by,
+        index: .None,
+        timeout_ms: l.timeout_ms,
+        before,
+        owner: l.owner.clone(),
+        chosen: l.chosen
+    }
 }
 
 /// The same locator with another timeout. A new locator has the timeout of its page.
@@ -105,19 +120,16 @@ pub fn Locator.with_timeout(move l: Locator, ms: u64) -> Locator { Locator { tim
 // The page and a locator find with the same calls. A locator finds inside the elements that it
 // matches itself, all of them, and only what is meant in the end must be one element.
 
-/// By CSS selector, inside this one.
 pub fn Locator.locator(l: Locator, css: str) -> Locator { then_by(l, .Css(css.clone())) }
 
 /// By text, as `Page.by_text`, in this one. It can be the element itself.
 pub fn Locator.by_text(l: Locator, text: str) -> Locator { then_by(l, .Text(text.clone())) }
 
-/// By `data-testid` attribute, inside this one.
 pub fn Locator.by_test_id(l: Locator, id: str) -> Locator { then_by(l, .TestId(id.clone())) }
 
 /// By text that is `text` and nothing more, in the same case; the smallest such element.
 pub fn Page.by_text_exact(p: Page, text: str) -> Locator { locate(p, .Words(.Exact(text.clone()))) }
 
-/// By text that is `text` and nothing more, in this one.
 pub fn Locator.by_text_exact(l: Locator, text: str) -> Locator { then_by(l, .Words(.Exact(text.clone()))) }
 
 /// By text that matches a JavaScript regular expression; the smallest such element.
@@ -125,7 +137,6 @@ pub fn Locator.by_text_exact(l: Locator, text: str) -> Locator { then_by(l, .Wor
 /// Start the pattern with `(?i)` to ignore case. Runs of space count as one space.
 pub fn Page.by_text_matching(p: Page, pattern: str) -> Locator { locate(p, .Words(.Pattern(pattern.clone()))) }
 
-/// By text that matches a pattern, in this one.
 pub fn Locator.by_text_matching(l: Locator, pattern: str) -> Locator { then_by(l, .Words(.Pattern(pattern.clone()))) }
 
 /// By ARIA role, such as "button", "link" or "heading". Most HTML elements have one by themselves.
@@ -134,7 +145,6 @@ pub fn Locator.by_text_matching(l: Locator, pattern: str) -> Locator { then_by(l
 /// by accessible name, and `level` by the level of a heading.
 pub fn Page.by_role(p: Page, role: str) -> Locator { locate(p, .Role(role.clone())) }
 
-/// By ARIA role, inside this one.
 pub fn Locator.by_role(l: Locator, role: str) -> Locator { then_by(l, .Role(role.clone())) }
 
 /// By label: a `<label>`, `aria-label` or `aria-labelledby` that contains `text`, in any case.
@@ -142,19 +152,16 @@ pub fn Locator.by_role(l: Locator, role: str) -> Locator { then_by(l, .Role(role
 /// All the text in a `<label>` counts, as in `by_text`, also that of a control in it.
 pub fn Page.by_label(p: Page, text: str) -> Locator { locate(p, .Label(.Part(text.clone()))) }
 
-/// By label, inside this one.
 pub fn Locator.by_label(l: Locator, text: str) -> Locator { then_by(l, .Label(.Part(text.clone()))) }
 
 /// By label that is `text` and nothing more, in the same case.
 pub fn Page.by_label_exact(p: Page, text: str) -> Locator { locate(p, .Label(.Exact(text.clone()))) }
 
-/// By label that is `text` and nothing more, inside this one.
 pub fn Locator.by_label_exact(l: Locator, text: str) -> Locator { then_by(l, .Label(.Exact(text.clone()))) }
 
 /// By label that matches a pattern, as in `by_text_matching`.
 pub fn Page.by_label_matching(p: Page, pattern: str) -> Locator { locate(p, .Label(.Pattern(pattern.clone()))) }
 
-/// By label that matches a pattern, inside this one.
 pub fn Locator.by_label_matching(l: Locator, pattern: str) -> Locator { then_by(l, .Label(.Pattern(pattern.clone()))) }
 
 /// The document in the one `<iframe>` that `css` matches, to find elements in.
@@ -162,7 +169,6 @@ pub fn Locator.by_label_matching(l: Locator, pattern: str) -> Locator { then_by(
 /// Used by itself, it is the root element of that document. The frame can be of any site.
 pub fn Page.frame_locator(p: Page, css: str) -> Locator { locate(p, .Frame(css.clone())) }
 
-/// The document in the one `<iframe>` that `css` matches inside this one.
 pub fn Locator.frame_locator(l: Locator, css: str) -> Locator { then_by(l, .Frame(css.clone())) }
 
 /// Only the matches whose text contains `text`, in any case. The text is what `Page.by_text` reads.
@@ -268,7 +274,9 @@ priv fn look_now(l: Locator, action: str, reach: Reach, look: str) -> Probe need
 pub fn Locator.text(l: Locator) -> str needs { Browser } fails { Error } { await_element(l, "text", LOOK_TEXT, "")?.value ?? "" }
 
 /// The attribute as the document has it, or `None` when the element does not have it.
-pub fn Locator.attr(l: Locator, name: str) -> Option<str> needs { Browser } fails { Error } { await_element(l, "attr", LOOK_ATTR, name)?.value }
+pub fn Locator.attr(l: Locator, name: str) -> Option<str> needs { Browser } fails { Error } {
+    await_element(l, "attr", LOOK_ATTR, name)?.value
+}
 
 /// The current value of a form control.
 ///
@@ -292,7 +300,9 @@ pub fn Locator.all_texts(l: Locator) -> Vec<str> needs { Browser } fails { Error
 /// Whether the element exists and is visible right now. Does not wait.
 ///
 /// No match is `false`. Several matches without `nth` are `Error.Selector`, as everywhere else.
-pub fn Locator.is_visible(l: Locator) -> bool needs { Browser } fails { Error } { look_now(l, "is_visible", .One, LOOK_VISIBLE)?.state == "ready" }
+pub fn Locator.is_visible(l: Locator) -> bool needs { Browser } fails { Error } {
+    look_now(l, "is_visible", .One, LOOK_VISIBLE)?.state == "ready"
+}
 
 /// Waits until the element is visible.
 ///
@@ -303,7 +313,9 @@ pub fn Locator.wait_for(l: Locator) needs { Browser } fails { Error } { expect_a
 /// Waits until the element's text contains `want`, in the same case. Space does not matter.
 ///
 /// The text is all that is in the element, seen or not, as for `expect(.ContainsText(want))`.
-pub fn Locator.wait_for_text(l: Locator, want: str) needs { Browser } fails { Error } { let _ = await_element(l, "wait_for_text", LOOK_FOR_TEXT, want)? }
+pub fn Locator.wait_for_text(l: Locator, want: str) needs { Browser } fails { Error } {
+    let _ = await_element(l, "wait_for_text", LOOK_FOR_TEXT, want)?
+}
 
 priv const NO_REPLY: str = "the page was still handling the last event"
 
@@ -323,7 +335,6 @@ priv fn last_event(move r: Result<(), Error>) fails { Error } {
     }
 }
 
-/// Presses `key` and lets it go.
 priv fn press_key(w: Wait, session: str, key: Key) needs { Browser } fails { Error } {
     try {
         cdp_key_down(session, key, answer_time(w))?
