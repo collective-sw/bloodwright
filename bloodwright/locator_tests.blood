@@ -4,9 +4,16 @@ namespace bloodwright
 fn probe_arguments() -> str needs { Wire.FakeControl } fails { std.json.Bad, NotFound } {
     let sent = Wire.FakeControl.sent()
     let frame = sent.pop()?
-    let expression = std.json.Cursor.new(frame).field("params")?.field("expression")?.as_str()?
-    assert expression.starts_with(PROBE_JS)
-    expression[PROBE_JS.len()..expression.len()].clone()
+    let expression = impatient(std.json.Cursor.new(frame).field("params")?.field("expression")?.as_str()?)?
+    assert expression.starts_with(PROBE_HERE)
+    expression[PROBE_HERE.len()..expression.len()].clone()
+}
+
+/// The probe that a wait has put into `PATIENT_JS`, or the expression itself when it is in none.
+fn impatient(expression: str) -> str fails { NotFound } {
+    let head = "$PATIENT_JS(() => ("
+    if !expression.starts_with(head) { return expression.clone() }
+    expression[head.len()..expression.rfind("\n), ")?].clone()
 }
 
 @tag("unit")
@@ -147,7 +154,7 @@ test "text from a user cannot break out of the JavaScript" {
         let _ = page.by_test_id(evil).text()?
         assert probe_arguments()? == "(\"test id\", $safe, null, false, $LOOK_TEXT, \"\")"
         page.wait_for_url(evil)?
-        assert Wire.FakeControl.sent()[3] == "{\"id\":4,\"method\":\"Runtime.evaluate\",\"sessionId\":\"S1\",\"params\":{\"expression\":${json_string("$URL_JS($safe)")},\"returnByValue\":true,\"awaitPromise\":true}}"
+        assert impatient(looks_sent()?[3])? == "$URL_JS($safe)"
     }
 }
 

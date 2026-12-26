@@ -41,11 +41,11 @@ test "a chain is one command, and only roles and labels carry the script for the
         assert !probe_arguments()?.contains("roleOf")
         let _ = page.by_role("heading").level(2).named_matching("(?i)^a").text()?
         assert probe_steps()? == r#"("steps", [["role","heading",null],["level",2,null],["name",["pattern","^a","i"],null]]"#
-        assert probe_arguments()?.ends_with(", $ROLES_JS)")
+        assert probe_arguments()?.ends_with(", ${KIT}?.roles)")
         let _ = page.by_label("a").text()?
-        assert probe_arguments()? == "(\"label\", [\"part\",\"a\"], null, false, $LOOK_TEXT, \"\", $ROLES_JS)"
+        assert probe_arguments()? == "(\"label\", [\"part\",\"a\"], null, false, $LOOK_TEXT, \"\", ${KIT}?.roles)"
         let _ = page.locator("p").named("a").locator("b").text()?
-        assert probe_arguments()?.ends_with(", $ROLES_JS)")
+        assert probe_arguments()?.ends_with(", ${KIT}?.roles)")
         let _ = page.by_text_exact("a").nth(3).text()?
         assert probe_arguments()? == "(\"words\", [\"exact\",\"a\"], 3, false, $LOOK_TEXT, \"\")"
         let _ = page.locator("p").parent().text()?
@@ -80,7 +80,7 @@ test "text from a user cannot break out of the new steps and waits" {
         page.locator("a").wait_for_text_exact(evil)?
         assert probe_arguments()? == "(\"css\", \"a\", null, false, $LOOK_FOR_WORDS, ${json_string("[\"exact\",$safe]")})"
         page.wait_for_url_matching(evil)?
-        assert Wire.FakeControl.sent()[5].contains(json_string("$MATCHING_JS(\"URL\", [\"pattern\",$safe,\"\"])"))
+        assert impatient(looks_sent()?[5])? == "$MATCHING_JS(\"URL\", [\"pattern\",$safe,\"\"])"
     }
 }
 

@@ -13,8 +13,9 @@ priv const MIN_ANSWER_MS: u64 = 1_000
 
 /// One wait: what it is for, when it ends, how long it pauses after the first two looks, how often it
 /// has looked and what it saw last. `heeds`: the handlers of `overlays.blood` run before each look.
-/// `steady`: the first two pauses are as long as the others.
-priv struct Wait { action: str, target: str, timeout_ms: u64, deadline: u64, pause_ms: u64 = 50, checks: u64, seen: str, heeds: bool = false, steady: bool = false }
+/// `steady`: the first two pauses are as long as the others. `waited_ms`: how much of the next pause
+/// the page has waited already, with `PATIENT_JS`.
+priv struct Wait { action: str, target: str, timeout_ms: u64, deadline: u64, pause_ms: u64 = 50, checks: u64, seen: str, heeds: bool = false, steady: bool = false, waited_ms: u64 = 0 }
 
 /// Starts the clock. `target` is empty or reads like the call that made the locator.
 priv fn wait_start(action: str, target: str, timeout_ms: u64) -> Wait needs { Browser } {
@@ -24,21 +25,29 @@ priv fn wait_start(action: str, target: str, timeout_ms: u64) -> Wait needs { Br
 }
 
 /// Runs the probe `js` until it is ready: at once, then after 20, 20 and from then on `pause_ms`.
+///
+/// Between two looks the page waits by itself and looks again when its document changes, so that the
+/// wait is over as soon as the page is ready. Not when a handler of `overlays.blood` is to run before
+/// each look, and not when the caller has said how often to look.
 priv fn wait_ready(mut w: Wait, session: str, js: str) -> Probe needs { Browser } fails { Error } {
     loop {
         if w.heeds { clear_overlays(w, session)? }
-        let probe = wait_answer(mut w, session, js)?
+        let probe = wait_look(mut w, session, js, !w.heeds && !w.steady)?
         if probe.state == "ready" { return probe }
+        w.waited_ms = probe.waited
         wait_retry(mut w, not_yet(probe))?
     }
 }
 
 /// Runs the probe `js` and returns its first answer, ready or not. Asks again only when the page
 /// navigates before it can answer.
-priv fn wait_answer(mut w: Wait, session: str, js: str) -> Probe needs { Browser } fails { Error } {
+priv fn wait_answer(mut w: Wait, session: str, js: str) -> Probe needs { Browser } fails { Error } { wait_look(mut w, session, js, false)? }
+
+/// The same. With `patient`, an answer that is not ready comes when the page has waited for a better one.
+priv fn wait_look(mut w: Wait, session: str, js: str, patient: bool) -> Probe needs { Browser } fails { Error } {
     loop {
         w.checks += 1
-        let r = try look_across(w, session, js)
+        let r = try look_across(w, session, js, patient)
         let unanswered = match move r {
             .Ok(probe) => return probe.clone(),
             .Err(.Timeout { .. }) => if w.seen.is_empty() { "the page did not answer" } else { "${w.seen}, and then the page did not answer" },
@@ -50,8 +59,8 @@ priv fn wait_answer(mut w: Wait, session: str, js: str) -> Probe needs { Browser
 
 /// Runs the probe `js` once. When the steps of its locator lead into a frame of another site, goes on in
 /// that one, at any depth. Every look takes the whole way again, because a frame can be replaced.
-priv fn look_across(w: Wait, session: str, js: str) -> Probe needs { Browser } fails { Error } {
-    let probe = look_in(w, session, js)?
+priv fn look_across(w: Wait, session: str, js: str, patient: bool) -> Probe needs { Browser } fails { Error } {
+    let probe = look_in(w, session, js, patient)?
     probe.session = session.clone()
     while probe.state == "another site" {
         let frame = match try cdp_frame_of(probe.session, KEPT_FRAME_JS, answer_time(w)) {
@@ -64,7 +73,7 @@ priv fn look_across(w: Wait, session: str, js: str) -> Probe needs { Browser } f
                 else { Error.Selector { target: w.target.clone(), detail: "${probe.element} is not a frame" } }
         }
         let inside = frame_session(split_session(session).0, frame)
-        let next = match try look_in(w, inside, steps_from(js, probe.detail)) {
+        let next = match try look_in(w, inside, steps_from(js, probe.detail), patient) {
             .Ok(found) => found.clone(),
             // It was taken out of the page, or no event has told of it yet.
             .Err(e) => fail if is_detached_error(e) { cdp_context_lost() } else { e.clone() },
@@ -75,15 +84,44 @@ priv fn look_across(w: Wait, session: str, js: str) -> Probe needs { Browser } f
     probe
 }
 
-/// Runs the probe `js` in one document. A selector engine that it asks for is brought there first.
-priv fn look_in(w: Wait, session: str, js: str) -> Probe needs { Browser } fails { Error } {
+/// Runs the probe `js` in one document. The kit that it calls and a selector engine that it asks for are
+/// brought there first.
+///
+/// A document without its kit gets it together with the look, in one command. One that still has none
+/// after that does not keep it, and gets the whole probe.
+priv fn look_in(w: Wait, session: str, js: str, patient: bool) -> Probe needs { Browser } fails { Error } {
+    let brought: u64 = 0
     loop {
-        let probe = read_probe(w, cdp_evaluate(session, js, answer_time(w))? ?? "null")?
-        if probe.state != "no engine" { return probe }
-        let .Some(script) = Browser.engine(probe.what) else { fail .Selector { target: w.target.clone(), detail: probe.detail } }
-        bring_engine(session, probe.what, script)?
+        // The last look of a wait has no time left to wait in, and stays as it is.
+        let left = if patient { w.deadline.saturating_sub(Browser.now_ms()) } else { 0 }
+        let answer = match brought {
+            0 => look_once(w, session, js, left)?,
+            1 => look_once(w, session, js, left, kit_js())?,
+            _ => look_once(w, session, whole_js(js), left)?,
+        }
+        let probe = read_probe(w, answer ?? "null")?
+        if probe.state == "no kit" && brought < 2 { brought += 1 }
+        else if probe.state != "no engine" { return probe }
+        else {
+            let .Some(script) = Browser.engine(probe.what) else { fail .Selector { target: w.target.clone(), detail: probe.detail } }
+            bring_engine(session, probe.what, script)?
+        }
     }
 }
+
+/// Asks `js` once, after the JavaScript `first`. With time `left` of the wait, the page waits by itself
+/// for a better answer.
+priv fn look_once(w: Wait, session: str, js: str, left: u64, first: str = "") -> Option<str> needs { Browser } fails { Error } {
+    if !first.is_empty() { return cdp_evaluate(session, "($first, ${if left > 0 { patient_js(w, js, left) } else { js.clone() }})", answer_time(w))? }
+    if left > 0 { cdp_evaluate(session, patient_js(w, js, left), answer_time(w))? } else { cdp_evaluate(session, js, answer_time(w))? }
+}
+
+/// The probe `js` as one that waits in the page for the pause that would follow it, and no longer than
+/// the `left` ms of the wait.
+priv fn patient_js(w: Wait, js: str, left: u64) -> str { "$PATIENT_JS(() => ($js\n), ${next_pause(w)}, $left)" }
+
+/// How long the wait pauses after the look it has just made.
+priv fn next_pause(w: Wait) -> u64 { if w.checks <= 2 && !w.steady { 20 } else { w.pause_ms } }
 
 /// How long the page gets for the next answer.
 priv fn answer_time(w: Wait) -> u64 needs { Browser } { std.num.max(w.deadline.saturating_sub(Browser.now_ms()), MIN_ANSWER_MS) }
@@ -102,14 +140,20 @@ priv fn during(w: Wait, e: Error, last: str) -> Error needs { Browser } {
 
 /// Pauses before the next look. When the time is up it fails instead, and `last` tells what the
 /// last look saw.
+///
+/// What the page has waited after its look is a part of the pause. A page that waited to the end of the
+/// time has not looked then, so one look more is due.
 priv fn wait_retry(mut w: Wait, last: str) needs { Browser } fails { Error } {
     let now = Browser.now_ms()
-    if now >= w.deadline {
+    let waited = w.waited_ms
+    w.waited_ms = 0
+    if now >= w.deadline && waited == 0 {
         let times = if w.checks == 1 { "time" } else { "times" }
         fail tape_failed(Error.Timeout { action: w.action.clone(), target: w.target.clone(), waited_ms: w.timeout_ms, last: "$last (checked ${w.checks} $times)" })
     }
     w.seen = last.clone()
-    Browser.pause(std.num.min(if w.checks <= 2 && !w.steady { 20 } else { w.pause_ms }, w.deadline - now))?
+    let pause = std.num.min(next_pause(w).saturating_sub(waited), w.deadline.saturating_sub(now))
+    if pause > 0 || waited == 0 { Browser.pause(pause)? }
 }
 
 /// Decodes a probe. The states that no waiting can mend are errors.
