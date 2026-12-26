@@ -149,7 +149,7 @@ pub fn Page.route(p: Page, pattern: str, reply: Reply, options: RouteOptions = R
     refresh_stops(p.session)?
 }
 
-priv const NO_HANDLER: str = "nobody is there to ask; provide a RouteHandler and Browser.Answering in place of Browser.Live"
+priv const NO_HANDLER: str = "nobody is there to ask; provide a RouteHandler and Browser.Answering after Browser.Live"
 
 /// Stops every request that fits `pattern` until the test has answered it: `next_route` gives it.
 ///
@@ -790,93 +790,29 @@ priv fn settle_paused(r: PausedRoute, verdict: Verdict) needs { Browser } fails 
 
 // ---- With a RouteHandler ----
 
-/// `Browser.Live` for tests with a `RouteHandler`: routes with the reply `.Ask` ask that one.
-///
-/// It is `Browser.Live` once more, line for line, but for the handler that `call` and `pause` pass on and
-/// for what `page_state` says of it. A layer cannot take the handler as a value, because it needs a service,
-/// and a layer over `Browser.Live` could not reach into the wait for a reply, where the handler is asked.
-/// `tools/check-browser-layers.sh` fails when the two differ in anything else.
-pub layer Browser.Answering: Browser needs { Wire, std.sys.Clock, RouteHandler } {
-    let mux: std.sync.Shared<std.sync.Mutex<Mux>> = shared_mux()
-    defer free_mux(move mux)
-
+/// For tests with a `RouteHandler`: routes with the reply `.Ask` ask that one. Put it after `Browser.Live`,
+/// and before `Browser.InTest` if that is there.
+pub layer Browser.Answering: Browser needs { Browser, RouteHandler } {
     fn call(session: str, method: str, params: str, timeout_ms: u64) -> str fails { Error } {
-        try { live_call(mux, session, method, params, timeout_ms, { request => RouteHandler.answer(request) })? } catch { e => fail lost_during(mux, e, method) }
+        call_with_handler(session, method, params, timeout_ms)?
     }
-    fn tell(session: str, method: str, params: str) fails { Error } {
-        try { live_tell(mux, session, method, params)? } catch { e => fail lost_during(mux, e, method) }
+    fn pause(ms: u64) fails { Error } { pause_with_handler(ms)? }
+    fn page_state(session: str) -> PageState {
+        let state = Browser.page_state(session)
+        state.asks = true
+        state
     }
-    fn take_events(session: str) -> Vec<str> {
-        std.sync.Shared.with_mutex(mux) { mut m => mux_take_events(mut m, session) }
-    }
-    fn now_ms() -> u64 { std.sys.Clock.now() / NS_PER_MS }
-    fn pause(ms: u64) fails { Error } {
-        try { live_pause(mux, ms, true, { request => RouteHandler.answer(request) })? } catch { e => fail lost_during(mux, e, "pause") }
-    }
-    fn page_state(session: str) -> PageState { live_page_state(mux, session, true) }
-    fn change_page(session: str, move change: PageChange) {
-        std.sync.Shared.with_mutex(mux) { mut m => mux_change_page(mut m, split_session(session).0, move change) }
-    }
-    fn exchanges(session: str, query: TrafficQuery) -> Vec<Exchange> {
-        std.sync.Shared.with_mutex(mux) { mut m => mux_exchanges(mut m, split_session(session).0, query) }
-    }
-    fn change_life(move change: LifeChange) {
-        std.sync.Shared.with_mutex(mux) { mut m => life_change(mut m.life, move change) }
-    }
-    fn events(query: EventQuery) -> Vec<Event> {
-        std.sync.Shared.with_mutex(mux) { mut m => life_events(m.life, query) }
-    }
-    fn next_event(query: EventQuery) -> Option<Event> {
-        std.sync.Shared.with_mutex(mux) { mut m => life_next_event(mut m.life, query) }
-    }
-    fn frames(session: str) -> Vec<FrameState> {
-        std.sync.Shared.with_mutex(mux) { mut m => life_frames(m.life, split_session(session).0) }
-    }
-    fn pages(context: str) -> Vec<Page> {
-        std.sync.Shared.with_mutex(mux) { mut m => life_pages(m.life, context) }
-    }
-    fn origin(session: str) -> (str, Option<Page>) {
-        std.sync.Shared.with_mutex(mux) { mut m => life_origin(m.life, split_session(session).0) }
-    }
-    fn workers(source: EventSource) -> Vec<Worker> {
-        std.sync.Shared.with_mutex(mux) { mut m => life_workers(m.life, source) }
-    }
-    fn scope(session: str) -> Option<(str, u64)> {
-        std.sync.Shared.with_mutex(mux) { mut m => life_scope(m.life, session) }
-    }
-    fn contexts() -> Vec<ContextLife> {
-        std.sync.Shared.with_mutex(mux) { mut m => m.life.contexts.clone() }
-    }
-    fn is_lost() -> bool {
-        std.sync.Shared.with_mutex(mux) { mut m => m.life.lost }
-    }
-    fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)> {
-        std.sync.Shared.with_mutex(mux) { mut m => life_untold(m.life, query, after) }
-    }
-    fn times(key: str) -> Times {
-        std.sync.Shared.with_mutex(mux) { mut m => life_times(m.life, key) }
-    }
-    fn engine(name: str) -> Option<str> {
-        std.sync.Shared.with_mutex(mux) { mut m => life_engine(m.life, name) }
-    }
-    fn is_stepping() -> bool {
-        std.sync.Shared.with_mutex(mux) { mut m => m.life.stepping.is_some() }
-    }
-    fn stepping() -> Option<Inspector> {
-        std.sync.Shared.with_mutex(mux) { mut m => m.life.stepping.clone() }
-    }
-    fn owns_browser() -> bool { Wire.owns_browser() }
-    fn launch_proxy() -> Option<Proxy> { Wire.launch_proxy() }
-    fn is_taping() -> bool { live_taping(mux) }
-    fn tape(move note: TapeNote) { live_tape(mux, move note) }
-    fn look_at(page: str, target: str) fails { Error } { look_all_over(mux, page, target)? }
-    fn take_tape(context: str) -> Option<Tape> { std.sync.Shared.with_mutex(mux) { mut m => studio_take(mut m, context) } }
-    fn reels(owner: str, target: str, keep: bool) -> Vec<Reel> {
-        let now = exact_ms()
-        std.sync.Shared.with_mutex(mux) { mut m => reels_of(mut m.studio, owner, target, keep, now) }
-    }
-    fn reel_names(owner: str) -> Vec<str> { std.sync.Shared.with_mutex(mux) { mut m => reel_names(m.studio, owner) } }
-    fn lacks_picture(owner: str, target: str) -> bool {
-        std.sync.Shared.with_mutex(mux) { mut m => lacks_picture(m.studio, owner, target) }
-    }
+    ..
+}
+
+// Functions of their own, because Blood 0.0.23 refuses a closure for a service inside an operation of a
+// layer that takes a `str`.
+priv fn call_with_handler(session: str, method: str, params: str, timeout_ms: u64) -> str
+    needs { Browser, RouteHandler } fails { Error }
+{
+    Browser.call_asking(session, method, params, timeout_ms, { request => RouteHandler.answer(request) })?
+}
+
+priv fn pause_with_handler(ms: u64) needs { Browser, RouteHandler } fails { Error } {
+    Browser.pause_asking(ms, { request => RouteHandler.answer(request) })?
 }

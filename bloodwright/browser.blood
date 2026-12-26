@@ -15,6 +15,10 @@ pub service Browser {
     fn now_ms() -> u64
     /// Waits `ms`, still answering browser events that need an answer.
     fn pause(ms: u64) fails { Error }
+    /// `call` and `pause` for `Browser.Answering`: `ask` decides about the requests that a route with the
+    /// reply `.Ask` holds meanwhile.
+    fn call_asking(session: str, method: str, params: str, timeout_ms: u64, ask: Request -> Reply) -> str fails { Error }
+    fn pause_asking(ms: u64, ask: Request -> Reply) fails { Error }
     /// What is remembered of the page behind `session`, as far as its events have been read.
     fn page_state(session: str) -> PageState
     /// Changes what is remembered of the page behind `session`. Sends nothing to Chrome.
@@ -87,6 +91,9 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     fn call(session: str, method: str, params: str, timeout_ms: u64) -> str fails { Error } {
         try { live_call(mux, session, method, params, timeout_ms, { _ => Reply.Continue })? } catch { e => fail lost_during(mux, e, method) }
     }
+    fn call_asking(session: str, method: str, params: str, timeout_ms: u64, ask: Request -> Reply) -> str fails { Error } {
+        try { live_call(mux, session, method, params, timeout_ms, { request => ask(request) })? } catch { e => fail lost_during(mux, e, method) }
+    }
     fn tell(session: str, method: str, params: str) fails { Error } {
         try { live_tell(mux, session, method, params)? } catch { e => fail lost_during(mux, e, method) }
     }
@@ -96,6 +103,9 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     fn now_ms() -> u64 { std.sys.Clock.now() / NS_PER_MS }
     fn pause(ms: u64) fails { Error } {
         try { live_pause(mux, ms, true, { _ => Reply.Continue })? } catch { e => fail lost_during(mux, e, "pause") }
+    }
+    fn pause_asking(ms: u64, ask: Request -> Reply) fails { Error } {
+        try { live_pause(mux, ms, true, { request => ask(request) })? } catch { e => fail lost_during(mux, e, "pause") }
     }
     fn page_state(session: str) -> PageState { live_page_state(mux, session, false) }
     fn change_page(session: str, move change: PageChange) {

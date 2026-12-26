@@ -138,6 +138,10 @@ pub layer Browser.Nowhere: Browser needs { std.sys.Clock } {
     }
     fn tell(session: str, method: str, params: str) fails { Error } { fail .Protocol { method: method.clone(), detail: NO_BROWSER } }
     fn pause(ms: u64) { std.sys.Clock.sleep(std.time.nanos(ms.saturating_mul(NS_PER_MS))) }
+    fn call_asking(session: str, method: str, params: str, timeout_ms: u64, ask: Request -> Reply) -> str fails { Error } {
+        fail .Protocol { method: method.clone(), detail: NO_BROWSER }
+    }
+    fn pause_asking(ms: u64, ask: Request -> Reply) { std.sys.Clock.sleep(std.time.nanos(ms.saturating_mul(NS_PER_MS))) }
     fn now_ms() -> u64 { std.sys.Clock.now() / NS_PER_MS }
     fn take_events(session: str) -> Vec<str> { [] }
     fn page_state(session: str) -> PageState { PageState { session: session.clone() } }
