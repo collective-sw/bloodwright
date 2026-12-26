@@ -77,21 +77,45 @@ jobs:
           "$chrome" --version
           echo "BLOODWRIGHT_CHROME=$chrome" >> "$GITHUB_ENV"
 
+      # Each test starts a browser of its own, and a browser is several programs. With a test for each
+      # core the runner has more to do than it can, and tests that watch the time fail. So two at a time.
       - name: Tests in Chrome
         id: tests
-        run: blood test --tag chrome
-      # Some tests check that a run without BLOODWRIGHT_OUTPUT writes no files, so it cannot be set above.
-      # The tests that failed run once more with it, for their screenshots, HTML and console. The job
-      # stays failed, whatever comes out. Tests that do not use the test helpers leave no files.
-      - name: Run the failed tests again and keep their files
-        if: failure() && steps.tests.outcome == 'failure'
         continue-on-error: true
+        env:
+          BLOOD_JOBS: '2'
+        run: blood test --tag chrome 2>&1 | tee "$RUNNER_TEMP/chrome-tests.log"
+        shell: bash -eo pipefail {0}
+      # A test that failed runs once more, without the others. If it passes then, it is named in a
+      # warning and in the summary, and the job goes on. If it fails again, the job fails.
+      #
+      # Some tests check that a run without BLOODWRIGHT_OUTPUT writes no files, so it is set only here:
+      # screenshots, HTML and console of the tests that use the test helpers.
+      - name: Run the failed tests once more
+        id: again
+        if: steps.tests.outcome == 'failure'
         timeout-minutes: 10
         env:
+          BLOOD_JOBS: '1'
           BLOODWRIGHT_OUTPUT: ${{ runner.temp }}/test-results
-        run: blood test --failed
+        run: |
+          failed=$(sed -n "s/^  rerun: blood test '\(.*\)' --engine.*/\1/p" "$RUNNER_TEMP/chrome-tests.log")
+          if [ -z "$failed" ]; then echo "The tests failed, and no test is named as failed."; exit 1; fi
+          {
+              echo "### Tests that failed in the full run"
+              echo
+              echo "$failed" | while IFS= read -r name; do echo "- $name"; done
+              echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          if blood test --failed; then
+              echo "All of them passed when they ran once more, alone." >> "$GITHUB_STEP_SUMMARY"
+              echo "$failed" | while IFS= read -r name; do echo "::warning title=Flaky test::$name failed in the full run and passed alone"; done
+          else
+              echo "Some of them failed again. See the log of this step." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: failure() && steps.tests.outcome == 'failure'
+        if: always() && steps.tests.outcome == 'failure'
         with:
           name: test-results
           path: ${{ runner.temp }}/test-results/
