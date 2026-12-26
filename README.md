@@ -422,6 +422,8 @@ From `tools/bench.sh`, a release build, the middle one of nine runs:
 | A whole small test with a browser of its own: launch, fill, click, read, stop | 154 ms |
 | Screenshot | 23 ms |
 
+In a Linux container on the same machine, the small test with a browser of its own takes 69 ms, because Chrome starts and stops faster there. A click takes the same 17 ms.
+
 ### The same login test in Playwright
 
 The test opens a context and a page, goes to `login.html`, fills in two fields, clicks, waits for the new address and checks the heading and the title. Both sides used the same browser program, headless, with its sandbox on. Playwright was 1.65.1, the release made for this browser, on Node 22.23.4. Each number is the median of 12 runs, with the range in brackets. The times inside the test come from more samples where one run has several tests.
