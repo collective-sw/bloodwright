@@ -2,8 +2,9 @@
 # others start Chrome: one runs the tests, and the rest run the check scripts of tools/ that start
 # programs. They do not need each other, so they run side by side, each on a machine of its own.
 #
-# All run on macOS on Apple silicon, the only system that Bloodwright has been tested on. Left out are
-# tools/soak.sh, which takes too long, and tools/bench.sh, whose times mean little on a shared machine.
+# All run on Linux, because GitHub has such a machine ready at once and a job on macOS waits for many
+# minutes. Left out are tools/soak.sh, which takes too long, and tools/bench.sh, whose times mean little
+# on a shared machine.
 # Every action is pinned to a commit. The tag it had then is in the comment after it.
 name: ci
 
@@ -23,16 +24,17 @@ concurrency:
 
 env:
   # The build of chrome-headless-shell that the README names, from Chrome for Testing. Change both lines
-  # together. The second one is what `shasum -a 256` says of the mac-arm64 archive.
+  # together. The second one is what `shasum -a 256` says of the linux64 archive. For mac-arm64 it is
+  # b08e7beaf02a19e2ee5ed6955f9c3853ab9176cd5bb57ba87afbb82e9f81cc29.
   CHROME_VERSION: 159.0.8154.6
-  CHROME_SHA256: b08e7beaf02a19e2ee5ed6955f9c3853ab9176cd5bb57ba87afbb82e9f81cc29
+  CHROME_SHA256: 77a6442fd3c8acd3bef9e1067fc26f5ef464277d22f0e8cb58dc3e4077a3e458
   # Blood remembers the tests that passed. Here they always run.
   BLOOD_NO_VERDICT_CACHE: '1'
 
 jobs:
   library:
     name: Check, lint and unit tests
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -51,7 +53,7 @@ jobs:
 
   chrome:
     name: Tests in Chrome
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -114,7 +116,7 @@ jobs:
   # does not name, so a new part of the script is not forgotten here.
   runner:
     name: The test runner (${{ matrix.half }})
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -136,7 +138,7 @@ jobs:
 
   scripts:
     name: Check scripts in Chrome
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

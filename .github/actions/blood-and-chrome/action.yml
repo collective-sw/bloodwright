@@ -8,7 +8,7 @@ inputs:
     description: The version of chrome-headless-shell at Chrome for Testing.
     required: true
   chrome-sha256:
-    description: What `shasum -a 256` says of its mac-arm64 archive.
+    description: What `shasum -a 256` says of its archive for this system, linux64 or mac-arm64.
     required: true
 runs:
   using: composite
@@ -18,26 +18,40 @@ runs:
     - name: Fetch the packages
       shell: bash
       run: blood pkg fetch
+    - name: Which Chrome
+      id: which
+      shell: bash
+      run: |
+        if [ "$RUNNER_OS" = Linux ]; then echo "platform=linux64" >> "$GITHUB_OUTPUT"; else echo "platform=mac-arm64" >> "$GITHUB_OUTPUT"; fi
     - name: Look for Chrome in the cache
       id: chrome-cache
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
-        path: ~/chrome-headless-shell-mac-arm64
-        key: chrome-headless-shell-mac-arm64-${{ inputs.chrome-version }}-${{ inputs.chrome-sha256 }}
+        path: ~/chrome-headless-shell-${{ steps.which.outputs.platform }}
+        key: chrome-headless-shell-${{ steps.which.outputs.platform }}-${{ inputs.chrome-version }}-${{ inputs.chrome-sha256 }}
     - name: Download Chrome
       if: steps.chrome-cache.outputs.cache-hit != 'true'
       shell: bash
       env:
         VERSION: ${{ inputs.chrome-version }}
         SHA256: ${{ inputs.chrome-sha256 }}
+        PLATFORM: ${{ steps.which.outputs.platform }}
       run: |
         archive="$RUNNER_TEMP/chrome.zip"
-        curl -fsSL --retry 3 -o "$archive" "https://storage.googleapis.com/chrome-for-testing-public/$VERSION/mac-arm64/chrome-headless-shell-mac-arm64.zip"
+        curl -fsSL --retry 3 -o "$archive" "https://storage.googleapis.com/chrome-for-testing-public/$VERSION/$PLATFORM/chrome-headless-shell-$PLATFORM.zip"
         echo "$SHA256  $archive" | shasum -a 256 -c -
         unzip -q "$archive" -d "$HOME"
+    # Ubuntu does not let a program without rights make the namespaces that the sandbox of Chrome is built
+    # from. The other way would be --no-sandbox, which Bloodwright never passes.
+    - name: Let Chrome build its sandbox
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
     - name: Use this Chrome
       shell: bash
+      env:
+        PLATFORM: ${{ steps.which.outputs.platform }}
       run: |
-        chrome="$HOME/chrome-headless-shell-mac-arm64/chrome-headless-shell"
+        chrome="$HOME/chrome-headless-shell-$PLATFORM/chrome-headless-shell"
         "$chrome" --version
         echo "BLOODWRIGHT_CHROME=$chrome" >> "$GITHUB_ENV"
