@@ -2,6 +2,12 @@
 
 Bloodwright is a browser automation library for the [Blood](https://github.com/anomalyco/blood) programming language. It drives Chrome over the Chrome DevTools Protocol, for people who write browser tests and scripts in Blood. It starts Chrome and always stops it, opens isolated contexts and pages, finds elements, clicks, types, reads, runs JavaScript with typed results and takes screenshots. Every action waits until the page is ready for it, so a test never needs to sleep.
 
+## Quick links
+
+- **Docs:** [Getting started](docs/getting-started.md) · [Guides](docs/README.md#guides) · [API reference](docs/api/README.md)
+- **Examples:** [38 tests of a React dashboard](examples/shadcn-admin) · [A login test](e2e/login_tests.blood) · [A scraper](e2e/scraper.blood)
+- **More:** [Playwright coverage](COVERAGE.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/collective-sw/bloodwright/releases)
+
 Releases are Git tags, listed with their notes on the [releases page](https://github.com/collective-sw/bloodwright/releases).
 
 ## Fast
