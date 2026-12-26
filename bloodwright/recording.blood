@@ -193,11 +193,11 @@ pub fn Context.close_and_save(move c: Context) needs { Browser, std.sys.Fs } fai
     Browser.context_closing(c)
     let saved = try save_recordings(c)
     Browser.change_page(settings_key(c), .Recorder(.Over))
-    let filmed = try save_videos(c)
-    Browser.change_page(settings_key(c), .Filmed(.None))
+    let saved_videos = try save_videos(c)
+    Browser.change_page(settings_key(c), .Video(.None))
     let closed = try c.close()
     saved?
-    filmed?
+    saved_videos?
     closed?
 }
 
@@ -381,13 +381,13 @@ priv fn record_network(context: str, owner: PageState) needs { Browser } fails {
 }
 
 /// The requests of a context since `Tracing.start`, as the trace viewer reads them.
-priv fn traffic_of(c: Context, tape: Tape) -> TapeTraffic needs { Browser } fails { Error } {
+priv fn traffic_of(c: Context, trace: ContextTrace) -> TraceTraffic needs { Browser } fails { Error } {
     let key = settings_key(c)
     let owner = Browser.page_state(key)
-    let all = TapeTraffic {}
+    let all = TraceTraffic {}
     let log = Browser.exchanges(key, .Recorded)
     let bodies = gather_bodies(owner, log)?
-    let tabs = tape.pages.clone()
+    let tabs = trace.pages.clone()
     for page in Browser.pages(c.id) { tabs.push((page.session.clone(), page.target.clone())) }
     for run in owner.recorder.runs {
         if !run.traced { continue }
@@ -404,7 +404,7 @@ priv fn traffic_of(c: Context, tape: Tape) -> TapeTraffic needs { Browser } fail
             for (session, target) in tabs { if session == one.request.record.session { page = "page@$target" } }
             let entry = har_entry_text(run, one, page, body, redirect_url(log, one), mut all.files)
             let frame = kept_text(one.request.record.sent, "frameId") ?? ""
-            let more = "\"_frameref\":\"frame@$frame\",\"_monotonicTime\":${thousandths(on_clock(tape, har_timing(one).start_ms))},\"_resourceType\":${json_string(one.request.resource_type())}"
+            let more = "\"_frameref\":\"frame@$frame\",\"_monotonicTime\":${thousandths(on_clock(trace, har_timing(one).start_ms))},\"_resourceType\":${json_string(one.request.resource_type())}"
             all.lines.push("{\"type\":\"resource-snapshot\",\"snapshot\":${entry[0..entry.len() - 1]},$more}}")
         }
     }

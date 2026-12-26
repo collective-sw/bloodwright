@@ -102,8 +102,8 @@ priv const CLOCK_TRIES: u64 = 3
 priv fn turn(c: Clock, name: str, act: str, value: str) needs { Browser } fails { Error } {
     let told = if value == "null" { "" } else { value.clone() }
     let called = if told.is_empty() { "clock_$name" } else { "clock_$name(time)" }
-    if c.lone { tape_call(c.owner, called, told) } else { tape_context_call(c.owner, called, told) }
-    tape_over(try turn_clock(c, name, act, value))?
+    if c.lone { trace_call(c.owner, called, told) } else { trace_context_call(c.owner, called, told) }
+    trace_over(try turn_clock(c, name, act, value))?
 }
 
 priv fn turn_clock(c: Clock, name: str, act: str, value: str) needs { Browser } fails { Error } {
@@ -164,6 +164,8 @@ priv fn keep_clock(owner: str, session: str, state: str) needs { Browser } fails
 }
 
 priv fn clock_js(state: str, call: str) -> str { "$CLOCK_JS(${if state.is_empty() { "null" } else { state.clone() }}, $call)" }
+
+// ---- JavaScript for the page ----
 
 /// Puts the clock into a document, unless it is there, with the state `from` if that is newer than
 /// its own. Then does `act` with `value`, in the frames of the same site too. Gives a promise of the

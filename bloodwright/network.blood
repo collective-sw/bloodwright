@@ -321,13 +321,13 @@ pub fn Page.forget_requests(p: Page) needs { Browser } fails { Error } {
 /// Call it after the action that causes the request. It returns the oldest one that it has not
 /// returned before, so each call gives another.
 pub fn Page.wait_for_request(p: Page, pattern: str) -> Request needs { Browser } fails { Error } {
-    tape_step(p.session, "wait_for_request(url)", pattern)
+    trace_step(p.session, "wait_for_request(url)", pattern)
     let wanted = read_pattern("wait_for_request", pattern)?
     let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         if first_of(Browser.exchanges(p.session, .NextRequest(wanted.clone()))) is .Some(one) { return request_of(p, one) }
         if Browser.now_ms() >= deadline {
-            fail tape_failed(Error.Timeout {
+            fail trace_failed(Error.Timeout {
                 action: "wait_for_request",
                 target: json_string(pattern),
                 waited_ms: page_time(p),
@@ -343,13 +343,13 @@ pub fn Page.wait_for_request(p: Page, pattern: str) -> Request needs { Browser }
 /// As `wait_for_request`: call it after the action, and each call gives another. It returns once the
 /// status is known. What the page does with the answer can still be on its way.
 pub fn Page.wait_for_response(p: Page, pattern: str) -> Response needs { Browser } fails { Error } {
-    tape_step(p.session, "wait_for_response(url)", pattern)
+    trace_step(p.session, "wait_for_response(url)", pattern)
     let wanted = read_pattern("wait_for_response", pattern)?
     let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         if first_of(Browser.exchanges(p.session, .NextResponse(wanted.clone()))) is .Some(one) { return response_of(p, one) }
         if Browser.now_ms() >= deadline {
-            fail tape_failed(Error.Timeout {
+            fail trace_failed(Error.Timeout {
                 action: "wait_for_response",
                 target: json_string(pattern),
                 waited_ms: page_time(p),
@@ -425,7 +425,7 @@ priv fn wait_idle(wait: Wait, p: Page) needs { Browser } fails { Error } {
             let last = if running == 0 { "the last request was ${quiet}ms ago" }
                 else if running == 1 { "1 request was still running: ${quoted(state.traffic.flights[0].what)}" }
                 else { "$running requests were still running, the oldest of them ${quoted(state.traffic.flights[0].what)}" }
-            fail tape_failed(Error.Timeout { action: wait.action.clone(), target: wait.target.clone(), waited_ms: wait.timeout_ms, last })
+            fail trace_failed(Error.Timeout { action: wait.action.clone(), target: wait.target.clone(), waited_ms: wait.timeout_ms, last })
         }
         Browser.pause(EVENT_WAIT_MS)?
     }
@@ -463,7 +463,7 @@ priv struct Loading { id: str, name: str, end: Option<Option<str>> = .None, url:
 /// Only for a page of a context with `accept_downloads`. Call it after the action that starts the
 /// download. Every download is returned once, oldest first.
 pub fn Page.wait_for_download(p: Page) -> Download needs { Browser } fails { Error } {
-    tape_step(p.session, "wait_for_download")
+    trace_step(p.session, "wait_for_download")
     let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         let state = Browser.page_state(p.session)
@@ -475,7 +475,7 @@ pub fn Page.wait_for_download(p: Page) -> Download needs { Browser } fails { Err
         if Browser.now_ms() >= deadline {
             let last = if first_of(state.downloads) is .Some(begun) { "${json_string(quoted(begun.name))} was still loading" }
                 else { no_download(p) }
-            fail tape_failed(Error.Timeout { action: "wait_for_download", target: "", waited_ms: page_time(p), last })
+            fail trace_failed(Error.Timeout { action: "wait_for_download", target: "", waited_ms: page_time(p), last })
         }
         Browser.pause(EVENT_WAIT_MS)?
     }

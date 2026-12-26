@@ -103,9 +103,9 @@ pub struct PageState {
     /// What a context records for HAR files, when this is the state of its settings.
     priv recorder: Recorder = Recorder {},
     /// Whether the context is recorded for Playwright's trace viewer, when this is the state of its settings.
-    priv taped: Option<TapeState> = .None,
+    priv tracing: Option<TracingState> = .None,
     /// The videos that it records, likewise.
-    priv filmed: Option<VideoState> = .None,
+    priv video: Option<VideoState> = .None,
     /// Since when the pictures of this page have not had its shape, in milliseconds. 0: the last one had.
     priv odd_pictures_since: f64 = 0.0,
 }
@@ -170,8 +170,8 @@ pub enum PageChange {
     Hushed(Vec<str>),
     /// As `RawSession(true)`, for one that asks and answers by itself: `cdp_follow_up` says what.
     RawFollowed(Follow),
-    Taped(Option<TapeState>),
-    Filmed(Option<VideoState>),
+    Tracing(Option<TracingState>),
+    Video(Option<VideoState>),
 }
 
 /// What an event says that changes the state of its page.
@@ -273,8 +273,8 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .OverlayOver => { s.overlay_runs = false },
         .Recorder(news) => change_recorder(mut s.recorder, move news),
         .DownloadPicked(id) => s.downloads.retain({ one => one.id != id }),
-        .Taped(state) => { s.taped = state },
-        .Filmed(state) => { s.filmed = state },
+        .Tracing(state) => { s.tracing = state },
+        .Video(state) => { s.video = state },
         .Again { id, changes } => {
             for held in s.paused {
                 if held.case.paused.id != id { continue }

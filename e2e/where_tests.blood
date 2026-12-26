@@ -64,11 +64,11 @@ test "wait_for_event_where gives the first event that the closure takes, and lea
 @tag("chrome")
 test "wait_for_request_where, wait_for_response_where and wait_for_download_where" {
     provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
-        with_site() { port => bloodwright.expect_ok(try hunt_requests(port))? }?
+        with_site() { port => bloodwright.expect_ok(try await_requests(port))? }?
     }
 }
 
-fn hunt_requests(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+fn await_requests(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
     let context = bloodwright.new_context_with(bloodwright.ContextOptions { accept_downloads: true })?
     let page = context.new_page()?
     page.goto("http://127.0.0.1:$port/")?
@@ -122,11 +122,11 @@ fn hunt_requests(port: u16) needs { bloodwright.Browser } fails { bloodwright.Er
 @tag("chrome")
 test "waits for an address that a closure takes" {
     provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
-        with_site() { port => bloodwright.expect_ok(try hunt_urls(port))? }?
+        with_site() { port => bloodwright.expect_ok(try await_urls(port))? }?
     }
 }
 
-fn hunt_urls(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+fn await_urls(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
     let page = bloodwright.new_context()?.new_page()?
     page.goto("http://127.0.0.1:$port/router/a")?
     page.run("setTimeout(() => visit('/router/b'), 50); setTimeout(() => visit('/router/c'), 100)")?
@@ -180,11 +180,11 @@ test "wait_for_function_with looks as often as it is told" {
 @tag("chrome")
 test "the events of a worker, and a closure for them" {
     provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
-        with_site() { port => bloodwright.expect_ok(try hunt_worker(port))? }?
+        with_site() { port => bloodwright.expect_ok(try await_worker(port))? }?
     }
 }
 
-fn hunt_worker(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
+fn await_worker(port: u16) needs { bloodwright.Browser } fails { bloodwright.Error } {
     let page = bloodwright.new_context()?.new_page()?
     page.goto("http://127.0.0.1:$port/leaf")?
     page.run("window.w = new Worker('/worker.js'); window.v = new Worker('/worker.js')")?

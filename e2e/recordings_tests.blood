@@ -66,8 +66,8 @@ test "what was kept is a trace with the title of the test and a video of each pa
         let lines = trace_lines(unzipped(files[0].path)?)?
         assert lines[0].title == .Some("the box moves") && lines.any({ line => line.r#type == "screencast-frame" }) && lines.any({ line => line.r#type == "frame-snapshot" })
         for file in [files[1].clone(), files[2].clone()] {
-            let movie = read_movie(file.path) ?? return assert false
-            assert movie.sizes.all({ size => size.0 <= 320 && size.1 <= 180 }) && !movie.times.is_empty()
+            let mov = read_mov(file.path) ?? return assert false
+            assert mov.sizes.all({ size => size.0 <= 320 && size.1 <= 180 }) && !mov.times.is_empty()
             assert std.sys.Fs.stat(file.path)?.mode % 512 == 384
         }
         assert first.video().is_none()

@@ -72,7 +72,7 @@ pub layer Test.Live: Test needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
 pub layer Browser.InTest: Browser needs { Browser, Test, std.sys.Fs } {
     fn call(session: str, method: str, params: str, timeout_ms: u64) -> str fails { Error } {
         // Some commands are noted by themselves.
-        if Browser.is_taping() { tell_steps() }
+        if Browser.is_tracing() { tell_steps() }
         let .Some(limit) = Test.limit() else { return Browser.call(session, method, params, timeout_ms)? }
         if limit.over_ms > GRACE_MS { fail time_is_up(limit) }
         Browser.call(session, method, params, std.num.min(timeout_ms, limit.left_ms + GRACE_MS - limit.over_ms))?
@@ -88,10 +88,10 @@ pub layer Browser.InTest: Browser needs { Browser, Test, std.sys.Fs } {
     }
     fn test_rules() -> TestRules { rules_of(Test.state()) }
     fn context_apart(id: str) { Test.change(.Apart(id.clone())) }
-    fn tape(move note: TapeNote) {
+    fn note_trace(move note: TraceNote) {
         tell_steps()
-        let begun = match note { .Started(tape) => tape.context.clone(), .Cleared { context, .. } => context.clone(), _ => "" }
-        Browser.tape(move note)
+        let begun = match note { .Started(trace) => trace.context.clone(), .Cleared { context, .. } => context.clone(), _ => "" }
+        Browser.note_trace(move note)
         if !begun.is_empty() { tell_open_steps(begun) }
     }
     fn context_opened(c: Context) fails { Error } { record_opened(c)? }
@@ -152,11 +152,11 @@ pub layer Browser.Nowhere: Browser needs { std.sys.Clock } {
     fn untold_events(query: EventQuery, after: u64) -> Vec<(u64, Event)> { [] }
     fn times(key: str) -> Times { Times {} }
     fn engine(name: str) -> Option<str> { .None }
-    fn is_taping() -> bool { false }
-    fn tape(move note: TapeNote) {}
-    fn take_tape(context: str) -> Option<Tape> { .None }
-    fn reels(owner: str, target: str, keep: bool) -> Vec<Reel> { [] }
-    fn reel_names(owner: str) -> Vec<str> { [] }
+    fn is_tracing() -> bool { false }
+    fn note_trace(move note: TraceNote) {}
+    fn take_trace(context: str) -> Option<ContextTrace> { .None }
+    fn page_videos(owner: str, target: str, keep: bool) -> Vec<PageVideo> { [] }
+    fn page_video_names(owner: str) -> Vec<str> { [] }
     fn lacks_picture(owner: str, target: str) -> bool { false }
     fn next_event(query: EventQuery) -> Option<Event> { .None }
     fn frames(session: str) -> Vec<FrameState> { [] }
@@ -337,7 +337,7 @@ pub struct TestState {
     priv records: Vec<TestRecord> = [],
     priv record_faults: Vec<str> = [],
     /// Whether a trace runs, which wants to know of the steps, and what it has not been told.
-    priv taped: bool = false,
+    priv traced: bool = false,
     priv news: Vec<StepNews> = [],
     /// How many snapshots without a name there were.
     priv unnamed: u64 = 0,
@@ -367,7 +367,7 @@ pub enum TestChange {
     /// From now on the test keeps files.
     Writes,
     /// A trace of the test runs.
-    Taped,
+    Traced,
     Recorded(TestRecord),
     RecordOver { at: u64, files: Vec<RecordedFile> },
     RecordFault(str),
@@ -457,7 +457,7 @@ priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
                     step: .Some(at)
                 })
             }
-            if t.taped { t.news.push(.Began { id: at, name: name.clone(), place: place.clone(), at: now }) }
+            if t.traced { t.news.push(.Began { id: at, name: name.clone(), place: place.clone(), at: now }) }
             t.steps.push(TestStep { name, parent, boxed, began: now, place })
             t.open.push(at)
         },
@@ -472,7 +472,7 @@ priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
                 t.unexplained = true
                 if t.late_step.is_none() { t.late_step = over_limit(t.limits, now) }
             }
-            if t.taped { news_of_end(mut t.news, at, now, outcome == .Skipped) }
+            if t.traced { news_of_end(mut t.news, at, now, outcome == .Skipped) }
             t.steps[at].end = match outcome { .Done => .Done, .Failed => .Failed, .Skipped => .Skipped }
             t.steps[at].duration_ms = now.saturating_sub(t.steps[at].began)
             t.limits.retain({ limit => limit.step != .Some(at) })
@@ -488,7 +488,7 @@ priv fn change_test(mut t: TestState, move change: TestChange, now: u64) {
         .ExpectFailure => { t.expected = .Failed },
         .Apart(id) => t.apart.push(id),
         .Writes => { t.writes = true },
-        .Taped => { t.taped = true; t.news = [] },
+        .Traced => { t.traced = true; t.news = [] },
         .Recorded(one) => t.records.push(one),
         .RecordOver { at, files } => { t.records[at].over = true; t.records[at].files = files },
         .RecordFault(why) => t.record_faults.push(why),
@@ -514,7 +514,7 @@ priv fn explain_steps(mut t: TestState, why: str) {
     for i in 0..t.steps.len() {
         if t.steps[i].end != .Failed || !t.steps[i].error.is_empty() { continue }
         t.steps[i].error = why.clone()
-        if t.taped { t.news.push(.Failed { id: i, why: why.clone() }) }
+        if t.traced { t.news.push(.Failed { id: i, why: why.clone() }) }
     }
 }
 

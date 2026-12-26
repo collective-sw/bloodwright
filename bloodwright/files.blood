@@ -14,7 +14,7 @@ pub fn Locator.set_input_files(l: Locator, paths: Vec<str>) needs { Browser, std
     // Before the page learns anything, because Chrome takes a path that leads nowhere as an empty file.
     let choice = read_choice(locator_target(l), paths)?
     let wait = locator_wait(l, "set_input_files")
-    tape_param("set_input_files", std.text.join(paths, ", "))
+    trace_param("set_input_files", std.text.join(paths, ", "))
     if choice.paths.is_empty() {
         // Chrome sends no events when it is told to choose nothing.
         let _ = wait_ready(mut wait, l.session, chain_js(l, .One, "$FILE_INPUT_JS($GIVE_FILES)", "[]"))?
@@ -91,31 +91,12 @@ priv fn choose_folder(session: str, object: str, paths: Vec<str>, timeout_ms: u6
     }
 }
 
-/// Hands the file input that is meant, and how many files it is to get, to `use`.
-priv const FILE_INPUT_JS: str = r#"(use => (el, arg) => {
-  const input = el.localName === "input" ? el : el.closest("label")?.control ?? el;
-  if (input.localName !== "input" || input.type !== "file") return { state: "unusable", detail: "is not an <input type=\"file\">" };
-  const given = JSON.parse(arg), count = Array.isArray(given) ? given.length : given;
-  if (count > 1 && !input.multiple) return { state: "unusable", detail: `takes only one file, not ${count}, because it is not multiple` };
-  use(input, given);
-  return input.webkitdirectory ? { value: "folder" } : {};
-})"#
-
 /// What `FILE_INPUT_JS` says of an input that takes a folder.
 priv const FOLDER_INPUT: str = "folder"
 
 /// Keeps the input where `KEPT_INPUT_JS` finds it.
 priv const KEEP_INPUT: str = "input => { window[Symbol.for('bloodwright.input')] = input; }"
 priv const KEPT_INPUT_JS: str = "(() => { const key = Symbol.for('bloodwright.input'), input = window[key]; delete window[key]; return input; })()"
-
-/// Makes the files in the page. Each is its name, its type and its bytes in base64.
-priv const GIVE_FILES: str = r#"(input, files) => {
-  const { DataTransfer, File, Event } = input.ownerDocument.defaultView, chosen = new DataTransfer();
-  for (const [name, type, data] of files) chosen.items.add(new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))], name, { type }));
-  input.files = chosen.files;
-  input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-  input.dispatchEvent(new Event("change", { bubbles: true }));
-}"#
 
 /// A page has asked for files, and waits for them. No dialog is open.
 pub struct FileChooser { priv page: Page, priv session: str, priv node: u64, priv several: bool }
@@ -167,8 +148,8 @@ pub fn FileChooser.element(c: FileChooser) -> JsHandle needs { Browser } fails {
 /// Chooses these files, or one folder, by the rules of `Locator.set_input_files`. No paths take away
 /// what was chosen.
 pub fn FileChooser.set_files(c: FileChooser, paths: Vec<str>) needs { Browser, std.sys.Fs } fails { Error } {
-    tape_call(c.session, "set_input_files")
-    tape_over(try choose_for(c, paths))?
+    trace_call(c.session, "set_input_files")
+    trace_over(try choose_for(c, paths))?
 }
 
 priv fn choose_for(c: FileChooser, paths: Vec<str>) needs { Browser, std.sys.Fs } fails { Error } {
@@ -183,8 +164,8 @@ priv fn choose_for(c: FileChooser, paths: Vec<str>) needs { Browser, std.sys.Fs 
 }
 
 pub fn FileChooser.set_file_data(c: FileChooser, files: Vec<FileData>) needs { Browser } fails { Error } {
-    tape_call(c.session, "set_input_files")
-    tape_over(try { give_chosen(c.element()?, file_rows(files))? })?
+    trace_call(c.session, "set_input_files")
+    trace_over(try { give_chosen(c.element()?, file_rows(files))? })?
 }
 
 priv const CHOOSER: str = "file chooser"
@@ -217,3 +198,24 @@ priv fn use_chosen(input: JsHandle, use: str, arg: str) -> bool needs { Browser 
     if !reply.state.is_empty() { fail .Selector { target: CHOOSER, detail: reply.detail } }
     reply.value == FOLDER_INPUT
 }
+
+// ---- JavaScript for the page ----
+
+/// Hands the file input that is meant, and how many files it is to get, to `use`.
+priv const FILE_INPUT_JS: str = r#"(use => (el, arg) => {
+  const input = el.localName === "input" ? el : el.closest("label")?.control ?? el;
+  if (input.localName !== "input" || input.type !== "file") return { state: "unusable", detail: "is not an <input type=\"file\">" };
+  const given = JSON.parse(arg), count = Array.isArray(given) ? given.length : given;
+  if (count > 1 && !input.multiple) return { state: "unusable", detail: `takes only one file, not ${count}, because it is not multiple` };
+  use(input, given);
+  return input.webkitdirectory ? { value: "folder" } : {};
+})"#
+
+/// Makes the files in the page. Each is its name, its type and its bytes in base64.
+priv const GIVE_FILES: str = r#"(input, files) => {
+  const { DataTransfer, File, Event } = input.ownerDocument.defaultView, chosen = new DataTransfer();
+  for (const [name, type, data] of files) chosen.items.add(new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))], name, { type }));
+  input.files = chosen.files;
+  input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+}"#

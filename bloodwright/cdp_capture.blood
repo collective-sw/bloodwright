@@ -1,0 +1,174 @@
+// CDP: pictures of a page, its PDF, the pictures that a video is made of, and traces of what Chrome
+// did. See `cdp.blood`.
+
+namespace bloodwright
+
+// ---- Screenshots ----
+
+/// The bytes of a PNG of the visible part of the page.
+priv fn cdp_screenshot(session: str) -> Vec<u8> needs { Browser } fails { Error } { capture(session, r#"{"format":"png"}"#)? }
+
+@derive(Copy, std.Json)
+priv struct PageSize { width: f64, height: f64 }
+
+@derive(Copy, std.Json)
+priv struct LayoutMetrics { cssContentSize: PageSize }
+
+/// The bytes of a PNG of the whole page, as far as it can be scrolled.
+priv fn cdp_full_screenshot(session: str) -> Vec<u8> needs { Browser } fails { Error } {
+    let size = cdp_command<LayoutMetrics>(session, "Page.getLayoutMetrics", "{}", COMMAND_TIMEOUT_MS)?.cssContentSize
+    let clip = json_object([
+        json_field("x", "0"),
+        json_field("y", "0"),
+        num_field("width", size.width),
+        num_field("height", size.height),
+        json_field("scale", "1"),
+    ])
+    capture(session, json_object([str_field("format", "png"), bool_field("captureBeyondViewport", true), json_field("clip", clip)]))?
+}
+
+priv fn capture(session: str, params: str) -> Vec<u8> needs { Browser } fails { Error } {
+    let method = "Page.captureScreenshot"
+    let reply = cdp_call(session, method, params, COMMAND_TIMEOUT_MS)?
+    reply_data(method, reply, "image")?
+}
+
+/// A picture of the visible part of the page, or of one part of the document, with its zoom. It is a JPEG
+/// when `quality` is there, and else a PNG. `beyond` also takes what is outside the window.
+priv fn cdp_picture(session: str, part: Option<(Rect, f64)>, beyond: bool, quality: Option<u64>, timeout_ms: u64) -> Vec<u8>
+    needs { Browser } fails { Error }
+{
+    let fields: Vec<str> = if quality is .Some(n) { [str_field("format", "jpeg"), num_field("quality", n)] } else { [str_field("format", "png")] }
+    if part is .Some((area, zoom)) {
+        let clip = json_object([
+            num_field("x", area.x),
+            num_field("y", area.y),
+            num_field("width", area.width),
+            num_field("height", area.height),
+            num_field("scale", zoom),
+        ])
+        fields.push(json_field("clip", clip))
+        fields.push(bool_field("captureBeyondViewport", beyond))
+    }
+    let method = "Page.captureScreenshot"
+    let reply = cdp_call(session, method, json_object(fields), timeout_ms)?
+    reply_data(method, reply, "image")?
+}
+
+// ---- PDF ----
+
+priv fn cdp_print(session: str, params: str) -> Vec<u8> needs { Browser } fails { Error } {
+    let method = "Page.printToPDF"
+    let reply = cdp_call(session, method, params, COMMAND_TIMEOUT_MS)?
+    reply_data(method, reply, "document")?
+}
+
+// ---- Pictures for a video ----
+
+/// Asks a page for pictures of itself while it changes, as events. Each must be answered.
+priv fn cdp_screencast_command(session: str, plan: ScreencastPlan) -> Command {
+    Command {
+        session: session.clone(),
+        method: "Page.startScreencast",
+        params: json_object([
+            str_field("format", "jpeg"),
+            num_field("quality", plan.quality),
+            num_field("maxWidth", plan.width),
+            num_field("maxHeight", plan.height),
+        ])
+    }
+}
+
+priv fn cdp_start_screencast(session: str, plan: ScreencastPlan) needs { Browser } fails { Error } {
+    let ask = cdp_screencast_command(session, plan)
+    Browser.tell(ask.session, ask.method, ask.params)?
+}
+
+priv fn cdp_stop_screencast(session: str) needs { Browser } fails { Error } { Browser.tell(session, "Page.stopScreencast", "{}")? }
+
+priv fn cdp_is_picture(method: str) -> bool { method == "Page.screencastFrame" }
+
+/// A picture of a page, still without the page, and the number under which Chrome waits for the answer.
+priv fn cdp_read_picture(event: str) -> Option<(ScreencastFrame, u64)> {
+    try {
+        let params = std.json.Cursor.new(event).field("params")?
+        let about = params.field("metadata")?
+        let at = about.f64_or("timestamp", 0.0)?
+        let (width, height) = (about.f64_or("deviceWidth", 0.0)?.to_u64(), about.f64_or("deviceHeight", 0.0)?.to_u64())
+        .Some((ScreencastFrame { target: "", at, width, height, data: params.field("data")?.as_str()? }, params.field("sessionId")?.as_u64()?))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cdp_seen_picture_command(session: str, number: u64) -> Command {
+    Command { session: session.clone(), method: "Page.screencastFrameAck", params: json_object([num_field("sessionId", number)]) }
+}
+
+// ---- Traces of Chrome ----
+
+/// What the Performance panel of Chrome records.
+priv fn trace_categories() -> Vec<str> {
+    [
+        "-*",
+        "devtools.timeline",
+        "v8.execute",
+        "disabled-by-default-devtools.timeline",
+        "disabled-by-default-devtools.timeline.frame",
+        "toplevel",
+        "blink.console",
+        "blink.user_timing",
+        "latencyInfo",
+        "disabled-by-default-devtools.timeline.stack",
+        "disabled-by-default-v8.cpu_profiler"
+    ]
+}
+
+priv fn cdp_start_tracing(session: str, categories: Vec<str>, screenshots: bool) needs { Browser } fails { Error } {
+    let names = if categories.is_empty() { trace_categories() } else { categories.clone() }
+    if screenshots { names.push("disabled-by-default-devtools.screenshot") }
+    let left_out = json_array([json_string(name[1..name.len()]) for name in names if name.starts_with("-")])
+    let recorded = json_array([json_string(name) for name in names if !name.starts_with("-")])
+    let config = json_object([json_field("excludedCategories", left_out), json_field("includedCategories", recorded)])
+    let params = json_object([str_field("transferMode", "ReturnAsStream"), json_field("traceConfig", config)])
+    let _ = cdp_call(session, "Tracing.start", params, COMMAND_TIMEOUT_MS)?
+}
+
+/// Ends the trace. An event that `cdp_trace_stream` reads says where it is.
+priv fn cdp_end_tracing(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Tracing.end", "{}", COMMAND_TIMEOUT_MS)?
+}
+
+@derive(std.Json)
+priv struct StreamName { stream: str }
+
+@derive(std.Json)
+priv struct TraceDone { method: str, params: StreamName }
+
+priv fn cdp_trace_stream(event: str) -> Option<str> {
+    let done = std.json.decode<TraceDone>(event) ?? return .None
+    if done.method == "Tracing.tracingComplete" { .Some(done.params.stream.clone()) } else { .None }
+}
+
+@derive(std.Json)
+priv struct StreamPart { data: str, eof: bool, base64Encoded: Option<bool> }
+
+priv fn cdp_read_stream(session: str, stream: str) -> str needs { Browser } fails { Error } {
+    // Chrome keeps the stream until it is closed, also when reading it went wrong.
+    let text = try cdp_read_parts(session, stream)
+    let closed = try cdp_call(session, "IO.close", json_object([str_field("handle", stream)]), COMMAND_TIMEOUT_MS)
+    let all = text?
+    let _ = closed?
+    all
+}
+
+/// Reads the stream to its end.
+priv fn cdp_read_parts(session: str, stream: str) -> str needs { Browser } fails { Error } {
+    let params = json_object([str_field("handle", stream), json_field("size", "1048576")])
+    let all: Vec<str> = []
+    loop {
+        let part = cdp_command<StreamPart>(session, "IO.read", params, COMMAND_TIMEOUT_MS)?
+        if part.base64Encoded == .Some(true) { fail .Protocol { method: "IO.read", detail: "the stream is not text" } }
+        all.push(part.data.clone())
+        if part.eof { break }
+    }
+    std.text.join(all, "")
+}

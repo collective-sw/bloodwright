@@ -40,7 +40,7 @@ pub fn Locator.clear(l: Locator, options: ForceOptions = ForceOptions {}) needs 
 
 priv fn fill_as(l: Locator, action: str, text: str, options: ForceOptions) needs { Browser } fails { Error } {
     let wait = locator_wait(l, action)
-    tape_param(action, text)
+    trace_param(action, text)
     if options.force { wait.heeds = false }
     let look = if options.force { "$FORCED_JS($LOOK_EDITABLE)" } else { LOOK_EDITABLE }
     let _ = wait_ready(mut wait, l.session, chain_js(l, .One, of_field(look), text))?
@@ -64,44 +64,10 @@ pub fn Locator.set_value(l: Locator, value: str) needs { Browser } fails { Error
     let _ = await_element(l, "set_value", of_field(LOOK_SET_VALUE), value)?
 }
 
-priv const LOOK_SET_VALUE: str = r#"(el, want, { hiddenWhy, isDisabled }) => {
-  const unusable = detail => ({ state: "unusable", detail });
-  if (el.localName !== "input" || !["color", "date", "datetime-local", "month", "range", "time", "week"].includes(el.type)) return unusable("is not an input for a date, a time, a color or a range");
-  const detail = hiddenWhy(el);
-  if (detail) return { state: "hidden", detail };
-  if (isDisabled(el)) return { state: "disabled" };
-  if (el.readOnly) return { state: "readonly" };
-  const trial = el.cloneNode();
-  trial.value = want;
-  if (trial.value !== (el.type === "color" ? want.toLowerCase() : want)) return unusable(`of type ${el.type} does not take the value ${JSON.stringify(want)}`);
-  el.focus();
-  el.value = want;
-  const { Event } = el.ownerDocument.defaultView;
-  el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-  el.dispatchEvent(new Event("change", { bubbles: true }));
-  return {};
-}"#
-
 /// Selects all the text in the element, and gives it the focus if it takes it. Waits until it is visible.
 pub fn Locator.select_text(l: Locator, options: ForceOptions = ForceOptions {}) needs { Browser } fails { Error } {
     let _ = await_element(l, "select_text", of_field(if options.force { "$FORCED_JS($LOOK_SELECT_TEXT)" } else { LOOK_SELECT_TEXT }), "")?
 }
-
-priv const LOOK_SELECT_TEXT: str = r#"(el, _, { hiddenWhy }) => {
-  const detail = hiddenWhy(el);
-  if (detail) return { state: "hidden", detail };
-  if (el.localName === "input" || el.localName === "textarea") {
-    el.select();
-    el.focus();
-    return {};
-  }
-  const range = el.ownerDocument.createRange(), selection = el.ownerDocument.defaultView.getSelection();
-  range.selectNodeContents(el);
-  selection.removeAllRanges();
-  selection.addRange(range);
-  if (el.isContentEditable || el.tabIndex >= 0) el.focus();
-  return {};
-}"#
 
 /// Focuses the element, then presses one key, or several together such as "Shift+Tab" and
 /// "ControlOrMeta+a".
@@ -112,7 +78,7 @@ priv const LOOK_SELECT_TEXT: str = r#"(el, _, { hiddenWhy }) => {
 pub fn Locator.press(l: Locator, key: str, options: PressOptions = PressOptions {}) needs { Browser } fails { Error } {
     let known = find_chord(key)?
     let wait = watching_wait(l, "press")
-    tape_param("press", key)
+    trace_param("press", key)
     let _ = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_PRESS, ""))?
     let down = keys_down(l.session)
     if known.modifiers.is_empty() && options.modifiers.is_empty() && options.delay_ms == 0 && down == 0 {
@@ -201,7 +167,7 @@ priv fn edit_command(code: str, held: u64) -> str {
 /// Waits until the element takes the focus, and `delay_ms` after each key.
 pub fn Locator.press_sequentially(l: Locator, text: str, delay_ms: u64 = 0) needs { Browser } fails { Error } {
     let wait = locator_wait(l, "press_sequentially")
-    tape_param("press_sequentially", text)
+    trace_param("press_sequentially", text)
     let _ = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_FOCUS, ""))?
     let at: u64 = 0
     while at < text.len() {
@@ -273,7 +239,7 @@ priv fn select_as(l: Locator, action: str, choices: Vec<OptionChoice>, options: 
         })
     }
     let wait = watching_wait(l, action)
-    tape_param(
+    trace_param(
         action,
         std.text.join(
             [match choice { .Value(text) | .Label(text) | .Either(text) => text.clone(), .Index(index) => "$index" } for choice in choices],
@@ -372,6 +338,42 @@ pub fn Locator.scroll_into_view(l: Locator) needs { Browser } fails { Error } {
 pub fn Locator.dispatch_event(l: Locator, kind: str, init: str = "{}") needs { Browser } fails { Error } {
     let _ = await_element(l, "dispatch_event", "$DISPATCH_JS(el => ($init\n))", kind)?
 }
+
+// ---- JavaScript for the page ----
+
+priv const LOOK_SET_VALUE: str = r#"(el, want, { hiddenWhy, isDisabled }) => {
+  const unusable = detail => ({ state: "unusable", detail });
+  if (el.localName !== "input" || !["color", "date", "datetime-local", "month", "range", "time", "week"].includes(el.type)) return unusable("is not an input for a date, a time, a color or a range");
+  const detail = hiddenWhy(el);
+  if (detail) return { state: "hidden", detail };
+  if (isDisabled(el)) return { state: "disabled" };
+  if (el.readOnly) return { state: "readonly" };
+  const trial = el.cloneNode();
+  trial.value = want;
+  if (trial.value !== (el.type === "color" ? want.toLowerCase() : want)) return unusable(`of type ${el.type} does not take the value ${JSON.stringify(want)}`);
+  el.focus();
+  el.value = want;
+  const { Event } = el.ownerDocument.defaultView;
+  el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+  return {};
+}"#
+
+priv const LOOK_SELECT_TEXT: str = r#"(el, _, { hiddenWhy }) => {
+  const detail = hiddenWhy(el);
+  if (detail) return { state: "hidden", detail };
+  if (el.localName === "input" || el.localName === "textarea") {
+    el.select();
+    el.focus();
+    return {};
+  }
+  const range = el.ownerDocument.createRange(), selection = el.ownerDocument.defaultView.getSelection();
+  range.selectNodeContents(el);
+  selection.removeAllRanges();
+  selection.addRange(range);
+  if (el.isContentEditable || el.tabIndex >= 0) el.focus();
+  return {};
+}"#
 
 priv const DISPATCH_JS: str = r#"(makeInit => async (el, kind) => {
   const KINDS = {

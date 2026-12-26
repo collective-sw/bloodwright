@@ -247,7 +247,7 @@ priv fn words_call(name: str, words: Words) -> str {
 
 priv fn locator_wait(l: Locator, action: str) -> Wait needs { Browser } {
     let wait = Wait { heeds: heeds_overlays(l.session, action), ..wait_start(action, locator_target(l), locator_time(l)) }
-    tape_handle(l, action)
+    trace_handle(l, action)
     wait
 }
 
@@ -258,7 +258,7 @@ priv fn watching_wait(l: Locator, action: str) -> Wait needs { Browser } { Wait 
 /// Waits until the one element is there and `look` finds it ready.
 priv fn await_element(l: Locator, action: str, look: str, arg: str) -> Probe needs { Browser } fails { Error } {
     let wait = locator_wait(l, action)
-    if !arg.is_empty() { tape_param(action, arg) }
+    if !arg.is_empty() { trace_param(action, arg) }
     wait_ready(mut wait, l.session, chain_js(l, .One, look, arg))?
 }
 

@@ -22,15 +22,6 @@ pub struct ElementHandle { priv owner: Page, priv key: str, priv call: str }
 
 // ---- The table ----
 
-/// Puts a thing into the table of the page and gives its key. The mark in it is of this document alone, so
-/// a handle of an earlier document finds nothing, and not something else.
-priv const KEEP_JS: str = r#"(thing => {
-  const store = globalThis[Symbol.for("bloodwright.kept")] ??= { mark: [...crypto.getRandomValues(new Uint32Array(2))].join("-"), last: 0, things: new Map() };
-  const key = `${store.mark}-${++store.last}`;
-  store.things.set(key, thing);
-  return key;
-})"#
-
 priv fn kept_js(key: str) -> str { "globalThis[Symbol.for('bloodwright.kept')]?.things.get(${json_string(key)})" }
 
 priv fn take_kept_js(key: str) -> str {
@@ -46,7 +37,7 @@ priv const LOOK_ANY: str = "() => ({})"
 
 priv fn reading_wait(l: Locator, action: str) -> Wait needs { Browser } {
     let wait = wait_start(action, locator_target(l), locator_time(l))
-    tape_handle(l, action)
+    trace_handle(l, action)
     wait
 }
 
@@ -316,8 +307,8 @@ pub fn ElementHandle.to_string(h: ElementHandle) -> str { h.call.clone() }
 /// The frame that an `<iframe>` shows, of any site. `None` for any other element, and for an `<iframe>`
 /// that is not in the document.
 pub fn ElementHandle.content_frame(h: ElementHandle) -> Option<Frame> needs { Browser } fails { Error } {
-    tape_call(h.owner.session, "content_frame(element)", h.call)
-    tape_over(try {
+    trace_call(h.owner.session, "content_frame(element)", h.call)
+    trace_over(try {
         let found: Option<Frame> = if h.eval<bool>("['iframe', 'frame', 'object', 'embed', 'fencedframe'].includes(el.localName)")? { frame_of_node(h, kept_js(h.key))? } else { .None }
         found
     })?
@@ -325,8 +316,8 @@ pub fn ElementHandle.content_frame(h: ElementHandle) -> Option<Frame> needs { Br
 
 /// The frame whose document the element is in. `None` when that document is not shown any more.
 pub fn ElementHandle.owner_frame(h: ElementHandle) -> Option<Frame> needs { Browser } fails { Error } {
-    tape_call(h.owner.session, "owner_frame(element)", h.call)
-    tape_over(try {
+    trace_call(h.owner.session, "owner_frame(element)", h.call)
+    trace_over(try {
         let found: Option<Frame> = if h.eval<bool>("!!el.ownerDocument.defaultView && !!el.ownerDocument.documentElement")? { frame_of_node(h, "${kept_js(h.key)}.ownerDocument.documentElement")? } else { .None }
         found
     })?
@@ -345,8 +336,8 @@ priv fn frame_of_node(h: ElementHandle, node: str) -> Option<Frame> needs { Brow
 /// A handle on the `<iframe>` that shows the frame. The main frame has none, and neither has one that is
 /// detached: both are `Error.Protocol`.
 pub fn Frame.frame_element(f: Frame) -> ElementHandle needs { Browser } fails { Error } {
-    tape_call(f.page.session, "frame_element")
-    tape_over(try element_around(f))?
+    trace_call(f.page.session, "frame_element")
+    trace_over(try element_around(f))?
 }
 
 priv fn element_around(f: Frame) -> ElementHandle needs { Browser } fails { Error } {
@@ -485,8 +476,8 @@ pub fn ElementHandle.eval_handle(h: ElementHandle, js: str) -> JsHandle needs { 
 /// Where the element is in the window and how big, or `None` when it is not displayed. Does not wait.
 pub fn ElementHandle.bounding_box(h: ElementHandle) -> Option<Rect> needs { Browser } fails { Error } {
     let l = held(h, false)
-    tape_call(h.owner.session, "bounding_box_of_handle(element)", h.call)
-    tape_over(try {
+    trace_call(h.owner.session, "bounding_box_of_handle(element)", h.call)
+    trace_over(try {
         let box: Option<Rect> = if look_now(l, "bounding_box", .One, LOOK_BOX)?.state == "hidden" {
             .None
         } else {
@@ -531,6 +522,17 @@ pub fn ElementHandle.wait_for_state(h: ElementHandle, state: ElementState) needs
     }
     expect_as(held(h, state != .Hidden), action, check, ExpectOptions {}, true)?
 }
+
+// ---- JavaScript for the page ----
+
+/// Puts a thing into the table of the page and gives its key. The mark in it is of this document alone, so
+/// a handle of an earlier document finds nothing, and not something else.
+priv const KEEP_JS: str = r#"(thing => {
+  const store = globalThis[Symbol.for("bloodwright.kept")] ??= { mark: [...crypto.getRandomValues(new Uint32Array(2))].join("-"), last: 0, things: new Map() };
+  const key = `${store.mark}-${++store.last}`;
+  store.things.set(key, thing);
+  return key;
+})"#
 
 /// As the start of `LOOK_ACTIONABLE`: visible, and in one place from one frame to the next.
 priv const LOOK_STABLE: str = r#"async (el, _, { hiddenWhy, atRest }) => {

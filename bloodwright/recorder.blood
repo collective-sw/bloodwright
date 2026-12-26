@@ -14,217 +14,6 @@ priv const RECORDER_WORLD: str = "bloodwright recorder"
 /// The name that the recorder's calls have. No function of a page can have it.
 priv const RECORDER_CALL: str = "recorder of bloodwright"
 
-/// `(start, withTools)`: starts in the mode `start`. `withTools(tools => ...)` runs a function with the
-/// tools of `PROBE_JS` and `pick`.
-///
-/// `record` tells what the person does. `off` tells only of documents. `pick`, `visible`, `text` and `value`
-/// keep the mouse and the keys from the page, and show what is under the mouse until something is clicked.
-priv const RECORDER_JS: str = r#"((start, withTools) => {
-  const send = globalThis.__bloodwright_call;
-  if (globalThis.__bloodwrightRecorder) return globalThis.__bloodwrightRecorder.again(start);
-  if (!send) return;
-  const now = () => performance.timeOrigin + performance.now();
-  const tell = said => send(JSON.stringify({ name: "recorder of bloodwright", id: 0, args: [{ main: window === top, at: now(), ...said }] }));
-  // Numbers for the elements, so that two events about one can be told from events about two.
-  const numbers = new WeakMap();
-  let last = 0, mode = start, pressed = null, typing = null, waiting = null, keyed = null, box = null;
-  const numberOf = el => { if (!numbers.has(el)) numbers.set(el, ++last); return numbers.get(el); };
-  const placeOf = (el, plain = false) => withTools(({ pick }) => {
-    const { steps, up, rest } = pick.frames(el.ownerDocument);
-    return { code: pick.code([...steps, ...pick.own(el, plain)]), up, rest, node: numberOf(el) };
-  });
-  const climb = (el, css) => {
-    for (let at = el; at; at = at.getRootNode().host) { const found = at.closest?.(css); if (found) return found; }
-    return null;
-  };
-  // What a person means by a click: the button, and not the picture in it.
-  const ACTIVE = "a, button, input, label, option, select, summary, textarea, [contenteditable]:not([contenteditable=false]), " +
-    ["button", "checkbox", "link", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "radio", "switch", "tab"].map(role => `[role=${role}]`).join(", ");
-  const meantBy = el => climb(el, ACTIVE) ?? el;
-  const targetOf = event => { const el = event.composedPath()[0]; return el?.nodeType === Node.ELEMENT_NODE ? el : null; };
-  const isInput = (el, ...types) => el.localName === "input" && types.includes(el.type);
-  const isCheck = el => isInput(el, "checkbox", "radio");
-  const isText = el => el.localName === "textarea" || isInput(el, "text", "email", "password", "search", "number", "tel", "url");
-  // An input whose value is set as a whole.
-  const isSet = el => isInput(el, "color", "date", "datetime-local", "month", "range", "time", "week");
-  const hostOf = el => el.isContentEditable ? climb(el, "[contenteditable]:not([contenteditable=false])") : null;
-
-  const report = (kind, place, more = {}) => {
-    if (typing && typing.place !== place) typing = null;
-    tell({ kind, ...place, ...more });
-  };
-  // Where the element was before the mouse went down. The answer to that can change its name.
-  const placeNow = el => pressed?.el === el ? pressed.place : placeOf(el);
-  const modifiersOf = event => [["Alt", event.altKey], ["Control", event.ctrlKey], ["Meta", event.metaKey], ["Shift", event.shiftKey]].filter(([, on]) => on).map(([name]) => name);
-  // A box that a page draws by itself is there, but nobody can see or click it. Its label can be clicked.
-  const shownFor = el => withTools(({ hiddenWhy }) => hiddenWhy(el) ? [...el.labels ?? []].find(label => !hiddenWhy(label)) ?? el : el);
-
-  const clicked = (event, button) => {
-    const target = targetOf(event), el = target && meantBy(target);
-    if (!el || ["html", "body"].includes(el.localName) || ["select", "option", "optgroup"].includes(el.localName) || isInput(el, "file") || isSet(el)) return;
-    const more = { button, count: event.detail || 1, modifiers: modifiersOf(event) };
-    if (button === "left") {
-      // The click that a key makes, or that Enter in a field makes on its button.
-      if (event.detail === 0 && !isCheck(el) && keyed && now() - keyed < 1000) return;
-      if (el.localName === "label" && el.control && el.control !== target) return expectMore(el, more);
-      if (isCheck(el)) return expectMore(el, more);
-    }
-    waiting = null;
-    if (el.localName === "canvas") { more.x = event.offsetX; more.y = event.offsetY; }
-    report("click", placeNow(el), more);
-  };
-  // The click on a label clicks its control, and that on a checkbox changes it. If nothing comes of it,
-  // because the page has kept it from that, it was only a click.
-  const expectMore = (el, more) => {
-    const mine = waiting = { place: placeNow(el) };
-    setTimeout(() => { if (waiting === mine) { waiting = null; report("click", mine.place, more); } }, 0);
-  };
-  const typed = event => {
-    const target = targetOf(event), el = target && (isText(target) ? target : hostOf(target));
-    if (el && typing?.el !== el) typing = { el, place: placeNow(el) };
-  };
-  const input = event => {
-    const target = targetOf(event);
-    if (!target) return;
-    if (isSet(target)) return target.value ? report("set", typing?.el === target ? typing.place : (typing = { el: target, place: placeNow(target) }).place, { value: target.value }) : undefined;
-    typed(event);
-    if (typing && typing.el === (isText(target) ? target : hostOf(target))) report("fill", typing.place, { value: typing.el.isContentEditable ? typing.el.innerText : typing.el.value });
-  };
-  const changed = event => {
-    const el = targetOf(event);
-    if (!el) return;
-    if (isCheck(el)) { waiting = null; return report(el.checked ? "check" : "uncheck", placeNow(shownFor(el))); }
-    if (el.localName === "select") {
-      const options = [...el.options];
-      const choices = [...el.selectedOptions].map(option => options.find(one => one.value === option.value) === option ? { value: option.value } : { value: "", index: options.indexOf(option) });
-      return report("select", placeNow(el), { choices, several: el.multiple });
-    }
-    if (isInput(el, "file")) report("files", placeNow(shownFor(el)), { files: [...el.files].map(file => file.name) });
-  };
-  const MARKS = ["Alt", "AltGraph", "CapsLock", "Control", "Fn", "Meta", "NumLock", "Shift"];
-  const down = event => {
-    const target = targetOf(event), { key } = event;
-    if (!target || event.isComposing || MARKS.includes(key) || ["Dead", "Process", "Unidentified"].includes(key)) return;
-    if (key === "Enter" || key === " ") keyed = now();
-    const marks = modifiersOf(event), field = isText(target) || !!hostOf(target), char = [...key].length === 1;
-    const command = event.ctrlKey || event.metaKey;
-    // What only edits the text is told by the text.
-    if (field) {
-      const lines = !isInput(target, "text", "email", "password", "search", "number", "tel", "url");
-      if (command ? "acvxyz".includes(key.toLowerCase()) || /^(Arrow|Home|End|Backspace|Delete)/.test(key) : char) return;
-      if (/^(ArrowLeft|ArrowRight|Home|End|Backspace|Delete)$/.test(key) || lines && !command && /^(Enter|Arrow|Page)/.test(key)) return;
-    }
-    if (isSet(target) && (char || /^(Arrow|Home|End|Page|Backspace|Delete)/.test(key))) return;
-    if (target.localName === "select" && !["Tab", "Escape"].includes(key)) return;
-    if (isCheck(target) && (key === " " || target.type === "radio" && key.startsWith("Arrow"))) return;
-    if (isInput(target, "file") && ["Enter", " "].includes(key)) return;
-    const name = key === " " ? "Space" : char && marks.some(mark => mark !== "Shift") ? key.toUpperCase() : key;
-    // The character has Shift in it already.
-    const held = char && key !== " " && marks.every(mark => mark === "Shift") ? [] : marks;
-    const page = ["html", "body"].includes(target.localName);
-    const el = hostOf(target) ?? target;
-    report("press", page ? { code: "", node: 0, up: 0, rest: window !== top } : typing?.el === el ? typing.place : placeOf(el), { key: [...held, name].join("+") });
-  };
-
-  // ---- The tools that take one element.
-  const isPicking = () => !["record", "off"].includes(mode);
-  const show = (el, text) => {
-    if (!box) {
-      const host = document.createElement("bloodwright-box"), root = host.attachShadow({ mode: "closed" });
-      box = { host, frame: document.createElement("div"), tip: document.createElement("div"), el: null };
-      Object.assign(host.style, { all: "initial", position: "fixed", inset: "0", zIndex: "2147483647", pointerEvents: "none" });
-      Object.assign(box.frame.style, { position: "fixed", boxSizing: "border-box", background: "rgba(200, 30, 45, 0.18)", outline: "2px solid #c81e2d", pointerEvents: "none" });
-      Object.assign(box.tip.style, { position: "fixed", maxWidth: "90vw", padding: "3px 7px", background: "rgb(42, 15, 18)", color: "white", font: "12px/1.5 ui-monospace, Menlo, monospace", borderRadius: "3px", overflowWrap: "anywhere", pointerEvents: "none" });
-      root.append(box.frame, box.tip);
-    }
-    if (!box.host.isConnected) document.documentElement.append(box.host);
-    const { x, y, width, height } = el.getBoundingClientRect();
-    Object.assign(box.frame.style, { left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px` });
-    box.tip.textContent = text;
-    const below = y + height + 30 < innerHeight;
-    Object.assign(box.tip.style, { left: `${Math.max(0, Math.min(x, innerWidth - 200))}px`, top: below ? `${y + height + 4}px` : `${Math.max(0, y - 26)}px` });
-    box.el = el;
-  };
-  const hide = () => { box?.host.remove(); if (box) box.el = null; };
-  const candidateOf = event => {
-    const target = targetOf(event);
-    if (!target || target === document.documentElement) return null;
-    if (mode === "text") return target;
-    if (mode !== "value") { const meant = meantBy(target); return meant.localName === "label" ? target : meant; }
-    const el = climb(target, "input, select, textarea") ?? climb(target, "label")?.control;
-    return el && ["input", "select", "textarea"].includes(el.localName) ? el : null;
-  };
-  // The browser has changed a box by the time that the page hears of the click, and changes it back.
-  let wasChecked = null;
-  const pick = event => {
-    if (event.type === "pointerdown") wasChecked = candidateOf(event)?.checked;
-    if (event.type === "keydown") { if (event.key === "Escape") tell({ kind: "cancel" }); return; }
-    if (event.type !== "click") return;
-    const el = candidateOf(event);
-    if (!el) return;
-    const text = mode === "text" ? withTools(({ squeeze, fullText }) => squeeze(fullText(el))) : "", place = placeOf(el, mode === "text" && !!text);
-    if (mode === "pick") tell({ kind: "picked", ...place });
-    else if (mode === "text" && text) tell({ kind: "expect", what: "text", ...place, value: text });
-    else if (mode === "value") tell({ kind: "expect", ...place, ...isCheck(el) ? { what: wasChecked ?? el.checked ? "checked" : "unchecked" } : { what: "value", value: el.value } });
-    else tell({ kind: "expect", what: "visible", ...place });
-  };
-  const hover = event => {
-    if (!isPicking()) return;
-    const el = candidateOf(event);
-    if (!el) return hide();
-    if (box?.el !== el || !box.host.isConnected) show(el, placeOf(el, mode === "text").code);
-  };
-
-  const ears = [];
-  const on = (type, act = () => {}, kept = true) => ears.push([type, event => {
-    if (!event.isTrusted) return;
-    if (!isPicking() || !kept) { if (mode === "record") act(event); return; }
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    pick(event);
-  }]);
-  on("pointerdown", event => { const target = targetOf(event), el = target && meantBy(target); pressed = el ? { el, place: placeOf(el) } : null; });
-  for (const type of ["mousedown", "pointerup", "mouseup", "dblclick", "keyup", "keypress"]) on(type);
-  on("click", event => clicked(event, "left"));
-  on("auxclick", event => { if (event.button === 1) clicked(event, "middle"); });
-  // On macOS a click with Control is one with the right button.
-  on("contextmenu", event => { if (event.button === 2 || event.ctrlKey) clicked(event.button === 2 ? event : { composedPath: () => event.composedPath(), detail: 1, offsetX: event.offsetX, offsetY: event.offsetY }, "right"); });
-  on("keydown", down);
-  on("beforeinput", typed);
-  on("input", input, false);
-  on("change", changed, false);
-  ears.push(["mousemove", hover], ["mouseout", event => { if (!event.relatedTarget) hide(); }], ["scroll", hide]);
-  // `document.open` takes all listeners away. Adding one that is still there does nothing.
-  const listen = () => { for (const [type, ear] of ears) addEventListener(type, ear, true); };
-  listen();
-  new MutationObserver(listen).observe(document, { childList: true });
-
-  const hello = type => tell({ kind: "hello", url: location.href, how: type, at: type === "back_forward" ? now() : performance.timeOrigin, rest: withTools(({ pick }) => pick.frames(document).rest) });
-  if (window === top) {
-    // Only what the page or a click in it starts comes here, and not what is typed in the address bar. A step
-    // in the history does too, now and then, whoever makes it.
-    globalThis.navigation?.addEventListener("navigate", event => {
-      if (event.navigationType !== "traverse" && !event.destination.sameDocument && !event.hashChange && event.downloadRequest === null) tell({ kind: "leave" });
-    });
-    addEventListener("pageshow", event => { if (event.persisted) hello("back_forward"); });
-  }
-  const turn = next => { mode = next; if (!isPicking()) hide(); pressed = typing = waiting = null; };
-  // `again`: another recording has begun, and does not know this document.
-  globalThis.__bloodwrightRecorder = { mode: turn, again(next) { turn(next); hello("again"); } };
-  hello(performance.getEntriesByType("navigation")[0]?.type ?? "navigate");
-})"#
-
-/// Runs a function with the tools of `PROBE_JS`, at once, and returns what it returns.
-priv const WITH_TOOLS_JS: str = r#"((probe, makePick, roles) => use => {
-  let done, thrown;
-  probe("steps", [], null, true, (_, arg, tools) => {
-    try { done = use({ ...tools, get pick() { return makePick(tools); } }); } catch (e) { thrown = { e }; }
-    return {};
-  }, "", roles);
-  if (thrown) throw thrown.e;
-  return done;
-})"#
-
 /// The script of the recorder. `test_id` is the attribute for `by_test_id`, or empty.
 priv fn recorder_script(mode: str, test_id: str) -> str {
     let named = if test_id.is_empty() { "" } else { "globalThis.__bloodwrightTestId = ${json_string(test_id)};\n" }
@@ -734,3 +523,216 @@ priv fn greet(mut r: CodeRecorder, page: u64, call: BindingCall, told: PersonTol
         _ => note(mut r, RecordedAction { page, kind: .Goto(told.url.clone()) }),
     }
 }
+
+// ---- JavaScript for the page ----
+
+/// `(start, withTools)`: starts in the mode `start`. `withTools(tools => ...)` runs a function with the
+/// tools of `PROBE_JS` and `pick`.
+///
+/// `record` tells what the person does. `off` tells only of documents. `pick`, `visible`, `text` and `value`
+/// keep the mouse and the keys from the page, and show what is under the mouse until something is clicked.
+priv const RECORDER_JS: str = r#"((start, withTools) => {
+  const send = globalThis.__bloodwright_call;
+  if (globalThis.__bloodwrightRecorder) return globalThis.__bloodwrightRecorder.again(start);
+  if (!send) return;
+  const now = () => performance.timeOrigin + performance.now();
+  const tell = said => send(JSON.stringify({ name: "recorder of bloodwright", id: 0, args: [{ main: window === top, at: now(), ...said }] }));
+  // Numbers for the elements, so that two events about one can be told from events about two.
+  const numbers = new WeakMap();
+  let last = 0, mode = start, pressed = null, typing = null, waiting = null, keyed = null, box = null;
+  const numberOf = el => { if (!numbers.has(el)) numbers.set(el, ++last); return numbers.get(el); };
+  const placeOf = (el, plain = false) => withTools(({ pick }) => {
+    const { steps, up, rest } = pick.frames(el.ownerDocument);
+    return { code: pick.code([...steps, ...pick.own(el, plain)]), up, rest, node: numberOf(el) };
+  });
+  const climb = (el, css) => {
+    for (let at = el; at; at = at.getRootNode().host) { const found = at.closest?.(css); if (found) return found; }
+    return null;
+  };
+  // What a person means by a click: the button, and not the picture in it.
+  const ACTIVE = "a, button, input, label, option, select, summary, textarea, [contenteditable]:not([contenteditable=false]), " +
+    ["button", "checkbox", "link", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "radio", "switch", "tab"].map(role => `[role=${role}]`).join(", ");
+  const meantBy = el => climb(el, ACTIVE) ?? el;
+  const targetOf = event => { const el = event.composedPath()[0]; return el?.nodeType === Node.ELEMENT_NODE ? el : null; };
+  const isInput = (el, ...types) => el.localName === "input" && types.includes(el.type);
+  const isCheck = el => isInput(el, "checkbox", "radio");
+  const isText = el => el.localName === "textarea" || isInput(el, "text", "email", "password", "search", "number", "tel", "url");
+  // An input whose value is set as a whole.
+  const isSet = el => isInput(el, "color", "date", "datetime-local", "month", "range", "time", "week");
+  const hostOf = el => el.isContentEditable ? climb(el, "[contenteditable]:not([contenteditable=false])") : null;
+
+  const report = (kind, place, more = {}) => {
+    if (typing && typing.place !== place) typing = null;
+    tell({ kind, ...place, ...more });
+  };
+  // Where the element was before the mouse went down. The answer to that can change its name.
+  const placeNow = el => pressed?.el === el ? pressed.place : placeOf(el);
+  const modifiersOf = event => [["Alt", event.altKey], ["Control", event.ctrlKey], ["Meta", event.metaKey], ["Shift", event.shiftKey]].filter(([, on]) => on).map(([name]) => name);
+  // A box that a page draws by itself is there, but nobody can see or click it. Its label can be clicked.
+  const shownFor = el => withTools(({ hiddenWhy }) => hiddenWhy(el) ? [...el.labels ?? []].find(label => !hiddenWhy(label)) ?? el : el);
+
+  const clicked = (event, button) => {
+    const target = targetOf(event), el = target && meantBy(target);
+    if (!el || ["html", "body"].includes(el.localName) || ["select", "option", "optgroup"].includes(el.localName) || isInput(el, "file") || isSet(el)) return;
+    const more = { button, count: event.detail || 1, modifiers: modifiersOf(event) };
+    if (button === "left") {
+      // The click that a key makes, or that Enter in a field makes on its button.
+      if (event.detail === 0 && !isCheck(el) && keyed && now() - keyed < 1000) return;
+      if (el.localName === "label" && el.control && el.control !== target) return expectMore(el, more);
+      if (isCheck(el)) return expectMore(el, more);
+    }
+    waiting = null;
+    if (el.localName === "canvas") { more.x = event.offsetX; more.y = event.offsetY; }
+    report("click", placeNow(el), more);
+  };
+  // The click on a label clicks its control, and that on a checkbox changes it. If nothing comes of it,
+  // because the page has kept it from that, it was only a click.
+  const expectMore = (el, more) => {
+    const mine = waiting = { place: placeNow(el) };
+    setTimeout(() => { if (waiting === mine) { waiting = null; report("click", mine.place, more); } }, 0);
+  };
+  const typed = event => {
+    const target = targetOf(event), el = target && (isText(target) ? target : hostOf(target));
+    if (el && typing?.el !== el) typing = { el, place: placeNow(el) };
+  };
+  const input = event => {
+    const target = targetOf(event);
+    if (!target) return;
+    if (isSet(target)) return target.value ? report("set", typing?.el === target ? typing.place : (typing = { el: target, place: placeNow(target) }).place, { value: target.value }) : undefined;
+    typed(event);
+    if (typing && typing.el === (isText(target) ? target : hostOf(target))) report("fill", typing.place, { value: typing.el.isContentEditable ? typing.el.innerText : typing.el.value });
+  };
+  const changed = event => {
+    const el = targetOf(event);
+    if (!el) return;
+    if (isCheck(el)) { waiting = null; return report(el.checked ? "check" : "uncheck", placeNow(shownFor(el))); }
+    if (el.localName === "select") {
+      const options = [...el.options];
+      const choices = [...el.selectedOptions].map(option => options.find(one => one.value === option.value) === option ? { value: option.value } : { value: "", index: options.indexOf(option) });
+      return report("select", placeNow(el), { choices, several: el.multiple });
+    }
+    if (isInput(el, "file")) report("files", placeNow(shownFor(el)), { files: [...el.files].map(file => file.name) });
+  };
+  const MARKS = ["Alt", "AltGraph", "CapsLock", "Control", "Fn", "Meta", "NumLock", "Shift"];
+  const down = event => {
+    const target = targetOf(event), { key } = event;
+    if (!target || event.isComposing || MARKS.includes(key) || ["Dead", "Process", "Unidentified"].includes(key)) return;
+    if (key === "Enter" || key === " ") keyed = now();
+    const marks = modifiersOf(event), field = isText(target) || !!hostOf(target), char = [...key].length === 1;
+    const command = event.ctrlKey || event.metaKey;
+    // What only edits the text is told by the text.
+    if (field) {
+      const lines = !isInput(target, "text", "email", "password", "search", "number", "tel", "url");
+      if (command ? "acvxyz".includes(key.toLowerCase()) || /^(Arrow|Home|End|Backspace|Delete)/.test(key) : char) return;
+      if (/^(ArrowLeft|ArrowRight|Home|End|Backspace|Delete)$/.test(key) || lines && !command && /^(Enter|Arrow|Page)/.test(key)) return;
+    }
+    if (isSet(target) && (char || /^(Arrow|Home|End|Page|Backspace|Delete)/.test(key))) return;
+    if (target.localName === "select" && !["Tab", "Escape"].includes(key)) return;
+    if (isCheck(target) && (key === " " || target.type === "radio" && key.startsWith("Arrow"))) return;
+    if (isInput(target, "file") && ["Enter", " "].includes(key)) return;
+    const name = key === " " ? "Space" : char && marks.some(mark => mark !== "Shift") ? key.toUpperCase() : key;
+    // The character has Shift in it already.
+    const held = char && key !== " " && marks.every(mark => mark === "Shift") ? [] : marks;
+    const page = ["html", "body"].includes(target.localName);
+    const el = hostOf(target) ?? target;
+    report("press", page ? { code: "", node: 0, up: 0, rest: window !== top } : typing?.el === el ? typing.place : placeOf(el), { key: [...held, name].join("+") });
+  };
+
+  // ---- The tools that take one element.
+  const isPicking = () => !["record", "off"].includes(mode);
+  const show = (el, text) => {
+    if (!box) {
+      const host = document.createElement("bloodwright-box"), root = host.attachShadow({ mode: "closed" });
+      box = { host, frame: document.createElement("div"), tip: document.createElement("div"), el: null };
+      Object.assign(host.style, { all: "initial", position: "fixed", inset: "0", zIndex: "2147483647", pointerEvents: "none" });
+      Object.assign(box.frame.style, { position: "fixed", boxSizing: "border-box", background: "rgba(200, 30, 45, 0.18)", outline: "2px solid #c81e2d", pointerEvents: "none" });
+      Object.assign(box.tip.style, { position: "fixed", maxWidth: "90vw", padding: "3px 7px", background: "rgb(42, 15, 18)", color: "white", font: "12px/1.5 ui-monospace, Menlo, monospace", borderRadius: "3px", overflowWrap: "anywhere", pointerEvents: "none" });
+      root.append(box.frame, box.tip);
+    }
+    if (!box.host.isConnected) document.documentElement.append(box.host);
+    const { x, y, width, height } = el.getBoundingClientRect();
+    Object.assign(box.frame.style, { left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px` });
+    box.tip.textContent = text;
+    const below = y + height + 30 < innerHeight;
+    Object.assign(box.tip.style, { left: `${Math.max(0, Math.min(x, innerWidth - 200))}px`, top: below ? `${y + height + 4}px` : `${Math.max(0, y - 26)}px` });
+    box.el = el;
+  };
+  const hide = () => { box?.host.remove(); if (box) box.el = null; };
+  const candidateOf = event => {
+    const target = targetOf(event);
+    if (!target || target === document.documentElement) return null;
+    if (mode === "text") return target;
+    if (mode !== "value") { const meant = meantBy(target); return meant.localName === "label" ? target : meant; }
+    const el = climb(target, "input, select, textarea") ?? climb(target, "label")?.control;
+    return el && ["input", "select", "textarea"].includes(el.localName) ? el : null;
+  };
+  // The browser has changed a box by the time that the page hears of the click, and changes it back.
+  let wasChecked = null;
+  const pick = event => {
+    if (event.type === "pointerdown") wasChecked = candidateOf(event)?.checked;
+    if (event.type === "keydown") { if (event.key === "Escape") tell({ kind: "cancel" }); return; }
+    if (event.type !== "click") return;
+    const el = candidateOf(event);
+    if (!el) return;
+    const text = mode === "text" ? withTools(({ squeeze, fullText }) => squeeze(fullText(el))) : "", place = placeOf(el, mode === "text" && !!text);
+    if (mode === "pick") tell({ kind: "picked", ...place });
+    else if (mode === "text" && text) tell({ kind: "expect", what: "text", ...place, value: text });
+    else if (mode === "value") tell({ kind: "expect", ...place, ...isCheck(el) ? { what: wasChecked ?? el.checked ? "checked" : "unchecked" } : { what: "value", value: el.value } });
+    else tell({ kind: "expect", what: "visible", ...place });
+  };
+  const hover = event => {
+    if (!isPicking()) return;
+    const el = candidateOf(event);
+    if (!el) return hide();
+    if (box?.el !== el || !box.host.isConnected) show(el, placeOf(el, mode === "text").code);
+  };
+
+  const ears = [];
+  const on = (type, act = () => {}, kept = true) => ears.push([type, event => {
+    if (!event.isTrusted) return;
+    if (!isPicking() || !kept) { if (mode === "record") act(event); return; }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    pick(event);
+  }]);
+  on("pointerdown", event => { const target = targetOf(event), el = target && meantBy(target); pressed = el ? { el, place: placeOf(el) } : null; });
+  for (const type of ["mousedown", "pointerup", "mouseup", "dblclick", "keyup", "keypress"]) on(type);
+  on("click", event => clicked(event, "left"));
+  on("auxclick", event => { if (event.button === 1) clicked(event, "middle"); });
+  // On macOS a click with Control is one with the right button.
+  on("contextmenu", event => { if (event.button === 2 || event.ctrlKey) clicked(event.button === 2 ? event : { composedPath: () => event.composedPath(), detail: 1, offsetX: event.offsetX, offsetY: event.offsetY }, "right"); });
+  on("keydown", down);
+  on("beforeinput", typed);
+  on("input", input, false);
+  on("change", changed, false);
+  ears.push(["mousemove", hover], ["mouseout", event => { if (!event.relatedTarget) hide(); }], ["scroll", hide]);
+  // `document.open` takes all listeners away. Adding one that is still there does nothing.
+  const listen = () => { for (const [type, ear] of ears) addEventListener(type, ear, true); };
+  listen();
+  new MutationObserver(listen).observe(document, { childList: true });
+
+  const hello = type => tell({ kind: "hello", url: location.href, how: type, at: type === "back_forward" ? now() : performance.timeOrigin, rest: withTools(({ pick }) => pick.frames(document).rest) });
+  if (window === top) {
+    // Only what the page or a click in it starts comes here, and not what is typed in the address bar. A step
+    // in the history does too, now and then, whoever makes it.
+    globalThis.navigation?.addEventListener("navigate", event => {
+      if (event.navigationType !== "traverse" && !event.destination.sameDocument && !event.hashChange && event.downloadRequest === null) tell({ kind: "leave" });
+    });
+    addEventListener("pageshow", event => { if (event.persisted) hello("back_forward"); });
+  }
+  const turn = next => { mode = next; if (!isPicking()) hide(); pressed = typing = waiting = null; };
+  // `again`: another recording has begun, and does not know this document.
+  globalThis.__bloodwrightRecorder = { mode: turn, again(next) { turn(next); hello("again"); } };
+  hello(performance.getEntriesByType("navigation")[0]?.type ?? "navigate");
+})"#
+
+/// Runs a function with the tools of `PROBE_JS`, at once, and returns what it returns.
+priv const WITH_TOOLS_JS: str = r#"((probe, makePick, roles) => use => {
+  let done, thrown;
+  probe("steps", [], null, true, (_, arg, tools) => {
+    try { done = use({ ...tools, get pick() { return makePick(tools); } }); } catch (e) { thrown = { e }; }
+    return {};
+  }, "", roles);
+  if (thrown) throw thrown.e;
+  return done;
+})"#

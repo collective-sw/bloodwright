@@ -45,13 +45,13 @@ priv fn is_route_call(name: str) -> bool { name.starts_with("socket ") }
 /// live.send(.Text("news"))?
 /// ```
 pub fn Page.route_websocket(p: Page, pattern: str, reply: SocketReply) needs { Browser } fails { Error } {
-    tape_step(p.session, "route_websocket(pattern)", pattern)
+    trace_step(p.session, "route_websocket(pattern)", pattern)
     install_script(whole_page(p), route_script(pattern, reply)?)?
 }
 
 /// As `Page.route_websocket`, for all pages of the context, those that are open and those to come.
 pub fn Context.route_websocket(c: Context, pattern: str, reply: SocketReply) needs { Browser } fails { Error } {
-    tape_context_step(c.id, "route_websocket(pattern)", pattern)
+    trace_context_step(c.id, "route_websocket(pattern)", pattern)
     let script = route_script(pattern, reply)?
     Browser.change_life(.ScriptExposed { context: c.id.clone(), script: script.clone() })
     for page in c.pages()? { install_script(page, script)? }
@@ -188,7 +188,7 @@ pub fn WebSocketRoute.wait_for_close(r: WebSocketRoute) -> SocketClosed needs { 
 }
 
 priv fn route_do(r: WebSocketRoute, action: str, what: str) needs { Browser } fails { Error } {
-    tape_step(r.page.session, "$action(url)", r.url)
+    trace_step(r.page.session, "$action(url)", r.url)
     match try cdp_run_in(r.session, r.scope, "__bloodwright_sockets.act(${json_string(r.id)}, $what)") {
         .Ok(_) => {},
         .Err(.Script { detail }) => {
@@ -210,6 +210,8 @@ priv fn route_do(r: WebSocketRoute, action: str, what: str) needs { Browser } fa
         .Err(e) => fail e,
     }
 }
+
+// ---- JavaScript for the page ----
 
 priv const ROUTE_JS: str = r#"((pattern, mode) => {
   const known = globalThis.__bloodwright_sockets;

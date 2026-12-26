@@ -1,22 +1,22 @@
-// A film as a file: Motion JPEG in a QuickTime container (`.mov`).
+// A video as a file: Motion JPEG in a QuickTime container (`.mov`).
 //
 // Nothing is encoded here. The pictures go into the file as Chrome has sent them, one after the other,
-// and a table says how long each is shown. That is a film to ffmpeg, VLC and QuickTime Player, but not
+// and a table says how long each is shown. That is a video to ffmpeg, VLC and QuickTime Player, but not
 // to a browser. `webm.blood` makes one that a browser plays.
 
 namespace bloodwright
 
 /// One picture, as a JPEG, and for how many milliseconds it is shown.
-priv struct MoviePicture { jpeg: Vec<u8>, ms: u64 }
+priv struct MovPicture { jpeg: Vec<u8>, ms: u64 }
 
 /// How many units of the file's clock make a second.
-priv const MOVIE_CLOCK: u64 = 1_000
+priv const MOV_CLOCK: u64 = 1_000
 
 /// A size of 1 stands for a size that did not fit, and follows in 64 bits.
 priv const LONG_BOX: u64 = 1
 
 /// The bytes of the file, or `None` when one of the pictures is no JPEG or there is none.
-priv fn movie_file(pictures: Vec<MoviePicture>) -> Option<Vec<u8>> {
+priv fn mov_file(pictures: Vec<MovPicture>) -> Option<Vec<u8>> {
     if pictures.is_empty() { return .None }
     let shapes: Vec<(u64, u64)> = []
     for one in pictures {
@@ -36,7 +36,7 @@ priv fn movie_file(pictures: Vec<MoviePicture>) -> Option<Vec<u8>> {
     // Which of `sizes` each picture has.
     let kinds: Vec<u64> = []
     for size in shapes { for i in 0..sizes.len() { if sizes[i] == size { kinds.push(i + 1) } } }
-    let out = movie_box("ftyp", [[0x71, 0x74, 0x20, 0x20], number_bytes(0x200, 4), [0x71, 0x74, 0x20, 0x20]])
+    let out = mov_box("ftyp", [[0x71, 0x74, 0x20, 0x20], number_bytes(0x200, 4), [0x71, 0x74, 0x20, 0x20]])
     let whole: u64 = 0
     for one in pictures { whole += one.jpeg.len() }
     out.append_copy(number_bytes(LONG_BOX, 4))
@@ -47,12 +47,12 @@ priv fn movie_file(pictures: Vec<MoviePicture>) -> Option<Vec<u8>> {
         places.push(out.len())
         out.append_copy(one.jpeg)
     }
-    out.append_copy(movie_index(pictures, sizes, kinds, places))
+    out.append_copy(mov_index(pictures, sizes, kinds, places))
     .Some(out)
 }
 
 /// The table of contents: how large the pictures are, how long each is shown, and where it is.
-priv fn movie_index(pictures: Vec<MoviePicture>, sizes: Vec<(u64, u64)>, kinds: Vec<u64>, places: Vec<u64>) -> Vec<u8> {
+priv fn mov_index(pictures: Vec<MovPicture>, sizes: Vec<(u64, u64)>, kinds: Vec<u64>, places: Vec<u64>) -> Vec<u8> {
     let length: u64 = 0
     for one in pictures { length += one.ms }
     let (width, height): (u64, u64) = (0, 0)
@@ -66,7 +66,7 @@ priv fn movie_index(pictures: Vec<MoviePicture>, sizes: Vec<(u64, u64)>, kinds: 
 
     let kinds_box: Vec<Vec<u8>> = [number_bytes(0, 4), number_bytes(sizes.len(), 4)]
     for (w, h) in sizes {
-        kinds_box.push(movie_box("jpeg", [
+        kinds_box.push(mov_box("jpeg", [
             number_bytes(1, 8), number_bytes(0, 12), number_bytes(0x200, 4), number_bytes(w, 2), number_bytes(h, 2),
             // 72 dots in an inch, one picture in a sample, no name for the codec, 24 bits of color and no palette.
             number_bytes(72 * 0x10000, 4), number_bytes(72 * 0x10000, 4), number_bytes(0, 4), number_bytes(1, 2), number_bytes(0, 32), number_bytes(24, 2), number_bytes(0xFFFF, 2),
@@ -91,41 +91,41 @@ priv fn movie_index(pictures: Vec<MoviePicture>, sizes: Vec<(u64, u64)>, kinds: 
     let offsets: Vec<Vec<u8>> = [number_bytes(0, 4), number_bytes(places.len(), 4)]
     for place in places { offsets.push(number_bytes(place, 8)) }
 
-    let table = movie_box(
+    let table = mov_box(
         "stbl",
         [
-            movie_box("stsd", kinds_box),
-            movie_box("stts", times),
-            movie_box("stsc", chunks),
-            movie_box("stsz", lengths),
-            movie_box("co64", offsets)
+            mov_box("stsd", kinds_box),
+            mov_box("stts", times),
+            mov_box("stsc", chunks),
+            mov_box("stsz", lengths),
+            mov_box("co64", offsets)
         ]
     )
-    let here = movie_box("dinf", [movie_box("dref", [number_bytes(0, 4), number_bytes(1, 4), movie_box("url ", [number_bytes(1, 4)])])])
-    let media = movie_box("mdia", [
-        movie_box("mdhd", [number_bytes(0, 12), number_bytes(MOVIE_CLOCK, 4), number_bytes(length, 4), number_bytes(0, 4)]),
-        movie_box("hdlr", [number_bytes(0, 4), std.bytes.of_str("mhlr"), std.bytes.of_str("vide"), number_bytes(0, 13)]),
-        movie_box("minf", [movie_box("vmhd", [number_bytes(1, 4), number_bytes(0, 8)]), here, table]),
+    let here = mov_box("dinf", [mov_box("dref", [number_bytes(0, 4), number_bytes(1, 4), mov_box("url ", [number_bytes(1, 4)])])])
+    let media = mov_box("mdia", [
+        mov_box("mdhd", [number_bytes(0, 12), number_bytes(MOV_CLOCK, 4), number_bytes(length, 4), number_bytes(0, 4)]),
+        mov_box("hdlr", [number_bytes(0, 4), std.bytes.of_str("mhlr"), std.bytes.of_str("vide"), number_bytes(0, 13)]),
+        mov_box("minf", [mov_box("vmhd", [number_bytes(1, 4), number_bytes(0, 8)]), here, table]),
     ])
-    let track = movie_box(
+    let track = mov_box(
         "tkhd",
         [
             number_bytes(7, 4), number_bytes(0, 8), number_bytes(1, 4), number_bytes(0, 4), number_bytes(length, 4),
             number_bytes(0, 16), straight.clone(), number_bytes(width * 0x10000, 4), number_bytes(height * 0x10000, 4)
         ]
     )
-    let head = movie_box(
+    let head = mov_box(
         "mvhd",
         [
-            number_bytes(0, 12), number_bytes(MOVIE_CLOCK, 4), number_bytes(length, 4), number_bytes(0x10000, 4),
+            number_bytes(0, 12), number_bytes(MOV_CLOCK, 4), number_bytes(length, 4), number_bytes(0x10000, 4),
             number_bytes(0x100, 2), number_bytes(0, 10), straight, number_bytes(0, 24), number_bytes(2, 4)
         ]
     )
-    movie_box("moov", [head, movie_box("trak", [track, media])])
+    mov_box("moov", [head, mov_box("trak", [track, media])])
 }
 
 /// A part of the file: its size, its name of four letters, and what is in it.
-priv fn movie_box(name: str, parts: Vec<Vec<u8>>) -> Vec<u8> {
+priv fn mov_box(name: str, parts: Vec<Vec<u8>>) -> Vec<u8> {
     let size: u64 = 8
     for part in parts { size += part.len() }
     let out = number_bytes(size, 4)

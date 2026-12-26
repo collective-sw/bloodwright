@@ -269,7 +269,7 @@ priv fn check_kind(call: str, kind: EventKind, fits: bool, owner: str) fails { E
 priv fn answer_of(one: Exchange) -> Response { Response { url: one.request.url.clone(), status: one.status ?? 0 } }
 
 priv fn next_logged(p: Page, action: str, query: EventQuery) -> Event needs { Browser } fails { Error } {
-    tape_step(p.session, action)
+    trace_step(p.session, action)
     let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         if Browser.next_event(query) is .Some(event) { return event }
@@ -278,7 +278,7 @@ priv fn next_logged(p: Page, action: str, query: EventQuery) -> Event needs { Br
             if has_happened(session, .Close) { fail .Protocol { method: action.clone(), detail: PAGE_CLOSED } }
             if has_happened(session, .Crash) { fail .Protocol { method: action.clone(), detail: PAGE_CRASHED } }
         }
-        if Browser.now_ms() >= deadline { fail tape_failed(no_event(action, query, page_time(p))) }
+        if Browser.now_ms() >= deadline { fail trace_failed(no_event(action, query, page_time(p))) }
         Browser.pause(EVENT_WAIT_MS)?
     }
 }
@@ -376,21 +376,21 @@ pub fn Context.events(c: Context, kind: EventKind) -> Vec<Event> needs { Browser
 pub fn Context.wait_for_event(c: Context, kind: EventKind) -> Event needs { Browser } fails { Error } {
     check_kind("wait_for_event", kind, is_context_kind(kind), "a context")?
     if news_of(kind).is_some() {
-        let hunt = hunt_in_context(c, "wait_for_event", kind)
-        let (serial, event) = next_untold(mut hunt)?
-        picked(hunt, serial, event)
+        let waiting = event_wait_in_context(c, "wait_for_event", kind)
+        let (serial, event) = next_untold(mut waiting)?
+        picked(waiting, serial, event)
         return event
     }
     next_in_context(c, "wait_for_event(${kind_name(kind)})", kind)?
 }
 
 priv fn next_in_context(c: Context, action: str, kind: EventKind) -> Event needs { Browser } fails { Error } {
-    tape_context_step(c.id, action)
+    trace_context_step(c.id, action)
     let query = EventQuery { source: .Context(c.id.clone()), kind }
     let deadline = Browser.now_ms().saturating_add(context_time(c))
     loop {
         if Browser.next_event(query) is .Some(event) { return event }
-        if Browser.now_ms() >= deadline { fail tape_failed(no_event(action, query, context_time(c))) }
+        if Browser.now_ms() >= deadline { fail trace_failed(no_event(action, query, context_time(c))) }
         Browser.pause(EVENT_WAIT_MS)?
     }
 }

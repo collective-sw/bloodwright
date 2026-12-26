@@ -13,15 +13,15 @@ pub struct CdpSession {
 
 /// Opens a session with the page. The browser closes it with the page.
 pub fn Page.new_cdp_session(p: Page) -> CdpSession needs { Browser } fails { Error } {
-    tape_call(p.session, "new_cdp_session")
-    CdpSession { page: p.session.clone(), ..raw_session(tape_over(try cdp_attach(p.target))?, page_time(p)) }
+    trace_call(p.session, "new_cdp_session")
+    CdpSession { page: p.session.clone(), ..raw_session(trace_over(try cdp_attach(p.target))?, page_time(p)) }
 }
 
 /// Opens a session with a frame that has a process of its own, which a frame of another site has. The
 /// other frames belong to the session of the page, and for those this fails.
 pub fn Frame.new_cdp_session(f: Frame) -> CdpSession needs { Browser } fails { Error } {
-    tape_call(f.page.session, "new_cdp_session")
-    let session = try { tape_over(try cdp_attach(f.id))? } catch {
+    trace_call(f.page.session, "new_cdp_session")
+    let session = try { trace_over(try cdp_attach(f.id))? } catch {
         Error.Protocol { detail, .. } if f.id != f.page.target && detail == PAGE_CLOSED => fail .Protocol {
             method: "new_cdp_session",
             detail: "the frame has no session of its own; it belongs to the session of its page"
@@ -47,11 +47,11 @@ pub fn CdpSession.send(s: CdpSession, method: str, params: str = "{}") -> str ne
     }
     // What goes to the browser itself is about no page.
     if s.page.is_empty() { return send_raw(s, method, params)? }
-    tape_call(s.page, "cdp_send(method)", method)
-    if Browser.is_taping() {
-        Browser.tape(.Param { name: "params", value: if params.len() > MAX_TAPED { tape_value(params) } else { params.clone() } })
+    trace_call(s.page, "cdp_send(method)", method)
+    if Browser.is_tracing() {
+        Browser.note_trace(.Param { name: "params", value: if params.len() > MAX_TRACED { trace_value(params) } else { params.clone() } })
     }
-    tape_over(try send_raw(s, method, params))?
+    trace_over(try send_raw(s, method, params))?
 }
 
 priv fn send_raw(s: CdpSession, method: str, params: str) -> str needs { Browser } fails { Error } {
@@ -107,9 +107,9 @@ pub fn CdpSession.with_timeout(move s: CdpSession, ms: u64) -> CdpSession { CdpS
 
 /// Closes the session, and ends what it has turned on. The page stays as it is.
 pub fn CdpSession.detach(move s: CdpSession) needs { Browser } fails { Error } {
-    if !s.page.is_empty() { tape_call(s.page, "cdp_detach") }
+    if !s.page.is_empty() { trace_call(s.page, "cdp_detach") }
     let r = try cdp_detach(s.id)
-    if !s.page.is_empty() { r = try tape_over(move r) }
+    if !s.page.is_empty() { r = try trace_over(move r) }
     Browser.change_page(s.id, .RawSession(false))
     r?
 }

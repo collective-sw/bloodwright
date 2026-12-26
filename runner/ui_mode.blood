@@ -18,7 +18,7 @@ priv const UI_KEPT: u64 = 40_000
 priv const UI_AT_ONCE: u64 = 500
 
 /// What the page may ask for.
-priv struct Shop {
+priv struct UiState {
     root: str,
     cwd: str,
     program: str,
@@ -89,31 +89,31 @@ priv fn ui_mode(args: Args, words: Vec<str>) -> u8
     let folder = "${std.sys.temp_dir()}/bloodwright-ui-${random_token()?}"
     try { std.sys.Fs.create_dir_mode(folder, 0o700)? } catch { e => fail io_trouble("cannot make the folder $folder", e) }
     defer { std.sys.Fs.remove_tree(folder) ?? () }
-    let shop = Shop {
+    let ui = UiState {
         root, cwd: here()?, program, words: child_words(words), token, folder: folder.clone(), cases: [], events: [], dropped: 0, files: Map.new(),
         watched: Set.new(), times: Map.new(), looked: 0, changed: [], list_next: true, run_next: .None, runs: 0,
     }
     let signals = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch { e => fail io_trouble("cannot watch for signals", e) }
     let watch = Watch { signals: move signals, deadline: 0 }
-    let result = try serve_ui(mut shop, host, port, may_open(args), watch)
+    let result = try serve_ui(mut ui, host, port, may_open(args), watch)
     let Watch { signals, .. } = move watch
     std.sys.Signals.close(move signals) ?? ()
     match move result { .Ok(_) => 0, .Err(e) => fail e }
 }
 
-priv fn serve_ui(mut shop: Shop, host: str, port: u16, opens: bool, watch: Watch)
+priv fn serve_ui(mut ui: UiState, host: str, port: u16, opens: bool, watch: Watch)
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Signals } fails { Trouble }
 {
     let site = open_site(host, port)?
-    let address = "${site_address(site)}/?token=${shop.token}"
+    let address = "${site_address(site)}/?token=${ui.token}"
     say("UI mode is at $address. Press Ctrl+C to stop.\n")
     if opens { open_browser(address) }
-    let _ = look_at_sources(mut shop)
+    let _ = look_at_sources(mut ui)
     // No child or one.
     let jobs: Vec<Job> = std.Vec.new_linear()
     loop {
         if look_out(watch) is .Some(_) { break }
-        if !ui_turn(mut shop, mut site, mut jobs) { std.sys.Clock.sleep(std.time.millis(15)) }
+        if !ui_turn(mut ui, mut site, mut jobs) { std.sys.Clock.sleep(std.time.millis(15)) }
     }
     close_site(move site)
     std.Vec.drain_with(move jobs) { move job =>
@@ -125,30 +125,30 @@ priv fn serve_ui(mut shop: Shop, host: str, port: u16, opens: bool, watch: Watch
 }
 
 /// One look at the connections, the child and the files. Returns whether anything has moved.
-priv fn ui_turn(mut shop: Shop, mut site: Site, mut jobs: Vec<Job>) -> bool
+priv fn ui_turn(mut ui: UiState, mut site: Site, mut jobs: Vec<Job>) -> bool
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net }
 {
     let moved = pump(mut site)
-    if std.Vec.len_linear(jobs) == 0 { start_next(mut shop, mut jobs) }
+    if std.Vec.len_linear(jobs) == 0 { start_next(mut ui, mut jobs) }
     if std.Vec.len_linear(jobs) > 0 {
-        moved = hear_job(mut shop, mut jobs[0]) || moved
-        if has_ended(mut shop, mut jobs[0]) {
+        moved = hear_job(mut ui, mut jobs[0]) || moved
+        if has_ended(mut ui, mut jobs[0]) {
             match try std.Vec.swap_remove(mut jobs, 0) { .Ok(job) => end_job(move job), .Err(_) => {} }
             moved = true
         }
     }
     let now = std.sys.Clock.now()
-    if now > shop.looked + UI_LOOK_NS {
-        let files = look_at_sources(mut shop)
-        if !files.is_empty() { for f in files { shop.changed.push(f.clone()) }; shop.list_next = true }
+    if now > ui.looked + UI_LOOK_NS {
+        let files = look_at_sources(mut ui)
+        if !files.is_empty() { for f in files { ui.changed.push(f.clone()) }; ui.list_next = true }
     }
     let busy = std.Vec.len_linear(jobs) > 0
     for i in 0..std.Vec.len_linear(site.peers) {
         let .Some(request) = site.peers[i].request.clone() else { continue }
-        let reply: Option<Reply> = if !may_ask(site, shop.token, request) {
+        let reply: Option<Reply> = if !may_ask(site, ui.token, request) {
             .Some(refusal(403, "Open the address that bloodwright-test has printed. It has a token that belongs to this run."))
         } else {
-            answer(mut shop, mut jobs, request, busy, now > site.peers[i].since + UI_HOLD_NS)
+            answer(mut ui, mut jobs, request, busy, now > site.peers[i].since + UI_HOLD_NS)
         }
         if reply is .Some(r) { give(mut site.peers[i], r, request.method == "HEAD"); moved = true }
     }
@@ -164,43 +164,43 @@ priv fn may_ask(site: Site, token: str, request: Request) -> bool {
 }
 
 /// The answer to a request that changes nothing.
-priv fn answer_reader(shop: Shop, request: Request, waited: bool) -> Option<Reply> needs { std.sys.Fs } {
+priv fn answer_reader(ui: UiState, request: Request, waited: bool) -> Option<Reply> needs { std.sys.Fs } {
     match request.path {
         "/" => .Some(page_reply()),
-        "/events" => events_reply(shop, request, waited),
-        "/file" => .Some(known_file(shop, request)),
-        "/trace" => .Some(known_trace(shop, request)),
+        "/events" => events_reply(ui, request, waited),
+        "/file" => .Some(known_file(ui, request)),
+        "/trace" => .Some(known_trace(ui, request)),
         "/run" | "/stop" | "/watch" | "/reload" => .Some(refusal(405, "This address is for another method.")),
         _ => .Some(refusal(404, "There is no such page.")),
     }
 }
 
 /// The answer to a request, or `.None` when it has to wait for events.
-priv fn answer(mut shop: Shop, mut jobs: Vec<Job>, request: Request, busy: bool, waited: bool) -> Option<Reply>
+priv fn answer(mut ui: UiState, mut jobs: Vec<Job>, request: Request, busy: bool, waited: bool) -> Option<Reply>
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
 {
-    if request.method == "GET" || request.method == "HEAD" { return answer_reader(shop, request, waited) }
+    if request.method == "GET" || request.method == "HEAD" { return answer_reader(ui, request, waited) }
     match request.path {
         "/" | "/events" | "/file" | "/trace" => {},
         "/run" => if request.method == "POST" {
             if busy { return .Some(refusal(409, "Tests are running or being listed.")) }
-            let ids = chosen_ids(shop, request.body) ?? return .Some(refusal(400, "The request names a test that is not there."))
-            shop.run_next = .Some(ids)
+            let ids = chosen_ids(ui, request.body) ?? return .Some(refusal(400, "The request names a test that is not there."))
+            ui.run_next = .Some(ids)
             return .Some(Reply { status: 204 })
         },
         "/stop" => if request.method == "POST" {
-            shop.run_next = .None
+            ui.run_next = .None
             for i in 0..std.Vec.len_linear(jobs) { if !jobs[i].lists && jobs[i].stop_by == 0 { stop_job(mut jobs[i]) } }
             return .Some(Reply { status: 204 })
         },
         "/watch" => if request.method == "POST" {
-            let ids = chosen_ids(shop, request.body) ?? return .Some(refusal(400, "The request names a test that is not there."))
-            shop.watched = Set.new()
-            for id in ids { shop.watched.insert(id.clone()) }
-            tell_watched(mut shop)
+            let ids = chosen_ids(ui, request.body) ?? return .Some(refusal(400, "The request names a test that is not there."))
+            ui.watched = Set.new()
+            for id in ids { ui.watched.insert(id.clone()) }
+            tell_watched(mut ui)
             return .Some(Reply { status: 204 })
         },
-        "/reload" => if request.method == "POST" { shop.list_next = true; return .Some(Reply { status: 204 }) },
+        "/reload" => if request.method == "POST" { ui.list_next = true; return .Some(Reply { status: 204 }) },
         _ => return .Some(refusal(404, "There is no such page.")),
     }
     .Some(refusal(405, "This address is for another method."))
@@ -218,40 +218,40 @@ priv fn page_reply() -> Reply {
 }
 
 /// The events from number `from` on: `{"next": N, "events": []}`.
-priv fn events_reply(shop: Shop, request: Request, waited: bool) -> Option<Reply> {
+priv fn events_reply(ui: UiState, request: Request, waited: bool) -> Option<Reply> {
     let from: u64 = std.num.parse_u64(value_for(request.query, "from")) ?? 0
-    let end = shop.dropped + shop.events.len()
+    let end = ui.dropped + ui.events.len()
     // A number that this run never gave out is one of another run.
     if from > end { from = 0 }
     if from == end && !waited { return .None }
-    let first = std.num.max(from, shop.dropped)
+    let first = std.num.max(from, ui.dropped)
     let last = std.num.min(first + UI_AT_ONCE, end)
     let out = "{\"next\":$last,\"events\":["
     for i in first..last {
         if i > first { out.push(",") }
-        out.push(shop.events[i - shop.dropped])
+        out.push(ui.events[i - ui.dropped])
     }
     out.push("]}")
     .Some(Reply { status: 200, kind: "application/json", body: std.bytes.of_str(out) })
 }
 
 /// The ids in `{"ids": []}`, when all of them are tests of the last listing.
-priv fn chosen_ids(shop: Shop, body: str) -> Option<Vec<str>> {
+priv fn chosen_ids(ui: UiState, body: str) -> Option<Vec<str>> {
     let all = (try std.json.Value.parse(body)).ok() ?? return .None
     if all.get_view("ids").is_none() { return .None }
     let out: Vec<str> = []
     for one in items(all, "ids") {
         let id = one.as_str() ?? return .None
-        let known = for c in shop.cases { if c.id == id { break true } } else { false }
+        let known = for c in ui.cases { if c.id == id { break true } } else { false }
         if !known { return .None }
         out.push(id.clone())
     }
     .Some(out)
 }
 
-priv fn known_file(shop: Shop, request: Request) -> Reply needs { std.sys.Fs } {
+priv fn known_file(ui: UiState, request: Request) -> Reply needs { std.sys.Fs } {
     let path = value_for(request.query, "path")
-    let .Some(kind) = shop.files.get_view(path) else { return refusal(404, "No test has attached this file.") }
+    let .Some(kind) = ui.files.get_view(path) else { return refusal(404, "No test has attached this file.") }
     let plain = kind.starts_with("image/") || kind.starts_with("video/") || kind.starts_with("audio/")
     for i in 0..kind.len() {
         let c = kind.byte(i); plain = plain && ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '+' || c == '-' || c == '.')
@@ -265,9 +265,9 @@ priv fn known_file(shop: Shop, request: Request) -> Reply needs { std.sys.Fs } {
     reply
 }
 
-priv fn known_trace(shop: Shop, request: Request) -> Reply needs { std.sys.Fs } {
+priv fn known_trace(ui: UiState, request: Request) -> Reply needs { std.sys.Fs } {
     let path = value_for(request.query, "path")
-    if !shop.files.contains(path) { return refusal(404, "No test has attached this file.") }
+    if !ui.files.contains(path) { return refusal(404, "No test has attached this file.") }
     let bytes = std.sys.Fs.read(path) ?? return refusal(404, "The trace is not there any more.")
     match trace_model(std.bytes.Bytes.from_vec(move bytes)) {
         .Some(model) => Reply { status: 200, kind: "application/json", body: std.bytes.of_str(model) },
@@ -276,52 +276,52 @@ priv fn known_trace(shop: Shop, request: Request) -> Reply needs { std.sys.Fs } 
 }
 
 /// One more event for the page. `line` is JSON.
-priv fn publish(mut shop: Shop, line: str) {
-    shop.events.push(line.clone())
-    if shop.events.len() > UI_KEPT {
+priv fn publish(mut ui: UiState, line: str) {
+    ui.events.push(line.clone())
+    if ui.events.len() > UI_KEPT {
         let half = UI_KEPT / 2
-        shop.events = [shop.events[i].clone() for i in half..shop.events.len()]
-        shop.dropped += half
+        ui.events = [ui.events[i].clone() for i in half..ui.events.len()]
+        ui.dropped += half
     }
 }
 
-priv fn tell_watched(mut shop: Shop) {
+priv fn tell_watched(mut ui: UiState) {
     let w = new_event("watch")
-    w.field_array("ids") { mut w => for c in shop.cases { if shop.watched.contains(c.id) { w.str(c.id) } } }
-    publish(mut shop, end_event(move w))
+    w.field_array("ids") { mut w => for c in ui.cases { if ui.watched.contains(c.id) { w.str(c.id) } } }
+    publish(mut ui, end_event(move w))
 }
 
 /// Starts the listing or the run that is due.
-priv fn start_next(mut shop: Shop, mut jobs: Vec<Job>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let words = shop.words.clone()
-    let lists = shop.list_next
+priv fn start_next(mut ui: UiState, mut jobs: Vec<Job>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let words = ui.words.clone()
+    let lists = ui.list_next
     if lists {
-        shop.list_next = false
+        ui.list_next = false
         for w in ["--reporter", UI_EVENTS, "--list", "--pass-with-no-tests"] { words.push(w.clone()) }
-        publish(mut shop, end_event(new_event("listing")))
+        publish(mut ui, end_event(new_event("listing")))
     } else {
-        let ids = shop.run_next.clone() ?? return
-        shop.run_next = .None
-        shop.runs += 1
-        let output = "${shop.folder}/run-${shop.runs}"
+        let ids = ui.run_next.clone() ?? return
+        ui.run_next = .None
+        ui.runs += 1
+        let output = "${ui.folder}/run-${ui.runs}"
         for w in ["--reporter", UI_EVENTS, "--output", output] { words.push(w.clone()) }
         if !ids.is_empty() {
             let list = ""
-            for c in shop.cases { if ids.contains(c.id) { list.push("${c.label()}\n") } }
-            let file = "${shop.folder}/tests-${shop.runs}"
+            for c in ui.cases { if ids.contains(c.id) { list.push("${c.label()}\n") } }
+            let file = "${ui.folder}/tests-${ui.runs}"
             let written = try std.sys.write_text(file, list)
-            if written is .Err(e) { publish(mut shop, log_event(io_trouble("cannot write the list of tests", e).message)); return }
+            if written is .Err(e) { publish(mut ui, log_event(io_trouble("cannot write the list of tests", e).message)); return }
             for w in ["--test-list", file, "--no-deps"] { words.push(w.clone()) }
         }
         let w = new_event("run")
-        w.field_u64("run", shop.runs)
-        w.field_array("ids") { mut w => for c in shop.cases { if ids.is_empty() || ids.contains(c.id) { w.str(c.id) } } }
-        publish(mut shop, end_event(move w))
+        w.field_u64("run", ui.runs)
+        w.field_array("ids") { mut w => for c in ui.cases { if ids.is_empty() || ids.contains(c.id) { w.str(c.id) } } }
+        publish(mut ui, end_event(move w))
     }
     let cmd = std.sys.command("/bin/sh")
-    cmd.args = ["-c", CALL_GUARD.clone(), "bloodwright-guard", shop.program.clone()]
+    cmd.args = ["-c", CALL_GUARD.clone(), "bloodwright-guard", ui.program.clone()]
     for w in words { cmd.args.push(w.clone()) }
-    cmd.cwd = shop.cwd.clone()
+    cmd.cwd = ui.cwd.clone()
     cmd.env = .Some(child_env([]))
     match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
         .Ok(child) => std.Vec.push_linear(
@@ -336,7 +336,7 @@ priv fn start_next(mut shop: Shop, mut jobs: Vec<Job>) needs { std.sys.Process, 
                 stop_by: 0
             }
         ),
-        .Err(e) => publish(mut shop, log_event(io_trouble("cannot start the runner", e).message)),
+        .Err(e) => publish(mut ui, log_event(io_trouble("cannot start the runner", e).message)),
     }
 }
 
@@ -381,7 +381,7 @@ priv fn take_rest(mut h: Heard) -> Option<str> {
 }
 
 /// Reads what the child has printed. Returns whether there was anything.
-priv fn hear_job(mut shop: Shop, mut job: Job) -> bool {
+priv fn hear_job(mut ui: UiState, mut job: Job) -> bool {
     let any = false
     // Not without end, so that the page is answered in between.
     for _ in 0..64 {
@@ -391,41 +391,41 @@ priv fn hear_job(mut shop: Shop, mut job: Job) -> bool {
         any = true
     }
     if !any { return false }
-    for line in take_lines(mut job.out) { hear_line(mut shop, mut job, line) }
-    for line in take_lines(mut job.err) { hear_text(mut shop, mut job, line) }
+    for line in take_lines(mut job.out) { hear_line(mut ui, mut job, line) }
+    for line in take_lines(mut job.err) { hear_text(mut ui, mut job, line) }
     true
 }
 
-priv fn hear_line(mut shop: Shop, mut job: Job, line: str) {
-    let at = line.find(EVENT_MARK) ?? { hear_text(mut shop, mut job, line); return }
-    if at > 0 { hear_text(mut shop, mut job, line[0..at].clone()) }
+priv fn hear_line(mut ui: UiState, mut job: Job, line: str) {
+    let at = line.find(EVENT_MARK) ?? { hear_text(mut ui, mut job, line); return }
+    if at > 0 { hear_text(mut ui, mut job, line[0..at].clone()) }
     let event = (try std.json.Value.parse(line[at + EVENT_MARK.len()..line.len()])).ok() ?? return
     let name = said(event, ["event"])
     if job.lists {
         if name != "onBegin" { return }
         job.listed = true
-        take_listing(mut shop, event)
+        take_listing(mut ui, event)
     } else {
-        take_result(mut shop, event)
+        take_result(mut ui, event)
     }
 }
 
-priv fn take_listing(mut shop: Shop, event: std.json.Value) {
-    shop.cases = [case_of(one) for one in items(event, "tests")]
+priv fn take_listing(mut ui: UiState, event: std.json.Value) {
+    ui.cases = [case_of(one) for one in items(event, "tests")]
     let w = new_event("tests")
     w.field("tests", event.get("tests") ?? std.json.Value.Null)
-    publish(mut shop, end_event(move w))
+    publish(mut ui, end_event(move w))
 }
 
-priv fn take_result(mut shop: Shop, event: std.json.Value) {
-    for one in items(event, "attachments") { shop.files.insert(said(one, ["path"]), said(one, ["contentType"])) }
+priv fn take_result(mut ui: UiState, event: std.json.Value) {
+    for one in items(event, "attachments") { ui.files.insert(said(one, ["path"]), said(one, ["contentType"])) }
     // The page has the tests already.
-    if said(event, ["event"]) != "onBegin" { publish(mut shop, event.encode()) }
+    if said(event, ["event"]) != "onBegin" { publish(mut ui, event.encode()) }
 }
 
-priv fn hear_text(mut shop: Shop, mut job: Job, line: str) {
+priv fn hear_text(mut ui: UiState, mut job: Job, line: str) {
     let text = without_ansi(line)
-    if job.lists { job.told.push("$text\n") } else { publish(mut shop, log_event(text)) }
+    if job.lists { job.told.push("$text\n") } else { publish(mut ui, log_event(text)) }
 }
 
 /// A test as the listing has it.
@@ -437,39 +437,39 @@ priv fn case_of(v: std.json.Value) -> Case {
 }
 
 /// Whether the child is over. Then what comes of it is told.
-priv fn has_ended(mut shop: Shop, mut job: Job) -> bool needs { std.sys.Clock } {
+priv fn has_ended(mut ui: UiState, mut job: Job) -> bool needs { std.sys.Clock } {
     let exit = (job.child.try_wait() ?? .None) ?? {
         // One that does not stop is stopped by the caller, by force.
         if job.stop_by == 0 || std.sys.Clock.now() < job.stop_by { return false }
         .Code { code: 1 }
     }
     // What was still in the pipes.
-    while hear_job(mut shop, mut job) {}
+    while hear_job(mut ui, mut job) {}
     // A child that dies in the middle of a line leaves it without an end, and it is often the line that says why.
-    if take_rest(mut job.out) is .Some(line) { hear_line(mut shop, mut job, line) }
-    if take_rest(mut job.err) is .Some(line) { hear_text(mut shop, mut job, line) }
+    if take_rest(mut job.out) is .Some(line) { hear_line(mut ui, mut job, line) }
+    if take_rest(mut job.err) is .Some(line) { hear_text(mut ui, mut job, line) }
     if !job.lists {
         let w = new_event("done")
-        w.field_u64("run", shop.runs)
+        w.field_u64("run", ui.runs)
         w.field_bool("stopped", job.stop_by > 0)
         w.field_bool("ok", exit == (std.sys.Exit.Code { code: 0 }))
-        publish(mut shop, end_event(move w))
+        publish(mut ui, end_event(move w))
         return true
     }
     if !job.listed {
         // The files do not compile. The next change of a file may mend that.
         let w = new_event("broken")
         w.field_str("text", job.told.trim())
-        publish(mut shop, end_event(move w))
+        publish(mut ui, end_event(move w))
         return true
     }
     let left: Set<str> = Set.new()
-    for c in shop.cases { if shop.watched.contains(c.id) { left.insert(c.id.clone()) } }
-    shop.watched = move left
-    tell_watched(mut shop)
-    let again = tests_to_repeat(shop.cases, shop.watched, shop.changed)
-    shop.changed = []
-    if !again.is_empty() && shop.run_next.is_none() { shop.run_next = .Some(again) }
+    for c in ui.cases { if ui.watched.contains(c.id) { left.insert(c.id.clone()) } }
+    ui.watched = move left
+    tell_watched(mut ui)
+    let again = tests_to_repeat(ui.cases, ui.watched, ui.changed)
+    ui.changed = []
+    if !again.is_empty() && ui.run_next.is_none() { ui.run_next = .Some(again) }
     true
 }
 
@@ -487,25 +487,25 @@ priv fn tests_to_repeat(cases: Vec<Case>, watched: Set<str>, changed: Vec<str>) 
 
 /// Notes when each `.blood` file was changed, and returns those that are new, changed or gone since
 /// the last look. The first look returns none.
-priv fn look_at_sources(mut shop: Shop) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
-    let first = shop.looked == 0
+priv fn look_at_sources(mut ui: UiState) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let first = ui.looked == 0
     let times: Map<str, u64> = Map.new()
     let folders: Vec<str> = [""]
     while !folders.is_empty() {
         let folder = folders.pop() ?? ""
-        for entry in std.sys.Fs.list(std.path.join(shop.root, folder)) ?? [] {
+        for entry in std.sys.Fs.list(std.path.join(ui.root, folder)) ?? [] {
             let path = std.path.join(folder, entry.name)
             if entry.name.starts_with(".") || entry.name == "node_modules" { continue }
             if entry.kind is .Dir { folders.push(path); continue }
             if !entry.name.ends_with(".blood") { continue }
-            let stat = std.sys.Fs.stat("${shop.root}/$path") ?? continue
+            let stat = std.sys.Fs.stat("${ui.root}/$path") ?? continue
             times.insert(path, stat.modified.ns.to_u64() ^ stat.len)
         }
     }
     let out: Vec<str> = []
-    for (path, time) in times.entries() { if (shop.times.get(path) ?? 0) != time { out.push(path.clone()) } }
-    for path in shop.times.keys() { if !times.contains(path) { out.push(path.clone()) } }
-    shop.times = move times
-    shop.looked = std.sys.Clock.now()
+    for (path, time) in times.entries() { if (ui.times.get(path) ?? 0) != time { out.push(path.clone()) } }
+    for path in ui.times.keys() { if !times.contains(path) { out.push(path.clone()) } }
+    ui.times = move times
+    ui.looked = std.sys.Clock.now()
     if first { [] } else { out }
 }

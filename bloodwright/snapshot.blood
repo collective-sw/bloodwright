@@ -437,57 +437,6 @@ priv fn still_screenshot(p: Page, mut wait: Wait, shot: Shot) -> Option<Vec<u8>>
     .Some(take(.Page(p.clone()), mut wait, shot)?)
 }
 
-/// Holds the page still, and says whether its fonts are there. Runs in the frames that the
-/// document can reach too, and in open shadow trees. `in_child_frames` sees to the frames of other sites.
-///
-/// Running animations and transitions jump to their end. Those without an end go back to how the
-/// page looks without them, and `THAW_JS` lets them go on from where they were. An animation that
-/// follows a scroll position moves only when the page scrolls, so it is left alone. The style sheet
-/// is made by script, which no content security policy forbids. What must be undone is kept on the
-/// document under a symbol, where the page does not come across it.
-priv const FREEZE_JS: str = r#"(async (stopMotion, hideCaret, patience) => {
-  const held = document[Symbol.for("bloodwright.held")] ??= { sheets: new Map(), endless: new Map() };
-  const documents = [];
-  const stop = animation => {
-    if (animation.playState !== "running" || typeof animation.currentTime !== "number") return;
-    if (!animation.effect || animation.playbackRate === 0) return;
-    if (Number.isFinite(animation.effect.getComputedTiming().endTime)) animation.finish();
-    else {
-      held.endless.set(animation, animation.currentTime);
-      animation.cancel();
-    }
-  };
-  const visit = root => {
-    if (root.defaultView) documents.push(root);
-    if (stopMotion) root.getAnimations().forEach(stop);
-    for (const el of root.querySelectorAll("*")) {
-      if (el.shadowRoot) visit(el.shadowRoot);
-      if (el.localName === "iframe" && el.contentDocument) visit(el.contentDocument);
-    }
-  };
-  visit(document);
-  for (const doc of documents) {
-    if (!hideCaret || held.sheets.has(doc)) continue;
-    const sheet = new doc.defaultView.CSSStyleSheet();
-    sheet.replaceSync("*, *::before, *::after { caret-color: transparent !important }");
-    doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, sheet];
-    held.sheets.set(doc, sheet);
-  }
-  const fonts = Promise.all(documents.map(doc => doc.fonts.ready)).then(() => true);
-  return Promise.race([fonts, new Promise(done => (globalThis.__bloodwrightClock?.after ?? setTimeout)(done, patience, false))]);
-})"#
-
-priv const THAW_JS: str = r#"(() => {
-  const key = Symbol.for("bloodwright.held"), held = document[key];
-  if (!held) return;
-  delete document[key];
-  for (const [doc, sheet] of held.sheets) doc.adoptedStyleSheets = doc.adoptedStyleSheets.filter(other => other !== sheet);
-  for (const [animation, time] of held.endless) {
-    // Its element may be gone by now.
-    try { animation.play(); animation.currentTime = time; } catch {}
-  }
-})()"#
-
 // ---- Text ----
 
 /// The lines of two texts that differ, ready to print: `line 3:`, then `- ` and the expected lines,
@@ -582,3 +531,56 @@ priv fn common_lines(a: [str], b: [str]) -> Vec<(u64, u64)> {
     }
     pairs
 }
+
+// ---- JavaScript for the page ----
+
+/// Holds the page still, and says whether its fonts are there. Runs in the frames that the
+/// document can reach too, and in open shadow trees. `in_child_frames` sees to the frames of other sites.
+///
+/// Running animations and transitions jump to their end. Those without an end go back to how the
+/// page looks without them, and `THAW_JS` lets them go on from where they were. An animation that
+/// follows a scroll position moves only when the page scrolls, so it is left alone. The style sheet
+/// is made by script, which no content security policy forbids. What must be undone is kept on the
+/// document under a symbol, where the page does not come across it.
+priv const FREEZE_JS: str = r#"(async (stopMotion, hideCaret, patience) => {
+  const held = document[Symbol.for("bloodwright.held")] ??= { sheets: new Map(), endless: new Map() };
+  const documents = [];
+  const stop = animation => {
+    if (animation.playState !== "running" || typeof animation.currentTime !== "number") return;
+    if (!animation.effect || animation.playbackRate === 0) return;
+    if (Number.isFinite(animation.effect.getComputedTiming().endTime)) animation.finish();
+    else {
+      held.endless.set(animation, animation.currentTime);
+      animation.cancel();
+    }
+  };
+  const visit = root => {
+    if (root.defaultView) documents.push(root);
+    if (stopMotion) root.getAnimations().forEach(stop);
+    for (const el of root.querySelectorAll("*")) {
+      if (el.shadowRoot) visit(el.shadowRoot);
+      if (el.localName === "iframe" && el.contentDocument) visit(el.contentDocument);
+    }
+  };
+  visit(document);
+  for (const doc of documents) {
+    if (!hideCaret || held.sheets.has(doc)) continue;
+    const sheet = new doc.defaultView.CSSStyleSheet();
+    sheet.replaceSync("*, *::before, *::after { caret-color: transparent !important }");
+    doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, sheet];
+    held.sheets.set(doc, sheet);
+  }
+  const fonts = Promise.all(documents.map(doc => doc.fonts.ready)).then(() => true);
+  return Promise.race([fonts, new Promise(done => (globalThis.__bloodwrightClock?.after ?? setTimeout)(done, patience, false))]);
+})"#
+
+priv const THAW_JS: str = r#"(() => {
+  const key = Symbol.for("bloodwright.held"), held = document[key];
+  if (!held) return;
+  delete document[key];
+  for (const [doc, sheet] of held.sheets) doc.adoptedStyleSheets = doc.adoptedStyleSheets.filter(other => other !== sheet);
+  for (const [animation, time] of held.endless) {
+    // Its element may be gone by now.
+    try { animation.play(); animation.currentTime = time; } catch {}
+  }
+})()"#

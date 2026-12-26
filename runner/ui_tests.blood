@@ -21,8 +21,8 @@ case "$*" in
 esac
 "##
 
-fn a_shop(root: str) -> Shop {
-    Shop {
+fn a_ui_state(root: str) -> UiState {
+    UiState {
         root: root.clone(), cwd: root.clone(), program: "$root/play.sh", words: ["--quiet"], token: "secret", folder: "$root/runs", cases: [], events: [], dropped: 0, files: Map.new(),
         watched: Set.new(), times: Map.new(), looked: 0, changed: [], list_next: true, run_next: .None, runs: 0,
     }
@@ -39,20 +39,20 @@ fn play_at(root: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoEr
 }
 
 /// Works until an event holds `text`, for ten seconds at most.
-fn until(mut shop: Shop, mut site: Site, mut jobs: Vec<Job>, text: str) -> bool
+fn until(mut ui: UiState, mut site: Site, mut jobs: Vec<Job>, text: str) -> bool
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net }
 {
     let end = std.sys.Clock.now() + 10_000_000_000
     let seen: u64 = 0
     while std.sys.Clock.now() < end {
-        let _ = ui_turn(mut shop, mut site, mut jobs)
-        while seen < shop.events.len() { if shop.events[seen].contains(text) { return true }; seen += 1 }
+        let _ = ui_turn(mut ui, mut site, mut jobs)
+        while seen < ui.events.len() { if ui.events[seen].contains(text) { return true }; seen += 1 }
     }
     false
 }
 
 /// Sends a request and works until it is answered.
-fn asked(mut shop: Shop, mut site: Site, mut jobs: Vec<Job>, line: str, token: str, body: str = "") -> str
+fn asked(mut ui: UiState, mut site: Site, mut jobs: Vec<Job>, line: str, token: str, body: str = "") -> str
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net } fails { std.sys.IoError }
 {
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(site.port), .None)?
@@ -62,7 +62,7 @@ fn asked(mut shop: Shop, mut site: Site, mut jobs: Vec<Job>, line: str, token: s
     let got = std.bytes.Bytes.new()
     let end = std.sys.Clock.now() + 10_000_000_000
     while std.sys.Clock.now() < end {
-        let _ = ui_turn(mut shop, mut site, mut jobs)
+        let _ = ui_turn(mut ui, mut site, mut jobs)
         match try std.sys.Net.recv_upto(fd, mut got, 65_536) { .Ok(0) => break, .Ok(_) => {}, .Err(_) => {} }
     }
     std.text.from_utf8_lossy(got.view_of())
@@ -78,41 +78,41 @@ test "UI mode lists, runs what the page chooses, and gives it only what tests at
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.sys.Fs.resolve(dir.path())?
         play_at(root)?
-        let shop = a_shop(root)
+        let ui = a_ui_state(root)
         let site = open_site("127.0.0.1", 0)?
         defer close_site(move site)
         let jobs: Vec<Job> = std.Vec.new_linear()
         defer end_jobs(move jobs)
-        assert until(mut shop, mut site, mut jobs, "\"event\":\"watch\"")
-        assert [c.id.clone() for c in shop.cases] == ["a1", "b2"]
+        assert until(mut ui, mut site, mut jobs, "\"event\":\"watch\"")
+        assert [c.id.clone() for c in ui.cases] == ["a1", "b2"]
 
         // Without the token nothing is answered, whatever it asks for.
         for line in ["GET /", "GET /events?from=0", "POST /run", "POST /stop", "GET /file?path=/etc/hosts", "GET /nothing"] {
-            assert status_in(asked(mut shop, mut site, mut jobs, line, "wrong", "{\"ids\":[]}")?) == "403"
+            assert status_in(asked(mut ui, mut site, mut jobs, line, "wrong", "{\"ids\":[]}")?) == "403"
         }
-        assert status_in(asked(mut shop, mut site, mut jobs, "GET /?token=secret", "")?) == "200"
-        assert status_in(asked(mut shop, mut site, mut jobs, "GET /", "secret")?) == "200"
-        assert asked(mut shop, mut site, mut jobs, "GET /events?from=0", "secret")?.contains("\"event\":\"tests\"")
+        assert status_in(asked(mut ui, mut site, mut jobs, "GET /?token=secret", "")?) == "200"
+        assert status_in(asked(mut ui, mut site, mut jobs, "GET /", "secret")?) == "200"
+        assert asked(mut ui, mut site, mut jobs, "GET /events?from=0", "secret")?.contains("\"event\":\"tests\"")
 
         // Only tests of the listing, and never words for the command line.
         for body in ["{\"ids\":[\"a1\",\"--global-setup=x\"]}", "{\"ids\":[1]}", "{}", "rm", ""] {
-            assert status_in(asked(mut shop, mut site, mut jobs, "POST /run", "secret", body)?) == "400"
+            assert status_in(asked(mut ui, mut site, mut jobs, "POST /run", "secret", body)?) == "400"
         }
-        assert status_in(asked(mut shop, mut site, mut jobs, "GET /run", "secret")?) == "405"
-        assert status_in(asked(mut shop, mut site, mut jobs, "GET /file?path=$root/note.txt", "secret")?) == "404"
-        assert status_in(asked(mut shop, mut site, mut jobs, "POST /run", "secret", "{\"ids\":[\"a1\"]}")?) == "204"
-        assert until(mut shop, mut site, mut jobs, "\"event\":\"done\"")
+        assert status_in(asked(mut ui, mut site, mut jobs, "GET /run", "secret")?) == "405"
+        assert status_in(asked(mut ui, mut site, mut jobs, "GET /file?path=$root/note.txt", "secret")?) == "404"
+        assert status_in(asked(mut ui, mut site, mut jobs, "POST /run", "secret", "{\"ids\":[\"a1\"]}")?) == "204"
+        assert until(mut ui, mut site, mut jobs, "\"event\":\"done\"")
         assert std.sys.Fs.read_text("$root/words")? == "--quiet --reporter ui-events --list --pass-with-no-tests\n--quiet --reporter ui-events --output $root/runs/run-1 --test-list $root/runs/tests-1 --no-deps\n"
         assert std.sys.Fs.read_text("$root/runs/tests-1")? == "[p] shop_tests.blood:5 shop.adds @quick\n"
-        let all = std.text.join(shop.events, "\n")
+        let all = std.text.join(ui.events, "\n")
         assert all.contains(r#"{"event":"run","run":1,"ids":["a1"]}"#) && all.contains(r#"{"event":"log","text":"server is up"}"#) && all.contains(r#"{"event":"log","text":"half"}"#)
         assert all.contains(r#"{"event":"done","run":1,"stopped":false,"ok":true}"#)
 
         // Now a test has attached the note, and only the note.
-        assert asked(mut shop, mut site, mut jobs, "GET /file?path=$root/note.txt", "secret")?.ends_with("a note")
-        assert status_in(asked(mut shop, mut site, mut jobs, "GET /file?path=$root/play.sh", "secret")?) == "404"
-        assert status_in(asked(mut shop, mut site, mut jobs, "GET /file?path=$root/../note.txt", "secret")?) == "404"
-        assert status_in(asked(mut shop, mut site, mut jobs, "GET /trace?path=$root/note.txt", "secret")?) == "404"
+        assert asked(mut ui, mut site, mut jobs, "GET /file?path=$root/note.txt", "secret")?.ends_with("a note")
+        assert status_in(asked(mut ui, mut site, mut jobs, "GET /file?path=$root/play.sh", "secret")?) == "404"
+        assert status_in(asked(mut ui, mut site, mut jobs, "GET /file?path=$root/../note.txt", "secret")?) == "404"
+        assert status_in(asked(mut ui, mut site, mut jobs, "GET /trace?path=$root/note.txt", "secret")?) == "404"
     }
 }
 
@@ -122,32 +122,32 @@ test "UI mode stops a run and lists again when a file changes" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.sys.Fs.resolve(dir.path())?
         play_at(root)?
-        let shop = a_shop(root)
+        let ui = a_ui_state(root)
         let site = open_site("127.0.0.1", 0)?
         defer close_site(move site)
         let jobs: Vec<Job> = std.Vec.new_linear()
         defer end_jobs(move jobs)
-        assert until(mut shop, mut site, mut jobs, "\"event\":\"watch\"")
+        assert until(mut ui, mut site, mut jobs, "\"event\":\"watch\"")
         std.sys.write_text("$root/slow", "")?
-        assert status_in(asked(mut shop, mut site, mut jobs, "POST /run", "secret", "{\"ids\":[]}")?) == "204"
-        assert until(mut shop, mut site, mut jobs, "onTestBegin")
+        assert status_in(asked(mut ui, mut site, mut jobs, "POST /run", "secret", "{\"ids\":[]}")?) == "204"
+        assert until(mut ui, mut site, mut jobs, "onTestBegin")
         // One run at a time.
-        assert status_in(asked(mut shop, mut site, mut jobs, "POST /run", "secret", "{\"ids\":[]}")?) == "409"
-        assert status_in(asked(mut shop, mut site, mut jobs, "POST /stop", "secret")?) == "204"
-        assert until(mut shop, mut site, mut jobs, "\"stopped\":true")
+        assert status_in(asked(mut ui, mut site, mut jobs, "POST /run", "secret", "{\"ids\":[]}")?) == "409"
+        assert status_in(asked(mut ui, mut site, mut jobs, "POST /stop", "secret")?) == "204"
+        assert until(mut ui, mut site, mut jobs, "\"stopped\":true")
         assert std.sys.Fs.read_text("$root/words")?.ends_with("--output $root/runs/run-1\nstopped\n")
         std.sys.Fs.remove("$root/slow")?
 
         // The watched test runs again after its file has changed, and the other does not.
-        assert status_in(asked(mut shop, mut site, mut jobs, "POST /watch", "secret", "{\"ids\":[\"a1\"]}")?) == "204"
+        assert status_in(asked(mut ui, mut site, mut jobs, "POST /watch", "secret", "{\"ids\":[\"a1\"]}")?) == "204"
         std.sys.write_text("$root/shop_tests.blood", "// changed")?
-        assert until(mut shop, mut site, mut jobs, "\"run\":2,\"ids\":[\"a1\"]")
-        assert until(mut shop, mut site, mut jobs, "\"event\":\"done\",\"run\":2")
+        assert until(mut ui, mut site, mut jobs, "\"run\":2,\"ids\":[\"a1\"]")
+        assert until(mut ui, mut site, mut jobs, "\"event\":\"done\",\"run\":2")
 
         // What does not compile is told, and the next change mends it.
         std.sys.write_text("$root/broken", "")?
         std.sys.write_text("$root/more.blood", "x")?
-        assert until(mut shop, mut site, mut jobs, "\"event\":\"broken\",\"text\":\"Error: shop_tests.blood does not compile\"")
+        assert until(mut ui, mut site, mut jobs, "\"event\":\"broken\",\"text\":\"Error: shop_tests.blood does not compile\"")
     }
 }
 
@@ -171,22 +171,22 @@ test "the child gets the words of the command line without those of UI mode" {
 }
 
 test "events for a page that comes late or comes back" {
-    let shop = a_shop("/none")
-    for i in 0..UI_KEPT + 1 { publish(mut shop, "$i") }
-    assert shop.dropped == UI_KEPT / 2 && shop.events.len() == UI_KEPT / 2 + 1
+    let ui = a_ui_state("/none")
+    for i in 0..UI_KEPT + 1 { publish(mut ui, "$i") }
+    assert ui.dropped == UI_KEPT / 2 && ui.events.len() == UI_KEPT / 2 + 1
     let get = Request { method: "GET", path: "/events", query: [("from", "${UI_KEPT}")], headers: [], body: "" }
-    let .Some(one) = events_reply(shop, get, false) else { assert false; return }
+    let .Some(one) = events_reply(ui, get, false) else { assert false; return }
     assert std.text.from_utf8_lossy(one.body) == "{\"next\":${UI_KEPT + 1},\"events\":[$UI_KEPT]}"
     get.query = [("from", "${UI_KEPT + 1}")]
-    assert events_reply(shop, get, false).is_none()
-    let .Some(none) = events_reply(shop, get, true) else { assert false; return }
+    assert events_reply(ui, get, false).is_none()
+    let .Some(none) = events_reply(ui, get, true) else { assert false; return }
     assert std.text.from_utf8_lossy(none.body) == "{\"next\":${UI_KEPT + 1},\"events\":[]}"
     // A number of an earlier session: the page starts anew.
     get.query = [("from", "${UI_KEPT * 2}")]
-    let .Some(anew) = events_reply(shop, get, false) else { assert false; return }
+    let .Some(anew) = events_reply(ui, get, false) else { assert false; return }
     assert std.text.from_utf8_lossy(anew.body).starts_with("{\"next\":${UI_KEPT / 2 + UI_AT_ONCE},")
     get.query = [("from", "0")]
-    let .Some(first) = events_reply(shop, get, false) else { assert false; return }
+    let .Some(first) = events_reply(ui, get, false) else { assert false; return }
     assert std.text.from_utf8_lossy(first.body).starts_with("{\"next\":${UI_KEPT / 2 + UI_AT_ONCE},\"events\":[${UI_KEPT / 2},")
 }
 
@@ -205,19 +205,19 @@ fn play_ui(ports: std.sync.Channel<u16>, listed: str, played: Vec<str>) needs { 
     let site = open_site("127.0.0.1", 0) ?? return
     defer close_site(move site)
     let _ = ports.send(site.port)
-    let shop = a_shop("/none")
-    take_listing(mut shop, json_of(listed))
+    let ui = a_ui_state("/none")
+    take_listing(mut ui, json_of(listed))
     while !std.tasks.scope_cancelled() {
         let moved = pump(mut site)
         for i in 0..std.Vec.len_linear(site.peers) {
             let .Some(request) = site.peers[i].request.clone() else { continue }
-            let reply: Option<Reply> = if !may_ask(site, shop.token, request) { .Some(refusal(403, "It has a token that belongs to this run.")) } else if request.method == "GET" { answer_reader(shop, request, false) } else {
-                if chosen_ids(shop, request.body) is .Some(ids) {
-                    if request.path == "/run" { for line in played { take_result(mut shop, json_of(line)) } }
-                    if request.path == "/watch" { for id in ids { shop.watched.insert(id.clone()) }; tell_watched(mut shop) }
+            let reply: Option<Reply> = if !may_ask(site, ui.token, request) { .Some(refusal(403, "It has a token that belongs to this run.")) } else if request.method == "GET" { answer_reader(ui, request, false) } else {
+                if chosen_ids(ui, request.body) is .Some(ids) {
+                    if request.path == "/run" { for line in played { take_result(mut ui, json_of(line)) } }
+                    if request.path == "/watch" { for id in ids { ui.watched.insert(id.clone()) }; tell_watched(mut ui) }
                 }
                 // As if the first test had been deleted from its file.
-                if request.path == "/reload" { shop.events.push("{\"event\":\"tests\",\"tests\":[${items(json_of(listed), "tests")[1].encode()}]}") }
+                if request.path == "/reload" { ui.events.push("{\"event\":\"tests\",\"tests\":[${items(json_of(listed), "tests")[1].encode()}]}") }
                 .Some(Reply { status: 204 })
             }
             if reply is .Some(r) { give(mut site.peers[i], r, false); moved = true }

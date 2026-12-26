@@ -621,13 +621,13 @@ pub fn Page.wait_for_request_failed(p: Page, pattern: str) -> Request needs { Br
 }
 
 priv fn wait_for_end(p: Page, action: str, pattern: str, good: bool) -> Request needs { Browser } fails { Error } {
-    tape_step(p.session, "$action(url)", pattern)
+    trace_step(p.session, "$action(url)", pattern)
     let wanted = read_pattern(action, pattern)?
     let deadline = Browser.now_ms().saturating_add(page_time(p))
     loop {
         if first_of(Browser.exchanges(p.session, .NextEnded(wanted.clone(), good))) is .Some(one) { return request_of(p, one) }
         if Browser.now_ms() >= deadline {
-            fail tape_failed(Error.Timeout {
+            fail trace_failed(Error.Timeout {
                 action: action.clone(),
                 target: json_string(pattern),
                 waited_ms: page_time(p),

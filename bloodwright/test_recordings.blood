@@ -28,12 +28,12 @@ pub enum StepNews {
     Failed { id: u64, why: str },
 }
 
-priv fn step_note(news: StepNews, context: str) -> TapeNote {
+priv fn step_note(news: StepNews, context: str) -> TraceNote {
     match news {
         .Began { id, name, place, at } => .TestStep {
             context: context.clone(),
             id,
-            step: TapeStep {
+            step: TraceStep {
                 call: viewer_call("group", .Context),
                 title: name.clone(),
                 params: [("name", json_string(name))],
@@ -47,64 +47,64 @@ priv fn step_note(news: StepNews, context: str) -> TapeNote {
 }
 
 /// Tells the recordings what the steps did since the last time. `Browser` is the one below `Browser.InTest`.
-priv fn tell_steps() needs { Test, Browser } { for one in Test.step_news() { Browser.tape(step_note(one, "")) } }
+priv fn tell_steps() needs { Test, Browser } { for one in Test.step_news() { Browser.note_trace(step_note(one, "")) } }
 
 /// Tells a recording that has just begun which steps are under way.
 priv fn tell_open_steps(context: str) needs { Test, Browser } {
-    Test.change(.Taped)
+    Test.change(.Traced)
     let t = Test.state()
     for id in t.open {
-        Browser.tape(step_note(
+        Browser.note_trace(step_note(
             .Began { id, name: t.steps[id].name.clone(), place: t.steps[id].place.clone(), at: t.steps[id].began },
             context
         ))
     }
 }
 
-/// A step of the test begins, in the tape of `context`, or in all of them when that is empty.
-priv fn tape_test_step(mut m: Mux, context: str, id: u64, step: TapeStep) {
+/// A step of the test begins, in the trace of `context`, or in all of them when that is empty.
+priv fn trace_test_step(mut m: Mux, context: str, id: u64, step: TraceStep) {
     cut_step(mut m)
-    for i in 0..m.studio.tapes.len() {
-        if !context.is_empty() && m.studio.tapes[i].context != context { continue }
-        m.studio.count += 1
-        let number = m.studio.count
+    for i in 0..m.tracer.traces.len() {
+        if !context.is_empty() && m.tracer.traces[i].context != context { continue }
+        m.tracer.count += 1
+        let number = m.tracer.count
         // One that was under way before the recording begins with it.
-        let start = if step.start < m.studio.tapes[i].clock { m.studio.tapes[i].clock } else { step.start }
-        let group = innermost(m.studio.tapes[i])
-        m.studio.tapes[i].steps.push(TapeStep {
+        let start = if step.start < m.tracer.traces[i].clock { m.tracer.traces[i].clock } else { step.start }
+        let group = innermost(m.tracer.traces[i])
+        m.tracer.traces[i].steps.push(TraceStep {
             number,
             start,
             end: start,
             group,
-            context: m.studio.tapes[i].context.clone(),
+            context: m.tracer.traces[i].context.clone(),
             ..step.clone()
         })
-        m.studio.tapes[i].groups.push(number)
-        m.studio.tapes[i].test_steps.push((id, number))
+        m.tracer.traces[i].groups.push(number)
+        m.tracer.traces[i].test_steps.push((id, number))
     }
 }
 
 /// It ends, and with it the groups that the test has opened in it and not ended.
-priv fn tape_test_step_end(mut m: Mux, id: u64, at: f64) {
+priv fn trace_test_step_end(mut m: Mux, id: u64, at: f64) {
     cut_step(mut m)
-    for tape in mut m.studio.tapes {
-        let number = test_step_number(tape, id) ?? continue
-        while !tape.groups.is_empty() {
-            let inside = tape.groups.pop() ?? break
-            for step in mut tape.steps { if step.number == inside { step.end = if at < step.start { step.start } else { at } } }
+    for trace in mut m.tracer.traces {
+        let number = test_step_number(trace, id) ?? continue
+        while !trace.groups.is_empty() {
+            let inside = trace.groups.pop() ?? break
+            for step in mut trace.steps { if step.number == inside { step.end = if at < step.start { step.start } else { at } } }
             if inside == number { break }
         }
     }
 }
 
-priv fn tape_test_step_failed(mut m: Mux, id: u64, why: str) {
-    for tape in mut m.studio.tapes {
-        let number = test_step_number(tape, id) ?? continue
-        for step in mut tape.steps { if step.number == number { step.error = why.clone() } }
+priv fn trace_test_step_failed(mut m: Mux, id: u64, why: str) {
+    for trace in mut m.tracer.traces {
+        let number = test_step_number(trace, id) ?? continue
+        for step in mut trace.steps { if step.number == number { step.error = why.clone() } }
     }
 }
 
-priv fn test_step_number(t: Tape, id: u64) -> Option<u64> {
+priv fn test_step_number(t: ContextTrace, id: u64) -> Option<u64> {
     for (known, number) in t.test_steps { if known == id { return .Some(number) } }
     .None
 }
@@ -118,7 +118,7 @@ priv fn news_of_end(mut news: Vec<StepNews>, id: u64, now: u64, skipped: bool) {
 }
 
 /// Whether the innermost group is a step of the test, which only that ends.
-priv fn is_in_test_step(t: Tape) -> bool {
+priv fn is_in_test_step(t: ContextTrace) -> bool {
     let inside = innermost(t)
     t.test_steps.any({ one => one.1 == inside })
 }
@@ -129,7 +129,7 @@ priv fn record_opened(c: Context) needs { Test, Browser } fails { Error } {
     let t = Test.state()
     if !t.running || (t.trace == .Off && t.video == .Off) { return }
     let own = Browser.page_state(settings_key(c))
-    let video = if own.filmed.is_some() { RecordingMode.Off } else { t.video }
+    let video = if own.video.is_some() { RecordingMode.Off } else { t.video }
     begin_record(c, t.trace, video, t)?
     if t.trace != .Off { tell_open_steps(c.id) }
 }
@@ -151,9 +151,9 @@ pub fn Context.keep_recordings(c: Context, trace: RecordingMode = .On, video: Re
 {
     let t = Test.state()
     if !t.running { fail .Check { detail: "keep_recordings is for the body of page_test or run_test; anywhere else, use start_recordings" } }
-    let (traced, filmed) = (started_mode(trace, t.retry), started_mode(video, t.retry))
-    if traced == .Off && filmed == .Off { return }
-    begin_record(c, traced, filmed, t)?
+    let (trace_mode, video_mode) = (started_mode(trace, t.retry), started_mode(video, t.retry))
+    if trace_mode == .Off && video_mode == .Off { return }
+    begin_record(c, trace_mode, video_mode, t)?
     if !t.writes {
         Test.change(.Writes)
         prepare_folder()?

@@ -46,18 +46,6 @@ priv fn insert_tag(p: Page, what: str, text: str, address: bool, kind: str) -> J
     p.eval_handle("$INSERT_TAG_JS(\"$what\", ${json_string(text)}, $address, \"$kind\")")?
 }
 
-/// As `ADD_TAG_JS`, with the element as its value.
-priv const INSERT_TAG_JS: str = r#"((what, text, address, kind) => new Promise((done, failed) => {
-  const tag = document.createElement(what === "style" && address ? "link" : what);
-  if (kind) tag.type = kind;
-  if (address) { if (what === "style") { tag.rel = "stylesheet"; tag.href = text; } else tag.src = text; }
-  else tag.textContent = text;
-  tag.onload = () => done(tag);
-  tag.onerror = () => failed(new Error(`the ${what} ${address ? `from ${text} ` : ""}could not be loaded`));
-  (document.head ?? document.documentElement).appendChild(tag);
-  if (!address) done(tag);
-}))"#
-
 /// As `add_init_script`, with the JavaScript of the file at `path`. Errors in it name the file.
 ///
 /// Playwright also takes an argument for the script. Write it into the text, as JSON.
@@ -69,3 +57,17 @@ pub fn Page.add_init_script_file(p: Page, path: str) needs { Browser, std.sys.Fs
 pub fn Context.add_init_script_file(c: Context, path: str) needs { Browser, std.sys.Fs } fails { Error } {
     c.add_init_script("${tag_file("add_init_script_file", path)?}\n//# sourceURL=${one_line(path)}")?
 }
+
+// ---- JavaScript for the page ----
+
+/// As `ADD_TAG_JS`, with the element as its value.
+priv const INSERT_TAG_JS: str = r#"((what, text, address, kind) => new Promise((done, failed) => {
+  const tag = document.createElement(what === "style" && address ? "link" : what);
+  if (kind) tag.type = kind;
+  if (address) { if (what === "style") { tag.rel = "stylesheet"; tag.href = text; } else tag.src = text; }
+  else tag.textContent = text;
+  tag.onload = () => done(tag);
+  tag.onerror = () => failed(new Error(`the ${what} ${address ? `from ${text} ` : ""}could not be loaded`));
+  (document.head ?? document.documentElement).appendChild(tag);
+  if (!address) done(tag);
+}))"#

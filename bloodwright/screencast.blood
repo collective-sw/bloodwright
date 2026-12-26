@@ -5,41 +5,41 @@ namespace bloodwright
 
 /// How large the pictures of a context may be. They keep the shape of the page.
 @derive(Copy, Eq, Show)
-priv struct FilmPlan { width: u64, height: u64, quality: u64 }
+priv struct ScreencastPlan { width: u64, height: u64, quality: u64 }
 
 /// What a context wants from its pages, when this is the state of its settings.
-priv fn film_plan(owner: PageState) -> Option<FilmPlan> {
+priv fn screencast_plan(owner: PageState) -> Option<ScreencastPlan> {
     // A video keeps the size that it was asked for, also when there is a film strip.
-    if owner.filmed is .Some(state) { return .Some(FilmPlan { width: state.width, height: state.height, quality: 90 }) }
-    if owner.taped is .Some(TapeState { options: TraceRecording { screenshots: true, .. }, .. }) {
-        return .Some(FilmPlan { width: 800, height: 600, quality: 80 })
+    if owner.video is .Some(state) { return .Some(ScreencastPlan { width: state.width, height: state.height, quality: 90 }) }
+    if owner.tracing is .Some(TracingState { options: TraceRecording { screenshots: true, .. }, .. }) {
+        return .Some(ScreencastPlan { width: 800, height: 600, quality: 80 })
     }
     .None
 }
 
-priv fn film_pages(c: Context) needs { Browser } fails { Error } {
+priv fn screencast_pages(c: Context) needs { Browser } fails { Error } {
     let owner = Browser.page_state(settings_key(c))
-    let .Some(plan) = film_plan(owner) else { return }
-    for session in owner.members { cdp_start_film(session, plan)? }
+    let .Some(plan) = screencast_plan(owner) else { return }
+    for session in owner.members { cdp_start_screencast(session, plan)? }
 }
 
 /// Asks one page for pictures, if its context wants them. A new size of the page can make Chrome forget the
 /// picture that it was about to send, and a page that stands still gets no other. So this comes after each
 /// change of the size. `resized`: the page was asked before, and only a new start brings a picture for sure.
-priv fn film_page(session: str, resized: bool) needs { Browser } fails { Error } {
+priv fn screencast_page(session: str, resized: bool) needs { Browser } fails { Error } {
     let owner = Browser.page_state(session).joined
     if owner.is_empty() { return }
-    if film_plan(Browser.page_state(owner)) is .Some(plan) {
-        if resized { cdp_stop_film(session)? }
-        cdp_start_film(session, plan)?
+    if screencast_plan(Browser.page_state(owner)) is .Some(plan) {
+        if resized { cdp_stop_screencast(session)? }
+        cdp_start_screencast(session, plan)?
     }
 }
 
 /// Lets the pages rest, unless something else wants their pictures.
-priv fn rest_film(c: Context) needs { Browser } fails { Error } {
+priv fn rest_screencast(c: Context) needs { Browser } fails { Error } {
     let owner = Browser.page_state(settings_key(c))
-    if film_plan(owner).is_some() { return }
-    for session in owner.members { cdp_stop_film(session)? }
+    if screencast_plan(owner).is_some() { return }
+    for session in owner.members { cdp_stop_screencast(session)? }
 }
 
 /// For how long pictures that do not have the shape of their page are left out. If they still come after
@@ -49,7 +49,7 @@ priv const ODD_PICTURES_MS: f64 = 2_000.0
 /// Whether a picture has the shape of the page as Chrome says it is. Chrome fits what it has drawn into
 /// the room that the size of the page gets. Just after a new size, what it has drawn still has the old
 /// one, so the picture shows the page as it was, smaller and with other sides.
-priv fn picture_fits(picture: FilmFrame) -> bool {
+priv fn picture_fits(picture: ScreencastFrame) -> bool {
     if picture.width == 0 || picture.height == 0 { return true }
     // The size of a JPEG is among its first bytes.
     let start = picture.data[0..std.num.min(picture.data.len(), 1024)]
@@ -61,11 +61,11 @@ priv fn picture_fits(picture: FilmFrame) -> bool {
 
 /// Takes in a picture of `session`. Returns what Chrome must hear before it sends the next one, or
 /// `None` when nobody of ours has asked for it.
-priv fn mux_films(mut m: Mux, session: str, frame: str, now: f64) -> Option<Command> {
+priv fn mux_screencast(mut m: Mux, session: str, frame: str, now: f64) -> Option<Command> {
     let context = m.pages[page_index(mut m, session)].joined.clone()
     if context.is_empty() { return .None }
     let owner = page_index(mut m, context)
-    if film_plan(m.pages[owner]).is_none() { return .None }
+    if screencast_plan(m.pages[owner]).is_none() { return .None }
     let .Some((picture, number)) = cdp_read_picture(frame) else { return .None }
     let at = page_index(mut m, session)
     if picture_fits(picture) { m.pages[at].odd_pictures_since = 0.0 } else {
@@ -73,11 +73,11 @@ priv fn mux_films(mut m: Mux, session: str, frame: str, now: f64) -> Option<Comm
         if now - m.pages[at].odd_pictures_since < ODD_PICTURES_MS { return .Some(cdp_seen_picture_command(session, number)) }
     }
     if life_page(m.life, session) is .Some(at) {
-        let picture = FilmFrame { target: m.life.pages[at].page.target.clone(), ..picture }
-        if tape_of(m.studio, m.life.pages[at].context) is .Some(i) && m.studio.tapes[i].options.screenshots {
-            keep_picture(mut m.studio.tapes[i].film, picture.clone())
+        let picture = ScreencastFrame { target: m.life.pages[at].page.target.clone(), ..picture }
+        if trace_of(m.tracer, m.life.pages[at].context) is .Some(i) && m.tracer.traces[i].options.screenshots {
+            keep_picture(mut m.tracer.traces[i].screencast, picture.clone())
         }
-        if m.pages[owner].filmed.is_some() { film_reel(mut m.studio, context, picture, now) }
+        if m.pages[owner].video.is_some() { add_video_picture(mut m.tracer, context, picture, now) }
     }
     .Some(cdp_seen_picture_command(session, number))
 }

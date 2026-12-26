@@ -1,0 +1,256 @@
+// CDP: JavaScript in a page, and the objects that the page keeps for us. See `cdp.blood`.
+
+namespace bloodwright
+
+// ---- Values ----
+
+/// Runs a JavaScript expression, awaits it if it is a promise, and returns its value as JSON, or
+/// `None` for `undefined`. A throw is `Error.Script`, a value with no JSON form `Error.Decode`.
+/// When the page navigates meanwhile the error is one that `is_context_lost` knows.
+priv fn cdp_evaluate(session: str, expression: str, timeout_ms: u64) -> Option<str> needs { Browser } fails { Error } {
+    match evaluate(session, expression, true, timeout_ms)? {
+        .Value { json } => .Some(json),
+        .Undefined => .None,
+        .Threw { detail } => fail .Script { detail },
+        .NoJson { what } => fail .Decode { detail: "$what has no JSON form" },
+    }
+}
+
+/// Runs JavaScript, awaits it if it gives a promise, and ignores the value, even one with no JSON
+/// form. Fails as `cdp_evaluate` does.
+priv fn cdp_run(session: str, script: str, timeout_ms: u64) needs { Browser } fails { Error } {
+    if evaluate(session, script, false, timeout_ms)? is .Threw { detail } { fail .Script { detail } }
+}
+
+priv fn cdp_run_in(session: str, scope: u64, script: str) needs { Browser } fails { Error } {
+    let params = json_object([
+        str_field("expression", script),
+        bool_field("returnByValue", false),
+        bool_field("awaitPromise", false),
+        num_field("contextId", scope),
+    ])
+    let reply = cdp_call(session, "Runtime.evaluate", params, COMMAND_TIMEOUT_MS)?
+    if (try { read_evaluated(reply)? } catch { bad => fail unexpected_reply("Runtime.evaluate", bad) }) is .Threw { detail } {
+        fail .Script { detail }
+    }
+}
+
+/// Whether `e` only means that the page navigated while JavaScript ran in it, which took the old
+/// document away. The same JavaScript can be run again, on the new document.
+priv fn is_context_lost(e: Error) -> bool {
+    let .Protocol { method, detail } = e else { return false }
+    if method != "Runtime.evaluate" { return false }
+    for reason in [
+        "Inspected target navigated or closed",
+        "Execution context was destroyed",
+        "Cannot find default execution context",
+        "Cannot find context with specified id",
+    ] {
+        if detail.starts_with(reason) { return true }
+    }
+    false
+}
+
+/// The error of a document that is gone, which `is_context_lost` knows.
+priv fn cdp_context_lost() -> Error { .Protocol { method: "Runtime.evaluate", detail: "Cannot find context with specified id" } }
+
+priv enum Evaluated {
+    Value { json: str },
+    Undefined,
+    Threw { detail: str },
+    /// The value is `what`, such as `NaN`, which JSON cannot carry.
+    NoJson { what: str },
+}
+
+priv fn evaluate(session: str, script: str, by_value: bool, timeout_ms: u64) -> Evaluated needs { Browser } fails { Error } {
+    let params = json_object([str_field("expression", script), bool_field("returnByValue", by_value), bool_field("awaitPromise", true)])
+    let r = try cdp_call(session, "Runtime.evaluate", params, timeout_ms)
+    match move r {
+        .Ok(reply) => try { read_evaluated(reply)? } catch { bad => fail unexpected_reply("Runtime.evaluate", bad) },
+        .Err(.Protocol { detail: "Object couldn't be returned by value", .. }) => .NoJson { what: "this kind of value" },
+        .Err(.Protocol { detail: "Object reference chain is too long", .. }) => .NoJson { what: "a value that is nested without end" },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn read_evaluated(reply: str) -> Evaluated fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(reply)
+    if cur.opt_field("exceptionDetails")? is .Some(thrown) { return .Threw { detail: thrown_text(thrown)? } }
+    let result = cur.field("result")?
+    if result.get_field("value")? is .Some(value) { return .Value { json: raw_json(value)? } }
+    if result.str_or("type", "")? == "undefined" { return .Undefined }
+    // NaN, Infinity, -0 and BigInt. JSON.stringify makes 0 of -0, and so do we.
+    let what = result.str_or("unserializableValue", "an object")?
+    if what == "-0" { .Value { json: "0" } } else { .NoJson { what } }
+}
+
+/// What was thrown, without the stack below an `Error`: it names our own evaluated script.
+priv fn thrown_text(details: std.json.Cursor) -> str fails { std.json.Bad } {
+    let fallback = details.str_or("text", "unknown error")?
+    let .Some(exception) = details.opt_field("exception")? else { return fallback }
+    if exception.opt_str("description")? is .Some(text) {
+        let end = text.find("\n    at ") ?? text.len()
+        return text[0..end].clone()
+    }
+    let .Some(value) = exception.get_field("value")? else { return fallback }
+    if value.kind()? is .Str { value.as_str()? } else { raw_json(value)? }
+}
+
+priv fn raw_json(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_slice(value.raw()?) ?? fail std.json.Bad { at: value.offset(), expected: "UTF-8", found: .Other }
+}
+
+priv fn cdp_look_command(session: str, js: str) -> Command {
+    Command { session: session.clone(), method: "Runtime.evaluate", params: json_object([str_field("expression", js), bool_field("returnByValue", true)]) }
+}
+
+/// The text that a page has answered. Empty when it threw.
+priv fn cdp_look_text(reply: str) -> str {
+    let text = try { std.json.Cursor.new(reply).field("result")?.str_or("value", "")? }
+    if text is .Ok(found) { found } else { "" }
+}
+
+// ---- Objects in the page ----
+
+/// A JavaScript value as an event or a reply carries it: its JSON if it came along, else the id by
+/// which Chrome knows it. `text` is how the console shows it.
+@derive(Eq, Show)
+pub struct RemoteValue { priv json: Option<str>, priv object: str, priv kind: str, priv text: str }
+
+priv fn read_remote(value: std.json.Cursor) -> RemoteValue fails { std.json.Bad } {
+    let kind = value.str_or("type", "")?
+    let subtype = value.str_or("subtype", "")?
+    let object = value.str_or("objectId", "")?
+    let named = value.str_or("description", "")?
+    let special = value.str_or("unserializableValue", "")?
+    let json: Option<str> = if value.get_field("value")? is .Some(plain) { .Some(raw_json(plain)?) }
+        else if kind == "undefined" { .Some("null") }
+        // JSON has no NaN and no infinity, and `JSON.stringify` writes null for them.
+        else if kind == "number" && !special.is_empty() { .Some(if special == "-0" { "0" } else { "null" }) }
+        else if !special.is_empty() { .Some(json_string(special)) }
+        else { .None }
+    let text = if kind == "string" { value.str_or("value", "")? }
+        else if !special.is_empty() { special }
+        else if kind == "undefined" { "undefined" }
+        else if value.opt_field("preview")? is .Some(preview) && subtype != "error" { preview_text(preview)? }
+        else if !named.is_empty() { named }
+        else { json.clone() ?? "" }
+    RemoteValue { json, object, kind: if subtype.is_empty() { kind } else { subtype }, text }
+}
+
+/// An object in a few words: `{a: 1, b: hello}` or `[1, 2]`.
+priv fn preview_text(preview: std.json.Cursor) -> str fails { std.json.Bad } {
+    let subtype = preview.str_or("subtype", "")?
+    let named = preview.str_or("description", "")?
+    let list = subtype == "array" || subtype == "typedarray"
+    if !list && named != "Object" { return named }
+    let parts: Vec<str> = []
+    let all = preview.field("properties")?
+    while all.next_elem()? is .Some(one) {
+        let value = one.str_or("value", "")?
+        parts.push(if list { value } else { "${one.str_or("name", "")?}: $value" })
+    }
+    if preview.bool_or("overflow", false)? { parts.push("...") }
+    let inside = std.text.join(parts, ", ")
+    if list { "[$inside]" } else { "{$inside}" }
+}
+
+/// Runs a JavaScript expression and leaves its value in the page. Awaits it if it is a promise.
+priv fn cdp_evaluate_remote(session: str, expression: str) -> RemoteValue needs { Browser } fails { Error } {
+    let params = json_object([str_field("expression", expression), bool_field("returnByValue", false), bool_field("awaitPromise", true)])
+    read_result("Runtime.evaluate", cdp_call(session, "Runtime.evaluate", params, COMMAND_TIMEOUT_MS)?)?
+}
+
+/// Calls the JavaScript function `js` with an object that the page keeps. With `by_value` the answer
+/// comes as JSON.
+priv fn cdp_call_on(session: str, object: str, js: str, by_value: bool) -> RemoteValue needs { Browser } fails { Error } {
+    let params = json_object([
+        str_field("functionDeclaration", js),
+        str_field("objectId", object),
+        json_field("arguments", json_array([json_object([str_field("objectId", object)])])),
+        bool_field("returnByValue", by_value),
+        bool_field("awaitPromise", true),
+    ])
+    read_result("Runtime.callFunctionOn", cdp_call(session, "Runtime.callFunctionOn", params, COMMAND_TIMEOUT_MS)?)?
+}
+
+priv fn read_result(method: str, reply: str) -> RemoteValue fails { Error } {
+    let read = try {
+        let cur = std.json.Cursor.new(reply)
+        if cur.opt_field("exceptionDetails")? is .Some(thrown) {
+            (thrown_text(thrown)?, RemoteValue { json: .None, object: "", kind: "", text: "" })
+        }
+        else { ("", read_remote(cur.field("result")?)?) }
+    } catch { bad => fail unexpected_reply(method, bad) }
+    let (thrown, value) = read
+    if !thrown.is_empty() { fail .Script { detail: thrown } }
+    value
+}
+
+/// The own properties of an object that can be listed, with their names.
+priv fn cdp_properties(session: str, object: str) -> Vec<(str, RemoteValue)> needs { Browser } fails { Error } {
+    let method = "Runtime.getProperties"
+    let reply = cdp_call(session, method, json_object([str_field("objectId", object), bool_field("ownProperties", true)]), COMMAND_TIMEOUT_MS)?
+    try {
+        let found: Vec<(str, RemoteValue)> = []
+        let all = std.json.Cursor.new(reply).field("result")?
+        while all.next_elem()? is .Some(one) {
+            if !one.bool_or("enumerable", false)? { continue }
+            if one.opt_field("value")? is .Some(value) { found.push((one.str_or("name", "")?, read_remote(value)?)) }
+        }
+        found
+    } catch { bad => fail unexpected_reply(method, bad) }
+}
+
+priv fn cdp_release(session: str, object: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Runtime.releaseObject", json_object([str_field("objectId", object)]), COMMAND_TIMEOUT_MS)?
+}
+
+@derive(std.Json)
+priv struct ObjectResult { objectId: str }
+
+@derive(std.Json)
+priv struct ObjectReply { result: ObjectResult }
+
+priv fn cdp_resolve_node(session: str, node: u64) -> RemoteValue needs { Browser } fails { Error } {
+    let method = "DOM.resolveNode"
+    let reply = cdp_call(session, method, json_object([num_field("backendNodeId", node)]), COMMAND_TIMEOUT_MS)?
+    try { read_remote(std.json.Cursor.new(reply).field("object")?)? } catch { bad => fail unexpected_reply(method, bad) }
+}
+
+priv fn cdp_collect_garbage(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "HeapProfiler.collectGarbage", "{}", COMMAND_TIMEOUT_MS)?
+}
+
+// ---- Functions that call the test ----
+
+/// Gives the documents of a page, now and later, a function `name` whose calls are events.
+priv fn cdp_add_binding(session: str, name: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Runtime.addBinding", json_object([str_field("name", name)]), COMMAND_TIMEOUT_MS)?
+}
+
+/// What gives a page that is being opened a function: the way to call the test, and the script that
+/// uses it, for the documents to come.
+priv fn cdp_expose_commands(name: str, script: str) -> Vec<Command> {
+    [
+        Command { session: "", method: "Runtime.addBinding", params: json_object([str_field("name", name)]) },
+        Command { session: "", method: "Page.addScriptToEvaluateOnNewDocument", params: json_object([str_field("source", script)]) },
+    ]
+}
+
+/// What puts a script into a world of its own in every document of a page, now and later, with a way to
+/// call the test. Only that world has the function `name`.
+priv fn cdp_recorder_commands(name: str, world: str, script: str) -> Vec<Command> {
+    [
+        Command {
+            session: "",
+            method: "Runtime.addBinding",
+            params: json_object([str_field("name", name), str_field("executionContextName", world)])
+        },
+        Command {
+            session: "",
+            method: "Page.addScriptToEvaluateOnNewDocument",
+            params: json_object([str_field("source", script), str_field("worldName", world), bool_field("runImmediately", true)])
+        },
+    ]
+}

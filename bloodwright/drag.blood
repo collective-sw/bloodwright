@@ -128,13 +128,6 @@ priv fn carry(session: str, source: str, w: Wait, mut data: Option<str>, x: f64,
     data = .Some(dragged)
 }
 
-/// For all matches: `far` when the only one is not in the window as a whole.
-priv const LOOK_NEAR: str = r#"(found, _, { boxOf }) => {
-  if (found.length !== 1) return {};
-  const { x, y, width, height } = boxOf(found[0]);
-  return x >= 0 && y >= 0 && x + width <= innerWidth && y + height <= innerHeight ? {} : { state: "far" };
-}"#
-
 /// What is dragged, which Chrome tells soon after the page has begun it.
 priv fn drag_data(session: str, w: Wait) -> str needs { Browser } fails { Error } {
     let deadline = Browser.now_ms() + answer_time(w)
@@ -146,26 +139,6 @@ priv fn drag_data(session: str, w: Wait) -> str needs { Browser } fails { Error 
         Browser.pause(EVENT_WAIT_MS)?
     }
 }
-
-/// Notes whether the page begins a drag of its own with the element.
-priv const ARM_DRAG_JS: str = r#"(ready => async (el, act, tools) => {
-  const answer = await ready(el, act, tools);
-  if (answer.state) return answer;
-  const key = Symbol.for("bloodwright.drag"), view = el.ownerDocument.defaultView;
-  const note = event => { window[key].event = event; };
-  window[key]?.end();
-  window[key] = { event: null, end: () => { view.removeEventListener("dragstart", note, true); delete window[key]; } };
-  view.addEventListener("dragstart", note, true);
-  return answer;
-})"#
-
-/// Whether the page has begun a drag, and has not refused it.
-priv const DRAG_STARTED_JS: str = r#"(() => {
-  const drag = window[Symbol.for("bloodwright.drag")];
-  if (!drag?.event) return false;
-  drag.end();
-  return !drag.event.defaultPrevented;
-})()"#
 
 /// How `tap` goes about it. The fields are those of `ClickOptions`.
 pub struct TapOptions {
@@ -182,7 +155,7 @@ pub struct TapOptions {
 ///
 /// Call it before `goto`, because pages often look for a touch screen only once, while they load.
 pub fn Page.set_touch(p: Page, on: bool) needs { Browser } fails { Error } {
-    tape_step(p.session, "set_touch")
+    trace_step(p.session, "set_touch")
     cdp_set_touch(p.session, on)?
 }
 
@@ -230,3 +203,32 @@ priv fn tap_at(session: str, w: Wait, x: f64, y: f64, held: u64) needs { Browser
 priv const NO_TOUCH: str = "the page has no touch screen; open its context with has_touch, or call set_touch(true) on it first"
 
 priv const NEEDS_TOUCH_JS: str = "(ready => (el, act, tools) => navigator.maxTouchPoints > 0 ? ready(el, act, tools) : { state: \"invalid\", detail: \"$NO_TOUCH\" })"
+
+// ---- JavaScript for the page ----
+
+/// For all matches: `far` when the only one is not in the window as a whole.
+priv const LOOK_NEAR: str = r#"(found, _, { boxOf }) => {
+  if (found.length !== 1) return {};
+  const { x, y, width, height } = boxOf(found[0]);
+  return x >= 0 && y >= 0 && x + width <= innerWidth && y + height <= innerHeight ? {} : { state: "far" };
+}"#
+
+/// Notes whether the page begins a drag of its own with the element.
+priv const ARM_DRAG_JS: str = r#"(ready => async (el, act, tools) => {
+  const answer = await ready(el, act, tools);
+  if (answer.state) return answer;
+  const key = Symbol.for("bloodwright.drag"), view = el.ownerDocument.defaultView;
+  const note = event => { window[key].event = event; };
+  window[key]?.end();
+  window[key] = { event: null, end: () => { view.removeEventListener("dragstart", note, true); delete window[key]; } };
+  view.addEventListener("dragstart", note, true);
+  return answer;
+})"#
+
+/// Whether the page has begun a drag, and has not refused it.
+priv const DRAG_STARTED_JS: str = r#"(() => {
+  const drag = window[Symbol.for("bloodwright.drag")];
+  if (!drag?.event) return false;
+  drag.end();
+  return !drag.event.defaultPrevented;
+})()"#

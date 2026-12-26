@@ -1,0 +1,90 @@
+// CDP: the cookies of a context. See `cdp.blood`.
+
+namespace bloodwright
+
+priv fn same_site_name(site: SameSite) -> str {
+    match site { .Strict => "Strict", .Lax => "Lax", .None => "None" }
+}
+
+/// One cookie as `Storage.setCookies` takes it, to end at `expires`, in seconds.
+priv fn cookie_object(cookie: Cookie, expires: Option<u64>) -> str {
+    json_object([
+        str_field("name", cookie.name),
+        str_field("value", cookie.value),
+        str_field("domain", cookie.domain),
+        str_field("path", cookie.path),
+        bool_field("httpOnly", cookie.http_only),
+        bool_field("secure", cookie.secure),
+        if cookie.same_site is .Some(chosen) { str_field("sameSite", same_site_name(chosen)) } else { NO_FIELD },
+        if expires is .Some(seconds) { num_field("expires", seconds) } else { NO_FIELD },
+    ])
+}
+
+priv fn cdp_set_cookie(context: str, cookie: Cookie) needs { Browser } fails { Error } {
+    let cookies = json_array([cookie_object(cookie, cookie.expires)])
+    let params = json_object([str_field("browserContextId", context), json_field("cookies", cookies)])
+    let _ = cdp_call("", "Storage.setCookies", params, COMMAND_TIMEOUT_MS)?
+}
+
+/// Sets one cookie as a server would, or deletes it when its life is over.
+priv fn cdp_keep_cookie(context: str, cookie: Cookie) needs { Browser } fails { Error } {
+    // Chrome takes 0 for a cookie that lasts as long as the context.
+    let expires: Option<u64> = if cookie.expires is .Some(seconds) { .Some(std.num.max(seconds, 1)) } else { .None }
+    let params = json_object([context_field(context), json_field("cookies", json_array([cookie_object(cookie, expires)]))])
+    let _ = cdp_call("", "Storage.setCookies", params, COMMAND_TIMEOUT_MS)?
+}
+
+/// Deletes one cookie, by giving it an end that has passed.
+priv fn cdp_expire_cookie(context: str, cookie: Cookie) needs { Browser } fails { Error } {
+    let expired = json_object([
+        str_field("name", cookie.name),
+        str_field("value", ""),
+        str_field("domain", cookie.domain),
+        str_field("path", cookie.path),
+        bool_field("secure", cookie.secure),
+        json_field("expires", "1"),
+    ])
+    let params = json_object([str_field("browserContextId", context), json_field("cookies", json_array([expired]))])
+    let _ = cdp_call("", "Storage.setCookies", params, COMMAND_TIMEOUT_MS)?
+}
+
+@derive(std.Json)
+priv struct CookieRow { name: str, value: str, domain: str, path: str, httpOnly: bool, secure: bool, sameSite: Option<str>, expires: f64 }
+
+@derive(std.Json)
+priv struct CookiesReply { cookies: Vec<CookieRow> }
+
+/// All cookies of `context`, whatever site they are for.
+priv fn cdp_cookies(context: str) -> Vec<Cookie> needs { Browser } fails { Error } {
+    let reply = cdp_command<CookiesReply>("", "Storage.getCookies", json_object([str_field("browserContextId", context)]), COMMAND_TIMEOUT_MS)?
+    [read_cookie(row) for row in reply.cookies]
+}
+
+priv fn cdp_context_cookies(context: str) -> Vec<Cookie> needs { Browser } fails { Error } {
+    let reply = cdp_command<CookiesReply>("", "Storage.getCookies", json_object([context_field(context)]), COMMAND_TIMEOUT_MS)?
+    [read_cookie(row) for row in reply.cookies]
+}
+
+priv fn read_cookie(row: CookieRow) -> Cookie {
+    let same_site: Option<SameSite> = match row.sameSite {
+        .Some("Strict") => .Some(.Strict),
+        .Some("Lax") => .Some(.Lax),
+        .Some("None") => .Some(.None),
+        _ => .None,
+    }
+    Cookie {
+        name: row.name.clone(),
+        value: row.value.clone(),
+        domain: row.domain.clone(),
+        path: row.path.clone(),
+        http_only: row.httpOnly,
+        secure: row.secure,
+        same_site,
+        // Chrome says -1 for a cookie that lasts as long as the context.
+        expires: if row.expires < 0.0 { .None } else { .Some(row.expires.to_u64()) },
+    }
+}
+
+priv fn cdp_clear_cookies(context: str) needs { Browser } fails { Error } {
+    let _ = cdp_call("", "Storage.clearCookies", json_object([str_field("browserContextId", context)]), COMMAND_TIMEOUT_MS)?
+}

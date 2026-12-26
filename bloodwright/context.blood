@@ -178,8 +178,8 @@ priv fn check_viewport(call: str, size: Viewport) fails { Error } {
 pub fn new_page() -> Page needs { Browser } fails { Error } { open_page("", DEFAULT_TIMEOUT_MS, ContextOptions {})? }
 
 pub fn Context.new_page(c: Context) -> Page needs { Browser } fails { Error } {
-    tape_context_call(c.id, "new_page")
-    let page = tape_over(try open_page(c.id, c.timeout_ms, c.options))?
+    trace_context_call(c.id, "new_page")
+    let page = trace_over(try open_page(c.id, c.timeout_ms, c.options))?
     // What was chosen for this handle counts for its pages more than the settings of the context.
     if c.chosen { page.set_default_timeout(c.timeout_ms) }
     if c.chosen_load { page.set_default_navigation_timeout(c.options.navigation_timeout_ms) }
@@ -200,8 +200,8 @@ pub fn Context.close(move c: Context) needs { Browser } fails { Error } {
     Browser.change_page(c.id, .ContextClosed)
     Browser.change_life(.ContextClosed(c.id.clone()))
     Browser.change_page(settings_key(c), .Gone)
-    Browser.tape(.Over(c.id.clone()))
-    Browser.tape(.ReelsOver(settings_key(c)))
+    Browser.note_trace(.Over(c.id.clone()))
+    Browser.note_trace(.VideosOver(settings_key(c)))
     if c.ends { cdp_close_browser()? }
     if !unsaved.is_empty() { fail not_saved(unsaved) }
 }

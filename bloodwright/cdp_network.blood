@@ -1,0 +1,378 @@
+// CDP: the requests of a page, the routes that stop and answer them, downloads, and the settings of
+// the network. See `cdp.blood`.
+
+namespace bloodwright
+
+// ---- Turning it on ----
+
+/// Turns on the events about requests, with bodies of up to 1 MiB.
+priv fn cdp_enable_network(session: str) needs { Browser } fails { Error } {
+    // It cannot fail, and `new_page` is faster without its reply.
+    Browser.tell(session, "Network.enable", r#"{"maxPostDataSize":1048576}"#)?
+}
+
+priv fn cdp_traffic_command(session: str) -> Command {
+    Command { session: session.clone(), method: "Network.enable", params: r#"{"maxPostDataSize":1048576}"# }
+}
+
+/// Chrome keeps the bodies of all answers from now on, up to 100 MB each and 500 MB together, also when
+/// the page goes elsewhere.
+priv fn cdp_keep_bodies(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(
+        session,
+        "Network.configureDurableMessages",
+        r#"{"maxTotalBufferSize":500000000,"maxResourceBufferSize":100000000}"#,
+        COMMAND_TIMEOUT_MS
+    )?
+}
+
+/// Stops every request that fits one of `patterns` until it is answered. Those of before no longer
+/// count.
+priv fn cdp_intercept(session: str, patterns: Vec<str>) needs { Browser } fails { Error } {
+    let all = json_array([json_object([str_field("urlPattern", pattern)]) for pattern in patterns])
+    let _ = cdp_call(session, "Fetch.enable", json_object([json_field("patterns", all)]), COMMAND_TIMEOUT_MS)?
+}
+
+/// Stops every request, and also when a server asks for a password.
+priv fn cdp_intercept_with_passwords(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Fetch.enable", r#"{"patterns":[{"urlPattern":"*"}],"handleAuthRequests":true}"#, COMMAND_TIMEOUT_MS)?
+}
+
+/// Lets every request go, also those that are stopped.
+priv fn cdp_stop_intercepting(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Fetch.disable", "{}", COMMAND_TIMEOUT_MS)?
+}
+
+// ---- Events that Browser.Live must act on ----
+
+/// What `event`, of type `method`, says that `Browser.Live` must remember or answer. This is the one
+/// place that decides which events those are. An event that cannot be read says nothing.
+priv fn cdp_news(method: str, event: str) -> News {
+    try { read_news(method, std.json.Cursor.new(event), event)? } catch { std.json.Bad { .. } => .Nothing }
+}
+
+priv fn read_news(method: str, event: std.json.Cursor, raw: str) -> News fails { std.json.Bad } {
+    match method {
+        "Page.javascriptDialogOpening" => {
+            let dialog = event.field("params")?
+            .DialogOpened {
+                kind: dialog.str_or("type", "")?,
+                message: dialog.str_or("message", "")?,
+                default_value: dialog.str_or("defaultPrompt", "")?
+            }
+        },
+        "Network.requestWillBeSent" => read_sent(event.field("params")?, raw)?,
+        "Network.responseReceived" => {
+            let params = event.field("params")?
+            .RequestAnswered(Answered {
+                id: params.field("requestId")?.as_str()?,
+                status: params.field("response")?.field("status")?.as_u64()?,
+                raw: raw.clone(),
+                headers_told: params.bool_or("hasExtraInfo", false)?,
+            })
+        },
+        "Network.loadingFinished" => .RequestEnded {
+            id: event.field("params")?.field("requestId")?.as_str()?,
+            failure: .None,
+            raw: raw.clone()
+        },
+        "Network.loadingFailed" => {
+            let params = event.field("params")?
+            .RequestEnded {
+                id: params.field("requestId")?.as_str()?,
+                failure: .Some(params.str_or("errorText", "net::ERR_FAILED")?),
+                raw: raw.clone()
+            }
+        },
+        "Network.requestWillBeSentExtraInfo" | "Network.responseReceivedExtraInfo" => {
+            .HeadersTold {
+                id: event.field("params")?.field("requestId")?.as_str()?,
+                sent: method == "Network.requestWillBeSentExtraInfo",
+                raw: raw.clone()
+            }
+        },
+        "Fetch.requestPaused" => read_pause(event.field("params")?, raw)?,
+        "Fetch.authRequired" => read_auth(event.field("params")?)?,
+        "Page.frameNavigated" => {
+            let frame = event.field("params")?.field("frame")?
+            .DocumentShown {
+                frame: frame.field("id")?.as_str()?,
+                loader: frame.str_or("loaderId", "")?,
+                top: frame.str_or("parentId", "")?.is_empty()
+            }
+        },
+        "Page.lifecycleEvent" => {
+            let params = event.field("params")?
+            if params.str_or("name", "")? != "load" { return .Nothing }
+            .DocumentLoaded { loader: params.str_or("loaderId", "")? }
+        },
+        "Page.downloadWillBegin" => {
+            let params = event.field("params")?
+            .DownloadBegun {
+                id: params.field("guid")?.as_str()?,
+                name: params.str_or("suggestedFilename", "")?,
+                url: params.str_or("url", "")?
+            }
+        },
+        "Browser.downloadProgress" => {
+            let params = event.field("params")?
+            let state = params.str_or("state", "")?
+            if state == "inProgress" { return .Nothing }
+            let path = params.str_or("filePath", "")?
+            .DownloadEnded {
+                id: params.field("guid")?.as_str()?,
+                path: if state == "completed" && !path.is_empty() { .Some(path) } else { .None }
+            }
+        },
+        _ => .Nothing,
+    }
+}
+
+/// `Network.requestWillBeSent`, for the requests that a page would say it has sent.
+priv fn read_sent(params: std.json.Cursor, raw: str) -> News fails { std.json.Bad } {
+    let request = params.field("request")?
+    let url = request.field("url")?.as_str()?
+    let kind = params.str_or("type", "")?
+    let cause = if params.opt_field("initiator")? is .Some(initiator) { initiator.str_or("type", "")? } else { "" }
+    // The question whether another site may be asked is the browser's own. The other two never
+    // leave the page.
+    if cause == "preflight" || url.starts_with("data:") || url.starts_with("blob:") { return .Nothing }
+    let redirect = params.opt_field("redirectResponse")?
+    .RequestSent(Sent {
+        id: params.field("requestId")?.as_str()?,
+        request: Request { url, method: request.field("method")?.as_str()?, post_data: request.opt_str("postData")? },
+        frame: params.str_or("frameId", "")?,
+        loader: params.str_or("loaderId", "")?,
+        redirect_status: if redirect is .Some(answer) { .Some(answer.field("status")?.as_u64()?) } else { .None },
+        counts: kind != "Ping" && kind != "EventSource" && kind != "CSPViolationReport",
+        raw: raw.clone(),
+        redirect_told: params.bool_or("redirectHasExtraInfo", false)?,
+    })
+}
+
+/// `Fetch.requestPaused`.
+priv fn read_paused(params: std.json.Cursor) -> Paused fails { std.json.Bad } {
+    let request = params.field("request")?
+    let method = request.field("method")?.as_str()?
+    let headers = raw_json(request.field("headers")?)?
+    let wanted = header_of(headers, "Access-Control-Request-Method")?
+    Paused {
+        id: params.field("requestId")?.as_str()?,
+        url: request.field("url")?.as_str()?,
+        origin: header_of(headers, "Origin")?,
+        asks_for: if method == "OPTIONS" && wanted is .Some(asked) {
+            .Some((asked.clone(), header_of(headers, "Access-Control-Request-Headers")? ?? ""))
+        } else { .None },
+        method,
+        redirected: !params.str_or("redirectedRequestId", "")?.is_empty(),
+        network: params.str_or("networkId", "")?,
+    }
+}
+
+/// `Fetch.requestPaused`: before the request goes out, or when its answer is there.
+priv fn read_pause(params: std.json.Cursor, raw: str) -> News fails { std.json.Bad } {
+    if params.opt_field("responseStatusCode")?.is_some() || params.opt_field("responseErrorReason")?.is_some() {
+        return .AnswerPaused { id: params.field("requestId")?.as_str()?, raw: raw.clone() }
+    }
+    let request = read_paused(params)?
+    request.raw = raw.clone()
+    request.redirected_from = params.str_or("redirectedRequestId", "")?
+    .RequestPaused(request)
+}
+
+/// `Fetch.authRequired`.
+priv fn read_auth(params: std.json.Cursor) -> News fails { std.json.Bad } {
+    let challenge = params.field("authChallenge")?
+    .PasswordAsked(AuthAsked {
+        id: params.field("requestId")?.as_str()?,
+        origin: challenge.str_or("origin", "")?,
+        proxy: challenge.str_or("source", "")? == "Proxy"
+    })
+}
+
+/// The value of the header `name`, in any mix of small letters and capitals.
+priv fn header_of(headers: str, name: str) -> Option<str> fails { std.json.Bad } {
+    let all = std.json.Cursor.new(headers)
+    let wanted = std.text.ascii_upper_str(name)
+    while all.next_field()? is .Some(member) {
+        let key = std.text.from_utf8_slice(member.key_raw) ?? continue
+        let value = member.value.as_str()?
+        if std.text.ascii_upper_str(key) == wanted { return .Some(value) }
+    }
+    .None
+}
+
+// ---- Answers to those events ----
+
+/// A command that answers an event, sent to the session the event came from.
+priv struct AutoReply { method: str, params: str }
+
+priv fn auto_reply(answer: Answer) -> AutoReply {
+    match answer {
+        .Dialog { accept, text } => AutoReply {
+            method: "Page.handleJavaScriptDialog",
+            params: json_object([bool_field("accept", accept), opt_str_field("promptText", text)])
+        },
+        .Request { id, verdict } => answer_request(id, verdict),
+        .Ask { case, .. } => answer_request(case.paused.id, .Ask),
+        .Login { id, login } => answer_login(id, login),
+    }
+}
+
+priv fn answer_request(id: str, verdict: Verdict) -> AutoReply {
+    let request = str_field("requestId", id)
+    match verdict {
+        .Pass { url, method, headers, body, stop_again } => {
+            let fields: Vec<str> = [request]
+            fields.append_move(changed_fields(url, method, headers, body))
+            if stop_again { fields.push(bool_field("interceptResponse", true)) }
+            AutoReply { method: "Fetch.continueRequest", params: json_object(fields) }
+        },
+        .Refuse(reason) => AutoReply {
+            method: "Fetch.failRequest",
+            params: json_object([request, str_field("errorReason", reason_word(reason))])
+        },
+        .Give { status, headers, body } => AutoReply {
+            method: "Fetch.fulfillRequest",
+            params: json_object([
+                request,
+                num_field("responseCode", status),
+                json_field("responseHeaders", header_list(headers)),
+                str_field("body", std.enc.base64_str(body, .Standard)),
+            ])
+        },
+        // These two never get here: the first is no answer, and `give_answer` replaces the second.
+        .Hold | .Ask => AutoReply { method: "Fetch.continueRequest", params: json_object([request]) },
+    }
+}
+
+priv fn cdp_answer_request(session: str, id: str, verdict: Verdict) needs { Browser } fails { Error } {
+    let command = answer_request(id, verdict)
+    let _ = cdp_call(session, command.method, command.params, COMMAND_TIMEOUT_MS)?
+}
+
+priv fn answer_login(id: str, login: Login) -> AutoReply {
+    let response = match login {
+        .Give { username, password } => json_object([
+            str_field("response", "ProvideCredentials"),
+            str_field("username", username),
+            str_field("password", password),
+        ]),
+        .Refuse => r#"{"response":"CancelAuth"}"#,
+        .Default => r#"{"response":"Default"}"#,
+    }
+    AutoReply { method: "Fetch.continueWithAuth", params: json_object([str_field("requestId", id), json_field("authChallengeResponse", response)]) }
+}
+
+/// Chrome has the same words for the reasons as `AbortReason`.
+priv fn reason_word(reason: AbortReason) -> str { "$reason".replace("AbortReason.", "") }
+
+priv fn header_list(headers: Vec<(str, str)>) -> str {
+    json_array([json_object([str_field("name", name), str_field("value", value)]) for (name, value) in headers])
+}
+
+/// The members of `Fetch.continueRequest` that change the request.
+priv fn changed_fields(url: Option<str>, method: Option<str>, headers: Option<Vec<(str, str)>>, body: Option<Vec<u8>>) -> Vec<str> {
+    [
+        opt_str_field("url", url),
+        opt_str_field("method", method),
+        if body is .Some(bytes) { str_field("postData", std.enc.base64_str(bytes, .Standard)) } else { NO_FIELD },
+        if headers is .Some(rows) { json_field("headers", header_list(rows)) } else { NO_FIELD },
+    ]
+}
+
+// ---- Bodies of requests and responses ----
+
+@derive(std.Json)
+priv struct BodyReply { body: str, base64Encoded: bool }
+
+priv fn cdp_response_body(session: str, request: str, url: str) -> Vec<u8> needs { Browser } fails { Error } {
+    let reply = try {
+        cdp_command<BodyReply>(session, "Network.getResponseBody", json_object([str_field("requestId", request)]), COMMAND_TIMEOUT_MS)?
+    } catch {
+        Error.Protocol { method, detail } => return given_body(session, request) ?? fail .Protocol {
+            method: if detail.starts_with("No resource with") || detail.starts_with("No data found") { "response.body" } else { method },
+            detail: if detail.starts_with("No resource with") || detail.starts_with("No data found") {
+                "Chrome no longer has the body of $url; ask for it before the page goes elsewhere"
+            } else {
+                detail
+            },
+        },
+        e => fail e,
+    }
+    if reply.base64Encoded { decode_base64("response.body", reply.body)? } else { std.bytes.of_str(reply.body) }
+}
+
+@derive(std.Json)
+priv struct PostDataReply { postData: str, base64Encoded: bool = false }
+
+/// The body of a request. `None` when Chrome does not have it.
+priv fn cdp_request_body(session: str, request: str) -> Option<Vec<u8>> needs { Browser } fails { Error } {
+    let reply = try {
+        cdp_command<PostDataReply>(session, "Network.getRequestPostData", json_object([str_field("requestId", request)]), COMMAND_TIMEOUT_MS)?
+    } catch {
+        Error.Protocol { detail, .. } if detail.starts_with("No post data") || detail.starts_with("No resource with") => return .None,
+        e => fail e,
+    }
+    .Some(if reply.base64Encoded { decode_base64("request.post_data_bytes", reply.postData)? } else { std.bytes.of_str(reply.postData) })
+}
+
+priv fn cdp_paused_body(session: str, id: str) -> Vec<u8> needs { Browser } fails { Error } {
+    let reply = cdp_command<BodyReply>(session, "Fetch.getResponseBody", json_object([str_field("requestId", id)]), COMMAND_TIMEOUT_MS)?
+    if reply.base64Encoded { decode_base64("route.fetch", reply.body)? } else { std.bytes.of_str(reply.body) }
+}
+
+// ---- Settings ----
+
+/// Headers for every request of the page, in place of those before.
+priv fn cdp_set_extra_headers(session: str, headers: Vec<(str, str)>) needs { Browser } fails { Error } {
+    let all = std.text.join(["${json_string(name)}:${json_string(value)}" for (name, value) in headers], ",")
+    let _ = cdp_call(session, "Network.setExtraHTTPHeaders", json_object([json_field("headers", "{$all}")]), COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_set_offline(session: str, offline: bool) needs { Browser } fails { Error } {
+    let params = json_object([
+        bool_field("offline", offline),
+        json_field("latency", "0"),
+        json_field("downloadThroughput", "-1"),
+        json_field("uploadThroughput", "-1"),
+    ])
+    let _ = cdp_call(session, "Network.emulateNetworkConditions", params, COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_ignore_certificates(session: str, ignore: bool) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Security.setIgnoreCertificateErrors", json_object([bool_field("ignore", ignore)]), COMMAND_TIMEOUT_MS)?
+}
+
+priv fn cdp_bypass_csp(session: str, bypass: bool) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Page.setBypassCSP", json_object([bool_field("enabled", bypass)]), COMMAND_TIMEOUT_MS)?
+}
+
+/// Sends the requests of the page to the network, or to our routes, and not to a service worker.
+priv fn cdp_bypass_service_workers(session: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(session, "Network.enable", "{}", COMMAND_TIMEOUT_MS)?
+    let _ = cdp_call(session, "Network.setBypassServiceWorker", r#"{"bypass":true}"#, COMMAND_TIMEOUT_MS)?
+}
+
+// ---- Downloads ----
+
+/// Lets `context` download into `folder`, under names that Chrome makes up.
+priv fn cdp_accept_downloads(context: str, folder: str) needs { Browser } fails { Error } {
+    let params = json_object([
+        str_field("behavior", "allowAndName"),
+        str_field("browserContextId", context),
+        str_field("downloadPath", folder),
+        bool_field("eventsEnabled", true),
+    ])
+    let _ = cdp_call("", "Browser.setDownloadBehavior", params, COMMAND_TIMEOUT_MS)?
+}
+
+/// Breaks a download off. Chrome takes it well when that is over.
+priv fn cdp_cancel_download(context: str, id: str) needs { Browser } fails { Error } {
+    let _ = cdp_call(
+        "",
+        "Browser.cancelDownload",
+        json_object([str_field("guid", id), str_field("browserContextId", context)]),
+        COMMAND_TIMEOUT_MS
+    )?
+}

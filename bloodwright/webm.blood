@@ -1,9 +1,9 @@
-// A film as a WebM file. The browser encodes the pictures, as VP9, in a page of the library's own that
+// A video as a WebM file. The browser encodes the pictures, as VP9, in a page of the library's own that
 // nobody sees. The file around them is written here.
 //
-// The encoder is told the time of each picture, so it does not take as long as the film is, and it leaves
+// The encoder is told the time of each picture, so it does not take as long as the video is, and it leaves
 // none out. A page that stands still sends no pictures. So the last one is shown again each second, which
-// costs a few bytes: then the film can be played from any place, and its end is where the recording ended.
+// costs a few bytes: then the video can be played from any place, and its end is where the recording ended.
 
 namespace bloodwright
 
@@ -12,7 +12,7 @@ namespace bloodwright
 @derive(Eq, Show, std.Json)
 priv struct WebmPicture { at: u64, key: bool, data: str }
 
-/// What the encoder is asked for: picture `from` of the film, or the last one again.
+/// What the encoder is asked for: picture `from` of the video, or the last one again.
 @derive(Copy, Eq, Show)
 priv struct WebmStep { at: u64, key: bool, from: Option<u64> }
 
@@ -63,7 +63,7 @@ priv fn webm_steps(times: Vec<u64>) -> Vec<WebmStep> {
     steps
 }
 
-/// The size of a film in which each of its pictures has room. The encoder takes even numbers only.
+/// The size of a video in which each of its pictures has room. The encoder takes even numbers only.
 priv fn webm_size(shapes: Vec<(u64, u64)>) -> (u64, u64) {
     let (width, height): (u64, u64) = (0, 0)
     for (w, h) in shapes {
@@ -112,7 +112,7 @@ priv fn no_encoder(why: str) -> Error {
     .Protocol { method: "video", detail: "the browser could not make a WebM file: $why; VideoFormat.MotionJpeg does without" }
 }
 
-/// The bytes of the film, or `None` when it has no pictures. `data` are JPEGs in base64.
+/// The bytes of the video, or `None` when it has no pictures. `data` are JPEGs in base64.
 priv fn encode_webm(e: Encoder, data: Vec<str>, times: Vec<u64>) -> Option<Vec<u8>> needs { Browser } fails { Error } {
     if data.is_empty() { return .None }
     let shapes: Vec<(u64, u64)> = []
@@ -151,63 +151,6 @@ priv fn ask_encoder(e: Encoder, js: str) -> Vec<WebmPicture> needs { Browser } f
         .Err(other) => fail other,
     }
 }
-
-/// Sets up `window.film`. A picture that is smaller than the film is made as large as it can be, and lies
-/// at the top left on grey, as in the videos of Playwright. The quality is the same for each picture, so
-/// one that is like the last costs nothing.
-priv const ENCODER_JS: str = r#"(async (width, height) => {
-  if (!window.VideoEncoder) throw new Error("it has no encoder");
-  const config = { codec: "vp09.00.51.08", width, height, bitrateMode: "quantizer", latencyMode: "realtime" };
-  if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error(`it has no VP9 encoder for ${width} by ${height}`);
-  const canvas = new OffscreenCanvas(width, height), pen = canvas.getContext("2d", { alpha: false });
-  let made = [], broken = null;
-  const encoder = new VideoEncoder({
-    output: chunk => {
-      const bytes = new Uint8Array(chunk.byteLength);
-      chunk.copyTo(bytes);
-      let text = "";
-      for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
-      made.push({ at: Math.round(chunk.timestamp / 1000), key: chunk.type === "key", data: btoa(text) });
-    },
-    error: error => { broken = error; },
-  });
-  encoder.configure(config);
-  const take = () => {
-    if (broken) throw broken;
-    const all = made;
-    made = [];
-    return all;
-  };
-  window.film = {
-    add: async pictures => {
-      for (const [at, keyFrame, data] of pictures) {
-        if (broken) break;
-        if (data) {
-          const picture = await createImageBitmap(new Blob([Uint8Array.from(atob(data), letter => letter.charCodeAt(0))]));
-          const scale = Math.min(width / picture.width, height / picture.height);
-          pen.fillStyle = "gray";
-          pen.fillRect(0, 0, width, height);
-          // An odd side has lost a pixel.
-          const near = side => Math.abs(scale - 1) * side < 2;
-          if (near(picture.width) && near(picture.height)) pen.drawImage(picture, 0, 0);
-          else pen.drawImage(picture, 0, 0, picture.width * scale, picture.height * scale);
-          picture.close();
-        }
-        const frame = new VideoFrame(canvas, { timestamp: at * 1000 });
-        encoder.encode(frame, { keyFrame, vp9: { quantizer: 36 } });
-        frame.close();
-        while (encoder.encodeQueueSize > 8 && !broken) await new Promise(done => encoder.addEventListener("dequeue", done, { once: true }));
-      }
-      return take();
-    },
-    end: async () => {
-      await encoder.flush();
-      encoder.close();
-      return take();
-    },
-  };
-  return [];
-})"#
 
 /// `length` is in milliseconds. The first picture must be a key.
 priv fn webm_file(width: u64, height: u64, pictures: Vec<WebmPicture>, length: u64) -> Vec<u8> {
@@ -294,3 +237,62 @@ priv fn webm_signed(name: Vec<u8>, to: u64, from: u64) -> Vec<u8> {
     let back = from - to
     webm_box(name, [number_bytes((0xFFFF_FFFF_FFFF_FFFF - back) + 1, 8)])
 }
+
+// ---- JavaScript for the page ----
+
+/// Sets up `window.film`. A picture that is smaller than the video is made as large as it can be, and lies
+/// at the top left on grey, as in the videos of Playwright. The quality is the same for each picture, so
+/// one that is like the last costs nothing.
+priv const ENCODER_JS: str = r#"(async (width, height) => {
+  if (!window.VideoEncoder) throw new Error("it has no encoder");
+  const config = { codec: "vp09.00.51.08", width, height, bitrateMode: "quantizer", latencyMode: "realtime" };
+  if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error(`it has no VP9 encoder for ${width} by ${height}`);
+  const canvas = new OffscreenCanvas(width, height), pen = canvas.getContext("2d", { alpha: false });
+  let made = [], broken = null;
+  const encoder = new VideoEncoder({
+    output: chunk => {
+      const bytes = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(bytes);
+      let text = "";
+      for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      made.push({ at: Math.round(chunk.timestamp / 1000), key: chunk.type === "key", data: btoa(text) });
+    },
+    error: error => { broken = error; },
+  });
+  encoder.configure(config);
+  const take = () => {
+    if (broken) throw broken;
+    const all = made;
+    made = [];
+    return all;
+  };
+  window.film = {
+    add: async pictures => {
+      for (const [at, keyFrame, data] of pictures) {
+        if (broken) break;
+        if (data) {
+          const picture = await createImageBitmap(new Blob([Uint8Array.from(atob(data), letter => letter.charCodeAt(0))]));
+          const scale = Math.min(width / picture.width, height / picture.height);
+          pen.fillStyle = "gray";
+          pen.fillRect(0, 0, width, height);
+          // An odd side has lost a pixel.
+          const near = side => Math.abs(scale - 1) * side < 2;
+          if (near(picture.width) && near(picture.height)) pen.drawImage(picture, 0, 0);
+          else pen.drawImage(picture, 0, 0, picture.width * scale, picture.height * scale);
+          picture.close();
+        }
+        const frame = new VideoFrame(canvas, { timestamp: at * 1000 });
+        encoder.encode(frame, { keyFrame, vp9: { quantizer: 36 } });
+        frame.close();
+        while (encoder.encodeQueueSize > 8 && !broken) await new Promise(done => encoder.addEventListener("dequeue", done, { once: true }));
+      }
+      return take();
+    },
+    end: async () => {
+      await encoder.flush();
+      encoder.close();
+      return take();
+    },
+  };
+  return [];
+})"#

@@ -212,31 +212,47 @@ priv fn write_result(state: TestState, result: TestResult) needs { std.sys.Fs } 
 
 priv fn result_json(state: TestState, result: TestResult) -> str {
     let status = match result.status { .Passed => "passed", .Failed => "failed", .Skipped => "skipped" }
-    let attachments = ["{\"name\":${json_string(one.name)},\"path\":${json_string(one.path)},\"content_type\":${json_string(one.content_type)}${attached_in(one)}}" for one in result.attachments]
-    let annotations = ["{\"type\":${json_string(one.kind)},\"description\":${json_string(one.description)}}" for one in result.annotations]
-    let soft = [json_string(why) for why in result.soft_failures]
-    let error = if result.error.is_empty() { "null" } else { json_string(result.error) }
-    let members: Vec<str> = [
-        "\"name\":${json_string(result.name)}", "\"status\":\"$status\"", "\"duration_ms\":${result.duration_ms}", "\"error\":$error",
-        "\"steps\":${steps_json(state.steps, .None)}", "\"attachments\":[${std.text.join(attachments, ",")}]", "\"annotations\":[${std.text.join(annotations, ",")}]",
-        "\"soft_failures\":[${std.text.join(soft, ",")}]", "\"project\":${json_string(state.setup.project)}", "\"retry\":${state.retry}",
+    let attachments = [
+        json_object([
+            str_field("name", one.name),
+            str_field("path", one.path),
+            str_field("content_type", one.content_type),
+            if one.steps.is_empty() { NO_FIELD } else { json_field("steps", json_array([json_string(name) for name in one.steps])) },
+        ])
+        for one in result.attachments
     ]
-    "{${std.text.join(members, ",")}}\n"
+    let annotations = [json_object([str_field("type", one.kind), str_field("description", one.description)]) for one in result.annotations]
+    let result_object = json_object([
+        str_field("name", result.name),
+        str_field("status", status),
+        num_field("duration_ms", result.duration_ms),
+        json_field("error", error_json(result.error)),
+        json_field("steps", steps_json(state.steps, .None)),
+        json_field("attachments", json_array(attachments)),
+        json_field("annotations", json_array(annotations)),
+        json_field("soft_failures", json_array([json_string(why) for why in result.soft_failures])),
+        str_field("project", state.setup.project),
+        num_field("retry", state.retry),
+    ])
+    "$result_object\n"
 }
 
-/// The steps of an attachment, in their order. Only one that was attached in a step has them.
-priv fn attached_in(one: Attachment) -> str {
-    if one.steps.is_empty() { "" } else { ",\"steps\":[${std.text.join([json_string(name) for name in one.steps], ",")}]" }
-}
+/// `null` when nothing went wrong.
+priv fn error_json(error: str) -> str { if error.is_empty() { "null" } else { json_string(error) } }
 
 priv fn steps_json(steps: Vec<TestStep>, parent: Option<u64>) -> str {
     let rows: Vec<str> = []
     for i in 0..steps.len() {
         if steps[i].parent != parent { continue }
-        let error = if steps[i].error.is_empty() { "null" } else { json_string(steps[i].error) }
-        let inside = if steps[i].boxed { "[]" } else { steps_json(steps, .Some(i)) }
-        let skipped = if steps[i].end == .Skipped { ",\"skipped\":true${if steps[i].reason.is_empty() { "" } else { ",\"reason\":${json_string(steps[i].reason)}" }}" } else { "" }
-        rows.push("{\"name\":${json_string(steps[i].name)},\"duration_ms\":${steps[i].duration_ms},\"error\":$error,\"steps\":$inside$skipped}")
+        let skipped = steps[i].end == .Skipped
+        rows.push(json_object([
+            str_field("name", steps[i].name),
+            num_field("duration_ms", steps[i].duration_ms),
+            json_field("error", error_json(steps[i].error)),
+            json_field("steps", if steps[i].boxed { "[]" } else { steps_json(steps, .Some(i)) }),
+            if skipped { bool_field("skipped", true) } else { NO_FIELD },
+            if skipped && !steps[i].reason.is_empty() { str_field("reason", steps[i].reason) } else { NO_FIELD },
+        ]))
     }
-    "[${std.text.join(rows, ",")}]"
+    json_array(rows)
 }

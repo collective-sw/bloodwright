@@ -10,7 +10,7 @@ const DANCE: str = r#"<!DOCTYPE html><title>Dance</title><style>
 </style><div id=box></div>"#
 
 /// What a file says: how many pictures, for how long, and the bytes of each.
-struct Movie { clock: u64, length: u64, times: Vec<u64>, sizes: Vec<(u64, u64)>, pictures: Vec<Vec<u8>> }
+struct Mov { clock: u64, length: u64, times: Vec<u64>, sizes: Vec<(u64, u64)>, pictures: Vec<Vec<u8>> }
 
 fn number_at(bytes: Vec<u8>, at: u64, width: u64) -> u64 {
     let n: u64 = 0
@@ -35,7 +35,7 @@ fn box_at(bytes: Vec<u8>, path: Vec<str>, from: u64, until: u64) -> u64 {
     0
 }
 
-fn read_movie(path: str) -> Movie needs { std.sys.Fs } fails { std.sys.IoError } {
+fn read_mov(path: str) -> Mov needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes = std.sys.Fs.read(path)?
     let all = bytes.len()
     let head = box_at(bytes, ["moov", "mvhd"], 0, all)
@@ -44,21 +44,21 @@ fn read_movie(path: str) -> Movie needs { std.sys.Fs } fails { std.sys.IoError }
     let places_at = box_at(bytes, ["moov", "trak", "mdia", "minf", "stbl", "co64"], 0, all)
     let kinds_at = box_at(bytes, ["moov", "trak", "mdia", "minf", "stbl", "stsd"], 0, all)
     assert head > 0 && times_at > 0 && lengths_at > 0 && places_at > 0 && kinds_at > 0
-    let movie = Movie { clock: number_at(bytes, head + 12, 4), length: number_at(bytes, head + 16, 4), times: [], sizes: [], pictures: [] }
-    for i in 0..number_at(bytes, times_at + 4, 4) { movie.times.push(number_at(bytes, times_at + 12 + i * 8, 4)) }
+    let mov = Mov { clock: number_at(bytes, head + 12, 4), length: number_at(bytes, head + 16, 4), times: [], sizes: [], pictures: [] }
+    for i in 0..number_at(bytes, times_at + 4, 4) { mov.times.push(number_at(bytes, times_at + 12 + i * 8, 4)) }
     for i in 0..number_at(bytes, lengths_at + 8, 4) {
         let place = number_at(bytes, places_at + 8 + i * 8, 8)
-        movie.pictures.push([byte for byte in bytes[place..place + number_at(bytes, lengths_at + 12 + i * 4, 4)]])
+        mov.pictures.push([byte for byte in bytes[place..place + number_at(bytes, lengths_at + 12 + i * 4, 4)]])
     }
     let at = kinds_at + 8
     for _ in 0..number_at(bytes, kinds_at + 4, 4) {
-        movie.sizes.push((number_at(bytes, at + 32, 2), number_at(bytes, at + 34, 2)))
+        mov.sizes.push((number_at(bytes, at + 32, 2), number_at(bytes, at + 34, 2)))
         at += number_at(bytes, at, 4)
     }
-    movie
+    mov
 }
 
-fn filmed(dir: str) -> bloodwright.ContextOptions {
+fn with_video(dir: str) -> bloodwright.ContextOptions {
     bloodwright.ContextOptions {
         viewport: .Some(bloodwright.Viewport { width: 800, height: 400 }),
         record_video: .Some(bloodwright.VideoRecording {
@@ -74,8 +74,8 @@ fn filmed(dir: str) -> bloodwright.ContextOptions {
 fn await_size(page: bloodwright.Page, video: bloodwright.Video, path: str, size: (u64, u64)) needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
     for _ in 0..100 {
         video.save_as(path)?
-        match try read_movie(path) {
-            .Ok(movie) => if movie.sizes.contains(size) { return },
+        match try read_mov(path) {
+            .Ok(mov) => if mov.sizes.contains(size) { return },
             .Err(_) => {},
         }
         page.wait_ms(50)?
@@ -88,7 +88,7 @@ test "every page of a context is a video, with the times at which it changed" {
         let folder = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move folder)
         let dir = "${folder.path()}/videos"
-        let context = bloodwright.new_context_with(filmed(dir))?
+        let context = bloodwright.new_context_with(with_video(dir))?
         let page = context.new_page()?
         let .Some(video) = page.video() else { assert "a video" == ""; return }
         assert std.path.parent(video.path())? == dir && video.path().ends_with(".mov")
@@ -115,19 +115,19 @@ test "every page of a context is a video, with the times at which it changed" {
         context.close_and_save()?
 
         for path in [early.clone(), video.path()] {
-            let movie = read_movie(path)?
-            assert movie.clock == 1_000 && movie.pictures.len() == movie.times.len() && movie.pictures.len() >= 5
+            let mov = read_mov(path)?
+            assert mov.clock == 1_000 && mov.pictures.len() == mov.times.len() && mov.pictures.len() >= 5
             let whole: u64 = 0
-            for ms in movie.times { whole += ms }
-            assert whole == movie.length && movie.length >= took - 50
-            assert movie.sizes == [(400, 200)]
-            for picture in movie.pictures { assert picture[0] == 0xFF && picture[1] == 0xD8 && picture[picture.len() - 2] == 0xFF && picture[picture.len() - 1] == 0xD9 }
+            for ms in mov.times { whole += ms }
+            assert whole == mov.length && mov.length >= took - 50
+            assert mov.sizes == [(400, 200)]
+            for picture in mov.pictures { assert picture[0] == 0xFF && picture[1] == 0xD8 && picture[picture.len() - 2] == 0xFF && picture[picture.len() - 1] == 0xD9 }
         }
         // The last picture stays until the end.
-        let early_film = read_movie(early)?
-        assert early_film.times[early_film.times.len() - 1] >= 600
-        assert read_movie(video.path())?.length >= early_film.length
-        assert read_movie(of_kid.path())?.pictures.len() >= 1
+        let early_video = read_mov(early)?
+        assert early_video.times[early_video.times.len() - 1] >= 600
+        assert read_mov(video.path())?.length >= early_video.length
+        assert read_mov(of_kid.path())?.pictures.len() >= 1
 
         // After the end, the file is what is left of it.
         let late = "${folder.path()}/late.mov"
@@ -148,9 +148,9 @@ test "a video that is not wanted is not written, and close alone writes none" {
         let plain = bloodwright.new_context()?
         assert plain.new_page()?.video().is_none()
         plain.close()?
-        assert refusal(try bloodwright.new_context_with(filmed(""))) == "record_video failed: dir is empty; name a folder for the videos"
+        assert refusal(try bloodwright.new_context_with(with_video(""))) == "record_video failed: dir is empty; name a folder for the videos"
 
-        let context = bloodwright.new_context_with(filmed(dir))?
+        let context = bloodwright.new_context_with(with_video(dir))?
         let page = context.new_page()?
         page.set_content(DANCE)?
         let _ = page.screenshot()?
@@ -163,7 +163,7 @@ test "a video that is not wanted is not written, and close alone writes none" {
         context.close_and_save()?
         assert !std.sys.Fs.exists(video.path())?
 
-        let lost = bloodwright.new_context_with(filmed(dir))?
+        let lost = bloodwright.new_context_with(with_video(dir))?
         let last = lost.new_page()?
         last.set_content(DANCE)?
         let _ = last.screenshot()?
@@ -178,7 +178,7 @@ test "a video and a film strip share their pictures, and a page of another size 
     provide { std.sys.Host, std.tasks.PoolTasks, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
         let folder = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move folder)
-        let context = bloodwright.new_context_with(filmed("${folder.path()}/videos"))?
+        let context = bloodwright.new_context_with(with_video("${folder.path()}/videos"))?
         let page = context.new_page()?
         page.set_content(DANCE)?
         page.run("box.className = 'run'")?
@@ -193,7 +193,7 @@ test "a video and a film strip share their pictures, and a page of another size 
         await_size(page, video, "${folder.path()}/square.mov", (300, 300))?
         context.close_and_save()?
         assert trace_lines(unzipped("${folder.path()}/film.zip")?)?.any({ line => line.r#type == "screencast-frame" })
-        let sizes = read_movie(video.path())?.sizes
+        let sizes = read_mov(video.path())?.sizes
         // Chrome can send one at half its size too, right after a change.
         assert sizes.contains((400, 200)) && sizes.contains((200, 400)) && sizes.contains((300, 300))
     }
@@ -206,7 +206,7 @@ test "a page that stands still is in its video, also after it got another size" 
         defer std.r#test.TempDir.close_quiet(move folder)
         // Chrome loses such a picture only now and then, when it is asked in the wrong order.
         for i in 0..10 {
-            let context = bloodwright.new_context_with(filmed("${folder.path()}/$i"))?
+            let context = bloodwright.new_context_with(with_video("${folder.path()}/$i"))?
             let page = context.new_page()?
             let .Some(video) = page.video() else { assert "a video" == ""; return }
             page.set_content(DANCE)?
@@ -215,7 +215,7 @@ test "a page that stands still is in its video, also after it got another size" 
             // A picture is on its way for a moment.
             await_size(page, video, "${folder.path()}/$i-tall.mov", (200, 400))?
             context.close_and_save()?
-            assert read_movie(video.path())?.sizes.contains((200, 400))
+            assert read_mov(video.path())?.sizes.contains((200, 400))
         }
     }
 }
@@ -226,7 +226,7 @@ test "a trace has the pictures of a page that was open before, and none when it 
         let folder = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move folder)
         // The first context has no video, so only the trace asks for pictures. The second has one.
-        for (options, screenshots) in [(bloodwright.ContextOptions {}, true), (filmed("${folder.path()}/videos"), false)] {
+        for (options, screenshots) in [(bloodwright.ContextOptions {}, true), (with_video("${folder.path()}/videos"), false)] {
             let context = bloodwright.new_context_with(options)?
             let page = context.new_page()?
             page.set_content(DANCE)?

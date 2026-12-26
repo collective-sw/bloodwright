@@ -1,0 +1,243 @@
+// CDP: the frames of a page. A frame of another site has a process and a session of its own, so a
+// command for it must find its session, and a place in it must be counted from its own window.
+// See `cdp.blood`.
+
+namespace bloodwright
+
+// ---- All frames ----
+
+@derive(std.Json)
+priv struct TreeFrame { id: str, parentId: Option<str>, loaderId: str, name: Option<str>, url: str }
+
+@derive(std.Json)
+priv struct TreeNode { frame: TreeFrame, childFrames: Option<Vec<TreeNode>> }
+
+@derive(std.Json)
+priv struct TreeReply { frameTree: TreeNode }
+
+/// All frames that the process of `session` has, from the top down.
+priv fn cdp_frames(session: str) -> Vec<FrameState> needs { Browser } fails { Error } {
+    let found: Vec<FrameState> = []
+    add_frames(mut found, cdp_command<TreeReply>(session, "Page.getFrameTree", "{}", COMMAND_TIMEOUT_MS)?.frameTree)
+    found
+}
+
+priv fn add_frames(mut found: Vec<FrameState>, node: TreeNode) {
+    let TreeFrame { id, parentId, loaderId, name, url } = node.frame.clone()
+    found.push(FrameState { id, parent: parentId ?? "", name: name ?? "", url, loader: loaderId })
+    if node.childFrames is .Some(children) { for child in children { add_frames(mut found, child) } }
+}
+
+// ---- Commands for another frame or place ----
+
+/// The parameters of `Runtime.evaluate` for the document `scope`.
+priv fn cdp_in_scope(params: str, scope: u64) -> str { "{${num_field("contextId", scope)},${params[1..params.len()]}" }
+
+/// The parameters of a mouse or touch event, moved by `dx` and `dy`.
+priv fn cdp_shift(params: str, dx: f64, dy: f64) -> str fails { std.json.Bad } {
+    let members: Vec<str> = []
+    let all = std.json.Cursor.new(params)
+    while all.next_field()? is .Some(member) {
+        let key = std.text.from_utf8_slice(member.key_raw) ?? continue
+        if key == "x" { members.push(num_field("x", member.value.as_f64()? + dx)) }
+        else if key == "y" { members.push(num_field("y", member.value.as_f64()? + dy)) }
+        else if key == "touchPoints" {
+            let points: Vec<str> = []
+            let each = member.value
+            while each.next_elem()? is .Some(point) { points.push(cdp_shift(raw_json(point)?, dx, dy)?) }
+            members.push(json_field("touchPoints", json_array(points)))
+        }
+        else { members.push(json_field(key, raw_json(member.value)?)) }
+    }
+    json_object(members)
+}
+
+priv fn cdp_point(params: str) -> Option<(f64, f64)> {
+    try {
+        let event = std.json.Cursor.new(params)
+        let (.Some(x), .Some(y)) = (event.opt_f64("x")?, event.opt_f64("y")?) else { return .None }
+        .Some((x, y))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// The place that a mouse or touch event is for. The end of a touch has none.
+priv fn cdp_aim(params: str) -> (f64, f64) {
+    if cdp_point(params) is .Some(point) { return point }
+    try {
+        let .Some(points) = std.json.Cursor.new(params).opt_field("touchPoints")? else { return (0.0, 0.0) }
+        cdp_point(raw_json(points.index(0)?)?) ?? (0.0, 0.0)
+    } catch { std.json.Bad { .. } => (0.0, 0.0) }
+}
+
+/// Whether this brings the mouse, with no button down, or a finger to its place.
+priv fn cdp_is_approach(params: str) -> bool {
+    try {
+        let event = std.json.Cursor.new(params)
+        let kind = event.str_or("type", "")?
+        kind == "touchStart" || (kind == "mouseMoved" && event.u64_or("buttons", 0)? == 0)
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// Asks how many frames up the scripts of a frame can look.
+priv fn cdp_climb_command(session: str, scope: u64) -> Command {
+    let script = "(() => { let steps = 0, view = window; for (; view.frameElement; steps++) view = view.parent; return steps })()"
+    Command {
+        session: session.clone(),
+        method: "Runtime.evaluate",
+        params: json_object([num_field("contextId", scope), str_field("expression", script), bool_field("returnByValue", true)])
+    }
+}
+
+priv fn cdp_climbed(reply: str) -> u64 fails { std.json.Bad } { std.json.Cursor.new(reply).field("result")?.u64_or("value", 0)? }
+
+// ---- Where a frame is in the window around it ----
+
+priv fn cdp_metrics_command(session: str) -> Command { Command { session: session.clone(), method: "Page.getLayoutMetrics", params: "{}" } }
+
+/// Asks what is at a point of the window. Chrome counts from the start of the document, so this needs
+/// the reply to `cdp_metrics_command`.
+priv fn cdp_hit_command(session: str, metrics: str, x: f64, y: f64) -> Command fails { std.json.Bad } {
+    let view = std.json.Cursor.new(metrics).field("cssVisualViewport")?
+    let (left, top) = ((x + view.f64_or("pageX", 0.0)?).floor(), (y + view.f64_or("pageY", 0.0)?).floor())
+    Command { session: session.clone(), method: "DOM.getNodeForLocation", params: json_object([num_field("x", left.to_i64()), num_field("y", top.to_i64())]) }
+}
+
+/// Whether that is the `<iframe>` of the reply to `cdp_frame_owner_command`, and the frame it is in.
+priv fn cdp_read_hit(found: str, owner: str) -> (bool, str) fails { std.json.Bad } {
+    let hit = std.json.Cursor.new(found)
+    let node = std.json.Cursor.new(owner).field("backendNodeId")?.as_u64()?
+    (hit.u64_or("backendNodeId", 0)? == node, hit.str_or("frameId", "")?)
+}
+
+/// Asks to scroll until a point of the document in an `<iframe>` can be seen.
+priv fn cdp_show_command(session: str, owner: str, box: str, x: f64, y: f64) -> Command fails { std.json.Bad } {
+    let node = std.json.Cursor.new(owner).field("backendNodeId")?.as_u64()?
+    // The point is counted from the outside of the border.
+    let edge = std.json.Cursor.new(box).field("model")?.field("border")?
+    let (left, top) = cdp_box_corner(box)?
+    let (right, down) = (left - edge.index(0)?.as_f64()? + x, top - edge.index(1)?.as_f64()? + y)
+    let rect = json_object([num_field("x", right), num_field("y", down), json_field("width", "1"), json_field("height", "1")])
+    Command {
+        session: session.clone(),
+        method: "DOM.scrollIntoViewIfNeeded",
+        params: json_object([num_field("backendNodeId", node), json_field("rect", rect)])
+    }
+}
+
+priv fn cdp_frame_owner_command(session: str, frame: str) -> Command {
+    Command { session: session.clone(), method: "DOM.getFrameOwner", params: json_object([str_field("frameId", frame)]) }
+}
+
+/// Asks for the box of the `<iframe>` that the reply to `cdp_frame_owner_command` names.
+priv fn cdp_owner_box_command(session: str, owner: str) -> Command fails { std.json.Bad } {
+    let node = std.json.Cursor.new(owner).field("backendNodeId")?.as_u64()?
+    Command { session: session.clone(), method: "DOM.getBoxModel", params: json_object([num_field("backendNodeId", node)]) }
+}
+
+/// Where the content of a box starts, in the window of its session.
+priv fn cdp_box_corner(reply: str) -> (f64, f64) fails { std.json.Bad } {
+    let corners = std.json.Cursor.new(reply).field("model")?.field("content")?
+    (corners.index(0)?.as_f64()?, corners.index(1)?.as_f64()?)
+}
+
+/// Where the document in the `<iframe>` of `frame` starts, in the window of the process that `holder`,
+/// the document around it, is in. Does not scroll.
+priv fn cdp_frame_corner(holder: str, frame: str) -> (f64, f64) needs { Browser } fails { Error } {
+    let ask = cdp_frame_owner_command(holder, frame)
+    let owner = cdp_call(holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
+    let box = try { cdp_owner_box_command(holder, owner)? } catch { bad => fail unexpected_reply(ask.method, bad) }
+    let reply = cdp_call(holder, box.method, box.params, COMMAND_TIMEOUT_MS)?
+    try { cdp_box_corner(reply)? } catch { bad => fail unexpected_reply(box.method, bad) }
+}
+
+/// Scrolls the documents around the `<iframe>` of `frame` until a point of the document in it can be
+/// seen. `holder` is as in `cdp_frame_corner`.
+priv fn cdp_show_in_frame(holder: str, frame: str, x: f64, y: f64) needs { Browser } fails { Error } {
+    let ask = cdp_frame_owner_command(holder, frame)
+    let owner = cdp_call(holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
+    let box = try { cdp_owner_box_command(holder, owner)? } catch { bad => fail unexpected_reply(ask.method, bad) }
+    let reply = cdp_call(holder, box.method, box.params, COMMAND_TIMEOUT_MS)?
+    let show = try { cdp_show_command(holder, owner, reply, x, y)? } catch { bad => fail unexpected_reply(box.method, bad) }
+    let _ = cdp_call(holder, show.method, show.params, COMMAND_TIMEOUT_MS)?
+}
+
+/// How far a document is scrolled, to the right and down.
+priv fn cdp_scrolled(session: str) -> (f64, f64) needs { Browser } fails { Error } {
+    let json = cdp_evaluate(session, "[scrollX, scrollY]", COMMAND_TIMEOUT_MS)? ?? "[]"
+    let both = try { std.json.decode<Vec<f64>>(json)? } catch { bad => fail unexpected_reply("Runtime.evaluate", bad) }
+    (both.get(0) ?? 0.0, both.get(1) ?? 0.0)
+}
+
+// ---- The `<iframe>` of a frame ----
+
+@derive(std.Json)
+priv struct NodeRow { frameId: Option<str> }
+
+@derive(std.Json)
+priv struct NodeReply { node: NodeRow }
+
+/// The id of the frame that the `<iframe>` which the JavaScript `frame` gives shows. Empty when that is
+/// no frame. An element that is gone is told as a document that is.
+priv fn cdp_frame_of(session: str, frame: str, timeout_ms: u64) -> str needs { Browser } fails { Error } {
+    let reply = cdp_call(session, "Runtime.evaluate", json_object([str_field("expression", frame)]), timeout_ms)?
+    // Without an object, a new document has taken the place of the one that kept it.
+    let found = std.json.decode<ObjectReply>(reply) ?? fail cdp_context_lost()
+    let object = json_object([str_field("objectId", found.result.objectId)])
+    let r = try cdp_command<NodeReply>(session, "DOM.describeNode", object, timeout_ms)
+    Browser.tell(session, "Runtime.releaseObject", object)?
+    match move r {
+        .Ok(described) => described.node.frameId ?? "",
+        .Err(.Protocol { detail, .. }) if detail != PAGE_CLOSED && detail != PAGE_CRASHED => fail cdp_context_lost(),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn cdp_frame_in(session: str, scope: u64) -> str needs { Browser } fails { Error } {
+    let params = json_object([str_field("expression", "document.documentElement"), num_field("contextId", scope)])
+    let reply = cdp_call(session, "Runtime.evaluate", params, COMMAND_TIMEOUT_MS)?
+    let found = std.json.decode<ObjectReply>(reply) ?? fail cdp_context_lost()
+    let object = json_object([str_field("objectId", found.result.objectId)])
+    let described = try cdp_command<NodeReply>(session, "DOM.describeNode", object, COMMAND_TIMEOUT_MS)
+    Browser.tell(session, "Runtime.releaseObject", object)?
+    (described?).node.frameId ?? fail cdp_context_lost()
+}
+
+/// The node of the `<iframe>` that shows `frame`. `holder` is the session of the document around it.
+priv fn cdp_frame_owner(holder: str, frame: str) -> u64 needs { Browser } fails { Error } {
+    let ask = cdp_frame_owner_command(holder, frame)
+    let reply = cdp_call(holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
+    try { std.json.Cursor.new(reply).field("backendNodeId")?.as_u64()? } catch { bad => fail unexpected_reply(ask.method, bad) }
+}
+
+/// The object of the `<iframe>` that shows `frame`, in the document `holder` around it.
+priv fn cdp_frame_element(holder: str, frame: str) -> str needs { Browser } fails { Error } {
+    let ask = cdp_frame_owner_command(holder, frame)
+    let owner = cdp_call(holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
+    let node = try { std.json.Cursor.new(owner).field("backendNodeId")?.as_u64()? } catch { bad => fail unexpected_reply(ask.method, bad) }
+    cdp_resolve_node(holder, node)?.object
+}
+
+/// Asks for the object of the `<iframe>` that the reply to `cdp_frame_owner_command` names.
+priv fn cdp_node_command(session: str, owner: str) -> Option<Command> {
+    try {
+        let node = std.json.Cursor.new(owner).field("backendNodeId")?.as_u64()?
+        .Some(Command { session: session.clone(), method: "DOM.resolveNode", params: json_object([num_field("backendNodeId", node)]) })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Tells the object that the reply to `cdp_node_command` names which frame it shows, and then lets go of it.
+priv fn cdp_name_frame_commands(session: str, found: str, frame: str) -> Option<(Command, Command)> {
+    try {
+        let object = std.json.Cursor.new(found).field("object")?.field("objectId")?.as_str()?
+        let name_it = json_object([
+            str_field("functionDeclaration", NAME_FRAME_JS),
+            str_field("objectId", object),
+            json_field("arguments", json_array([json_object([str_field("value", frame)])])),
+            bool_field("returnByValue", true),
+        ])
+        .Some((
+            Command { session: session.clone(), method: "Runtime.callFunctionOn", params: name_it },
+            Command { session: session.clone(), method: "Runtime.releaseObject", params: json_object([str_field("objectId", object)]) },
+        ))
+    } catch { std.json.Bad { .. } => .None }
+}
