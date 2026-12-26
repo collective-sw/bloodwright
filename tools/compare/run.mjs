@@ -8,7 +8,7 @@
 // of the machine hits both. Any failed test stops the comparison.
 
 import { spawnSync } from "node:child_process"
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { cpus, loadavg } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -29,6 +29,10 @@ const blood = join(work, "blood")
 const playwright = join(work, "playwright")
 const bodyTimes = join(work, "body-times")
 
+// Blood keeps what it builds outside the project. A cache of its own can be emptied without touching the user's.
+const cache = join(work, "blood-cache")
+process.env.BLOOD_CACHE_DIR = cache
+
 function command(cwd, program, args, env = {}) {
   const start = process.hrtime.bigint()
   const done = spawnSync(program, args, { cwd, env: { ...process.env, ...env }, encoding: "utf8" })
@@ -46,6 +50,15 @@ function runBlood(file, tests, env = {}) {
   return { ms, bodies: bodies(out) }
 }
 
+/** Empties the build store. The fetched packages and the toolchain stay, as on a machine that has them. */
+function emptyBuildStore() {
+  const drop = (folder, keep) => {
+    for (const name of readdirSync(folder)) if (!keep.includes(name)) rmSync(join(folder, name), { recursive: true, force: true })
+  }
+  drop(cache, ["v1", "toolchain"])
+  drop(join(cache, "v1"), ["pkgs"])
+}
+
 /** One timed `npx playwright test`. */
 function runPlaywright(file, tests, args = []) {
   rmSync(bodyTimes, { force: true })
@@ -57,7 +70,7 @@ function runPlaywright(file, tests, args = []) {
 
 // ---- Set up ---------------------------------------------------------------------------------
 
-for (const folder of [blood, playwright]) rmSync(folder, { recursive: true, force: true })
+for (const folder of [blood, playwright, cache]) rmSync(folder, { recursive: true, force: true })
 mkdirSync(work, { recursive: true })
 cpSync(join(here, "blood"), blood, { recursive: true })
 cpSync(join(project, "bloodwright"), join(blood, "bloodwright"), { recursive: true })
@@ -86,7 +99,7 @@ const note = (name, ...values) => results.set(name, [...(results.get(name) ?? []
 // The first run of each is not counted, except that of an empty build store.
 runPlaywright("one.spec.js", 1)
 for (let i = 0; i < runs; i++) {
-  rmSync(join(blood, ".blood"), { recursive: true, force: true })
+  emptyBuildStore()
   note("(a) one test, Bloodwright, first run with an empty build store", runBlood("one_tests.blood", 1).ms)
 }
 
@@ -132,14 +145,14 @@ for (let i = 0; i < runs; i++) {
 for (let i = 0; i < runs; i++) note("(b) body on a running browser, nothing else running, Bloodwright", ...runBlood("one_tests.blood", 1, shared).bodies)
 
 // What a person waits for who changes a test and runs it again.
+const edited = [join(blood, "login/login.blood"), join(playwright, "login.js")].map(file => ({ file, text: readFileSync(file, "utf8") }))
 for (let i = 0; i < runs; i++) {
   // A new text every time, because Blood also remembers what it built for earlier ones.
-  for (const file of [join(blood, "login/login.blood"), join(playwright, "login.js")]) {
-    writeFileSync(file, readFileSync(file, "utf8").replace(/login\.html(\?edit=\d+)?"/, `login.html?edit=${i}"`))
-  }
+  for (const { file, text } of edited) writeFileSync(file, text.replace(/login\.html"/, `login.html?edit=${i}"`))
   note("(d) one test after an edit, Bloodwright", runBlood("one_tests.blood", 1).ms)
   note("(d) one test after an edit, Playwright", runPlaywright("one.spec.js", 1).ms)
 }
+for (const { file, text } of edited) writeFileSync(file, text)
 
 // ---- Report ---------------------------------------------------------------------------------
 
