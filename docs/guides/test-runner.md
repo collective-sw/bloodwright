@@ -187,7 +187,7 @@ jobs:
           path: blob-report
 ```
 
-When all parts are done, put their folders into one and make a single report:
+When all parts are done, copy the contents of every `blob-report` into one folder, without subfolders for the parts. `actions/download-artifact` does so with `pattern: blob-*` and `merge-multiple: true`. Then make a single report:
 
 ```sh
 bloodwright-test merge-reports --reporter html all-blobs
