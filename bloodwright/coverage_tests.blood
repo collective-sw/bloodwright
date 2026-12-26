@@ -36,24 +36,37 @@ priv fn follow_ups(mut m: Mux, method: str, params: str) -> Vec<str> {
 @tag("unit")
 test "a followed session asks and answers by itself, and keeps only the replies" {
     let m = mux_new()
-    mux_change_page(mut m, "C1", .RawFollowed(Follow { css: false, anonymous: false }))
+    mux_change_page(mut m, "C1", .RawFollowed(Follow { page: "T1", css: false, anonymous: false }))
     assert follow_ups(mut m, "Debugger.scriptParsed", r#"{"scriptId":"7","url":"http://a/x.js"}"#) == [r#"{"id":1000000001,"method":"Debugger.getScriptSource","sessionId":"C1","params":{"scriptId":"7"}}"#]
     // Neither its own nor those that the library runs.
     assert follow_ups(mut m, "Debugger.scriptParsed", r#"{"scriptId":"8","url":"bloodwright-leaving"}"#).is_empty()
     assert follow_ups(mut m, "Debugger.scriptParsed", r#"{"scriptId":"9","url":""}"#).is_empty()
-    assert follow_ups(mut m, "Debugger.paused", "{}") == [
-        r#"{"id":1000000002,"method":"Profiler.takePreciseCoverage","sessionId":"C1","params":{}}"#,
-        r#"{"id":1000000003,"method":"Debugger.resume","sessionId":"C1","params":{}}"#,
-    ]
-    mux_keep_reply(mut m, 1_000_000_001, r#"{"id":1000000001,"result":{"scriptSource":"f()"}}"#)
-    mux_keep_reply(mut m, 1_000_000_002, r#"{"id":1000000002,"error":{"code":1,"message":"no"}}"#)
-    mux_keep_reply(mut m, 1_000_000_003, r#"{"id":1000000003,"result":{}}"#)
-    mux_keep_reply(mut m, 5, r#"{"id":5,"result":{}}"#)
+    assert follow_ups(mut m, "Debugger.paused", "{}") == [r#"{"id":1000000002,"method":"Profiler.takePreciseCoverage","sessionId":"C1","params":{}}"#]
+    assert mux_keep_reply(mut m, 1_000_000_001, r#"{"id":1000000001,"result":{"scriptSource":"f()"}}"#) == .None
+    assert mux_keep_reply(mut m, 1_000_000_002, r#"{"id":1000000002,"error":{"code":1,"message":"no"}}"#) == .Some(cdp_resume_command("C1"))
+    assert mux_keep_reply(mut m, 1_000_000_003, r#"{"id":1000000003,"result":{}}"#) == .None
+    assert mux_keep_reply(mut m, 5, r#"{"id":5,"result":{}}"#) == .None
     assert mux_keep_raw(mut m, "C1", r#"{"method":"Debugger.resumed","params":{}}"#)
     let frames = mux_take_events(mut m, "C1")
     assert frames.len() == 2
     assert cdp_kept_source(frames[0]).map { move kept => "${kept.0.scriptId} ${kept.0.url} ${kept.1}" } == .Some("7 http://a/x.js f()")
     assert cdp_kept_counts(frames[1]).is_empty() && cdp_kept_source(frames[1]).is_none()
+}
+
+@tag("unit")
+test "a page that is left goes on once all of its sessions have looked" {
+    let m = mux_new()
+    for (session, page, css) in [("C1", "T1", false), ("C2", "T1", true), ("C3", "T2", true)] {
+        mux_change_page(mut m, session, .RawFollowed(Follow { page: page.clone(), css, anonymous: false }))
+    }
+    let ids: Vec<u64> = []
+    for session in ["C1", "C2", "C3"] {
+        for (id, _) in mux_follow_up(mut m, session, "Debugger.paused", "{\"method\":\"Debugger.paused\",\"params\":{}}") { ids.push(id) }
+    }
+    assert ids.len() == 3
+    assert mux_keep_reply(mut m, ids[0], "{}") == .None
+    assert mux_keep_reply(mut m, ids[2], "{}") == .Some(cdp_resume_command("C3"))
+    assert mux_keep_reply(mut m, ids[1], "{}") == .Some(cdp_resume_command("C2"))
 }
 
 @tag("unit")

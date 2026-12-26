@@ -23,10 +23,11 @@ test "coverage can keep the documents that the page left" {
             page.run("dispatchEvent(new Event('beforeunload'))")?
             page.eval<u64>("used()")?
             page.goto("$base/")?
-            // The page goes by itself this time.
+            // The page goes by itself this time, and only after `run` has its answer: a document that is
+            // kept for its counts can be gone before it answers.
             page.goto("$base/covered?2")?
             page.eval<u64>("used()")?
-            page.run("location.href = '/covered?3'")?
+            page.run("setTimeout(() => { location.href = '/covered?3' }); undefined")?
             page.wait_for_url_glob("**/covered?3")?
             let scripts = page.stop_js_coverage()?
             assert uses(scripts) == [3, 1, 0]

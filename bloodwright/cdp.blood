@@ -594,6 +594,11 @@ priv fn read_news(method: str, event: std.json.Cursor, raw: str) -> News fails {
                 top: frame.str_or("parentId", "")?.is_empty()
             }
         },
+        "Page.lifecycleEvent" => {
+            let params = event.field("params")?
+            if params.str_or("name", "")? != "load" { return .Nothing }
+            .DocumentLoaded { loader: params.str_or("loaderId", "")? }
+        },
         "Page.downloadWillBegin" => {
             let params = event.field("params")?
             .DownloadBegun {
@@ -1939,7 +1944,8 @@ priv fn cdp_frame_owner(holder: str, frame: str) -> u64 needs { Browser } fails 
 /// The address of the script below, to know it among those of the page.
 priv const LEAVING_URL: str = "bloodwright-leaving"
 
-/// A document stops here before it is left. Then `cdp_follow_up` reads what it has counted, and lets it go.
+/// A document stops here before it is left. Then `cdp_follow_up` reads what it has counted, and
+/// `mux_keep_reply` lets it go.
 priv fn cdp_follow_documents(session: str) needs { Browser } fails { Error } {
     let _ = cdp_call(session, "Debugger.enable", "{}", COMMAND_TIMEOUT_MS)?
     let _ = cdp_call(session, "Page.enable", "{}", COMMAND_TIMEOUT_MS)?
@@ -1952,8 +1958,8 @@ priv fn cdp_follow_documents(session: str) needs { Browser } fails { Error } {
     )?
 }
 
-@derive(Copy, Eq, Show)
-priv struct Follow { css: bool, anonymous: bool }
+@derive(Eq, Show)
+priv struct Follow { page: str, css: bool, anonymous: bool }
 
 /// A command that an event of a followed session asks for. Its reply is kept as `kept` and `}` around it,
 /// unless that is empty.
@@ -1984,12 +1990,16 @@ priv fn cdp_follow_up(follow: Follow, method: str, event: str) -> Vec<FollowUp> 
             "Debugger.paused" => [
                 if follow.css { FollowUp { method: "CSS.takeCoverageDelta", params: "{}", kept: "{\"rules\":true,\"reply\":" } }
                 else { FollowUp { method: "Profiler.takePreciseCoverage", params: "{}", kept: "{\"counts\":true,\"reply\":" } },
-                FollowUp { method: "Debugger.resume", params: "{}", kept: "" },
             ],
             _ => [],
         }
     } catch { std.json.Bad { .. } => [] }
 }
+
+/// Whether a followed page stands still after this event, until `cdp_resume_command`.
+priv fn cdp_is_stop(method: str) -> bool { method == "Debugger.paused" }
+
+priv fn cdp_resume_command(session: str) -> Command { Command { session: session.clone(), method: "Debugger.resume", params: "{}" } }
 
 priv fn cdp_take_counts(session: str) -> Vec<ScriptRow> needs { Browser } fails { Error } {
     cdp_command<ScriptsReply>(session, "Profiler.takePreciseCoverage", "{}", COMMAND_TIMEOUT_MS)?.result

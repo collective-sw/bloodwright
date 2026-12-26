@@ -110,6 +110,7 @@ fn sit(name: str) -> Result<(), bloodwright.Error> needs { bloodwright.Test, std
     note("seats", "${info.parallel_index}") ?? ()
     note("workers", "${info.worker_index}") ?? ()
     std.sys.Clock.sleep(std.time.millis(150))
+    if is_there("stay-$name") { wait_for("go") }
     if is_there("fail-$name") && info.retry == 0 { return .Err(.Check { detail: "$name fails" }) }
     .Ok(())
 }

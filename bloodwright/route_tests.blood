@@ -176,6 +176,26 @@ test "a held request that nobody answers fails in time, also while a command wai
 }
 
 @tag("unit")
+test "a request can be held before Chrome says that it was sent" {
+    let early = paused("R", "POST", "http://h/a", "\"X-Mine\":\"1\"", ",\"networkId\":\"N\",\"resourceType\":\"Fetch\"")
+    let script = after_routes(1, [deliver([early]), deliver([sent("N", "POST", "http://h/a", ",\"type\":\"Fetch\"")]), evaluated(), evaluated()])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page().with_timeout(200)
+        page.route_manual("**/a")?
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        let request = page.next_route()?.request
+        assert request.resource_type() == "fetch" && request.header_value("x-mine")? == .Some("1")
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        // It gets no network headers while it is held, so nothing waits for them.
+        let began = Browser.now_ms()
+        let known = page.requests("**/a")?
+        assert known.len() == 1
+        let _ = known[0].all_headers()?
+        assert Browser.now_ms() == began
+    }
+}
+
+@tag("unit")
 test "a held request can go on to the routes before" {
     let script = after_routes(2, [deliver([paused("R", "GET", "http://h/a", "", ""), paused("Q", "GET", "http://h/a", "", "")])])
     provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {

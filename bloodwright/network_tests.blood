@@ -160,6 +160,20 @@ test "NetworkIdle waits 500 ms from the last end, and names what is running" {
 }
 
 @tag("unit")
+test "a document that has loaded is no longer on its way, also when Chrome does not say so" {
+    let script: Vec<Canned> = [deliver([sent("L1", "GET", "http://h/", ""), answered("L1", 200), sent("2", "GET", "http://h/a", ""), loaded("T1", "L1")]), evaluated(), deliver([ended("2")]), evaluated(), evaluated(), evaluated()]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page().with_timeout(700)
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        // What the document has asked for itself still counts.
+        assert message(try page.wait_for_load_state(.NetworkIdle)) == "wait_for_load_state .NetworkIdle: timed out after 700ms; 1 request was still running: GET http://h/a"
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        page.wait_for_load_state(.NetworkIdle)?
+        assert page.wait_for_response("http://h/")?.finished()? == .None
+    }
+}
+
+@tag("unit")
 test "a mouse or key event counts as something that happens" {
     let script = events_done("Mouse", 1)
     script.push(evaluated())

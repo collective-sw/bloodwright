@@ -243,3 +243,21 @@ test "a cover that comes between the press and the release keeps the click from 
         context.close()?
     }
 }
+
+/// What the guard says of the move to a frame.
+fn reached(answer: bool) -> Canned { Canned { method: "Runtime.evaluate", events: [], result: "{\"result\":{\"type\":\"boolean\",\"value\":$answer}}" } }
+
+@tag("unit")
+test "the mouse moves again until a frame gets it, and not for ever" {
+    let script: Vec<Canned> = [reached(false), canned("Input.dispatchMouseEvent"), reached(false), canned("Input.dispatchMouseEvent"), reached(true)]
+    for _ in 0..200 { script.push(reached(false)); script.push(canned("Input.dispatchMouseEvent")) }
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let wait = wait_start("click", "", 5_000)
+        let mouse = MouseAt { x: 3.0, y: 4.0, button: .Left, held: 0 }
+        enter_frame(wait, "S1", mouse)?
+        assert params_of("Input.dispatchMouseEvent")?.len() == 2
+        let began = Browser.now_ms()
+        enter_frame(wait, "S1", mouse)?
+        assert Browser.now_ms() - began == ENTER_MS
+    }
+}

@@ -109,6 +109,7 @@ priv fn record_news(mut pages: Vec<PageState>, i: u64, news: News, now_ms: u64) 
             .RequestAnswered(answer) => request_answered(mut owner.recorder.log, move answer),
             .RequestEnded { id, failure, raw } => request_over(mut owner.recorder.log, id, move failure, move raw, now_ms),
             .HeadersTold { id, sent, raw } => headers_told(mut owner.recorder.log, id, sent, move raw),
+            .DocumentLoaded { loader } => document_loaded(mut owner.recorder.log, loader, now_ms),
             _ => {},
         }
         return

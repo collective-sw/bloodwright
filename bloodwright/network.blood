@@ -291,6 +291,13 @@ priv fn document_shown(mut t: Traffic, frame: str, loader: str, top: bool, now_m
     t.changed_ms = now_ms
 }
 
+/// A document that has loaded is no longer on its way. Now and then Chrome does not say so of the request
+/// that brought it, and a wait for that would never end. That request has the id of the loader.
+priv fn document_loaded(mut t: Traffic, loader: str, now_ms: u64) {
+    let .Some(i) = last_step(t, loader) else { return }
+    if t.exchanges[i].end is .Running { request_over(mut t, loader, .None, "", now_ms) }
+}
+
 /// Every request of the page so far that fits `pattern`, oldest first. Does not wait for more.
 ///
 /// The pattern is as in `route`; "**" is for all of them. Up to 1000 requests are remembered, over

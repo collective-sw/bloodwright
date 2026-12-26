@@ -139,7 +139,7 @@ priv fn start_coverage(p: Page, css: bool, anonymous: bool, follows: bool) needs
     }
     let session = cdp_attach(p.target)?
     errdefer detach_quietly(session)
-    Browser.change_page(session, if follows { .RawFollowed(Follow { css, anonymous }) } else { .RawSession(true) })
+    Browser.change_page(session, if follows { .RawFollowed(Follow { page: p.target.clone(), css, anonymous }) } else { .RawSession(true) })
     if css { cdp_start_css_coverage(session)? } else { cdp_start_js_coverage(session)? }
     if follows { cdp_follow_documents(session)? }
     Browser.change_page(p.session, .CoverageRuns(CoverageRun { css, session, anonymous, follows }))

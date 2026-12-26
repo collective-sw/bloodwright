@@ -457,10 +457,10 @@ EOF
     is "$(json "$work/out" 'd["stats"]["unexpected"]')" "1" "leaves the report whole"
     if grep -qF "Testing stopped early" "$work/err"; then ok "and says on the other stream that it stopped"; else wrong "and says on the other stream that it stopped"; fi
     fresh
-    touch "$state/fail-a" "$state/fail-b" "$state/fail-c" "$state/fail-d"
+    # The third begins before the runner has seen the second fail. It stays until it is stopped, so it never counts.
+    touch "$state/fail-a" "$state/fail-b" "$state/fail-c" "$state/fail-d" "$state/stay-c"
     run --max-failures 2 --workers 1 "seat >"
     has "  2 failed" "--max-failures counts the failures as they come"
-    # The third may have begun before the runner saw the second fail.
     if [ "$(notes seats | wc -w)" -lt 4 ]; then ok "and does not start the rest"; else wrong "and does not start the rest"; fi
 fi
 
