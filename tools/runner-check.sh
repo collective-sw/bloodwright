@@ -15,7 +15,7 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM
 mkdir "$work/state" "$work/tmp"
 export SHOP_STATE="$work/state" TMPDIR="$work/tmp"
-unset CI BLOODWRIGHT_ENDPOINT BLOODWRIGHT_OUTPUT BLOODWRIGHT_PROJECT FORCE_COLOR BLOODWRIGHT_UPDATE_SNAPSHOTS
+unset CI BLOODWRIGHT_ENDPOINT BLOODWRIGHT_OUTPUT BLOODWRIGHT_PROJECT FORCE_COLOR BLOODWRIGHT_UPDATE_SNAPSHOTS GITHUB_ACTIONS GITLAB_CI JENKINS_URL
 
 blood build runner.main -o "$work/bloodwright-test" >"$work/build.log" 2>&1 || { cat "$work/build.log" >&2; exit 1; }
 cp -R tools/runner-fixture "$work/shop"
