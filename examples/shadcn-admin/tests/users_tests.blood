@@ -1,0 +1,126 @@
+// The list of users and its three dialogs.
+
+namespace admin
+
+/// The texts of one column of the users table, from 0, once the table is there. They are read as they
+/// are in the document: the page shows "cashier" with a capital letter by its style alone.
+fn user_column(page: bloodwright.Page, n: u64) -> Vec<str> needs { bloodwright.Browser } fails { bloodwright.Error } {
+    page.locator("tbody tr").first().wait_for()?
+    [text.trim() for text in page.locator("tbody tr td:nth-child(${n + 1})").all_text_contents()?]
+}
+
+@tag("chrome")
+test "a user is invited by email with a role" {
+    provide { bloodwright.ChromeTest } {
+        app_test("a user is invited by email with a role") { page => try {
+            page.goto("/users")?
+            page.by_role("button").named("Invite User").click()?
+            let dialog = page.by_role("dialog").named("Invite User")
+            dialog.by_role("button").named("Invite").click()?
+            dialog.by_text("Please enter an email to invite.").expect(.Visible)?
+            dialog.by_text("Role is required.").expect(.Visible)?
+
+            dialog.by_label("Email").fill("grace@example.com")?
+            dialog.by_role("combobox").click()?
+            page.by_role("option").named("Manager").click()?
+            dialog.by_label("Description (optional)").fill("Welcome to the team")?
+            dialog.by_role("button").named("Invite").click()?
+
+            dialog.expect(.Hidden)?
+            toast(page).expect(.ContainsText("\"email\": \"grace@example.com\""))?
+            toast(page).expect(.ContainsText("\"role\": \"manager\""))?
+            toast(page).expect(.ContainsText("\"desc\": \"Welcome to the team\""))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "a user is deleted only after their username is typed" {
+    provide { bloodwright.ChromeTest } {
+        app_test("a user is deleted only after their username is typed") { page => try {
+            page.goto("/users")?
+            let username = user_column(page, 1)?[0].clone()
+            page.locator("tbody tr").first().by_role("button").named("Open menu").click()?
+            page.by_role("menuitem").named("Delete").click()?
+
+            let dialog = page.by_role("alertdialog")
+            dialog.expect(.ContainsText(username.clone()))?
+            let delete = dialog.by_role("button").named("Delete")
+            delete.expect(.Disabled)?
+            dialog.by_placeholder("Enter username to confirm deletion.").fill("somebody else")?
+            delete.expect(.Disabled)?
+            dialog.by_placeholder("Enter username to confirm deletion.").fill(username.clone())?
+            delete.click()?
+            dialog.expect(.Hidden)?
+            toast(page).expect(.ContainsText("The following user has been deleted:"))?
+            toast(page).expect(.ContainsText("\"username\": \"$username\""))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the form for a new user checks every field and both passwords" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the form for a new user checks every field and both passwords") { page => try {
+            page.goto("/users")?
+            page.by_role("button").named("Add User").click()?
+            let dialog = page.by_role("dialog").named("Add New User")
+            let save = dialog.by_role("button").named("Save changes")
+            save.click()?
+            for message in ["First Name is required.", "Last Name is required.", "Username is required.", "Email is required.", "Phone number is required.", "Role is required.", "Password is required."] {
+                dialog.by_text(message).expect(.Visible)?
+            }
+
+            dialog.by_placeholder_exact("John").fill("Ada")?
+            dialog.by_placeholder_exact("Doe").fill("Lovelace")?
+            dialog.by_placeholder_exact("john_doe").fill("ada")?
+            dialog.by_placeholder("john.doe@gmail.com").fill("ada@example.com")?
+            dialog.by_placeholder("+123456789").fill("+441234567890")?
+            dialog.by_role("combobox").click()?
+            page.by_role("option").named_exact("Admin").click()?
+            let password = dialog.by_placeholder("e.g., S3cur3P@ssw0rd").first()
+            let again = dialog.by_placeholder("e.g., S3cur3P@ssw0rd").last()
+            again.expect(.Disabled)?
+
+            password.fill("short")?
+            save.click()?
+            dialog.by_text("Password must be at least 8 characters long.").expect(.Visible)?
+            password.fill("longenough")?
+            save.click()?
+            dialog.by_text("Password must contain at least one number.").expect(.Visible)?
+            password.fill("longenough1")?
+            again.fill("longenough2")?
+            save.click()?
+            dialog.by_text("Passwords don't match.").expect(.Visible)?
+
+            again.fill("longenough1")?
+            save.click()?
+            dialog.expect(.Hidden)?
+            toast(page).expect(.ContainsText("\"username\": \"ada\""))?
+            toast(page).expect(.ContainsText("\"role\": \"admin\""))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "users are filtered by role, and by a part of their username" {
+    provide { bloodwright.ChromeTest } {
+        app_test("users are filtered by role, and by a part of their username") { page => try {
+            page.goto("/users")?
+            page.by_role("main").by_role("button").named("Role").click()?
+            page.by_role("option").named("Cashier").click()?
+            page.expect(.UrlMatching("role=.*cashier"))?
+            page.press("Escape")?
+            let roles = user_column(page, 6)?
+            assert roles.len() == 10
+            for role in roles { assert role == "cashier" }
+
+            let username = user_column(page, 1)?[0].clone()
+            page.by_placeholder("Filter users...").fill(username.clone())?
+            page.locator("tbody tr").expect(.Count(1))?
+            page.expect(.UrlMatching("username=$username"))?
+            page.by_role("button").named("Reset").click()?
+            page.locator("tbody tr").expect(.Count(10))?
+        } }?
+    }
+}

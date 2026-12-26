@@ -386,6 +386,10 @@ test "the title is read with one command" {
 }
 ```
 
+## Examples
+
+[`examples/shadcn-admin`](examples/shadcn-admin) has 38 tests of a real app: [shadcn-admin](https://github.com/satnaing/shadcn-admin), an admin dashboard built with React and shadcn/ui. They cover its tables, forms, dialogs, menus, command menu, themes and keyboard shortcuts, and run in about 8 seconds. A script fetches and builds the app, and the tests run against it on your machine.
+
 ## Run the tests of this repository
 
 Run everything from the root of the repository. The library is in `bloodwright/`. The `e2e/` package uses it the way your own package would.

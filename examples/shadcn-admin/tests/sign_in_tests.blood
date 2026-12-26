@@ -1,0 +1,126 @@
+// The pages for signing in and out. The app has no server: it waits two seconds and lets anyone in.
+
+namespace admin
+
+@tag("chrome")
+test "sign in asks for an email and a password" {
+    provide { bloodwright.ChromeTest } {
+        app_test("sign in asks for an email and a password") { page => try {
+            page.goto("/sign-in")?
+            page.by_role("button").named_exact("Sign in").click()?
+            page.by_text("Please enter your email.").expect(.Visible)?
+            page.by_text("Please enter your password.").expect(.Visible)?
+
+            page.by_label("Email").fill("ada@example.com")?
+            page.by_label("Password").fill("short")?
+            page.by_role("button").named_exact("Sign in").click()?
+            page.by_text("Please enter your email.").expect(.Hidden)?
+            page.by_text("Password must be at least 7 characters long.").expect(.Visible)?
+            page.expect(.UrlGlob("**/sign-in"))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the password can be shown and hidden again" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the password can be shown and hidden again") { page => try {
+            page.goto("/sign-in")?
+            let password = page.by_placeholder("********")
+            password.fill("correct horse")?
+            password.expect(.AttrIs("type", "password"))?
+            page.by_role("button").named("Show password").click()?
+            password.expect(.AttrIs("type", "text"))?
+            password.expect(.Value("correct horse"))?
+            page.by_role("button").named("Hide password").click()?
+            password.expect(.AttrIs("type", "password"))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "a user who signs in reaches the dashboard" {
+    provide { bloodwright.ChromeTest } {
+        app_test("a user who signs in reaches the dashboard") { page => try {
+            // The clock of the page is ours, so the two seconds of the app take no time.
+            page.clock().install()?
+            page.goto("/sign-in")?
+            page.by_label("Email").fill("ada@example.com")?
+            page.by_label("Password").fill("correct horse")?
+            page.by_label("Password").press("Enter")?
+            toast(page).expect(.ContainsText("Signing in..."))?
+            page.by_role("button").named_exact("Sign in").expect(.Disabled)?
+
+            page.clock().fast_forward(2_000)?
+            toast(page).expect(.ContainsText("Welcome back, ada@example.com!"))?
+            page.expect(.Url("$APP/"))?
+            page.by_role("heading").named("Dashboard").expect(.Visible)?
+            // The app keeps its token in a cookie.
+            let cookies = page.context().cookies()?
+            assert cookies.len() == 1
+            assert cookies[0].value.contains("mock-access-token")
+        } }?
+    }
+}
+
+@tag("chrome")
+test "signing out needs a yes and leads to the sign in page" {
+    provide { bloodwright.ChromeTest } {
+        app_test("signing out needs a yes and leads to the sign in page") { page => try {
+            page.goto("/tasks")?
+            page.by_role("banner").by_role("button").named_exact("SN").click()?
+            page.by_role("menuitem").named("Sign out").click()?
+
+            let dialog = page.by_role("alertdialog")
+            dialog.expect(.ContainsText("Are you sure you want to sign out?"))?
+            dialog.by_role("button").named("Cancel").click()?
+            dialog.expect(.Hidden)?
+            page.expect(.UrlGlob("**/tasks"))?
+
+            page.by_role("banner").by_role("button").named_exact("SN").click()?
+            page.by_role("menuitem").named("Sign out").click()?
+            page.by_role("alertdialog").by_role("button").named("Sign out").click()?
+            // The app remembers where the user was.
+            page.expect(.UrlMatching("/sign-in\\?redirect=.*tasks"))?
+            page.by_role("heading").named("Shadcn Admin").expect(.Visible)?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the code of six digits is typed into one field" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the code of six digits is typed into one field") { page => try {
+            page.goto("/otp")?
+            let verify = page.by_role("button").named("Verify")
+            verify.expect(.Disabled)?
+            page.by_role("textbox").press_sequentially("12345")?
+            verify.expect(.Disabled)?
+            page.by_role("textbox").press_sequentially("6")?
+            verify.expect(.Enabled)?
+            verify.click()?
+            toast(page).expect(.ContainsText("\"otp\": \"123456\""))?
+            page.expect(.Url("$APP/"))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the pages for signing in, signing up and a lost password link to each other" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the pages for signing in, signing up and a lost password link to each other") { page => try {
+            page.goto("/sign-in")?
+            page.by_role("link").named("Sign Up").click()?
+            page.expect(.UrlGlob("**/sign-up"))?
+            page.by_text("Create an account").first().expect(.Visible)?
+            page.by_role("link").named("Sign In").click()?
+            page.expect(.UrlGlob("**/sign-in"))?
+            page.by_role("link").named("Forgot password?").click()?
+            page.expect(.UrlGlob("**/forgot-password"))?
+            page.by_role("button").named("Continue").click()?
+            page.by_text("Please enter your email.").expect(.Visible)?
+            page.go_back()?
+            page.expect(.UrlGlob("**/sign-in"))?
+        } }?
+    }
+}

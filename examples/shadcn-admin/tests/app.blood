@@ -1,0 +1,23 @@
+// What every test of the app shares.
+
+namespace admin
+
+/// Where the app is served. `bloodwright.config.json` starts `vite preview` at this address.
+const APP: str = "http://127.0.0.1:4173"
+
+/// Runs `body` as a test on a page of the app. A relative address such as "/tasks" starts at `APP`.
+///
+/// The app asks Google for its fonts. Those requests are stopped, so a test never leaves this machine.
+fn app_test(name: str, body: bloodwright.Page -> Result<(), bloodwright.Error>)
+    needs { bloodwright.Test, bloodwright.Browser, std.sys.Fs, std.r#test.Asserts } fails { bloodwright.Error }
+{
+    let options = bloodwright.TestOptions { context: bloodwright.ContextOptions { base_url: APP } }
+    bloodwright.page_test(name, options) { page => try {
+        page.context().route("https://fonts.googleapis.com/**", .Abort)?
+        page.context().route("https://fonts.gstatic.com/**", .Abort)?
+        body(page)?
+    } }?
+}
+
+/// The newest message that the app shows in the corner.
+fn toast(page: bloodwright.Page) -> bloodwright.Locator { page.locator("[data-sonner-toast]").first() }

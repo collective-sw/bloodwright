@@ -1,0 +1,224 @@
+// What is around every page: the sidebar, the command menu, the theme, and the pages without a table.
+
+namespace admin
+
+fn sidebar(page: bloodwright.Page) -> bloodwright.Locator { page.locator("[data-slot=sidebar][data-state]") }
+
+@tag("chrome")
+test "the sidebar leads to every page" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the sidebar leads to every page") { page => try {
+            page.goto("/")?
+            for (link, heading, address) in [("Tasks", "Tasks", "/tasks"), ("Apps", "App Integrations", "/apps"), ("Chats", "Inbox", "/chats"), ("Users", "User List", "/users"), ("Dashboard", "Dashboard", "/")] {
+                sidebar(page).by_role("link").named(link).click()?
+                page.by_role("main").by_role("heading").named(heading).first().expect(.Visible)?
+                page.expect(.Url("$APP$address"))?
+            }
+            // A group opens to show its links.
+            sidebar(page).by_role("link").named("Appearance").expect(.Hidden)?
+            sidebar(page).by_role("button").named("Settings").click()?
+            sidebar(page).by_role("link").named("Appearance").click()?
+            page.expect(.UrlGlob("**/settings/appearance"))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the command menu opens from the keyboard and goes to a page" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the command menu opens from the keyboard and goes to a page") { page => try {
+            page.goto("/")?
+            page.by_role("main").by_role("heading").named("Dashboard").expect(.Visible)?
+            page.press("Meta+k")?
+            let menu = page.by_role("dialog")
+            let search = menu.by_placeholder("Type a command or search...")
+            search.expect(.Focused)?
+
+            search.fill("no page is called this")?
+            menu.by_text("No results found.").expect(.Visible)?
+            search.fill("user")?
+            menu.by_role("option").expect(.Count(1))?
+            page.press("Enter")?
+            menu.expect(.Hidden)?
+            page.expect(.UrlGlob("**/users"))?
+
+            // The button in the header opens the same menu, and it also sets the theme.
+            page.by_role("banner").by_role("button").named("Search").click()?
+            search.fill("dark")?
+            menu.by_role("option").named("Dark").click()?
+            page.locator("html").expect(.ContainsClass("dark"))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the theme is set in the header and stays after a reload" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the theme is set in the header and stays after a reload") { page => try {
+            page.goto("/tasks")?
+            let html = page.locator("html")
+            html.expect(.ContainsClass("light"))?
+            page.by_role("button").named("Toggle theme").click()?
+            page.by_role("menuitem").named("Dark").click()?
+            html.expect(.ContainsClass("dark"))?
+            page.locator("body").expect(.Css("background-color", "oklch(0.129 0.042 264.695)"))?
+
+            page.reload()?
+            html.expect(.ContainsClass("dark"))?
+            page.by_role("button").named("Toggle theme").click()?
+            page.by_role("menuitem").named("Light").click()?
+            html.expect(.ContainsClass("light"))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "without a choice the theme is that of the system" {
+    provide { bloodwright.ChromeTest } {
+        app_test("without a choice the theme is that of the system") { page => try {
+            page.emulate_media(bloodwright.Media { color_scheme: .Some(.Dark) })?
+            page.goto("/")?
+            page.locator("html").expect(.ContainsClass("dark"))?
+            // The page follows when the system changes while it is open.
+            page.emulate_media(bloodwright.Media { color_scheme: .Some(.Light) })?
+            page.locator("html").expect(.ContainsClass("light"))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the sidebar folds with its button and with the keyboard" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the sidebar folds with its button and with the keyboard") { page => try {
+            page.goto("/")?
+            sidebar(page).expect(.AttrIs("data-state", "expanded"))?
+            page.by_role("banner").by_role("button").named("Toggle Sidebar").click()?
+            sidebar(page).expect(.AttrIs("data-state", "collapsed"))?
+            // Folded, a link is only its picture, and its name comes when the mouse is over it.
+            sidebar(page).by_role("link").named("Tasks").hover()?
+            page.by_role("tooltip").expect(.Text("Tasks"))?
+
+            page.press("Meta+b")?
+            sidebar(page).expect(.AttrIs("data-state", "expanded"))?
+            // The app keeps the state in a cookie for the next visit.
+            let cookies = page.context().cookies()?
+            assert [c.value.clone() for c in cookies if c.name == "sidebar_state"] == ["true"]
+        } }?
+    }
+}
+
+@tag("chrome")
+test "on a phone the sidebar is a sheet over the page" {
+    provide { bloodwright.ChromeTest } {
+        app_test("on a phone the sidebar is a sheet over the page") { page => try {
+            page.set_viewport(390, 844)?
+            page.goto("/")?
+            page.by_role("link").named_exact("Tasks").expect(.Hidden)?
+            page.by_role("banner").by_role("button").named("Toggle Sidebar").click()?
+            let sheet = page.by_role("dialog")
+            sheet.by_role("link").named_exact("Tasks").click()?
+            page.expect(.UrlGlob("**/tasks"))?
+            sheet.expect(.Hidden)?
+            page.by_role("heading").named("Tasks").expect(.Visible)?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the first Tab reaches the link that skips to the content" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the first Tab reaches the link that skips to the content") { page => try {
+            page.goto("/tasks")?
+            page.by_role("heading").named("Tasks").expect(.Visible)?
+            let skip = page.by_role("link").named("Skip to Main")
+            skip.expect_not(.InViewport)?
+            page.press("Tab")?
+            skip.expect(.Focused)?
+            skip.expect(.InViewport)?
+            page.press("Enter")?
+            page.expect(.UrlGlob("**/tasks#content"))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "an address that does not exist gets the 404 page" {
+    provide { bloodwright.ChromeTest } {
+        app_test("an address that does not exist gets the 404 page") { page => try {
+            page.goto("/no/such/page")?
+            page.by_role("heading").expect(.Text("404"))?
+            page.by_text("Oops! Page Not Found!").expect(.Visible)?
+            page.by_role("button").named("Back to Home").click()?
+            page.expect(.Url("$APP/"))?
+            page.by_role("main").by_role("heading").named("Dashboard").expect(.Visible)?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the tabs of the dashboard change with a click and with the arrow keys" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the tabs of the dashboard change with a click and with the arrow keys") { page => try {
+            page.goto("/")?
+            let overview = page.by_role("tab").named("Overview")
+            let analytics = page.by_role("tab").named("Analytics")
+            overview.expect(.AttrIs("aria-selected", "true"))?
+            page.by_role("tabpanel").expect(.Name("Overview"))?
+            page.by_role("tabpanel").expect(.ContainsText("Total Revenue"))?
+            page.by_role("tab").named("Reports").expect(.Disabled)?
+
+            analytics.click()?
+            page.by_role("tabpanel").expect(.Name("Analytics"))?
+            // The app calls these tabs vertical, so the keys are up and down.
+            analytics.press("ArrowUp")?
+            overview.expect(.Focused)?
+            page.by_role("tabpanel").expect(.Name("Overview"))?
+            // The arrows pass over the two tabs that are turned off and come around.
+            overview.press("ArrowUp")?
+            analytics.expect(.Focused)?
+            page.by_role("tabpanel").expect(.Name("Analytics"))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "apps are found by name and by whether they are connected" {
+    provide { bloodwright.ChromeTest } {
+        app_test("apps are found by name and by whether they are connected") { page => try {
+            page.goto("/apps")?
+            let apps = page.by_role("main").by_role("listitem")
+            apps.first().wait_for()?
+            let all = apps.count()?
+            assert all > 10
+
+            page.by_placeholder("Filter apps...").fill("git")?
+            apps.expect(.Count(2))?
+            apps.by_role("heading").expect(.Texts(["GitHub", "GitLab"]))?
+            page.expect(.UrlGlob("**/apps?filter=git"))?
+            page.by_placeholder("Filter apps...").fill("")?
+            apps.expect(.Count(all))?
+
+            page.by_role("combobox").first().click()?
+            page.by_role("option").named_exact("Connected").click()?
+            let connected = bloodwright.poll({ n => n > 0 && n < all }) { => apps.count()? }?
+            apps.by_role("button").named_exact("Connected").expect(.Count(connected))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "a chat is found by a name and opened" {
+    provide { bloodwright.ChromeTest } {
+        app_test("a chat is found by a name and opened") { page => try {
+            page.goto("/chats")?
+            page.by_text("Send a message to start a chat.").expect(.Visible)?
+            page.by_placeholder("Search chat...").fill("taylor")?
+            let chats = page.by_role("main").by_role("button").filter_has(page.locator("img"))
+            chats.expect(.Count(1))?
+            chats.click()?
+            page.by_text("Send a message to start a chat.").expect(.Hidden)?
+            page.by_placeholder("Type your messages...").filter_visible().fill("See you at ten")?
+            page.by_placeholder("Type your messages...").filter_visible().expect(.Value("See you at ten"))?
+        } }?
+    }
+}

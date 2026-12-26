@@ -1,0 +1,281 @@
+// The table of tasks: filters, sorting, pages, the drawer, the menus of a row and the bulk actions.
+// The hundred tasks are made up by the app, so a test reads what it needs from the page.
+
+namespace admin
+
+/// The rows of the body of the table, without the header.
+fn rows(page: bloodwright.Page) -> bloodwright.Locator { page.locator("tbody tr") }
+
+/// The texts of one column, from 0, on the page of the table that is shown.
+fn column(page: bloodwright.Page, n: u64) -> Vec<str> needs { bloodwright.Browser } fails { bloodwright.Error } {
+    rows(page).first().wait_for()?
+    [text.trim() for text in page.locator("tbody tr td:nth-child(${n + 1})").all_texts()?]
+}
+
+/// The title in a cell of the third column, where a label such as "Bug" stands on a line before it.
+fn title_of(cell: str) -> str {
+    let lines = cell.split("\n")
+    lines[lines.len() - 1].trim()
+}
+
+fn lower(cell: str) -> str { std.text.ascii_lower_str(title_of(cell)) }
+
+/// Waits until the line below the table says this. The app has the line twice, for wide and for narrow
+/// windows, and shows one of them.
+fn on_page(page: bloodwright.Page, line: str) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    page.by_text(line).filter_visible().expect(.Count(1))?
+}
+
+@tag("chrome")
+test "the table shows ten of a hundred tasks" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the table shows ten of a hundred tasks") { page => try {
+            page.goto("/tasks")?
+            page.by_role("heading").named("Tasks").expect(.Visible)?
+            rows(page).expect(.Count(10))?
+            on_page(page, "Page 1 of 10")?
+            page.by_role("button").named("Go to previous page").expect(.Disabled)?
+            for id in column(page, 1)? { assert id.starts_with("TASK-") }
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the filter finds one task by its ID and writes it into the address" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the filter finds one task by its ID and writes it into the address") { page => try {
+            page.goto("/tasks")?
+            let id = column(page, 1)?[3].clone()
+            let title = title_of(column(page, 2)?[3])
+            page.by_placeholder("Filter by title or ID...").fill(id)?
+            rows(page).expect(.Count(1))?
+            rows(page).expect(.ContainsText(title))?
+            page.expect(.UrlGlob("**/tasks?filter=$id"))?
+
+            // The address alone brings the same table back.
+            page.reload()?
+            page.by_placeholder("Filter by title or ID...").expect(.Value(id))?
+            rows(page).expect(.Count(1))?
+
+            page.by_placeholder("Filter by title or ID...").fill("no task has this title")?
+            page.by_role("cell").named("No results.").expect(.Visible)?
+            page.by_role("button").named("Reset").click()?
+            rows(page).expect(.Count(10))?
+            page.expect(.UrlGlob("**/tasks"))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the status filter keeps only the tasks of that status" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the status filter keeps only the tasks of that status") { page => try {
+            page.goto("/tasks")?
+            page.by_role("main").by_role("button").named("Status").first().click()?
+            page.by_role("option").named("Done").click()?
+            page.expect(.UrlMatching("status=.*done"))?
+            page.press("Escape")?
+            for status in column(page, 3)? { assert status == "Done" }
+
+            page.by_role("main").by_role("button").named("Status").first().click()?
+            page.by_role("option").named("Canceled").click()?
+            page.press("Escape")?
+            page.expect(.UrlMatching("status=.*done.*canceled"))?
+            for status in column(page, 3)? { assert status == "Done" || status == "Canceled" }
+
+            page.by_role("button").named("Reset").click()?
+            on_page(page, "Page 1 of 10")?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "a column sorts up and down from the menu of its header" {
+    provide { bloodwright.ChromeTest } {
+        app_test("a column sorts up and down from the menu of its header") { page => try {
+            page.goto("/tasks")?
+            let header = page.by_role("columnheader").by_role("button").named("Title")
+            header.click()?
+            page.by_role("menuitem").named("Asc").click()?
+            rows(page).first().expect(.Visible)?
+            let up = column(page, 2)?
+            header.click()?
+            page.by_role("menuitem").named("Desc").click()?
+            let top = up[0].clone()
+            bloodwright.poll({ now => now != top }) { => column(page, 2)?[0].clone() }?
+            let down = column(page, 2)?
+            assert lower(up[0]) <= lower(up[9])
+            assert lower(down[0]) >= lower(down[9])
+            assert lower(up[0]) < lower(down[0])
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the pages of the table are walked with the buttons below it" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the pages of the table are walked with the buttons below it") { page => try {
+            page.goto("/tasks")?
+            let first = column(page, 1)?
+            page.by_role("button").named("Go to next page").click()?
+            on_page(page, "Page 2 of 10")?
+            page.expect(.UrlGlob("**/tasks?page=2"))?
+            assert column(page, 1)? != first
+
+            page.by_role("button").named("Go to last page").click()?
+            on_page(page, "Page 10 of 10")?
+            page.by_role("button").named("Go to next page").expect(.Disabled)?
+
+            // Twenty rows on a page make five pages, and the last page stays the last.
+            page.by_role("combobox").click()?
+            page.by_role("option").named("20").click()?
+            rows(page).expect(.Count(20))?
+            on_page(page, "Page 5 of 5")?
+            page.expect(.UrlGlob("**/tasks?page=5&pageSize=20"))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "a task is made in the drawer, which asks for all four fields" {
+    provide { bloodwright.ChromeTest } {
+        app_test("a task is made in the drawer, which asks for all four fields") { page => try {
+            page.goto("/tasks")?
+            page.by_role("button").named("Create").click()?
+            let drawer = page.by_role("dialog").named("Create Task")
+            drawer.by_role("button").named("Save changes").click()?
+            for message in ["Title is required.", "Please select a status.", "Please select a label.", "Please choose a priority."] {
+                drawer.by_text(message).expect(.Visible)?
+            }
+
+            drawer.by_label("Title").fill("Write the release notes")?
+            drawer.by_role("combobox").click()?
+            page.by_role("option").named("In Progress").click()?
+            drawer.by_role("radio").named("Feature").check()?
+            drawer.by_role("radio").named("High").check()?
+            drawer.by_role("radio").named("Feature").expect(.Checked)?
+            drawer.by_role("radio").named("Bug").expect(.Unchecked)?
+            drawer.by_role("button").named("Save changes").click()?
+
+            drawer.expect(.Hidden)?
+            for part in ["\"title\": \"Write the release notes\"", "\"status\": \"in progress\"", "\"label\": \"feature\"", "\"priority\": \"high\""] {
+                toast(page).expect(.ContainsText(part.clone()))?
+            }
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the menu of a row opens the task in the drawer" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the menu of a row opens the task in the drawer") { page => try {
+            page.goto("/tasks")?
+            let row = rows(page).nth(1)
+            let cell = row.locator("td").nth(2).text()?.trim()
+            row.by_role("button").named("Open menu").click()?
+            page.by_role("menuitem").named("Make a copy").expect(.Disabled)?
+            page.by_role("menuitem").named("Edit").click()?
+
+            let drawer = page.by_role("dialog").named("Update Task")
+            let title = drawer.by_label("Title").value()?
+            assert !title.is_empty() && cell.ends_with(title)
+            drawer.by_role("radio").checked(true).expect(.Count(2))?
+            drawer.by_role("button").named("Close").first().click()?
+            drawer.expect(.Hidden)?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "a task is deleted only after a yes" {
+    provide { bloodwright.ChromeTest } {
+        app_test("a task is deleted only after a yes") { page => try {
+            page.goto("/tasks")?
+            let id = column(page, 1)?[0].clone()
+            rows(page).first().by_role("button").named("Open menu").click()?
+            page.by_role("menuitem").named("Delete").click()?
+
+            let dialog = page.by_role("alertdialog")
+            dialog.by_role("heading").expect(.Text("Delete this task: $id ?"))?
+            dialog.expect(.ContainsText("This action cannot be undone."))?
+            dialog.by_role("button").named("Delete").click()?
+            dialog.expect(.Hidden)?
+            toast(page).expect(.ContainsText("The following task has been deleted:"))?
+            toast(page).expect(.ContainsText("\"id\": \"$id\""))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the chosen tasks get a new status from the bar at the bottom" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the chosen tasks get a new status from the bar at the bottom") { page => try {
+            page.clock().install()?
+            page.goto("/tasks")?
+            rows(page).nth(0).by_role("checkbox").check()?
+            rows(page).nth(2).by_role("checkbox").check()?
+            let bar = page.by_role("toolbar").named("Bulk actions for 2 selected tasks")
+            bar.expect(.Visible)?
+            page.by_role("checkbox").named("Select all").expect(.Indeterminate)?
+
+            bar.by_role("button").named("Update status").click()?
+            page.by_role("menuitem").named("Done").click()?
+            toast(page).expect(.ContainsText("Updating status..."))?
+            page.clock().fast_forward(2_000)?
+            toast(page).expect(.ContainsText("Status updated to \"done\" for 2 tasks."))?
+            // The choice is over, and the bar leaves with it.
+            bar.expect(.Hidden)?
+            page.by_role("checkbox").checked(true).expect(.Count(0))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "all tasks of a page are chosen at once, and deleting them needs the word DELETE" {
+    provide { bloodwright.ChromeTest } {
+        app_test("all tasks of a page are chosen at once, and deleting them needs the word DELETE") { page => try {
+            page.clock().install()?
+            page.goto("/tasks")?
+            page.by_role("checkbox").named("Select all").check()?
+            page.by_role("checkbox").named("Select row").checked(true).expect(.Count(10))?
+            page.by_role("button").named("Delete selected tasks").click()?
+
+            let dialog = page.by_role("alertdialog")
+            dialog.expect(.ContainsText("Delete 10 tasks"))?
+            let delete = dialog.by_role("button").named("Delete")
+            delete.expect(.Disabled)?
+            dialog.by_role("textbox").fill("delete")?
+            delete.expect(.Disabled)?
+            dialog.by_role("textbox").fill("DELETE")?
+            delete.click()?
+            toast(page).expect(.ContainsText("Deleting tasks..."))?
+            page.clock().fast_forward(2_000)?
+            toast(page).expect(.ContainsText("Deleted 10 tasks"))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "a CSV file is imported, and any other file is refused" {
+    provide { bloodwright.ChromeTest } {
+        app_test("a CSV file is imported, and any other file is refused") { page => try {
+            page.goto("/tasks")?
+            page.by_role("button").named("Import").click()?
+            let dialog = page.by_role("dialog").named("Import Tasks")
+            dialog.by_role("button").named("Import").click()?
+            dialog.by_text("Please upload a file.").expect(.Visible)?
+
+            // The files come from the memory of the test. Nothing is written to the disk.
+            dialog.by_label("File").set_input_file_data([bloodwright.FileData { name: "notes.txt", mime_type: "text/plain", bytes: b"not a table".to_vec() }])?
+            dialog.by_role("button").named("Import").click()?
+            dialog.by_text("Please upload csv format.").expect(.Visible)?
+
+            dialog.by_label("File").set_input_file_data([bloodwright.FileData { name: "tasks.csv", mime_type: "text/csv", bytes: b"id,title\nTASK-1,Water the plants\n".to_vec() }])?
+            dialog.by_role("button").named("Import").click()?
+            dialog.expect(.Hidden)?
+            toast(page).expect(.ContainsText("You have imported the following file:"))?
+            toast(page).expect(.ContainsText("\"name\": \"tasks.csv\""))?
+            toast(page).expect(.ContainsText("\"type\": \"text/csv\""))?
+        } }?
+    }
+}

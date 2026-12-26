@@ -1,0 +1,150 @@
+// The five forms of the settings. Each one shows what it would have sent.
+
+namespace admin
+
+@tag("chrome")
+test "the profile form wants a username, an email and real addresses" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the profile form wants a username, an email and real addresses") { page => try {
+            page.goto("/settings")?
+            let form = page.by_role("main").locator("form")
+            form.by_role("button").named("Update profile").click()?
+            form.by_text("Please enter your username.").expect(.Visible)?
+            form.by_text("Please select an email to display.").expect(.Visible)?
+
+            form.by_label("Username").fill("ada")?
+            form.by_role("combobox").named("Email").click()?
+            page.by_role("option").named("m@google.com").click()?
+            form.by_label("Bio").fill("I write the first programs.")?
+            form.by_role("button").named("Add URL").click()?
+            form.by_role("textbox").named("URLs").expect(.Count(3))?
+            form.by_role("textbox").named("URLs").last().fill("not an address")?
+            form.by_role("button").named("Update profile").click()?
+            form.by_text("Please enter a valid URL.").expect(.Visible)?
+
+            form.by_role("textbox").named("URLs").last().fill("https://example.com/ada")?
+            form.by_role("button").named("Update profile").click()?
+            toast(page).expect(.ContainsText("\"username\": \"ada\""))?
+            toast(page).expect(.ContainsText("\"email\": \"m@google.com\""))?
+            toast(page).expect(.ContainsText("\"value\": \"https://example.com/ada\""))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "a date of birth is picked from the calendar and a language from the list" {
+    provide { bloodwright.ChromeTest } {
+        app_test("a date of birth is picked from the calendar and a language from the list") { page => try {
+            // On this day the calendar opens on June 2027, whenever the test runs.
+            page.clock().set_fixed_time(bloodwright.epoch_ms("2027-06-20T12:00:00Z")?)?
+            page.goto("/settings/account")?
+            let form = page.by_role("main").locator("form")
+            form.by_label("Name").fill("Ada Lovelace")?
+
+            form.by_role("button").named("Pick a date").click()?
+            page.by_role("grid").expect(.Name("June 2027"))?
+            page.by_role("gridcell").by_role("button").named_matching("June 10th, 2027").click()?
+            form.by_role("button").named("Jun 10, 2027").expect(.Visible)?
+
+            form.by_role("combobox").named("Language").click()?
+            page.by_placeholder("Search language...").fill("ger")?
+            page.by_role("option").expect(.Count(1))?
+            page.by_role("option").named("German").click()?
+            form.by_role("combobox").named("Language").expect(.ContainsText("German"))?
+            page.press("Escape")?
+
+            form.by_role("button").named("Update account").click()?
+            toast(page).expect(.ContainsText("\"name\": \"Ada Lovelace\""))?
+            toast(page).expect(.ContainsText("\"language\": \"de\""))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the dark theme is chosen in the settings and stays after a reload" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the dark theme is chosen in the settings and stays after a reload") { page => try {
+            page.goto("/settings/appearance")?
+            let html = page.locator("html")
+            html.expect(.ContainsClass("light"))?
+            page.by_label("Font").select_option("manrope")?
+            // The radio itself is hidden behind a picture of the theme, so the picture gets the click.
+            page.by_role("radiogroup").locator("label").filter_text("Dark").click()?
+            page.by_role("radio").named("Dark").expect(.Checked)?
+            page.by_role("button").named("Update preferences").click()?
+            toast(page).expect(.ContainsText("\"theme\": \"dark\""))?
+            html.expect(.ContainsClass("dark"))?
+            html.expect(.ContainsClass("font-manrope"))?
+
+            page.reload()?
+            html.expect(.ContainsClass("dark"))?
+            html.expect(.ContainsClass("font-manrope"))?
+            page.by_role("radio").named("Dark").expect(.Checked)?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "switches flip, but not the one that is locked" {
+    provide { bloodwright.ChromeTest } {
+        app_test("switches flip, but not the one that is locked") { page => try {
+            page.goto("/settings/notifications")?
+            let form = page.by_role("main").locator("form")
+            form.by_role("button").named("Update notifications").click()?
+            form.by_text("Please select a notification type.").expect(.Visible)?
+
+            form.by_role("radio").named("Nothing").check()?
+            let marketing = form.by_role("switch").named("Marketing emails")
+            marketing.expect(.Unchecked)?
+            marketing.click()?
+            marketing.expect(.Checked)?
+            form.by_role("switch").named("Social emails").click()?
+            form.by_role("switch").named("Social emails").expect(.Unchecked)?
+            form.by_role("switch").named("Security emails").expect(.Disabled)?
+            form.by_role("switch").named("Security emails").expect(.Checked)?
+            form.by_role("checkbox").named("Use different settings for my mobile devices").check()?
+
+            form.by_role("button").named("Update notifications").click()?
+            for part in ["\"type\": \"none\"", "\"marketing_emails\": true", "\"social_emails\": false", "\"security_emails\": true", "\"mobile\": true"] {
+                toast(page).expect(.ContainsText(part.clone()))?
+            }
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the sidebar items are ticked, and one at least must stay" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the sidebar items are ticked, and one at least must stay") { page => try {
+            page.goto("/settings/display")?
+            let form = page.by_role("main").locator("form")
+            form.by_role("checkbox").checked(true).expect(.Count(2))?
+            form.by_role("checkbox").named("Recents").uncheck()?
+            form.by_role("checkbox").named("Home").uncheck()?
+            form.by_role("button").named("Update display").click()?
+            form.by_text("You have to select at least one item.").expect(.Visible)?
+
+            form.by_role("checkbox").named("Downloads").check()?
+            form.by_role("checkbox").named("Desktop").check()?
+            form.by_role("button").named("Update display").click()?
+            toast(page).expect(.ContainsText("\"downloads\""))?
+            toast(page).expect(.ContainsText("\"desktop\""))?
+            toast(page).expect_not(.ContainsText("\"home\""))?
+        } }?
+    }
+}
+
+@tag("chrome")
+test "the links at the side lead through the five settings pages" {
+    provide { bloodwright.ChromeTest } {
+        app_test("the links at the side lead through the five settings pages") { page => try {
+            page.goto("/settings")?
+            let side = page.by_role("main").by_role("navigation")
+            for name in ["Account", "Appearance", "Notifications", "Display", "Profile"] {
+                side.by_role("link").named(name).click()?
+                page.by_role("main").by_role("heading").level(3).first().expect(.Text(name.clone()))?
+            }
+            page.expect(.UrlGlob("**/settings"))?
+        } }?
+    }
+}
