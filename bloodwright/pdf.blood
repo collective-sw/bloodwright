@@ -42,6 +42,12 @@ pub fn Page.pdf_with(p: Page, options: PdfOptions) -> Pdf needs { Browser } fail
     if !(options.scale >= 0.1 && options.scale <= 2.0) {
         fail .Protocol { method: "pdf", detail: "a scale of ${options.scale} is not from 0.1 to 2" }
     }
+    let (width, height) = paper_size(options.paper)
+    let edges = options.margins
+    for size in [width, height, edges.top, edges.right, edges.bottom, edges.left] {
+        // This is false for NaN too, which would not even be JSON.
+        if !(size >= 0.0 && size <= 10_000.0) { fail .Protocol { method: "pdf", detail: "$size inches is no size for paper or a margin" } }
+    }
     let bytes = try { cdp_print(p.session, pdf_params(options))? } catch {
         // Chrome's words, under the name of our call.
         Error.Protocol { detail, .. } => fail .Protocol { method: "pdf", detail },
