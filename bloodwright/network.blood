@@ -304,7 +304,7 @@ priv fn document_loaded(mut t: Traffic, loader: str, now_ms: u64) {
 /// all navigations, until `forget_requests`.
 pub fn Page.requests(p: Page, pattern: str) -> Vec<Request> needs { Browser } fails { Error } {
     let wanted = read_pattern("requests", pattern)?
-    settle(p)?
+    settle_any(p)?
     [request_of(p, one) for one in Browser.exchanges(p.session, .Every(wanted.clone()))]
 }
 

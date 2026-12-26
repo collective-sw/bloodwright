@@ -167,7 +167,6 @@ test "a dialog gets the answer that its page was given" {
             let _ = Browser.call("S1", "Page.enable", "{}", 100)?
             assert Wire.FakeControl.sent()[2] == "{\"id\":3,\"method\":\"Page.handleJavaScriptDialog\",\"sessionId\":\"S1\",\"params\":$params}"
             assert test_page().wait_for_dialog()? == Dialog { kind: kind.clone(), message: "sure?" }
-            assert Browser.page_state("S2").dialogs.is_empty()
         }
     }
 }

@@ -147,7 +147,8 @@ test "steps are written in the order in which they began" {
     let context = Context { id: "C1", timeout_ms: 5000, options: ContextOptions {} }
     let tape = Tape { steps: [TapeStep { call: "Dialog.accept", number: 2 }, TapeStep { call: "Frame.click", number: 1 }], ..a_tape(TraceRecording {}) }
     let text = trace_text(context, tape)
-    assert (index_of(text, "Frame") ?? 0) < (index_of(text, "Dialog") ?? 0) && text.contains("Dialog")
+    assert text.contains("Frame") && text.contains("Dialog")
+    assert (index_of(text, "Frame") ?? 0) < (index_of(text, "Dialog") ?? 0)
 }
 
 @tag("unit")

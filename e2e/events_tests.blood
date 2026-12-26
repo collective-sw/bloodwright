@@ -128,6 +128,13 @@ test "every kind of page event comes through one call, once, in order" {
         assert refusal(try page.events(.Download)) == "events(.Download) failed: downloads are not in the log; use wait_for_download"
         assert refusal(try context.events(.Popup)) == "events(.Popup) failed: a context has no events of this kind"
         assert refusal(try page.clone().with_timeout(50).wait_for_event(.Worker)) == "wait_for_event(.Worker): timed out after 50ms; there was none"
+        // The log of a closed page can still be read, its requests too.
+        let answers = page.events(.Response)?.len()
+        let messages = page.events(.Console)?.len()
+        page.clone().close()?
+        assert page.events(.Console)?.len() == messages
+        assert page.events(.Response)?.len() == answers
+        assert page.events(.RequestFinished)?.len() == page.requests("**")?.len()
         context.close()?
     }
 }

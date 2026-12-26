@@ -27,8 +27,10 @@ test "click works on links over two lines, on what is inside, on labels and on f
         page.set_content("<p style='width: 300px; font: 16px monospace'>aaaaaaaaaaaaaaaaaaaaaaaa <a id=go>bbbb cccc</a> dddddddddddddd</p>$COUNT_CLICKS")?
         assert page.eval<u64>("go.getClientRects().length")? == 2
         page.locator("#go").click()?
+        assert page.eval<str>("clicks.join()")? == "go"
         page.set_content("<a id=go><div style='height: 40px'><img id=in width=30 height=30></div></a><label id=label><input id=box type=checkbox> I agree</label>$COUNT_CLICKS")?
         page.locator("#go").click()?
+        assert page.eval<u64>("clicks.length")? == 1
         page.locator("#box").click()?
         assert page.eval<bool>("box.checked")?
         page.by_text("I agree").click()?

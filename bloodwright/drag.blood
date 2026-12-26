@@ -62,7 +62,8 @@ priv fn drag_from(l: Locator, wait: Wait, mut to_wait: Wait, from: Probe, to_js:
     let hand = if from.session == l.session && !is_in_frame(l.session) { l.session.clone() } else { page.clone() }
     let held = MouseAt { x: from.x ?? 0.0, y: from.y ?? 0.0, button: .Left, held: 0 }
     let data: Option<str> = .None
-    try {
+    let pressed = false
+    let begun = try {
         let _ = Browser.take_events(page)
         if is_in_frame(from.session) {
             // This scrolls to the frame first.
@@ -72,9 +73,14 @@ priv fn drag_from(l: Locator, wait: Wait, mut to_wait: Wait, from: Probe, to_js:
             held.y += dy
         } else { cdp_mouse_move(hand, held.x, held.y)? }
         mouse_button(wait, hand, held, true, 1)?
+        pressed = true
         if far { carry(hand, from.session, wait, mut data, held.x + 6.0, held.y + 6.0)? }
-    } catch { e => fail during(wait, e, NO_REPLY) }
+    }
     // A failure must not leave the button down.
+    if begun is .Err(e) {
+        if pressed { release_quietly(wait, hand, held) }
+        fail during(wait, e, NO_REPLY)
+    }
     let r = try {
         let to = wait_ready(mut to_wait, l.session, to_js)?
         if is_in_frame(to.session) { show_in_window(to.session, to.x ?? 0.0, to.y ?? 0.0)? }

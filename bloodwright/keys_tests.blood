@@ -49,10 +49,8 @@ test "every printable ASCII character is a key that types itself" {
 test "any other name fails at once, lists the keys and sends nothing" {
     let known = "one character of a US keyboard, F1 to F12, or Enter, Tab, Escape, Backspace, Delete, Space, ArrowLeft, ArrowUp, ArrowRight, ArrowDown, Home, End, PageUp, PageDown"
     provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } {
-        for name in ["", "enter", "Return", "Control+a", "Shift+Tab", "ab", "é", "F0", "F13", "\n"] {
+        for name in ["", "enter", "Return", "ab", "é", "F0", "F13", "\n"] {
             let want = "press(${json_string(name)}): not a key; use $known"
-            // Combinations are keys since 0.2 for `Page.press`, and since 0.3 for `Locator.press`.
-            if name.contains("+") { continue }
             assert message(try test_page().press(name)) == want
             assert message(try test_page().locator("#q").press(name)) == want
         }

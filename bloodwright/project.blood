@@ -93,7 +93,9 @@ priv fn read_settings(json: str) -> ProjectSettings fails { Error, std.json.Bad 
                 let bypass = v.str_or("bypass", "")?
                 s.context.proxy = .Some(Proxy {
                     server: v.field("server")?.as_str()?,
-                    bypass: [host.trim().clone() for host in bypass.split(",") if !host.trim().is_empty()]
+                    bypass: [host.trim().clone() for host in bypass.split(",") if !host.trim().is_empty()],
+                    username: v.str_or("username", "")?,
+                    password: v.str_or("password", "")?,
                 })
             },
             "colorscheme" => {
@@ -260,6 +262,7 @@ priv fn laid_over(base: ContextOptions, top: ContextOptions) -> ContextOptions {
     if top.block_service_workers { c.block_service_workers = true }
     if top.strict_selectors { c.strict_selectors = true }
     if top.record_har != none.record_har { c.record_har = top.record_har.clone() }
+    if top.record_video != none.record_video { c.record_video = top.record_video.clone() }
     c
 }
 

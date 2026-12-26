@@ -203,11 +203,11 @@ pub fn Page.events(p: Page, kind: EventKind) -> Vec<Event> needs { Browser } fai
     match kind {
         .Request => [.Request(request.clone()) for request in p.requests("**")?],
         .Response => {
-            settle(p)?
+            settle_any(p)?
             [.Response(answer_of(one)) for one in Browser.exchanges(p.session, .Every(read_pattern("events", "**")?)) if one.status.is_some()]
         },
         .RequestFinished | .RequestFailed => {
-            settle(p)?
+            settle_any(p)?
             [traffic_event(p, kind, one) for one in Browser.exchanges(p.session, .Every(read_pattern("events", "**")?)) if ended_so(one, kind)]
         },
         .Download => fail .Protocol { method: "events(.Download)", detail: "downloads are not in the log; use wait_for_download" },

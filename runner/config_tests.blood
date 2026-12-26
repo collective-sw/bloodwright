@@ -53,7 +53,7 @@ test "a config error names the file and the place" {
     assert config_error(r#"{"webServer": {"command": "x", "port": 70000}}"#) == "c.json: webServer.port must be a port number"
     assert config_error(r#"{"repeatEach": 0}"#) == "c.json: repeatEach must be 1 or more"
     assert config_error("{nope").starts_with("c.json is not JSON")
-    assert config_error("[]").starts_with("c.json")
+    assert config_error("[]") == "c.json must hold one JSON object"
 }
 
 test "the command line wins over the project, and the project over the config" {

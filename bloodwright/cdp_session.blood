@@ -88,7 +88,7 @@ pub fn CdpSession.wait_for_event(s: CdpSession, method: str) -> CdpEvent needs {
                 fail .Protocol { method: "wait_for_event", detail: "the session is closed" }
             }
             if event.method != method { continue }
-            Browser.change_page(s.id, .RawBack(frames.slice(i + 1, frames.len()).clone()))
+            Browser.change_page(s.id, .RawBack(frames.slice(i + 1, frames.len())))
             return event
         }
         if Browser.now_ms() >= deadline {

@@ -62,7 +62,8 @@ test "pages that are open begin to keep their bodies with the first recording, a
         record_context(context, HarRecording { path: "/b.har" })?
         assert unsaved_recordings(context) == ["/a.har", "/b.har"]
         assert Wire.FakeControl.sent() == [r#"{"id":1,"method":"Network.configureDurableMessages","sessionId":"S1","params":{"maxTotalBufferSize":500000000,"maxResourceBufferSize":100000000}}"#]
-        assert message(try record_context(context, HarRecording { path: "/c.har", url: "" })) != ""
+        assert message(try record_context(context, HarRecording { path: "/c.har", url: "" })) == "record_har(\"\"): not a URL pattern; use one such as \"**/api/events\" or \"POST **/api/events\""
+        assert unsaved_recordings(context) == ["/a.har", "/b.har"]
     }
 }
 
