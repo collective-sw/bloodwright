@@ -354,3 +354,46 @@ test "a page that closes itself during a wait ends the wait" {
         context.close()?
     }
 }
+
+/// The name under which a document keeps what looks need, or nothing when it keeps none.
+const KIT_NAME_JS: str = "Object.getOwnPropertySymbols(window).map(key => key.description).find(name => name.startsWith('bloodwright.kit.')) ?? ''"
+
+@tag("chrome")
+test "a document is given what a look needs once, and a new document again" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<p id=p>one</p><button>Go</button>")?
+        assert page.eval<str>(KIT_NAME_JS)? == ""
+        assert page.locator("#p").text()? == "one"
+        let name = page.eval<str>(KIT_NAME_JS)?
+        assert name.starts_with("bloodwright.kit.")
+        // The looks that follow use what is there.
+        page.run("window.first = window[Symbol.for('$name')]")?
+        assert page.by_role("button").named("Go").text()? == "Go"
+        assert page.locator("p").count()? == 1
+        assert page.eval<bool>("first === window[Symbol.for('$name')]")?
+        page.goto("data:text/html,<p id=p>two</p>")?
+        assert page.eval<str>(KIT_NAME_JS)? == ""
+        assert page.locator("#p").text()? == "two"
+        assert page.eval<str>(KIT_NAME_JS)? == name
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a document that keeps nothing of ours is looked at all the same" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        assert page.locator("body").count()? == 1
+        let name = page.eval<str>(KIT_NAME_JS)?
+        page.goto("data:text/html,<p id=p>one</p><button onclick=\"p.textContent = 'two'\">Go</button>")?
+        page.run("Object.defineProperty(window, Symbol.for('$name'), { get: () => undefined, set() {} })")?
+        assert page.locator("#p").text()? == "one"
+        page.by_role("button").named("Go").click()?
+        assert page.locator("#p").text()? == "two"
+        assert page.eval<bool>("window[Symbol.for('$name')] === undefined")?
+        context.close()?
+    }
+}

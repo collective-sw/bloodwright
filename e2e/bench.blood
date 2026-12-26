@@ -12,10 +12,23 @@ const WAITS: u64 = 5
 
 const CLICKS: u64 = 20
 
+/// How many new documents get a first look.
+const DOCUMENTS: u64 = 50
+
 /// When the button that `click()` waits for is enabled.
 const ENABLED_MS: u64 = 700
 
 const SMALL_TESTS: u64 = 20
+
+/// How long the page of `STEPS_PAGE` takes to answer a click, and how many clicks it gets.
+const ANSWER_MS: u64 = 30
+const STEPS: u64 = 20
+
+/// A page that answers each click a little later, as one does that asks a server first.
+const STEPS_PAGE: str = r#"<button id="next">Next</button><p id="step">step 0</p>
+<script>let n = 0; next.onclick = () => setTimeout(() => { step.textContent = "step " + ++n }, 30)</script>"#
+
+const OWN_BROWSERS: u64 = 10
 
 const SMALL_FORM: str = r#"<form onsubmit="out.textContent = 'Hello, ' + user.value; return false"><input id="user"><button>Send</button></form><p id="out"></p>"#
 
@@ -88,7 +101,27 @@ fn measure() -> bool
         for _ in 0..ROUND_TRIPS { let _ = header.text()? }
         ok = row("text() of a present element, average of $ROUND_TRIPS", us_since(start) / ROUND_TRIPS, .Some(5_000))? && ok
 
-        // Between 0 and about 55 ms each, by how long before the next look the element appears.
+        // What a test does: each look asks for something else, and Chrome has not seen its script before.
+        start = std.sys.Clock.now()
+        for i in 0..ROUND_TRIPS { let _ = page.locator("header:not(.other$i)").text()? }
+        ok = row("text() with another locator each time, average of $ROUND_TRIPS", us_since(start) / ROUND_TRIPS, .Some(1_000))? && ok
+
+        start = std.sys.Clock.now()
+        for i in 0..ROUND_TRIPS { let _ = page.by_role("link").named_matching("keychain|never$i").text()? }
+        ok = row("text() by role and name, another locator each time, average of $ROUND_TRIPS", us_since(start) / ROUND_TRIPS, .Some(2_000))? && ok
+
+        // The first look in a document brings what the looks after it call. One round trip more.
+        let first: u64 = 0
+        for i in 0..DOCUMENTS {
+            page.goto("data:text/html,<p id=p>$i</p>")?
+            start = std.sys.Clock.now()
+            let _ = page.locator("#p").text()?
+            first += us_since(start)
+        }
+        ok = row("the first text() in a new document, average of $DOCUMENTS", first / DOCUMENTS, .Some(5_000))? && ok
+        page.goto(url)?
+
+        // The page sees the new element by itself, and the next look comes at once.
         let late: u64 = 0
         for i in 0..WAITS {
             start = std.sys.Clock.now()
@@ -102,14 +135,15 @@ fn measure() -> bool
         let go = page.locator("#go")
         start = std.sys.Clock.now()
         for _ in 0..CLICKS { go.click()? }
-        ok = row("click on a ready element, average of $CLICKS", us_since(start) / CLICKS, .Some(50_000))? && ok
+        // One frame of watching. Two are over the budget.
+        ok = row("click on a ready element, average of $CLICKS", us_since(start) / CLICKS, .Some(30_000))? && ok
 
         let q = page.locator("#q")
         start = std.sys.Clock.now()
         for i in 0..CLICKS { q.fill("text $i")? }
         ok = row("fill, average of $CLICKS", us_since(start) / CLICKS, .Some(50_000))? && ok
 
-        // The two frames that `click` watches the element for, and up to 20 ms before it looks.
+        // The frame that `click` watches the element for, from when the page sees that the button is enabled.
         late = 0
         for _ in 0..WAITS {
             start = std.sys.Clock.now()
@@ -119,15 +153,62 @@ fn measure() -> bool
         }
         ok = row("click() after a button is enabled, average of $WAITS", late / WAITS, .Some(60_000))? && ok
 
+        // What a test of an app does all the time: a click, and a wait for what the app then shows.
+        page.set_content(STEPS_PAGE)?
+        let next = page.locator("#next")
+        let step = page.locator("#step")
+        start = std.sys.Clock.now()
+        for i in 0..STEPS {
+            next.click()?
+            step.wait_for_text("step ${i + 1}")?
+        }
+        ok = row("click and wait for the answer, average of $STEPS, beyond the $ANSWER_MS ms of the page", (us_since(start) / STEPS).saturating_sub(ANSWER_MS * 1000), .None)? && ok
+
         start = std.sys.Clock.now()
         for i in 0..SMALL_TESTS { ok = small_test(i)? && ok }
         row("$SMALL_TESTS small tests on one browser", us_since(start), .Some(3_000_000))? && ok
     }
 }
 
+/// One small test with a browser of its own, as `blood test` runs each test. Returns the microseconds
+/// of the launch, of the test and of the stop.
+fn own_browser(i: u64) -> (u64, u64, u64)
+    needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { bloodwright.Error }
+{
+    let start = std.sys.Clock.now()
+    let launched: u64 = 0
+    let done: u64 = 0
+    provide { bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        launched = us_since(start)
+        if !small_test(i)? { fail .Check { detail: "the small test $i did not pass" } }
+        done = us_since(start)
+    }
+    (launched, done - launched, us_since(start) - done)
+}
+
+fn measure_own_browsers() -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { bloodwright.Error, std.sys.IoError }
+{
+    let launch: u64 = 0
+    let body: u64 = 0
+    let stop: u64 = 0
+    for i in 0..OWN_BROWSERS {
+        let (a, b, c) = own_browser(i)?
+        launch += a
+        body += b
+        stop += c
+    }
+    let ok = row("a browser of its own: launch, average of $OWN_BROWSERS", launch / OWN_BROWSERS, .None)?
+    ok = row("a browser of its own: one small test, average of $OWN_BROWSERS", body / OWN_BROWSERS, .None)? && ok
+    ok = row("a browser of its own: stop, average of $OWN_BROWSERS", stop / OWN_BROWSERS, .None)? && ok
+    row("a browser of its own: all of it, average of $OWN_BROWSERS", (launch + body + stop) / OWN_BROWSERS, .None)? && ok
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        try { if measure()? { 0 } else { 1 } } catch {
+        try { if measure()? && measure_own_browsers()? { 0 } else { 1 } } catch {
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bench: $path: ${kind.message()}"); 1 },
             e => { std.sys.Stdio.eprintln(e2e.failure_line("bench", e)); 1 },
         }

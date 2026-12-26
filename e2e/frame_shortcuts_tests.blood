@@ -143,3 +143,45 @@ test "a frame is tapped on a page with a touch screen" {
         }?
     }
 }
+
+/// A page with `/form` of the other site over the top of the window, and a button far below it. `cover()`
+/// makes a button above the frame. `bare()` takes that one away and goes back to the top, and is done when
+/// Chrome has drawn that.
+const NEST_UNDER: str = r#"<body style='margin:0'><iframe name=kid src='FAR/form' style='position:absolute; left:0; top:0; width:100%; height:650px; border:0'></iframe>
+<div style='height:3000px'></div><button id=low onclick='hits++'>low</button><script>window.hits = 0
+window.cover = () => {
+    const over = document.createElement('button')
+    over.id = over.textContent = 'over'
+    over.style = 'position:absolute; left:300px; top:200px; z-index:1'
+    over.onclick = () => hits++
+    document.body.append(over)
+}
+window.bare = () => {
+    document.querySelector('#over')?.remove()
+    scrollTo(0, 0)
+    hits = 0
+    return new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => done(true), 40))))
+}</script>"#
+
+// Which window gets the mouse, Chrome decides by what it has drawn. A click that comes too early lands in
+// the frame, and the button gets nothing of it but the release.
+@tag("chrome")
+test "a click lands on a button that was just made, or just scrolled to, where a frame of another site was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Nest, bloodwright.Wire.Launch(isolated()), bloodwright.Browser.Live } {
+        with_site() { port =>
+            let page = nest_page(port, NEST_UNDER)?
+            let frame = frame_of(page, "kid")?
+            for _ in 0..5u64 {
+                assert page.eval<bool>("bare()")?
+                assert frame.eval<u64>("got.length = 0")? == 0
+                page.run("cover()")?
+                page.locator("#over").click()?
+                assert page.eval<u64>("hits")? == 1
+                assert page.eval<bool>("bare()")?
+                page.locator("#low").click()?
+                assert page.eval<u64>("hits")? == 1
+                assert frame.eval<Vec<str>>("got.filter(what => !what.startsWith('mouseover'))")?.is_empty()
+            }
+        }?
+    }
+}

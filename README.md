@@ -313,16 +313,17 @@ blood build e2e.scraper.main -o scraper && ./scraper front-page.png
 
 ## Waiting rules
 
-Each action looks for its element, checks that it is ready, and looks again until it is: every 20 ms for `click` and `press`, and every 50 ms for the others. You never need to sleep.
+Each action looks for its element, checks that it is ready, and looks again until it is. Between two looks the page watches its own document, and the next look comes as soon as something in it changes. A change that this cannot see, such as one inside a frame or a shadow root, is found by the look that comes anyway: every 20 ms for `click` and `press`, and every 50 ms for the others. You never need to sleep.
 
 | Action | Waits until the element is there and |
 |---|---|
-| `click` | visible, enabled, at rest for two frames, and not covered by another element. Scrolls to it when it has to |
+| `click` | visible, enabled, at rest, and not covered by another element. Scrolls to it when it has to |
 | `fill` | visible, enabled and not `readonly` |
 | `press` | able to take the focus. It may be covered |
 | `text`, `attr`, `value` | nothing more |
 
 - **Enabled** means not `disabled`, and not inside something with `aria-disabled="true"`.
+- **At rest** means at the same place from one frame to the next. On a page that holds a frame of another site, the page is drawn once more before that. There Chrome decides by what it has drawn which of them gets the mouse.
 - **The error says what was wrong last:** `click locator("#go"): timed out after 5000ms; element was covered by <div#modal> (checked 151 times)`.
 - **What waiting cannot mend fails at once** with `Error.Selector`: several matches, a selector that is not valid, a `fill` of something that is not made for text, a `press` on something that cannot have the focus, or a key that does not exist.
 - **When the page changes at the last moment,** so that something else would get the click, that click is kept from the page and `click` tries again within the same time. If the page itself moves or covers the element in answer to the mouse button going down, as some menus do, the click is not repeated.
@@ -436,18 +437,23 @@ All numbers are from one machine: an Apple M4 with 10 cores, macOS, `chrome-head
 
 ### Single actions
 
-From `tools/bench.sh`, a release build, the middle one of three runs:
+From `tools/bench.sh`, a release build, the middle one of nine runs:
 
 | Action | Time |
 |---|---|
-| Launch Chrome and connect | 68 ms |
-| One command to Chrome and its reply | 0.05 ms |
-| New context and new page | 22 ms |
-| `goto` a small local page | 5 ms |
+| Launch Chrome and connect | 64 ms |
+| One command to Chrome and its reply | 0.06 ms |
+| New context and new page | 34 ms |
+| `goto` a small local page | 9 ms |
 | `text()` of an element that is there | 0.1 ms |
-| `fill` | 1.2 ms |
-| `click` on a ready button, which includes watching it for two frames | 33 ms |
-| Screenshot | 29 ms |
+| `text()` with a locator that the page has not seen before | 0.14 ms |
+| The first `text()` in a new document, which brings the script that looks call | 1.3 ms |
+| `fill` | 0.5 ms |
+| `click` on a ready button, which includes watching it for one frame | 17 ms |
+| A whole small test with a browser of its own: launch, fill, click, read, stop | 154 ms |
+| Screenshot | 23 ms |
+
+In a Linux container on the same machine, the small test with a browser of its own takes 69 ms, because Chrome starts and stops faster there. A click takes the same 17 ms.
 
 ### The same login test in Playwright
 

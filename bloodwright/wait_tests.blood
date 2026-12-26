@@ -34,6 +34,128 @@ test "a wait looks at once, then after 20, 20 and every 50 ms, and last at the d
     }
 }
 
+/// Every expression that was sent, oldest first.
+fn looks_sent() -> Vec<str> needs { Wire.FakeControl } fails { std.json.Bad } {
+    let all: Vec<str> = []
+    for frame in Wire.FakeControl.sent() { all.push(std.json.Cursor.new(frame).field("params")?.field("expression")?.as_str()?) }
+    all
+}
+
+@tag("unit")
+test "between two looks the page waits by itself, as long as the pause is and no longer than the time" {
+    // By the clock: 0, 20, 40, 90, 100. At the last look no time is left to wait in.
+    provide { std.sys.Clock.Test, Wire.Fake(always(MISSING, 5)), Browser.Live } {
+        let wait = wait_start("text", "it", 100)
+        assert message(try wait_ready(mut wait, "S1", "probe()")) == "text it: timed out after 100ms; element was missing (checked 5 times)"
+        assert looks_sent()? == [
+            "$PATIENT_JS(() => (probe()\n), 20, 100)",
+            "$PATIENT_JS(() => (probe()\n), 20, 80)",
+            "$PATIENT_JS(() => (probe()\n), 50, 60)",
+            "$PATIENT_JS(() => (probe()\n), 50, 10)",
+            "probe()",
+        ]
+    }
+    // A look that is to answer at once, a wait whose caller says how often to look, and one that has
+    // overlays to clear before each look.
+    provide { std.sys.Clock.Test, Wire.Fake(always(MISSING, 5)), Browser.Live } {
+        let once = wait_start("count", "it", 100)
+        assert wait_answer(mut once, "S1", "probe()")?.state == "missing"
+        let steady = Wait { steady: true, pause_ms: 100, ..wait_start("wait_for_function_with", "it", 100) }
+        assert (try wait_ready(mut steady, "S1", "probe()")).is_err()
+        let heeding = Wait { heeds: true, ..wait_start("click", "it", 20) }
+        assert (try wait_ready(mut heeding, "S1", "probe()")).is_err()
+        assert looks_sent()? == ["probe()", "probe()", "probe()", "probe()", "probe()"]
+    }
+}
+
+@tag("unit")
+test "what the page has waited is not paused again" {
+    let script = values([r#"{"count":0,"state":"missing","waited":20}"#, r#"{"count":0,"state":"missing","waited":5}"#, r#"{"state":"ready"}"#])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let wait = wait_start("text", "it", 5000)
+        let _ = wait_ready(mut wait, "S1", "probe()")?
+        // Nothing after the first look, and what was left of 20 ms after the second.
+        assert Browser.now_ms() == 15
+        assert wait.checks == 3
+    }
+    // A look that was ready leaves nothing to take off the pause of what follows it.
+    provide { std.sys.Clock.Test, Wire.Fake(values([r#"{"state":"ready","waited":20}"#])), Browser.Live } {
+        let wait = wait_start("click", "it", 5000)
+        let _ = wait_ready(mut wait, "S1", "probe()")?
+        wait_retry(mut wait, "the click went elsewhere")?
+        assert Browser.now_ms() == 20
+    }
+}
+
+@tag("unit")
+test "a page that waited until the time was over is looked at once more" {
+    let script = values([r#"{"count":0,"state":"missing","waited":7}"#, MISSING])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let wait = wait_start("text", "it", 0)
+        assert message(try wait_ready(mut wait, "S1", "probe()")) == "text it: timed out after 0ms; element was missing (checked 2 times)"
+        assert Browser.now_ms() == 0
+    }
+}
+
+@tag("unit")
+test "a document without its kit is given it, and the look is asked again" {
+    let script = values([r#"{"state":"no kit"}"#, r#"{"state":"ready"}"#])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let wait = wait_start("text", "it", 100)
+        let _ = wait_ready(mut wait, "S1", "probe()")?
+        // One look, and no pause for a page that could not answer yet.
+        assert wait.checks == 1 && Browser.now_ms() == 0
+        assert looks_sent()? == ["$PATIENT_JS(() => (probe()\n), 20, 100)", "(${kit_js()}, $PATIENT_JS(() => (probe()\n), 20, 100))"]
+    }
+}
+
+@tag("unit")
+test "a document that does not keep its kit gets the whole probe" {
+    let page = test_page()
+    let js = chain_js(page.by_label("a"), .One, LOOK_TEXT, "")
+    assert js == "$PROBE_HERE(\"label\", [\"part\",\"a\"], null, false, $LOOK_TEXT, \"\", ${KIT}?.roles)"
+    assert whole_js(js) == "$PROBE_JS(\"label\", [\"part\",\"a\"], null, false, $LOOK_TEXT, \"\", $ROLES_JS)"
+    assert whole_js(chain_js(page.locator("a"), .One, LOOK_TEXT, "")) == "$PROBE_JS(\"css\", \"a\", null, false, $LOOK_TEXT, \"\")"
+    assert whole_js("probe()") == "probe()"
+    // A name for each build of the two scripts.
+    assert KIT.len() == "globalThis[Symbol.for(\"bloodwright.kit.0123456789abcdef\")]".len()
+    let script = values([r#"{"state":"no kit"}"#, r#"{"state":"no kit"}"#, r#"{"state":"ready"}"#])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let wait = wait_start("text", "it", 0)
+        let _ = wait_ready(mut wait, "S1", js)?
+        assert wait.checks == 1
+        assert looks_sent()? == [js.clone(), "(${kit_js()}, $js)", whole_js(js)]
+    }
+}
+
+/// One wait on a page that never gets ready and waits by itself for a part of each pause, drawn at
+/// random. Holds when every look comes when its pause is over, no sooner and no later, and the wait
+/// ends at its deadline with a look that had no time left to wait in.
+fn keeps_pace(mut t: std.Tape) -> bool needs { Browser } {
+    let timeout = t.uint_span(0, 300)
+    let wait = Wait { pause_ms: if t.bool() { 20 } else { 50 }, ..wait_start("text", "it", timeout) }
+    loop {
+        wait.checks += 1
+        let begun = Browser.now_ms()
+        // What the page is given: the pause that follows the look, or what is left of the time.
+        let given = std.num.min(next_pause(wait), wait.deadline.saturating_sub(begun))
+        let waited = t.uint_span(0, given)
+        Browser.pause(waited) ?? return false
+        wait.waited_ms = waited
+        match try wait_retry(mut wait, "element was missing") {
+            .Ok(_) => if Browser.now_ms() != begun + given { return false },
+            .Err(e) => return e is .Timeout { .. } && given == 0 && Browser.now_ms() == wait.deadline,
+        }
+    }
+}
+
+@tag("unit")
+test "however long the page waits by itself, the looks keep their pace and the wait ends at its deadline" {
+    verify.property(name: "wait pace", seed: 20_261_229, trials: 400) { mut t =>
+        provide { std.sys.Clock.Test, Wire.Fake([]), Browser.Live } { keeps_pace(mut t) }
+    }
+}
+
 @tag("unit")
 test "a wait ends with the first probe that is ready" {
     let cases: Vec<(u64, u64)> = [(0, 0), (1, 20), (2, 40), (3, 90), (4, 140), (5, 190)]

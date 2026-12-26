@@ -192,7 +192,17 @@ test "what would weaken the browser is refused before it starts" {
 test "flags can be left out by name" {
     let flags = chrome_flags(LaunchOptions { ignore_default_args: ["--headless", "--disable-background-networking=x"], args: ["--headless=old"] }, "/p")
     assert !flags.contains("--headless=new") && !flags.contains("--disable-background-networking")
-    assert flags.contains("--headless=old") && flags.contains("--disable-component-update") && flags.contains("about:blank")
+    assert flags.contains("--headless=old") && flags.contains("--disable-component-update")
+}
+
+@tag("unit")
+test "Chrome opens no tab of its own, and a blank one when it is asked to open one" {
+    let flags = chrome_flags(LaunchOptions {}, "/p")
+    assert flags.contains("--no-startup-window") && !flags.contains("about:blank")
+    let with_tab = chrome_flags(LaunchOptions { ignore_default_args: ["--no-startup-window"], args: ["--lang=de"] }, "/p")
+    assert !with_tab.contains("--no-startup-window")
+    // The arguments of the user still come last.
+    assert with_tab[with_tab.len() - 2] == "about:blank" && with_tab[with_tab.len() - 1] == "--lang=de"
 }
 
 @tag("unit")

@@ -452,7 +452,7 @@ pub enum ElementState {
     Visible,
     /// Not visible, or not in the document any more.
     Hidden,
-    /// Visible and at the same place for two frames.
+    /// Visible and at the same place from one frame to the next.
     Stable,
     Enabled,
     Disabled,
@@ -481,14 +481,10 @@ pub fn ElementHandle.wait_for_state(h: ElementHandle, state: ElementState) needs
     expect_as(held(h, state != .Hidden), action, check, ExpectOptions {}, true)?
 }
 
-/// As the start of `LOOK_ACTIONABLE`: visible, and in one place for two frames.
-priv const LOOK_STABLE: str = r#"async (el, _, { hiddenWhy, boxOf, drawn }) => {
+/// As the start of `LOOK_ACTIONABLE`: visible, and in one place from one frame to the next.
+priv const LOOK_STABLE: str = r#"async (el, _, { hiddenWhy, atRest }) => {
   const detail = hiddenWhy(el);
   if (detail) return { state: "hidden", detail };
-  const box = () => Object.values(boxOf(el)).join(" ");
-  if (!await drawn(el)) return { state: "outside the window" };
-  const before = box(), then = document.timeline.currentTime;
-  do if (!await drawn(el)) return { state: "outside the window" }; while (document.timeline.currentTime === then);
-  if (!el.isConnected || !el.ownerDocument.defaultView) return { state: "removed" };
-  return box() === before ? {} : { state: "moving" };
+  const state = await atRest(el);
+  return state ? { state } : {};
 }"#
