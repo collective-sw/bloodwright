@@ -380,8 +380,8 @@ priv fn frame_is_at(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, held: 
 {
     let ask = cdp_metrics_command(held.holder)
     let metrics = plain_call(mux, held.holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
-    let blood = is_blood(mux)?
-    let hit = try { cdp_hit_command(held.holder, metrics, x, y, blood)? } catch { bad => fail unexpected_reply(ask.method, bad) }
+    let from_window = is_blood_browser(mux)?
+    let hit = try { cdp_hit_command(held.holder, metrics, x, y, from_window)? } catch { bad => fail unexpected_reply(ask.method, bad) }
     let found: str = match try plain_call(mux, held.holder, hit.method, hit.params, COMMAND_TIMEOUT_MS) {
         .Ok(found) => found,
         // There is nothing at all.
@@ -393,13 +393,13 @@ priv fn frame_is_at(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, held: 
 }
 
 /// Whether the browser is Blood Browser. It is asked once.
-priv fn is_blood(mux: std.sync.Shared<std.sync.Mutex<Mux>>) -> bool needs { Wire, std.sys.Clock } fails { Error } {
-    let told = std.sync.Shared.with_mutex(mux) { mut m => m.life.is_blood }
+priv fn is_blood_browser(mux: std.sync.Shared<std.sync.Mutex<Mux>>) -> bool needs { Wire, std.sys.Clock } fails { Error } {
+    let told = std.sync.Shared.with_mutex(mux) { mut m => m.life.is_blood_browser }
     if told is .Some(known) { return known }
     let ask = cdp_version_command()
-    let blood = cdp_tells_blood(plain_call(mux, ask.session, ask.method, ask.params, COMMAND_TIMEOUT_MS)?)
-    std.sync.Shared.with_mutex(mux) { mut m => m.life.is_blood = .Some(blood) }
-    blood
+    let found = cdp_names_blood_browser(plain_call(mux, ask.session, ask.method, ask.params, COMMAND_TIMEOUT_MS)?)?
+    std.sync.Shared.with_mutex(mux) { mut m => m.life.is_blood_browser = .Some(found) }
+    found
 }
 
 /// One command of the library's own, on the way to the command of a test. It leaves the questions
@@ -526,8 +526,11 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
     let news = cdp_news(method, frame)
     let now_ms = now / NS_PER_MS
     let answer = std.sync.Shared.with_mutex(mux) { mut m =>
-        let page = owner_of(m.life, session)
-        if m.tracer.on { tracer_hears(mut m, session, seen, news, exact_ms_of(now)) }
+        // Of a download, the browser tells the frame and not the session.
+        let known = if news is .DownloadBegun { id, frame: began_in, .. } { new_download_page(mut m, session, id, began_in) } else { Option.Some(session.clone()) }
+        let .Some(from) = known else { return Option<Answer>.None }
+        let page = owner_of(m.life, from)
+        if m.tracer.on { tracer_hears(mut m, from, seen, news, exact_ms_of(now)) }
         let needed = mux_hear(mut m, page, news.clone(), now_ms)
         if m.tracer.on && needed is .Some(wanted) { tracer_answers(mut m, session, wanted, exact_ms_of(now)) }
         needed

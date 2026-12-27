@@ -33,7 +33,7 @@ BLOODWRIGHT_CHROME="$(command -v blood-browser)" blood test
 
 For `bloodwright-test`, set `"channel": "blood-browser"` in `use`, for all tests or for one project.
 
-`args` takes the [flags of Blood Browser](https://bloodbrowser.context.dev/docs/flags) and not those of Chrome. It refuses to start with a flag that it does not know.
+`args` takes the [flags of Blood Browser](https://bloodbrowser.context.dev/docs/flags) and not those of Chrome. Bloodwright starts it with `serve --cdp`, which refuses a flag that it does not know.
 
 ## What is different
 

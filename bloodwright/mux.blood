@@ -216,6 +216,14 @@ priv fn mux_change_page(mut m: Mux, session: str, move change: PageChange) {
     change_state(mut m.pages[i], move change)
 }
 
+/// The page that begins the download `id`, or nothing when that is known already or no page has `frame`.
+priv fn new_download_page(mut m: Mux, session: str, id: str, frame: str) -> Option<str> {
+    let page = if session.is_empty() { life_page_of_frame(m.life, frame) ?? return .None } else { owner_of(m.life, session) }
+    let i = page_index(mut m, page)
+    let known = m.pages[i].downloads.any({ one => one.id == id }) || m.pages[i].taken_downloads.any({ one => one.id == id })
+    if known { .None } else { .Some(page) }
+}
+
 /// Takes in what an event of `session` says, and returns what must be answered, if anything.
 priv fn mux_hear(mut m: Mux, session: str, move news: News, now_ms: u64) -> Option<Answer> {
     if news is .Nothing { return .None }
@@ -223,14 +231,6 @@ priv fn mux_hear(mut m: Mux, session: str, move news: News, now_ms: u64) -> Opti
     if news is .DownloadEnded { .. } {
         for page in mut m.pages { let _ = hear(mut page, news.clone(), now_ms) }
         return .None
-    }
-    if news is .DownloadBegun { id, frame, .. } {
-        if session.is_empty() {
-            let .Some(page) = life_page_of_frame(m.life, frame) else { return .None }
-            return mux_hear(mut m, page, move news, now_ms)
-        }
-        let i = page_index(mut m, session)
-        if m.pages[i].downloads.any({ one => one.id == id }) || m.pages[i].taken_downloads.any({ one => one.id == id }) { return .None }
     }
     if news is .RequestSent(sent) && sent.id == sent.loader { note_visit(mut m.pages, session, sent.request.url) }
     if news is .RequestPaused(request) { return mux_rule(mut m, session, Case { paused: request.clone() }, now_ms) }

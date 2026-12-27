@@ -66,19 +66,8 @@ test "Blood Browser keeps contexts apart, and answers requests from the test" {
 }
 
 @tag("blood-browser")
-test "Blood Browser gives the test its downloads" {
-    provide { std.sys.Host, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } {
-        bloodwright.expect_ok(try {
-            let context = bloodwright.new_context_with(bloodwright.ContextOptions { accept_downloads: true })?
-            let page = context.new_page()?
-            page.set_content("<a download=note.txt href='data:text/plain,hello'>Save</a>")?
-            page.locator("a").click()?
-            let file = page.wait_for_download()?
-            assert file.suggested_name == "note.txt"
-            assert std.text.from_utf8_lossy(file.read()?) == "hello"
-            context.close()?
-        })?
-    }
+test "Blood Browser gives the test its downloads, and a trace names each once" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } { traced_download()? }
 }
 
 @tag("blood-browser")

@@ -134,12 +134,12 @@ priv fn start_chrome(options: LaunchOptions, port: u16 = 0) -> Chrome
 
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", WATCHDOG, executable.clone()]
-    let blood = is_blood_browser(options, executable)
-    if blood { check_blood_browser(options)? }
-    for flag in move (if blood { blood_browser_flags(options, profile, port) } else { chrome_flags(options, profile, port) }) { cmd.args.push(flag) }
+    let blood_browser = takes_blood_browser_flags(options, executable)
+    if blood_browser { check_blood_browser(options)? }
+    for flag in move (if blood_browser { blood_browser_flags(options, profile, port) } else { chrome_flags(options, profile, port) }) { cmd.args.push(flag) }
     let env = options.env.clone()
     // With a token it would refuse our own connection.
-    if blood { env.push((BLOOD_BROWSER_TOKEN_VAR, "")) }
+    if blood_browser { env.push((BLOOD_BROWSER_TOKEN_VAR, "")) }
     cmd.env = .Some(watchdog_env(temp_profile, env))
     let streams = std.sys.SpawnOptions.piped()
     streams.stdout = .Null
@@ -290,17 +290,22 @@ priv fn chrome_flags(options: LaunchOptions, profile: str, port: u16 = 0) -> Vec
     ]
     if options.headless { flags.push("--headless=new") }
     if options.devtools { flags.push("--auto-open-devtools-for-tabs") }
+    finish_flags(mut flags, options)
+    // A Chrome that opens a tab of its own shows this, and not the new tab page, which loads things from
+    // the network.
+    if !flags.contains("--no-startup-window") { flags.push("about:blank") }
+    for arg in options.args { flags.push(arg.clone()) }
+    flags
+}
+
+/// Adds the proxy to our own flags, and takes out what `ignore_default_args` names.
+priv fn finish_flags(mut flags: Vec<str>, options: LaunchOptions) {
     if options.proxy is .Some(proxy) {
         flags.push("--proxy-server=${proxy.server}")
         flags.push("--proxy-bypass-list=${bypass_list(proxy)}")
     }
     let left_out: Vec<str> = [flag_name(flag) for flag in options.ignore_default_args]
     flags.retain({ flag => !left_out.contains(flag_name(flag)) })
-    // A Chrome that opens a tab of its own shows this, and not the new tab page, which loads things from
-    // the network.
-    if left_out.contains("no-startup-window") { flags.push("about:blank") }
-    for arg in options.args { flags.push(arg.clone()) }
-    flags
 }
 
 /// The channel of Blood Browser (https://bloodbrowser.context.dev), and the name of its program.
@@ -309,7 +314,7 @@ priv const BLOOD_BROWSER: str = "blood-browser"
 priv const BLOOD_BROWSER_TOKEN_VAR: str = "BLOOD_BROWSER_TOKEN"
 
 /// Whether `executable` takes the command line of Blood Browser and not that of Chrome.
-priv fn is_blood_browser(options: LaunchOptions, executable: str) -> bool {
+priv fn takes_blood_browser_flags(options: LaunchOptions, executable: str) -> bool {
     if !options.channel.is_empty() { return options.channel == BLOOD_BROWSER }
     executable == BLOOD_BROWSER || executable.ends_with("/$BLOOD_BROWSER")
 }
@@ -321,14 +326,15 @@ priv fn check_blood_browser(options: LaunchOptions) fails { Error } {
         if name == BLOOD_BROWSER_TOKEN_VAR { fail .Launch { detail: "$name in env would lock Bloodwright out of the browser" } }
     }
     for arg in options.args {
+        if flag_name(arg) == "token" { fail .Launch { detail: "--token in args would lock Bloodwright out of the browser" } }
         if flag_name(arg) == "host" && !arg.ends_with("=127.0.0.1") {
             fail .Launch { detail: "${json_string(quoted(arg))} in args would let other machines control the browser" }
         }
     }
 }
 
-/// Blood Browser's command line. It refuses the flags that it does not know, so it gets only those of ours
-/// that it has.
+/// Blood Browser's command line. `serve --cdp` refuses a flag that it does not know, so that a mistake in
+/// `args` is told. Without it, Blood Browser takes any flag of Chrome and says nothing.
 priv fn blood_browser_flags(options: LaunchOptions, profile: str, port: u16 = 0) -> Vec<str> {
     let flags: Vec<str> = [
         "--user-data-dir=$profile",
@@ -338,12 +344,7 @@ priv fn blood_browser_flags(options: LaunchOptions, profile: str, port: u16 = 0)
         "--shared",
         "--no-startup-window",
     ]
-    if options.proxy is .Some(proxy) {
-        flags.push("--proxy-server=${proxy.server}")
-        flags.push("--proxy-bypass-list=${bypass_list(proxy)}")
-    }
-    let left_out: Vec<str> = [flag_name(flag) for flag in options.ignore_default_args]
-    flags.retain({ flag => !left_out.contains(flag_name(flag)) })
+    finish_flags(mut flags, options)
     let all: Vec<str> = ["serve", "--cdp"]
     for flag in move flags { all.push(flag) }
     for arg in options.args { all.push(arg.clone()) }

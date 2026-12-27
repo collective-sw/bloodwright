@@ -27,7 +27,7 @@ priv fn cdp_keep_bodies(session: str) needs { Browser } fails { Error } {
     )
     match move r {
         .Ok(_) => {},
-        .Err(e) => if !cdp_is_unknown_command(e) { fail e },
+        .Err(e) => if !cdp_is_unknown_command(e) || !cdp_is_blood_browser()? { fail e },
     }
 }
 

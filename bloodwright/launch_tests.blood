@@ -245,10 +245,10 @@ test "a channel names one browser, before the environment does" {
 
 @tag("unit")
 test "Blood Browser is known by its channel or by the name of its program" {
-    assert is_blood_browser(LaunchOptions { channel: "blood-browser" }, "/opt/mine")
-    assert is_blood_browser(LaunchOptions {}, "/opt/blood-browser") && is_blood_browser(LaunchOptions {}, "blood-browser")
-    assert !is_blood_browser(LaunchOptions {}, "/opt/blood-browser/chrome")
-    assert !is_blood_browser(LaunchOptions { channel: "chrome" }, "/opt/blood-browser")
+    assert takes_blood_browser_flags(LaunchOptions { channel: "blood-browser" }, "/opt/mine")
+    assert takes_blood_browser_flags(LaunchOptions {}, "/opt/blood-browser") && takes_blood_browser_flags(LaunchOptions {}, "blood-browser")
+    assert !takes_blood_browser_flags(LaunchOptions {}, "/opt/blood-browser/chrome")
+    assert !takes_blood_browser_flags(LaunchOptions { channel: "chrome" }, "/opt/blood-browser")
 }
 
 @tag("unit")
@@ -266,6 +266,7 @@ test "Blood Browser gets only the flags that it knows" {
 test "what Blood Browser cannot do is refused before it starts" {
     assert message(try check_blood_browser(LaunchOptions { headless: false })) == "could not start Chrome: Blood Browser has no window; set headless: true, or use Chrome"
     assert message(try check_blood_browser(LaunchOptions { env: [("BLOOD_BROWSER_TOKEN", "x")] })) == "could not start Chrome: BLOOD_BROWSER_TOKEN in env would lock Bloodwright out of the browser"
+    assert message(try check_blood_browser(LaunchOptions { args: ["--token=x"] })) == "could not start Chrome: --token in args would lock Bloodwright out of the browser"
     assert message(try check_blood_browser(LaunchOptions { args: ["--host=0.0.0.0"] })) == "could not start Chrome: \"--host=0.0.0.0\" in args would let other machines control the browser"
     assert (try check_blood_browser(LaunchOptions { args: ["--host=127.0.0.1", "--lang=de"] })) is .Ok(_)
 }
