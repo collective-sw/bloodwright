@@ -61,7 +61,7 @@ Package {
     toolchain: "0.0.23"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
-        Dep { name: "bloodwright", source: .Git { url: "https://github.com/collective-sw/bloodwright.git", tag: "v0.1.0", path: "bloodwright" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloodwright", source: .Git { url: "https://github.com/collective-sw/bloodwright.git", tag: "v0.1.1", path: "bloodwright" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
         Grant { via: ["bloodwright", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -77,7 +77,7 @@ Then run `blood pkg lock` in the folder of the package. It fetches Bloodwright a
 In a package that you already have, `blood pkg add` can write the dependency for you. Add the `toolchain` and `grants` lines above to your `package.blood` first, because Blood refuses to add Bloodwright without the grants. If your package has `caps`, they must include those above. Then run:
 
 ```sh
-blood pkg add github:collective-sw/bloodwright@v0.1.0 --path bloodwright --caps Clock,Env,Fs,Net,Process,Random,Scheduler
+blood pkg add github:collective-sw/bloodwright@v0.1.1 --path bloodwright --caps Clock,Env,Fs,Net,Process,Random,Scheduler
 ```
 
 It also writes `package.lock`, so you do not need `blood pkg lock`.
@@ -89,7 +89,7 @@ There is no `workspace.blood` in this form, so `blood test` runs in the folder o
 `bloodwright-test`, the test runner, and `bloodwright-codegen`, the code recorder, are programs of their own. Each release has them in one archive for `macos-arm64` and one for `linux-x64`, which needs glibc 2.34 or newer:
 
 ```sh
-version=0.1.0 target=linux-x64
+version=0.1.1 target=linux-x64
 curl -fsSLO "https://github.com/collective-sw/bloodwright/releases/download/v$version/bloodwright-$version-$target.tar.gz"
 tar -xzf "bloodwright-$version-$target.tar.gz"
 export PATH="$PWD/bloodwright-$version-$target/bin:$PATH"
@@ -461,12 +461,11 @@ Blood remembers the results of tests that passed. Set `BLOOD_NO_VERDICT_CACHE=1`
 
 ### Make a release
 
-The version comes from the Git tag, and no file holds it. A build that is not of a release says 0.1.0.
-
-1. Write what is new under `## Unreleased` in `CHANGELOG.md`. It becomes the notes of the release.
+1. Set `version` in `bloodwright/package.blood`, which `blood pkg info` shows to users, and in the install commands of this page and of `docs/getting-started.md`. Name the part `## Unreleased` of `CHANGELOG.md` after the version, and start a new `## Unreleased` above it. The part becomes the notes of the release.
 2. Merge to `main` and wait until its `ci` run passes. The release itself does not run the tests in Chrome.
-3. Tag that commit and push the tag: `git tag v0.1.0 && git push origin v0.1.0`. A tag such as `v0.1.0-rc.1` makes a prerelease. The `release` workflow checks the library, builds the programs and publishes the release.
-4. Rename `## Unreleased` to `## 0.1.0` and start a new `## Unreleased`, so that the next release does not repeat these notes.
+3. Tag that commit and push the tag: `git tag v0.1.1 && git push origin v0.1.1`. A tag such as `v0.1.1-rc.1` makes a prerelease. The `release` workflow checks the library, builds the programs and publishes the release.
+
+The workflow stops before it publishes when the tag and the version of the package differ. A build of `bloodwright-test` that is not of a release says 0.1.0.
 
 Never move a tag that is published, because the lock files of users hold its contents. Fix a mistake in a new version.
 

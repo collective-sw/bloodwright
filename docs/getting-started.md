@@ -22,7 +22,7 @@ Package {
     toolchain: "0.0.23"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
-        Dep { name: "bloodwright", source: .Git { url: "https://github.com/collective-sw/bloodwright.git", tag: "v0.1.0", path: "bloodwright" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloodwright", source: .Git { url: "https://github.com/collective-sw/bloodwright.git", tag: "v0.1.1", path: "bloodwright" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
         Grant { via: ["bloodwright", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -102,7 +102,7 @@ To see a failure, change `"Tea"` in the last check to `"Coffee"` and run it agai
 `blood test` is enough to run tests. `bloodwright-test` adds retries, projects, a web server for your app, reports and a UI mode. Download it from a release:
 
 ```sh
-version=0.1.0 target=linux-x64    # or macos-arm64
+version=0.1.1 target=linux-x64    # or macos-arm64
 curl -fsSLO "https://github.com/collective-sw/bloodwright/releases/download/v$version/bloodwright-$version-$target.tar.gz"
 tar -xzf "bloodwright-$version-$target.tar.gz"
 export PATH="$PWD/bloodwright-$version-$target/bin:$PATH"
