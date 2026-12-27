@@ -27,7 +27,7 @@ pub fn Page.pause(p: Page, options: PauseOptions = PauseOptions {}) needs { Brow
 
 /// The same, with these words for what the test is waiting at.
 priv fn pause_at(p: Page, options: PauseOptions, waiting: str) needs { Browser } fails { Error } {
-    if !options.headless && cdp_user_agent()?.contains("Headless") { return }
+    if !options.headless && !cdp_has_windows()? { return }
     let i = match Browser.stepping() {
         .Some(open) => {
             Browser.change_life(.Stepping(.None))

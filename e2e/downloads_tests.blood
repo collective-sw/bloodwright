@@ -78,3 +78,25 @@ test "the file of a download can be read, copied and deleted" {
         context.close()?
     }
 }
+
+fn traced_download() needs { bloodwright.Browser, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process } fails { bloodwright.Error, std.os.Errno, std.sys.IoError, zip.Error, std.Malformed } {
+    let folder = new_profile_path()?
+    defer remove_folder(folder)
+    let context = bloodwright.new_context_with(bloodwright.ContextOptions { accept_downloads: true })?
+    context.tracing().start(bloodwright.TraceRecording { name: "saved" })?
+    let page = context.new_page()?
+    page.set_content("<a download=note.txt href='data:text/plain,hello'>Save</a>")?
+    page.locator("a").click()?
+    let file = page.wait_for_download()?
+    assert file.suggested_name == "note.txt"
+    assert std.text.from_utf8_lossy(file.read()?) == "hello"
+    context.tracing().stop("$folder/saved.zip")?
+    let trace = zipped_text(unzipped("$folder/saved.zip")?, "saved.trace")?
+    assert trace.split("\"method\":\"download\"").len() == 2
+    context.close()?
+}
+
+@tag("chrome")
+test "a trace names each download once" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } { traced_download()? }
+}

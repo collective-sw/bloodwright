@@ -271,3 +271,38 @@ test "url, title, screenshot and close ask for what they need" {
         assert sent[3].contains(r#""targetId":"T1""#)
     }
 }
+
+fn started(frame: str, loader: str) -> str { event("Page.frameStartedNavigating", "\"frameId\":\"$frame\",\"loaderId\":\"$loader\",\"navigationType\":\"differentDocument\"") }
+
+fn stopped(frame: str) -> str { event("Page.frameStoppedLoading", "\"frameId\":\"$frame\"") }
+
+@tag("unit")
+test "goto goes along when the page sends itself on before it has loaded" {
+    let first: Vec<str> = [STARTED, committed("T1", "L1"), started("T1", "L2"), loaded("T1", "L1"), stopped("T1")]
+    let ways: Vec<(Vec<str>, str)> = [([committed("T1", "L2"), loaded("T1", "L2")], "L2"), ([stopped("T1")], "L1"), ([], "")]
+    for (rest, ends) in ways {
+        let frames = [frame.replace("F1", "T1") for frame in first]
+        frames.append_cloned(rest)
+        provide { std.sys.Clock.Test, Wire.Fake(navigation(frames)), Browser.Live } {
+            Browser.change_life(.PageOpening { page: test_page(), context: "C1" })
+            let r = try navigate_to(test_page(), "http://a/")
+            if ends.is_empty() { assert r.err() == goto_timeout("the page was still loading") } else { assert r? == .Some(ends.clone()) }
+        }
+    }
+}
+
+@tag("unit")
+test "goto of a frame says at once why the document could not be loaded" {
+    let events: Vec<str> = [
+        event("Network.requestWillBeSent", r#""requestId":"L2","loaderId":"L2","frameId":"F1","type":"Document","request":{"url":"http://a/","method":"GET","headers":{}}"#),
+        event("Network.loadingFailed", r#""requestId":"L2","type":"Document","errorText":"net::ERR_CONNECTION_REFUSED""#),
+    ]
+    let shown = deliver([committed("T1", "L0"), event("Page.frameAttached", r#""frameId":"F1","parentFrameId":"T1""#), committed("F1", "L1")])
+    let script: Vec<Canned> = [shown, evaluated(), Canned { method: "Page.navigate", events: move events, result: r#"{"frameId":"F1","loaderId":"L2"}"# }]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        Browser.change_life(.PageOpening { page: test_page(), context: "C1" })
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert (try send_frame(test_page(), "F1", "http://a/", NavigationOptions {})).err() == .Some(.Navigation { url: "http://a/", detail: "net::ERR_CONNECTION_REFUSED" })
+        assert Browser.now_ms() < 30_000
+    }
+}

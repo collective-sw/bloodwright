@@ -449,7 +449,7 @@ page.by_text("Write docs").drag_to(page.locator("#done"))?
 
 `Locator.fill(text: str, options: ForceOptions?)`
 
-Replaces the text of an input, a textarea or an editable element. An empty text clears it.
+Replaces the text of an input, a textarea or an editable element. An empty text clears it with the key Delete.
 
 ```blood
 page.by_label("Name").fill("Ada")?
@@ -459,7 +459,7 @@ page.by_label("Name").fill("Ada")?
 
 `Locator.clear(options: ForceOptions?)`
 
-Empties the field.
+Empties the field with the key Delete.
 
 ```blood
 page.by_label("Name").clear()?

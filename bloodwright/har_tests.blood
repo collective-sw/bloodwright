@@ -71,6 +71,12 @@ test "a redirect of the file leads on in the file, and any other to the server" 
     provide { std.sys.MemFs, std.sys.Clock.Test, Wire.Fake(after_routes(1, [deliver(events.clone())])), Browser.Live } {
         assert replay(HarOptions {}, entries)? == ["", "there", "server"]
     }
+    // Blood Browser gives no `redirectedRequestId`.
+    let more = r#","networkId":"N""#
+    let unsaid: Vec<str> = [told_sent("N", "http://h/a", ""), paused("1", "GET", "http://h/a", "", more), told_sent("N", "http://h/b", r#","redirectResponse":{"status":302,"headers":{}}"#), paused("2", "GET", "http://h/b", "", more)]
+    provide { std.sys.MemFs, std.sys.Clock.Test, Wire.Fake(after_routes(1, [deliver(move unsaid)])), Browser.Live } {
+        assert replay(HarOptions {}, entries)? == ["", "there"]
+    }
 }
 
 @tag("unit")

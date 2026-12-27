@@ -9,6 +9,7 @@ The aim of this work is to cover as much of Playwright's API for Chrome as Blood
 ### The base
 
 - Starts Chrome or `chrome-headless-shell`, and stops it and deletes its temporary profile however the program ends: normally, with a failure, with a trap or with `kill -9`.
+- Starts [Blood Browser](docs/guides/blood-browser.md) in place of Chrome, with `channel: "blood-browser"`.
 - Connects to a browser that is already running on the same machine, so that a whole test run can share one.
 - Contexts with their own cookies and storage, and pages in them.
 - `goto`, `set_content`, `url`, `title`, `wait_for_url` and PNG screenshots of the visible part of a page.
@@ -55,6 +56,7 @@ The aim of this work is to cover as much of Playwright's API for Chrome as Blood
 
 ### Changed since the first development version
 
+- `clear` and `fill` with an empty text press Delete, as in Playwright. The page now also gets `keydown` and `keyup`, and one that cancels `keydown` keeps its text.
 - `click` and the other actions of the mouse or a finger watch their element from one frame to the next, and no longer for two frames. A click on a ready button takes about 17 ms where it took 33. A page that holds a frame of another site keeps the two frames, because there Chrome decides by what it has drawn which of them gets the mouse. `ElementState.Stable` and `scroll_into_view_if_needed` watch in the same way.
 - Between two looks of a wait the page watches its own document and looks again as soon as something in it changes. An action goes on about 3 ms after its element is ready, where it was 10 ms or more. The looks every 20 or 50 ms stay for what this cannot see: a change inside a frame or a shadow root, a typed value, a hidden page. A wait with a polling time of its own and a wait that clears overlays keep their pace.
 - A document keeps the script that looks need, and each look only calls it. Before, every look sent its 27 KB (41 KB for a look by role, name or label), and Chrome compiled them again whenever the look asked for something new. Such a look now takes 0.13 ms where it took 0.8 ms, and one by role 0.2 ms where it took 1.9 ms. The first look in a new document brings the script and takes up to a millisecond longer.

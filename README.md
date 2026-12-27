@@ -46,7 +46,7 @@ Next to the library there is a runner with workers, retries, projects, shards, r
 ## Requirements
 
 - **Blood 0.0.23.** Blood changes quickly, so Bloodwright is pinned to exactly this version. The `toolchain` line below makes `blood` switch to it.
-- **Chrome, or `chrome-headless-shell`,** which starts faster. Bloodwright does not download a browser. It uses the one that `BLOODWRIGHT_CHROME` names, and otherwise looks in the usual places. The tests ran on `chrome-headless-shell` 159.0.8154.6.
+- **Chrome, or `chrome-headless-shell`,** which starts faster. Bloodwright does not download a browser. It uses the one that `BLOODWRIGHT_CHROME` names, and otherwise looks in the usual places. The tests ran on `chrome-headless-shell` 159.0.8154.6. [Blood Browser](docs/guides/blood-browser.md) works too, with some limits.
 - **macOS on Apple silicon, or Linux.** All tests pass on both. Windows is not supported.
 
 ## Install
@@ -442,8 +442,9 @@ Run everything from the root of the repository. The library is in `bloodwright/`
 | Command | What it does |
 |---|---|
 | `blood check && blood lint bloodwright e2e runner codegen` | Checks the code |
-| `blood test --skip-tag chrome` | Runs the unit tests, which need no browser |
+| `blood test --skip-tag chrome --skip-tag blood-browser` | Runs the unit tests, which need no browser |
 | `blood test --tag chrome` | Runs the tests in Chrome, on local pages only. Set `BLOODWRIGHT_CHROME` first |
+| `blood test --tag blood-browser` | Runs the tests in Blood Browser. `blood-browser` must be on the `PATH` |
 | `tools/soak.sh 20` | Runs the Chrome tests 20 times and lists every test that failed even once |
 | `tools/leak-check.sh` | Checks that no Chrome process and no temporary profile is left after a normal exit, a failure, a trap or `kill -9` |
 | `tools/bench.sh` | Measures single actions, and fails when one is over its budget |
@@ -558,7 +559,7 @@ A web app with 176 Playwright tests was ported to Bloodwright test for test. Bot
 ## Limits
 
 - Blood cannot keep a function for later, so nothing takes a callback. Events are read from a log (`page.events`, `page.wait_for_event`), and a route answers with a fixed reply, is held for the test (`route_manual`), or asks a `RouteHandler` service. A handler for an overlay does a fixed action: a click, a key or a script.
-- Chrome only. There is no Firefox and no Safari.
+- Chrome, and [Blood Browser](docs/guides/blood-browser.md) with some limits. There is no Firefox and no Safari.
 - The code recorder, the inspector window, `--headed` and `--debug` were tried in Chrome for Testing with input sent through the browser, not yet by a person's hand.
 - Each test is a process of its own. So `once` and `start_helper` share a text or a program between the tests of a group, not a variable or a page, and the runner hears of a test when it ends only if the test uses `page_test` or `run_test`.
 - UI mode has no picking of locators and no view of the source code.

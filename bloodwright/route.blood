@@ -485,7 +485,7 @@ priv fn mux_carry_out(mut m: Mux, at: u64, case: Case, verdict: Verdict, now_ms:
     match verdict {
         .Hold => {
             hold_noted(mut m.pages[at].traffic, case.paused.network, true)
-            m.pages[at].paused.push(Held { case: case.clone(), until_ms: now_ms.saturating_add(case.hold_ms) })
+            m.pages[at].paused.push(Held { case: case.clone(), now_id: case.paused.id.clone(), until_ms: now_ms.saturating_add(case.hold_ms) })
             .None
         },
         .Ask => .Some(.Ask { request: case_request(m.pages[at], case), case: case.clone() }),
@@ -533,6 +533,8 @@ priv struct Held {
     until_ms: u64,
     /// Whether `next_route` has returned it.
     told: bool = false,
+    /// Its id by now. Blood Browser gives it a new one when the answer is there.
+    now_id: str,
     /// The event that told the answer of the server, once `fetch` has asked for it.
     answer: str = "",
 }
@@ -559,7 +561,7 @@ priv fn mux_due(mut m: Mux, now_ms: u64) -> Due {
             page.expired_urls.push(held.case.paused.url.clone())
             due.answers.push((
                 told_by(held.case.paused.raw, page.session),
-                .Request { id: held.case.paused.id.clone(), verdict: .Refuse(.TimedOut) }
+                .Request { id: held.now_id.clone(), verdict: .Refuse(.TimedOut) }
             ))
         }
     }
@@ -576,14 +578,25 @@ priv fn hold_noted(mut t: Traffic, network: str, held: bool) {
 }
 
 /// The server has answered a request that `fetch` let go. `None`: nobody waits for that any more.
-priv fn answer_noted(mut s: PageState, id: str, raw: str, now_ms: u64) -> bool {
+priv fn answer_noted(mut s: PageState, id: str, network: str, raw: str, now_ms: u64) -> bool {
     for held in mut s.paused {
-        if held.case.paused.id != id { continue }
+        if held.now_id != id && (network.is_empty() || held.case.paused.network != network) { continue }
+        held.now_id = id.clone()
         held.answer = raw.clone()
         held.until_ms = now_ms.saturating_add(held.case.hold_ms)
         return true
     }
     false
+}
+
+/// A request has failed on its way to the server. Chrome also says so with `Fetch.requestPaused`, and
+/// Blood Browser does not.
+priv fn no_answer_noted(mut s: PageState, network: str, why: str) {
+    for held in mut s.paused {
+        if held.answer.is_empty() && held.case.paused.network == network {
+            held.answer = "{\"params\":${json_object([str_field("responseErrorReason", why)])}}"
+        }
+    }
 }
 
 /// A request that stands still until one of the functions here has answered it.
@@ -674,7 +687,7 @@ pub fn PausedRoute.fulfill(r: PausedRoute, answer: Fulfillment) needs { Browser 
     if was_hushed(r) { return }
     let held = still_held(r, "route.fulfill")?
     if reply_fault(.Respond(answer.clone())) is .Some(why) { fail .Protocol { method: "route.fulfill", detail: why.clone() } }
-    settle_paused(r, give(held.case.paused, answer))?
+    settle_paused(r, held.now_id, give(held.case.paused, answer))?
 }
 
 /// Sends it on to the server, with these changes. After `fetch`, gives the page the answer that has
@@ -686,6 +699,7 @@ pub fn PausedRoute.continue_with(r: PausedRoute, changes: Overrides = Overrides 
     held.case.changes = merged(held.case.changes, changes)
     settle_paused(
         r,
+        held.now_id,
         if held.answer.is_empty() {
             pass(held.case, false)
         } else {
@@ -706,8 +720,8 @@ priv fn check_changes(call: str, held: Held, changes: Overrides) fails { Error }
 
 pub fn PausedRoute.abort(r: PausedRoute, reason: AbortReason = AbortReason.Failed) needs { Browser } fails { Error } {
     if was_hushed(r) { return }
-    let _ = still_held(r, "route.abort")?
-    settle_paused(r, .Refuse(reason))?
+    let held = still_held(r, "route.abort")?
+    settle_paused(r, held.now_id, .Refuse(reason))?
 }
 
 /// Leaves it to the routes that were set before the one that held it, and to the server in the end.
@@ -753,7 +767,7 @@ pub fn PausedRoute.fetch(r: PausedRoute, changes: Overrides = Overrides {}) -> F
     }
     if answer.status == 0 { fail .Protocol { method: "route.fetch", detail: "${r.request.method} ${quoted(r.request.url)} got no answer: ${kept_text(held.answer, "responseErrorReason") ?? "Failed"}" } }
     // Chrome has no body of a redirect.
-    if answer.status < 300 || answer.status > 399 { answer.body = cdp_paused_body(r.home, r.id)? }
+    if answer.status < 300 || answer.status > 399 { answer.body = cdp_paused_body(r.home, held.now_id)? }
     answer
 }
 
@@ -777,14 +791,14 @@ priv fn read_answer(raw: str) -> Fulfillment fails { std.json.Bad } {
 }
 
 /// Tells Chrome what becomes of the request. When Chrome refuses that, the request still waits.
-priv fn settle_paused(r: PausedRoute, verdict: Verdict) needs { Browser } fails { Error } {
+priv fn settle_paused(r: PausedRoute, id: str, verdict: Verdict) needs { Browser } fails { Error } {
     trace_step(
         r.session,
         match verdict { .Give { .. } => "fulfill(url)", .Refuse(_) => "abort(url)", _ => "continue_with(url)" },
         r.request.url
     )
     note_given(r, verdict)
-    cdp_answer_request(r.home, r.id, verdict)?
+    cdp_answer_request(r.home, id, verdict)?
     Browser.change_page(r.session, .LetGo(r.id.clone()))
 }
 

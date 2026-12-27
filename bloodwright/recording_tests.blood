@@ -55,13 +55,13 @@ test "cookies of an answer keep what the server said" {
 @tag("unit")
 test "pages that are open begin to keep their bodies with the first recording, and only then" {
     let context = Context { id: "C1", timeout_ms: 5000, options: ContextOptions {} }
-    provide { std.sys.Clock.Test, Wire.Fake(plain_answers(["Network.configureDurableMessages"])), Browser.Live } {
+    provide { std.sys.Clock.Test, Wire.Fake(plain_answers(["Network.enable"])), Browser.Live } {
         Browser.change_page("S1", .Joined(settings_key(context)))
         assert unsaved_recordings(context).is_empty()
         record_context(context, HarRecording { path: "/a.har" })?
         record_context(context, HarRecording { path: "/b.har" })?
         assert unsaved_recordings(context) == ["/a.har", "/b.har"]
-        assert Wire.FakeControl.sent() == [r#"{"id":1,"method":"Network.configureDurableMessages","sessionId":"S1","params":{"maxTotalBufferSize":500000000,"maxResourceBufferSize":100000000}}"#]
+        assert Wire.FakeControl.sent() == [r#"{"id":1,"method":"Network.enable","sessionId":"S1","params":{"maxPostDataSize":1048576,"enableDurableMessages":true,"maxTotalBufferSize":500000000,"maxResourceBufferSize":100000000}}"#]
         assert message(try record_context(context, HarRecording { path: "/c.har", url: "" })) == "record_har(\"\"): not a URL pattern; use one such as \"**/api/events\" or \"POST **/api/events\""
         assert unsaved_recordings(context) == ["/a.har", "/b.har"]
     }

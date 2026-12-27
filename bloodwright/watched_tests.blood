@@ -24,7 +24,7 @@ test "a project and PWDEBUG say how the browser of ChromeTest starts" {
 
 @tag("unit")
 test "wrong values of these settings are told with their names" {
-    assert message(try read_project(r#"{"channel":"opera"}"#)) == "BLOODWRIGHT_PROJECT_OPTIONS: the channel \"opera\" is not known; use \"chrome\", \"chrome-beta\", \"chrome-dev\", \"chrome-canary\", \"chromium\" or \"chromium-headless-shell\""
+    assert message(try read_project(r#"{"channel":"opera"}"#)) == "BLOODWRIGHT_PROJECT_OPTIONS: the channel \"opera\" is not known; use \"chrome\", \"chrome-beta\", \"chrome-dev\", \"chrome-canary\", \"chromium\", \"chromium-headless-shell\" or \"blood-browser\""
     for json in [r#"{"headless":"no"}"#, r#"{"debug":1}"#, r#"{"channel":true}"#] {
         assert message(try read_project(json)).starts_with("BLOODWRIGHT_PROJECT_OPTIONS: not JSON with the settings of a project: ")
     }

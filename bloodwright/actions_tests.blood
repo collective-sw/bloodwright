@@ -142,17 +142,23 @@ test "a page that never finishes handling a click uses up the timeout" {
 
 @tag("unit")
 test "fill makes the element ready and then types the text over it" {
+    // An empty text is the key Delete.
     for text in ["say \"hi\"\n", ""] {
+        let methods: Vec<str> = if text.is_empty() { ["Input.dispatchKeyEvent", "Input.dispatchKeyEvent"] } else { ["Input.insertText"] }
         let script = values([r#"{"count":1,"state":"ready"}"#])
-        script.push(Canned { method: "Input.insertText", events: [], result: "{}" })
+        for method in methods { script.push(Canned { method: method.clone(), events: [], result: "{}" }) }
         provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
             test_page().by_test_id("q").fill(text)?
             let sent = Wire.FakeControl.sent()
-            assert sent.len() == 2
+            assert sent.len() == 1 + methods.len()
             // The look is wrapped, so that a label stands for its field.
             let probe = impatient(std.json.Cursor.new(sent[0]).field("params")?.field("expression")?.as_str()?)?
             assert probe.ends_with("$LOOK_EDITABLE), ${json_string(text)})")
-            assert sent[1] == "{\"id\":2,\"method\":\"Input.insertText\",\"sessionId\":\"S1\",\"params\":{\"text\":${json_string(text)}}}"
+            if text.is_empty() {
+                assert sent[1].contains("\"rawKeyDown\"") && sent[1].contains("\"Delete\"") && sent[2].contains("\"keyUp\"")
+            } else {
+                assert sent[1] == "{\"id\":2,\"method\":\"Input.insertText\",\"sessionId\":\"S1\",\"params\":{\"text\":${json_string(text)}}}"
+            }
             assert Browser.now_ms() == 0
         }
     }

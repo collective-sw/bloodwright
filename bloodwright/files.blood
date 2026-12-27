@@ -82,9 +82,14 @@ priv fn real_path(target: str, path: str) -> (str, bool) needs { std.sys.Fs } fa
 
 /// Chooses a folder. Chrome replies before it has read it, and the page hears of it after that.
 priv fn choose_folder(session: str, object: str, paths: Vec<str>, timeout_ms: u64) needs { Browser } fails { Error } {
-    let _ = cdp_call_on(session, object, "input => { input[Symbol.for('bloodwright.chosen')] = new Promise(done => input.addEventListener('input', () => done(1), { once: true })); }", true)?
+    let _ = cdp_call_on(session, object, "input => { const chosen = new Promise(done => input.addEventListener('input', () => { chosen.heard = true; done(1); }, { once: true })); input[Symbol.for('bloodwright.chosen')] = chosen; }", true)?
     cdp_choose_files(session, object, paths, timeout_ms)?
-    match try cdp_call_on(session, object, "input => input[Symbol.for('bloodwright.chosen')]", true) {
+    let heard = "input => input[Symbol.for('bloodwright.chosen')]"
+    // Blood Browser has read it by now, and sends no events when the same files are chosen again.
+    if cdp_is_blood_browser()? {
+        heard = "input => { if (!input[Symbol.for('bloodwright.chosen')].heard) for (const type of ['input', 'change']) input.dispatchEvent(new Event(type, { bubbles: true })); }"
+    }
+    match try cdp_call_on(session, object, heard, true) {
         .Ok(_) => done_with(session, object)?,
         // The page went elsewhere when it heard of it.
         .Err(e) => if !is_input_gone(e) { fail e },
@@ -136,7 +141,7 @@ pub fn FileChooser.page(c: FileChooser) -> Page { c.page.clone() }
 /// The `<input type="file">`. The page may have it nowhere in its document.
 pub fn FileChooser.element(c: FileChooser) -> JsHandle needs { Browser } fails { Error } {
     let value = try { cdp_resolve_node(c.session, c.node)? } catch {
-        Error.Protocol { detail, .. } if detail.starts_with("No node") || detail.starts_with("Node with given id") => fail .Protocol {
+        Error.Protocol { detail, .. } if detail.starts_with("No node") || detail.starts_with("Node with given id") || detail.starts_with("Could not find node") => fail .Protocol {
             method: "file_chooser",
             detail: "the input is gone: the page has gone to another document"
         },

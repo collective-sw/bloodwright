@@ -1,0 +1,216 @@
+// The same library with Blood Browser in the place of Chrome. These tests need `blood-browser` on the PATH.
+
+namespace e2e
+
+fn blood_browser() -> bloodwright.LaunchOptions { bloodwright.LaunchOptions { channel: "blood-browser" } }
+
+@tag("blood-browser")
+test "Blood Browser opens a page, fills a form and takes a picture" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } {
+        assert bloodwright.chrome_path(blood_browser())?.ends_with("/blood-browser")
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<title>Lamps</title><label>Name <input id=name value=old></label><button onclick=\"this.textContent = 'Hello ' + document.querySelector('#name').value\">Send</button>")?
+        assert page.title()? == "Lamps"
+        page.by_label("Name").fill("Ada")?
+        page.by_role("button").named("Send").click()?
+        page.by_role("button").expect(.Text("Hello Ada"))?
+        page.by_label("Name").clear()?
+        assert page.locator("#name").value()? == ""
+        assert page.screenshot()?.bytes.len() > 100
+        context.close()?
+    }
+}
+
+@tag("blood-browser")
+test "Blood Browser acts in frames, those of another site too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try {
+            let context = bloodwright.new_context()?
+            let page = context.new_page()?
+            page.goto("http://127.0.0.1:$port/top")?
+            let kid = frame_of(page, "kid")?
+            assert kid.url()? == "http://localhost:$port/kid"
+            // The page and the frame both have to be scrolled to it.
+            kid.locator("#go").click()?
+            assert kid.locator("#go").text()? == "gone"
+            kid.by_label("City").fill("Oslo")?
+            assert kid.eval<str>("city.value")? == "Oslo"
+            page.frame_locator("iframe").frame_locator("iframe").locator("#tap").click()?
+            assert frame_of(page, "leaf")?.locator("#tap").text()? == "tapped"
+
+            page.run("{ const d = document.createElement('div'); d.id = 'cover'; d.style = 'position:fixed; inset:0'; d.onclick = () => window.stolen = 1; document.body.append(d); setTimeout(() => d.remove(), 150) }")?
+            kid.locator("#go").click()?
+            assert page.eval<bool>("window.stolen === undefined && !document.querySelector('#cover')")?
+            context.close()?
+        })? }?
+    }
+}
+
+@tag("blood-browser")
+test "Blood Browser keeps contexts apart, and answers requests from the test" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try {
+            let first = bloodwright.new_context()?
+            let second = bloodwright.new_context()?
+            first.add_cookies([bloodwright.Cookie { name: "login", value: "ada", domain: "127.0.0.1" }])?
+            assert first.cookies()?.len() == 1 && second.cookies()?.is_empty()
+            let page = second.new_page()?
+            page.route("**/data", .Fulfill { status: 200, content_type: "text/plain", body: "mine" })?
+            page.goto("http://127.0.0.1:$port/leaf")?
+            assert page.eval<str>("fetch('/data').then(r => r.text())")? == "mine"
+            first.close()?
+            second.close()?
+        })? }?
+    }
+}
+
+@tag("blood-browser")
+test "Blood Browser lets the test change the answer of the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Depot, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try {
+            let page = bloodwright.new_page()?
+            page.goto("http://127.0.0.1:$port/")?
+            page.route_manual("**/data")?
+            page.run("ask('/data'); undefined")?
+            let route = page.next_route()?
+            let answer = route.fetch()?
+            assert answer.body_json<Count>()? == Count { n: 7 }
+            answer.body = std.bytes.of_str("{\"n\":8}")
+            route.fulfill(answer)?
+            page.locator("#out").wait_for_text("200 {\"n\":8}")?
+        })? }?
+    }
+}
+
+@tag("blood-browser")
+test "goto in Blood Browser goes along with a page that sends itself on" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } {
+        let page = bloodwright.new_page()?
+        for _ in 0..10 {
+            page.goto(page_file("redirect.html")?)?
+            assert page.title()? == "Plain"
+        }
+    }
+}
+
+@tag("blood-browser")
+test "Blood Browser gives the test its downloads, and a trace names each once" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } { traced_download()? }
+}
+
+@tag("blood-browser")
+test "a recording in Blood Browser has the requests with their bodies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } {
+        let folder = new_profile_path()?
+        defer remove_folder(folder)
+        with_site() { port => bloodwright.expect_ok(try {
+            let context = bloodwright.new_context_with(bloodwright.ContextOptions { record_har: .Some(bloodwright.HarRecording { path: "$folder/all.har" }) })?
+            let page = context.new_page()?
+            page.goto("http://127.0.0.1:$port/leaf")?
+            context.close_and_save()?
+        })? }?
+        assert run("/bin/cat", ["$folder/all.har"])?.contains("leaf text")
+    }
+}
+
+@tag("blood-browser")
+test "Blood Browser keeps a profile, and lets others connect" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite } {
+        let profile = new_profile_path()?
+        defer remove_folder(profile)
+        let options = bloodwright.LaunchOptions { profile_dir: profile.clone(), ..blood_browser() }
+        with_site() { port =>
+            for visits in ["1", "2"] {
+                let server = bloodwright.launch_server(options)?
+                defer bloodwright.BrowserServer.close(move server)
+                provide { bloodwright.Wire.Connect(server.ws_endpoint()), bloodwright.Browser.Live } {
+                    let page = bloodwright.new_page()?
+                    page.goto("http://127.0.0.1:$port/visits")?
+                    assert page.eval<str>("localStorage.visits")? == visits
+                    page.close()?
+                }
+            }
+        }?
+    }
+}
+
+@tag("blood-browser")
+test "Blood Browser has no window" {
+    provide { std.sys.Host } {
+        let r: Result<str, bloodwright.Error> = try {
+            provide { bloodwright.Wire.Launch(bloodwright.LaunchOptions { headless: false, ..blood_browser() }), bloodwright.Browser.Live } { bloodwright.version()? }
+        }
+        assert refusal(r) == "could not start Chrome: Blood Browser has no window; set headless: true, or use Chrome"
+    }
+}
+
+@tag("blood-browser")
+test "Blood Browser: a frame with a process of its own, a redirect, a dead port and pause" {
+    let options = blood_browser()
+    options.args = ["--site-per-process"]
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(options), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try {
+            let page = bloodwright.new_context()?.new_page()?
+            page.goto("http://127.0.0.1:$port/top")?
+            let kid = frame_of(page, "kid")?
+            assert kid.url()? == "http://localhost:$port/kid"
+            kid.set_content("<title>Own</title><p id=own>words</p>")?
+            assert kid.locator("#own").text()? == "words"
+            // Only the frame has the new content.
+            assert page.title()? == "Stage"
+            assert refusal(try kid.goto("http://127.0.0.1:1/")).starts_with("goto http://127.0.0.1:1/: net::ERR_")
+            // There is no window to pause for.
+            page.pause()?
+
+            page.route_manual("**/none")?
+            page.run("fetch('http://127.0.0.1:1/none', { mode: 'no-cors' }).catch(() => {}); undefined")?
+            assert refusal(try page.next_route()?.fetch()).starts_with("route.fetch failed: GET http://127.0.0.1:1/none got no answer: net::ERR_")
+        })? }?
+    }
+}
+
+@tag("blood-browser")
+test "a recording in Blood Browser has the bodies of pages that were left or closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Fair, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = "${folder.path()}/all.har"
+        let context = bloodwright.new_context_with(recorded(path))?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/fair")?
+            page.goto("http://127.0.0.1:$port/fair?again")?
+            page.run("window.open('/fair?popup')")?
+            let popup = page.wait_for_popup()?
+            popup.locator("#out").wait_for_text("open")?
+            popup.close()?
+        }?
+        context.close_and_save()?
+        let log = har_at(path)?
+        assert log.entries.len() == 6 && log.entries.all({ row => row.response.content.text.is_some() })
+    }
+}
+
+@tag("blood-browser")
+test "a trace of Blood Browser can be about one page" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        let trace = bloodwright.start_tracing(bloodwright.TracingOptions { page: .Some(page.clone()) })?
+        page.run("performance.mark('here')")?
+        assert trace.stop()?.contains("\"traceEvents\"")
+    }
+}
+
+@tag("blood-browser")
+test "Blood Browser: the same folder can be chosen twice" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let papers = make_papers(dir.path())?
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_content("<input type=file webkitdirectory onchange='window.n = (window.n ?? 0) + files.length'>")?
+        for _ in 0..2 { page.locator("input").set_input_files([papers.clone()])? }
+        assert page.eval<u64>("n")? == 6
+    }
+}

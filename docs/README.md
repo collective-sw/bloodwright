@@ -15,6 +15,7 @@ Bloodwright drives Chrome from the [Blood](https://github.com/anomalyco/blood) p
 | [Run tests](guides/test-runner.md) | Use `bloodwright-test`: filters, retries, projects, web servers, reports, CI |
 | [Mock the network](guides/network.md) | Answer requests yourself, replay recordings and call an HTTP API |
 | [Debug tests](guides/debugging.md) | Read a failure, step through a test, and record traces and videos |
+| [Use Blood Browser](guides/blood-browser.md) | Run tests in Blood Browser in place of Chrome |
 | [Record a test](guides/codegen.md) | Let `bloodwright-codegen` write the first version of a test |
 
 ## Reference

@@ -230,6 +230,20 @@ test "downloads: the exact command, and only into a profile of ours" {
 }
 
 @tag("unit")
+test "a download that is told twice counts once, and one told by the browser alone counts too" {
+    let twice = r#""guid":"G1","frameId":"T1","suggestedFilename":"a.csv""#
+    let by_browser = r#"{"method":"Browser.downloadWillBegin","params":{"guid":"G1","frameId":"T1","suggestedFilename":"a.csv"}}"#
+    let alone = r#"{"method":"Browser.downloadWillBegin","params":{"guid":"G2","frameId":"T1","suggestedFilename":"b.csv"}}"#
+    let elsewhere = r#"{"method":"Browser.downloadWillBegin","params":{"guid":"G3","frameId":"T9","suggestedFilename":"c.csv"}}"#
+    let script: Vec<Canned> = [deliver([event("Page.downloadWillBegin", twice), by_browser, alone, elsewhere])]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        Browser.change_life(.PageOpening { page: test_page(), context: "C1" })
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert [one.name.clone() for one in Browser.page_state("S1").downloads] == ["a.csv", "b.csv"]
+    }
+}
+
+@tag("unit")
 test "each download is returned once, when it is over" {
     let begun = event("Page.downloadWillBegin", r#""guid":"G1","suggestedFilename":"a.csv""#)
     let other = event("Page.downloadWillBegin", r#""guid":"G2","suggestedFilename":"b.csv""#)
@@ -245,5 +259,19 @@ test "each download is returned once, when it is over" {
         assert page.wait_for_download()? == Download { suggested_name: "a.csv", path: "/tmp/G1" }
         assert message(try page.wait_for_download()) == "wait_for_download failed: the download of \"b.csv\" was broken off"
         assert Browser.page_state("S1").downloads.is_empty()
+    }
+}
+
+@tag("unit")
+test "a request that the server sent on is let go, also when the pause does not say so" {
+    let more = r#","networkId":"N""#
+    let events: Vec<str> = [told_sent("N", "http://h/x", ""), paused("1", "GET", "http://h/x", "", more), told_sent("N", "http://h/a", r#","redirectResponse":{"status":302,"headers":{}}"#), paused("2", "GET", "http://h/a", "", more)]
+    let script = done(["Fetch.enable"])
+    script.push(deliver(move events))
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        test_page().route("**/{a,x}", .Json("{}"))?
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert params_of("Fetch.fulfillRequest")?.len() == 1
+        assert params_of("Fetch.continueRequest")? == [r#"{"requestId":"2"}"#]
     }
 }
