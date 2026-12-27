@@ -189,6 +189,12 @@ priv fn send_frame(p: Page, frame: str, url: str, options: NavigationOptions) ->
     trip_end(p, trip)?
 }
 
+/// Why the document `loader` could not be loaded. One that was given up for another has not failed.
+priv fn failure_of(p: Page, move loader: str) -> Option<str> needs { Browser } {
+    let .Some(document) = first_of(Browser.exchanges(p.session, .Document(loader))) else { return .None }
+    if document.end is .Failed { why } && why != "net::ERR_ABORTED" { .Some(why.clone()) } else { .None }
+}
+
 /// Waits for the end of a navigation, and finds the answer that brought its document.
 priv fn trip_end(p: Page, trip: Trip) -> Option<Response> needs { Browser } fails { Error } {
     let loader = trip.loader.clone()
@@ -213,6 +219,8 @@ priv fn trip_end(p: Page, trip: Trip) -> Option<Response> needs { Browser } fail
         } else if loader.is_some() && state.loader != trip.before {
             loader = .None
         }
+        // Chrome shows a page of its own about this. Blood Browser stays where it was.
+        if !arrived && failure_of(p, loader.clone() ?? "") is .Some(why) { fail .Navigation { url: trip.target.clone(), detail: why.clone() } }
         if Browser.now_ms() >= trip.deadline {
             fail .Timeout { action: trip.action.clone(), target: trip.target.clone(), waited_ms: trip.timeout_ms, last: STILL_LOADING }
         }

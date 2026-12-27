@@ -206,7 +206,11 @@ priv fn send_command(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, me
 
 /// Sends one command whose reply nobody waits for. It is dropped as a late one.
 priv fn send_told(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, params: str) needs { Wire } fails { Error } {
-    let id = std.sync.Shared.with_mutex(mux) { mut m => mux_next_told_id(mut m) }
+    let id = std.sync.Shared.with_mutex(mux) { mut m =>
+        let id = mux_next_told_id(mut m)
+        if method == cdp_frame_tree_command(session).method { m.trees.push((id, session.clone())) }
+        id
+    }
     Wire.send(encode_command(id, session, method, params))?
 }
 
@@ -487,6 +491,8 @@ priv fn live_pause(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ms: u64, asking: b
 priv fn keep_reply(mux: std.sync.Shared<std.sync.Mutex<Mux>>, id: u64, frame: str) needs { Wire } fails { Error } {
     let next = std.sync.Shared.with_mutex(mux) { mut m => mux_keep_reply(mut m, id, frame) }
     if next is .Some(one) { send_told(mux, one.session, one.method, one.params)? }
+    let more = std.sync.Shared.with_mutex(mux) { mut m => mux_keep_tree(mut m, id, frame) }
+    for one in more { send_told(mux, one.session, one.method, one.params)? }
 }
 
 /// Every event passes here once, on arrival: remembered if it is about the state of its page or the
@@ -505,6 +511,20 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
         if ended is .Some(end) { std.sync.Shared.with_mutex(mux) { mut m => mux_end_session(mut m, end) } }
         return ended
     }
+    match (std.sync.Shared.with_mutex(mux) { mut m => mux_pass(mut m, session, method, frame) }) {
+        .Goes => {},
+        .Waits => return .None,
+        .Frees(load) => {
+            let _ = take_in(mux, session, method, frame, now)?
+            return take_in(mux, session, LOAD_TOLD, load, now)?
+        },
+    }
+    take_in(mux, session, method, frame, now)?
+}
+
+priv fn take_in(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, frame: str, now: u64) -> Option<SessionEnd>
+    needs { Wire } fails { Error }
+{
     if cdp_is_picture(method) {
         let answer = std.sync.Shared.with_mutex(mux) { mut m => mux_screencast(mut m, session, frame, exact_ms_of(now)) }
         if answer is .Some(one) {

@@ -540,7 +540,9 @@ priv fn target_attached(mut l: Life, from: str, session: str, target: Target, wa
                 let worker = Worker { session: session.clone(), url: target.url.clone(), timeout_ms: l.pages[i].page.timeout_ms }
                 log_page(mut l, i, session, .Worker, .Worker(worker))
             }
-            let commands = readdress(setup, session)
+            // It was not stopped, so its document is there already, and no event tells.
+            let commands: Vec<Command> = if frame && !waits { [cdp_frame_tree_command(session)] } else { [] }
+            commands.append_move(readdress(setup, session))
             commands.append_move(move go)
             return commands
         }

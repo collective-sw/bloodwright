@@ -271,5 +271,6 @@ priv fn note_redirect(mut s: PageState, case: Case, verdict: Verdict) {
     if verdict is .Give { status, .. } && status >= 300 && status < 400 {
         if s.archived.len() >= MAX_EARLY { s.archived = [] }
         s.archived.push(case.paused.id.clone())
+        s.archived.push(case.paused.network.clone())
     }
 }

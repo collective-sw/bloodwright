@@ -9,6 +9,20 @@ priv fn cdp_seen(method: str, event: str) -> Seen {
     try { read_seen(method, std.json.Cursor.new(event))? } catch { std.json.Bad { .. } => .Nothing }
 }
 
+/// The document in the member `frame`, as `Page.frameNavigated` and `Page.getFrameTree` tell it.
+priv fn read_frame_shown(params: std.json.Cursor) -> Seen fails { std.json.Bad } {
+    let frame = params.field("frame")?
+    .FrameNavigated {
+        id: frame.field("id")?.as_str()?,
+        parent: frame.str_or("parentId", "")?,
+        name: frame.str_or("name", "")?,
+        url: "${frame.str_or("url", "")?}${frame.str_or("urlFragment", "")?}",
+        loader: frame.str_or("loaderId", "")?,
+        failed: frame.str_or("unreachableUrl", "")?,
+        restored: params.str_or("type", "")? == "BackForwardCacheRestore"
+    }
+}
+
 priv fn read_seen(method: str, event: std.json.Cursor) -> Seen fails { std.json.Bad } {
     let .Some(params) = event.opt_field("params")? else { return .Nothing }
     match method {
@@ -21,19 +35,7 @@ priv fn read_seen(method: str, event: std.json.Cursor) -> Seen fails { std.json.
         "Runtime.executionContextDestroyed" => .ScopeGone { id: params.field("executionContextId")?.as_u64()? },
         "Runtime.executionContextsCleared" => .ScopesGone,
         "Page.frameAttached" => .FrameAttached { id: params.field("frameId")?.as_str()?, parent: params.str_or("parentFrameId", "")? },
-        "Page.frameNavigated" => {
-            let frame = params.field("frame")?
-            let url = "${frame.str_or("url", "")?}${frame.str_or("urlFragment", "")?}"
-            .FrameNavigated {
-                id: frame.field("id")?.as_str()?,
-                parent: frame.str_or("parentId", "")?,
-                name: frame.str_or("name", "")?,
-                url,
-                loader: frame.str_or("loaderId", "")?,
-                failed: frame.str_or("unreachableUrl", "")?,
-                restored: params.str_or("type", "")? == "BackForwardCacheRestore"
-            }
-        },
+        "Page.frameNavigated" => read_frame_shown(params)?,
         "Page.navigatedWithinDocument" => .FrameMoved { id: params.field("frameId")?.as_str()?, url: params.str_or("url", "")? },
         // With "swap" the frame goes on in another process.
         "Page.frameDetached" => if params.str_or("reason", "remove")? == "swap" {

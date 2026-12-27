@@ -29,6 +29,9 @@ priv fn navigate_with(session: str, url: str, more: Vec<str>, timeout_ms: u64) -
     }
 }
 
+/// The event that tells `load`.
+priv const LOAD_TOLD: str = "Page.lifecycleEvent"
+
 /// Starts a navigation of `frame`. An empty `referer` sends none.
 priv fn cdp_navigate_frame(session: str, frame: str, url: str, referer: Option<str>, timeout_ms: u64) -> Navigation
     needs { Browser } fails { Error }
@@ -139,6 +142,28 @@ priv fn restored_frame(event: str) -> Option<str> {
         if params.str_or("type", "")? != "BackForwardCacheRestore" { return .None }
         .Some(params.field("frame")?.field("id")?.as_str()?)
     } catch { std.json.Bad { .. } => .None }
+}
+
+/// What `event`, of type `method`, says of a frame that leaves its document.
+priv fn cdp_departure(method: str, event: str) -> Departure {
+    try {
+        match method {
+            "Page.frameStartedNavigating" => {
+                let params = std.json.Cursor.new(event).field("params")?
+                if std.text.ascii_lower_str(params.str_or("navigationType", "")?).ends_with("samedocument") { return .Other }
+                .Starts { frame: params.str_or("frameId", "")?, loader: params.str_or("loaderId", "")? }
+            },
+            "Page.frameNavigated" => .Arrives { frame: std.json.Cursor.new(event).field("params")?.field("frame")?.str_or("id", "")? },
+            "Page.frameDetached" => .Arrives { frame: std.json.Cursor.new(event).field("params")?.str_or("frameId", "")? },
+            "Page.lifecycleEvent" => {
+                let params = std.json.Cursor.new(event).field("params")?
+                if params.str_or("name", "")? != "load" { return .Other }
+                .Loads { frame: params.str_or("frameId", "")?, loader: params.str_or("loaderId", "")? }
+            },
+            "Page.frameStoppedLoading" => .Stops { frame: std.json.Cursor.new(event).field("params")?.str_or("frameId", "")? },
+            _ => .Other,
+        }
+    } catch { std.json.Bad { .. } => .Other }
 }
 
 // ---- Scripts for every new document ----

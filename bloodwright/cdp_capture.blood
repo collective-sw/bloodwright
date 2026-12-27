@@ -163,12 +163,12 @@ priv fn cdp_read_stream(session: str, stream: str) -> str needs { Browser } fail
 /// Reads the stream to its end.
 priv fn cdp_read_parts(session: str, stream: str) -> str needs { Browser } fails { Error } {
     let params = json_object([str_field("handle", stream), json_field("size", "1048576")])
-    let all: Vec<str> = []
+    let all: Vec<u8> = []
     loop {
         let part = cdp_command<StreamPart>(session, "IO.read", params, COMMAND_TIMEOUT_MS)?
-        if part.base64Encoded == .Some(true) { fail .Protocol { method: "IO.read", detail: "the stream is not text" } }
-        all.push(part.data.clone())
+        // Blood Browser sends it so, and a letter can be in two parts.
+        all.append_move(if part.base64Encoded == .Some(true) { decode_base64("IO.read", part.data)? } else { std.bytes.of_str(part.data) })
         if part.eof { break }
     }
-    std.text.join(all, "")
+    std.text.from_utf8_slice(all) ?? fail .Protocol { method: "IO.read", detail: "the stream is not text" }
 }

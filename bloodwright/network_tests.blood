@@ -261,3 +261,17 @@ test "each download is returned once, when it is over" {
         assert Browser.page_state("S1").downloads.is_empty()
     }
 }
+
+@tag("unit")
+test "a request that the server sent on is let go, also when the pause does not say so" {
+    let more = r#","networkId":"N""#
+    let events: Vec<str> = [told_sent("N", "http://h/x", ""), paused("1", "GET", "http://h/x", "", more), told_sent("N", "http://h/a", r#","redirectResponse":{"status":302,"headers":{}}"#), paused("2", "GET", "http://h/a", "", more)]
+    let script = done(["Fetch.enable"])
+    script.push(deliver(move events))
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        test_page().route("**/{a,x}", .Json("{}"))?
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert params_of("Fetch.fulfillRequest")?.len() == 1
+        assert params_of("Fetch.continueRequest")? == [r#"{"requestId":"2"}"#]
+    }
+}

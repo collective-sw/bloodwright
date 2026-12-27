@@ -48,7 +48,7 @@ priv fn without_hurry(s: ProjectSettings) -> ProjectSettings {
 /// Holds a failed test until somebody presses Resume, with what it was doing on the screen.
 priv fn hold_failure(page: Page, options: PauseOptions, error: str) needs { Browser } fails { Error } {
     // As in `pause_at`, which would return at once, again and again.
-    if !options.headless && cdp_user_agent()?.contains("Headless") { return }
+    if !options.headless && !cdp_has_windows()? { return }
     pause_at(page, options, "the test failed: $error")?
     // There is no next step to go to.
     while Browser.is_stepping() { pause_at(page, options, "the test failed: $error")? }

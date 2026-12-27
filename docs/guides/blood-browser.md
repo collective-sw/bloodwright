@@ -37,20 +37,23 @@ For `bloodwright-test`, set `"channel": "blood-browser"` in `use`, for all tests
 
 ## What is different
 
-- There is no window, so `headless: false`, `--headed` and `--debug` do not work.
+- There is no window, so `headless: false`, `--headed` and `--debug` do not work, `pause()` returns at once, and there is no inspector to record in.
 - `browser_name()` is `"chromium"` and `version()` says `Chrome/...`, because Blood Browser gives itself out as Chrome.
-- `goto` of a frame to an address that nobody answers ends with a timeout, and not at once with the reason. `goto` of a page says the reason.
-- `goto` can return before a page that sends the browser on from a script has done so. Wait for the page that you expect.
-- `route.fetch()` ends with a timeout. `fulfill`, `continue_with`, `abort` and `fallback` work.
-- `wait_for_popup` does not see a window that a form opens by name (`target="name"`). It sees those of `target="_blank"` and `window.open`.
+- `wait_for_popup` does not see a window that a form opens by name (`target="name"`): the form opens in the same page. It sees those of `target="_blank"` and `window.open`. In a browser that you connect to, the new page can still be at `about:blank`, so wait for its address.
 - A WebSocket that breaks gives no `SocketError`.
-- With `--site-per-process` in `args`, frames of other sites are not found by their name. Without it they are.
+- After a `route.fetch()` that got no answer, the request has failed, and `fulfill` comes too late.
+- Pages are not asked whether they may be left, so there is no `beforeunload` dialog.
+- A mouse move to the point where the mouse already is gives no event.
 - It makes no WebM videos. Record with `VideoFormat.MotionJpeg`.
+- `start_tracing` works for one page, and not for the whole browser.
+- Coverage says which functions ran, and not how often.
 - Pages from files (`file://`) have no `localStorage`.
-- A recording can lack the body of an answer that the browser no longer has.
+- An IndexedDB database that holds a `RegExp` is not seen by other pages, so a storage state lacks it.
+- A locale that does not exist, and some cookies that Chrome refuses, are accepted.
+- A recording lacks the bodies of a page that closed by itself.
 - `accept_downloads` needs a browser that this connection has started, or a `downloads_dir`.
 - Pages can look different from Chrome, so keep snapshots of pictures apart.
 
-Of the 474 tests that Bloodwright runs in Chrome, about 385 pass in Blood Browser 0.1.3. Some of the others check what only Chrome has, such as its flags and exact messages. The rest are gaps: those above, code coverage, the inspector, frames in a process of their own, and small differences.
+Of the 474 tests that Bloodwright runs in Chrome, about 415 pass in Blood Browser 0.1.3. The others check what only Chrome has, such as its process and exact messages, need a window, or meet the differences above and smaller ones.
 
 Blood Browser has a list of its own [limits](https://bloodbrowser.context.dev/docs/about/limitations).

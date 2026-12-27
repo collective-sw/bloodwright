@@ -140,7 +140,7 @@ priv const INSPECTOR_HEIGHT: i64 = 800
 /// Makes the window of the inspector small and puts it beside the window that it opened over, or at the
 /// right edge of the screen when there is no room. A browser without windows has nothing to place.
 priv fn place_inspector(page: Page) needs { Browser } fails { Error } {
-    if cdp_user_agent()?.contains("Headless") { return }
+    if !cdp_has_windows()? { return }
     let (window, was) = cdp_window_of(page.target)?
     let edge = std.num.parse_i64(cdp_evaluate(
         split_session(page.session).0,

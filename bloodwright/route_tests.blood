@@ -232,6 +232,22 @@ test "fetch lets a held request go and holds its answer" {
 }
 
 @tag("unit")
+test "fetch knows an answer that comes under another id" {
+    let answer = event("Fetch.requestPaused", r#""requestId":"R2","networkId":"N","request":{"url":"http://h/a","method":"GET","headers":{}},"responseStatusCode":200"#)
+    let body = Canned { method: "Fetch.getResponseBody", events: [], result: r#"{"body":"hi","base64Encoded":false}"# }
+    let script = after_routes(1, [deliver([paused("R", "GET", "http://h/a", "", ",\"networkId\":\"N\"")]), Canned { method: "Fetch.continueRequest", events: [answer], result: "{}" }, body, canned("Fetch.fulfillRequest")])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page().with_timeout(100)
+        page.route_manual("**/a")?
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        let route = page.next_route()?
+        route.fulfill(route.fetch()?)?
+        assert params_of("Fetch.getResponseBody")? == [r#"{"requestId":"R2"}"#]
+        assert params_of("Fetch.fulfillRequest")?[0].contains("\"requestId\":\"R2\"")
+    }
+}
+
+@tag("unit")
 test "an answer that nobody waits for goes to the page" {
     let answer = event("Fetch.requestPaused", r#""requestId":"R","request":{"url":"http://h/a","method":"GET","headers":{}},"responseErrorReason":"Failed""#)
     provide { std.sys.Clock.Test, Wire.Fake([deliver([answer])]), Browser.Live } {
@@ -282,4 +298,16 @@ test "the answer to the browser's own question names the site, whatever headers 
     let asked = Paused { asks_for: .None, method: "POST", ..question }
     let .Give { headers: sent, .. } = give(asked, own) else { assert false; return }
     assert sent == [("Access-Control-Allow-Origin", "*")]
+}
+
+@tag("unit")
+test "fetch says why the server gave no answer, also without a second pause" {
+    let gone = event("Network.loadingFailed", r#""requestId":"N","errorText":"net::ERR_CONNECTION_REFUSED""#)
+    let script = after_routes(1, [deliver([paused("R", "GET", "http://h/a", "", ",\"networkId\":\"N\"")]), Canned { method: "Fetch.continueRequest", events: [gone], result: "{}" }])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = test_page().with_timeout(100)
+        page.route_manual("**/a")?
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert message(try page.next_route()?.fetch()) == "route.fetch failed: GET http://h/a got no answer: net::ERR_CONNECTION_REFUSED"
+    }
 }
