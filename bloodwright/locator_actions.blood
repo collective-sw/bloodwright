@@ -44,6 +44,8 @@ priv fn fill_as(l: Locator, action: str, text: str, options: ForceOptions) needs
     if options.force { wait.heeds = false }
     let look = if options.force { "$FORCED_JS($LOOK_EDITABLE)" } else { LOOK_EDITABLE }
     let _ = wait_ready(mut wait, l.session, chain_js(l, .One, of_field(look), text))?
+    // As Playwright does it. Blood Browser ignores an empty text.
+    if text.is_empty() { return press_key(wait, l.session, find_key("Delete")?)? }
     try { cdp_insert_text(l.session, text, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
 }
 

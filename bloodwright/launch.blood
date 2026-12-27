@@ -14,8 +14,8 @@ pub struct LaunchOptions {
     pub args: Vec<str> = [],
     pub start_timeout_ms: u64 = 15_000,
     /// An installed Chrome by its name, when `executable` is empty: "chrome", "chrome-beta",
-    /// "chrome-dev", "chrome-canary", "chromium" or "chromium-headless-shell". Empty: as for
-    /// `executable`.
+    /// "chrome-dev", "chrome-canary", "chromium" or "chromium-headless-shell". "blood-browser" is Blood
+    /// Browser, and with it `executable` can be a Blood Browser of any name. Empty: as for `executable`.
     pub channel: str = "",
     /// Flags of Bloodwright's own to leave out, such as "--disable-background-networking". Those that
     /// keep the browser to this machine, to its profile and off your keychain cannot be left out.
@@ -120,8 +120,8 @@ priv const FIND_PROGRAM: str = r#"for name; do
     found=$(command -v "$name") && [ -x "$found" ] && [ ! -d "$found" ] && printf %s "$found" && exit
 done"#
 
-/// A running Chrome under its watchdog, and the address it listens on.
-priv struct Chrome { child: std.sys.IoChild, endpoint: str }
+/// A running Chrome under its watchdog, the address it listens on, and its temporary profile, if it has one.
+priv struct Chrome { child: std.sys.IoChild, endpoint: str, temp_profile: str }
 
 /// Starts Chrome and waits until it listens. On failure nothing is left running.
 priv fn start_chrome(options: LaunchOptions, port: u16 = 0) -> Chrome
@@ -134,8 +134,13 @@ priv fn start_chrome(options: LaunchOptions, port: u16 = 0) -> Chrome
 
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", WATCHDOG, executable.clone()]
-    for flag in move chrome_flags(options, profile, port) { cmd.args.push(flag) }
-    cmd.env = .Some(watchdog_env(temp_profile, options.env))
+    let blood = is_blood_browser(options, executable)
+    if blood { check_blood_browser(options)? }
+    for flag in move (if blood { blood_browser_flags(options, profile, port) } else { chrome_flags(options, profile, port) }) { cmd.args.push(flag) }
+    let env = options.env.clone()
+    // With a token it would refuse our own connection.
+    if blood { env.push((BLOOD_BROWSER_TOKEN_VAR, "")) }
+    cmd.env = .Some(watchdog_env(temp_profile, env))
     let streams = std.sys.SpawnOptions.piped()
     streams.stdout = .Null
     let child = try { std.sys.spawn_io(cmd, streams)? } catch {
@@ -143,7 +148,7 @@ priv fn start_chrome(options: LaunchOptions, port: u16 = 0) -> Chrome
     }
     errdefer stop_child(move child)
     let endpoint = await_endpoint(mut child, executable, options.start_timeout_ms, port)?
-    Chrome { child: move child, endpoint }
+    Chrome { child: move child, endpoint, temp_profile }
 }
 
 /// Stops Chrome and waits until it is gone and its temporary profile is deleted.
@@ -210,7 +215,14 @@ priv fn channel_candidates(home: str, channel: str) -> Vec<str> fails { Error } 
         "chrome-canary" => (["google-chrome-canary", "/opt/google/chrome-canary/chrome"], "Google Chrome Canary"),
         "chromium" => (["chromium", "chromium-browser", "/snap/bin/chromium"], "Chromium"),
         "chromium-headless-shell" => (["chrome-headless-shell", "chromium-headless-shell"], ""),
-        _ => fail .Launch { detail: "the channel ${json_string(quoted(channel))} is not known; use \"chrome\", \"chrome-beta\", \"chrome-dev\", \"chrome-canary\", \"chromium\" or \"chromium-headless-shell\"" },
+        "blood-browser" => {
+            let places: Vec<str> = [BLOOD_BROWSER]
+            // Where its installer puts it, which not every PATH has.
+            if !home.is_empty() { places.push("$home/.local/bin/$BLOOD_BROWSER") }
+            places.push("/usr/local/bin/$BLOOD_BROWSER")
+            return places
+        },
+        _ => fail .Launch { detail: "the channel ${json_string(quoted(channel))} is not known; use \"chrome\", \"chrome-beta\", \"chrome-dev\", \"chrome-canary\", \"chromium\", \"chromium-headless-shell\" or \"$BLOOD_BROWSER\"" },
     }
     let names = programs
     if app.is_empty() { return names }
@@ -291,6 +303,53 @@ priv fn chrome_flags(options: LaunchOptions, profile: str, port: u16 = 0) -> Vec
     flags
 }
 
+/// The channel of Blood Browser (https://bloodbrowser.context.dev), and the name of its program.
+priv const BLOOD_BROWSER: str = "blood-browser"
+
+priv const BLOOD_BROWSER_TOKEN_VAR: str = "BLOOD_BROWSER_TOKEN"
+
+/// Whether `executable` takes the command line of Blood Browser and not that of Chrome.
+priv fn is_blood_browser(options: LaunchOptions, executable: str) -> bool {
+    if !options.channel.is_empty() { return options.channel == BLOOD_BROWSER }
+    executable == BLOOD_BROWSER || executable.ends_with("/$BLOOD_BROWSER")
+}
+
+/// Refuses what Blood Browser cannot do.
+priv fn check_blood_browser(options: LaunchOptions) fails { Error } {
+    if !options.headless { fail .Launch { detail: "Blood Browser has no window; set headless: true, or use Chrome" } }
+    for (name, _) in options.env {
+        if name == BLOOD_BROWSER_TOKEN_VAR { fail .Launch { detail: "$name in env would lock Bloodwright out of the browser" } }
+    }
+    for arg in options.args {
+        if flag_name(arg) == "host" && !arg.ends_with("=127.0.0.1") {
+            fail .Launch { detail: "${json_string(quoted(arg))} in args would let other machines control the browser" }
+        }
+    }
+}
+
+/// Blood Browser's command line. It refuses the flags that it does not know, so it gets only those of ours
+/// that it has.
+priv fn blood_browser_flags(options: LaunchOptions, profile: str, port: u16 = 0) -> Vec<str> {
+    let flags: Vec<str> = [
+        "--user-data-dir=$profile",
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-debugging-port=$port",
+        // As in Chrome, all connections see the same pages, and a profile keeps its cookies.
+        "--shared",
+        "--no-startup-window",
+    ]
+    if options.proxy is .Some(proxy) {
+        flags.push("--proxy-server=${proxy.server}")
+        flags.push("--proxy-bypass-list=${bypass_list(proxy)}")
+    }
+    let left_out: Vec<str> = [flag_name(flag) for flag in options.ignore_default_args]
+    flags.retain({ flag => !left_out.contains(flag_name(flag)) })
+    let all: Vec<str> = ["serve", "--cdp"]
+    for flag in move flags { all.push(flag) }
+    for arg in options.args { all.push(arg.clone()) }
+    all
+}
+
 /// A path that does not exist yet. Chrome creates the folder.
 priv fn temp_profile_path() -> str needs { std.sys.Env, std.sys.Random } fails { Error } {
     let random = try { std.sys.Random.bytes(16)? } catch {
@@ -335,6 +394,8 @@ priv fn await_endpoint(mut child: std.sys.IoChild, executable: str, timeout_ms: 
             fail .Launch { detail: "the port $port is in use by another program" }
         }
         match got {
+            // Blood Browser says it in these words, and exits.
+            .Ok(0) if port != 0 && std.text.from_utf8_lossy(log.view_of()).contains("Address already in use") => fail .Launch { detail: "the port $port is in use by another program" },
             .Ok(0) => fail .Launch { detail: "$executable exited before it was ready${log_tail(log.view_of())}" },
             .Ok(_) | .Err(std.sys.IoError { kind: .TimedOut, .. }) => {},
             .Err(e) => fail .Launch { detail: "$executable: ${e.kind.message()}" },

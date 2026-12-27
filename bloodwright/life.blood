@@ -101,6 +101,8 @@ pub struct ContextLife {
 priv struct Life {
     /// Whether Chrome has been asked to tell of new pages.
     watching: bool = false,
+    /// Whether the browser is Blood Browser, once that was asked.
+    is_blood: Option<bool> = .None,
     pages: Vec<PageLife> = [],
     kids: Vec<Kid> = [],
     contexts: Vec<ContextLife> = [],
@@ -760,6 +762,12 @@ priv fn life_workers(l: Life, source: EventSource) -> Vec<Worker> {
         if fits { found.push(Worker { session: kid.session.clone(), url: kid.url.clone(), timeout_ms }) }
     }
     found
+}
+
+/// The session of the page that has this frame.
+priv fn life_page_of_frame(l: Life, frame: str) -> Option<str> {
+    for one in l.pages { if one.page.target == frame || frame_index(one, frame).is_some() { return .Some(one.page.session.clone()) } }
+    .None
 }
 
 /// Whether `frame` is `outer` or somewhere in it.

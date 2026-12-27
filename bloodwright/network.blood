@@ -483,8 +483,9 @@ pub fn Page.wait_for_download(p: Page) -> Download needs { Browser } fails { Err
 
 /// Lets `context` download files, into a folder of the browser's temporary profile.
 priv fn accept_downloads(context: str) needs { Browser } fails { Error } {
-    let line = cdp_command_line()?
-    let .Some(profile) = profile_folder(line) else {
+    let own = Browser.temp_profile()
+    let known = if own.is_empty() { profile_folder(cdp_command_line()?) } else { Option.Some(own) }
+    let .Some(profile) = known else {
         fail .Protocol { method: "new_context_with", detail: "accept_downloads needs a browser that Bloodwright started, whose temporary profile takes the files" }
     }
     cdp_accept_downloads(context, "$profile/bloodwright-downloads")?

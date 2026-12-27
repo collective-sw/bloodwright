@@ -213,7 +213,7 @@ How Chrome starts.
 | `profile_dir` | `str` | `""` | Empty: a fresh temporary profile that is deleted on close. |
 | `args` | `Vec<str>` | `[]` | Extra command-line flags, added after Bloodwright's own. |
 | `start_timeout_ms` | `u64` | `15_000` | How long Chrome may take to start. |
-| `channel` | `str` | `""` | An installed Chrome by its name, when `executable` is empty: "chrome", "chrome-beta", "chrome-dev", "chrome-canary", "chromium" or "chromium-headless-shell". Empty: as for `executable`. |
+| `channel` | `str` | `""` | An installed Chrome by its name, when `executable` is empty: "chrome", "chrome-beta", "chrome-dev", "chrome-canary", "chromium" or "chromium-headless-shell". "blood-browser" is [Blood Browser](../guides/blood-browser.md), and with it `executable` can be a Blood Browser of any name. Empty: as for `executable`. |
 | `ignore_default_args` | `Vec<str>` | `[]` | Flags of Bloodwright's own to leave out, such as "--disable-background-networking". Those that keep the browser to this machine, to its profile and off your keychain cannot be left out. |
 | `env` | `Vec<(str, str)>` | `[]` | Environment variables for Chrome, added to those of this process. |
 | `proxy` | `Option<Proxy>` | `.None` | Where all requests of the browser go. `ContextOptions.proxy` has one for a single context. |

@@ -9,6 +9,7 @@ The aim of this work is to cover as much of Playwright's API for Chrome as Blood
 ### The base
 
 - Starts Chrome or `chrome-headless-shell`, and stops it and deletes its temporary profile however the program ends: normally, with a failure, with a trap or with `kill -9`.
+- Starts [Blood Browser](docs/guides/blood-browser.md) in place of Chrome, with `channel: "blood-browser"`.
 - Connects to a browser that is already running on the same machine, so that a whole test run can share one.
 - Contexts with their own cookies and storage, and pages in them.
 - `goto`, `set_content`, `url`, `title`, `wait_for_url` and PNG screenshots of the visible part of a page.

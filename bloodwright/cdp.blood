@@ -83,6 +83,11 @@ priv fn cdp_version() -> str needs { Browser } fails { Error } {
     cdp_command<VersionReply>("", "Browser.getVersion", "{}", COMMAND_TIMEOUT_MS)?.product
 }
 
+priv fn cdp_version_command() -> Command { Command { session: "", method: "Browser.getVersion", params: "{}" } }
+
+/// Whether the reply to `Browser.getVersion` is from Blood Browser, which calls itself Chrome in `product`.
+priv fn cdp_tells_blood(reply: str) -> bool { reply.contains("blood-browser") }
+
 @derive(std.Json)
 priv struct AgentReply { userAgent: str }
 

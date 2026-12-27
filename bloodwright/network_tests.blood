@@ -230,6 +230,20 @@ test "downloads: the exact command, and only into a profile of ours" {
 }
 
 @tag("unit")
+test "a download that is told twice counts once, and one told by the browser alone counts too" {
+    let twice = r#""guid":"G1","frameId":"T1","suggestedFilename":"a.csv""#
+    let by_browser = r#"{"method":"Browser.downloadWillBegin","params":{"guid":"G1","frameId":"T1","suggestedFilename":"a.csv"}}"#
+    let alone = r#"{"method":"Browser.downloadWillBegin","params":{"guid":"G2","frameId":"T1","suggestedFilename":"b.csv"}}"#
+    let elsewhere = r#"{"method":"Browser.downloadWillBegin","params":{"guid":"G3","frameId":"T9","suggestedFilename":"c.csv"}}"#
+    let script: Vec<Canned> = [deliver([event("Page.downloadWillBegin", twice), by_browser, alone, elsewhere])]
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        Browser.change_life(.PageOpening { page: test_page(), context: "C1" })
+        let _ = Browser.call("S1", "Page.enable", "{}", 100)?
+        assert [one.name.clone() for one in Browser.page_state("S1").downloads] == ["a.csv", "b.csv"]
+    }
+}
+
+@tag("unit")
 test "each download is returned once, when it is over" {
     let begun = event("Page.downloadWillBegin", r#""guid":"G1","suggestedFilename":"a.csv""#)
     let other = event("Page.downloadWillBegin", r#""guid":"G2","suggestedFilename":"b.csv""#)

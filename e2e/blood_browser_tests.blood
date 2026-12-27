@@ -1,0 +1,128 @@
+// The same library with Blood Browser in the place of Chrome. These tests need `blood-browser` on the PATH.
+
+namespace e2e
+
+fn blood_browser() -> bloodwright.LaunchOptions { bloodwright.LaunchOptions { channel: "blood-browser" } }
+
+@tag("blood-browser")
+test "Blood Browser opens a page, fills a form and takes a picture" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } {
+        assert bloodwright.chrome_path(blood_browser())?.ends_with("/blood-browser")
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<title>Lamps</title><label>Name <input id=name value=old></label><button onclick=\"this.textContent = 'Hello ' + document.querySelector('#name').value\">Send</button>")?
+        assert page.title()? == "Lamps"
+        page.by_label("Name").fill("Ada")?
+        page.by_role("button").named("Send").click()?
+        page.by_role("button").expect(.Text("Hello Ada"))?
+        page.by_label("Name").clear()?
+        assert page.locator("#name").value()? == ""
+        assert page.screenshot()?.bytes.len() > 100
+        context.close()?
+    }
+}
+
+@tag("blood-browser")
+test "Blood Browser acts in frames, those of another site too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try {
+            let context = bloodwright.new_context()?
+            let page = context.new_page()?
+            page.goto("http://127.0.0.1:$port/top")?
+            let kid = frame_of(page, "kid")?
+            assert kid.url()? == "http://localhost:$port/kid"
+            // The page and the frame both have to be scrolled to it.
+            kid.locator("#go").click()?
+            assert kid.locator("#go").text()? == "gone"
+            kid.by_label("City").fill("Oslo")?
+            assert kid.eval<str>("city.value")? == "Oslo"
+            page.frame_locator("iframe").frame_locator("iframe").locator("#tap").click()?
+            assert frame_of(page, "leaf")?.locator("#tap").text()? == "tapped"
+
+            page.run("{ const d = document.createElement('div'); d.id = 'cover'; d.style = 'position:fixed; inset:0'; d.onclick = () => window.stolen = 1; document.body.append(d); setTimeout(() => d.remove(), 150) }")?
+            kid.locator("#go").click()?
+            assert page.eval<bool>("window.stolen === undefined && !document.querySelector('#cover')")?
+            context.close()?
+        })? }?
+    }
+}
+
+@tag("blood-browser")
+test "Blood Browser keeps contexts apart, and answers requests from the test" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } {
+        with_site() { port => bloodwright.expect_ok(try {
+            let first = bloodwright.new_context()?
+            let second = bloodwright.new_context()?
+            first.add_cookies([bloodwright.Cookie { name: "login", value: "ada", domain: "127.0.0.1" }])?
+            assert first.cookies()?.len() == 1 && second.cookies()?.is_empty()
+            let page = second.new_page()?
+            page.route("**/data", .Fulfill { status: 200, content_type: "text/plain", body: "mine" })?
+            page.goto("http://127.0.0.1:$port/leaf")?
+            assert page.eval<str>("fetch('/data').then(r => r.text())")? == "mine"
+            first.close()?
+            second.close()?
+        })? }?
+    }
+}
+
+@tag("blood-browser")
+test "Blood Browser gives the test its downloads" {
+    provide { std.sys.Host, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } {
+        bloodwright.expect_ok(try {
+            let context = bloodwright.new_context_with(bloodwright.ContextOptions { accept_downloads: true })?
+            let page = context.new_page()?
+            page.set_content("<a download=note.txt href='data:text/plain,hello'>Save</a>")?
+            page.locator("a").click()?
+            let file = page.wait_for_download()?
+            assert file.suggested_name == "note.txt"
+            assert std.text.from_utf8_lossy(file.read()?) == "hello"
+            context.close()?
+        })?
+    }
+}
+
+@tag("blood-browser")
+test "a recording in Blood Browser has the requests with their bodies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stage, bloodwright.Wire.Launch(blood_browser()), bloodwright.Browser.Live } {
+        let folder = new_profile_path()?
+        defer remove_folder(folder)
+        with_site() { port => bloodwright.expect_ok(try {
+            let context = bloodwright.new_context_with(bloodwright.ContextOptions { record_har: .Some(bloodwright.HarRecording { path: "$folder/all.har" }) })?
+            let page = context.new_page()?
+            page.goto("http://127.0.0.1:$port/leaf")?
+            context.close_and_save()?
+        })? }?
+        assert run("/bin/cat", ["$folder/all.har"])?.contains("leaf text")
+    }
+}
+
+@tag("blood-browser")
+test "Blood Browser keeps a profile, and lets others connect" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LabSite } {
+        let profile = new_profile_path()?
+        defer remove_folder(profile)
+        let options = bloodwright.LaunchOptions { profile_dir: profile.clone(), ..blood_browser() }
+        with_site() { port =>
+            for visits in ["1", "2"] {
+                let server = bloodwright.launch_server(options)?
+                defer bloodwright.BrowserServer.close(move server)
+                provide { bloodwright.Wire.Connect(server.ws_endpoint()), bloodwright.Browser.Live } {
+                    let page = bloodwright.new_page()?
+                    page.goto("http://127.0.0.1:$port/visits")?
+                    assert page.eval<str>("localStorage.visits")? == visits
+                    page.close()?
+                }
+            }
+        }?
+    }
+}
+
+@tag("blood-browser")
+test "Blood Browser has no window" {
+    provide { std.sys.Host } {
+        let r: Result<str, bloodwright.Error> = try {
+            provide { bloodwright.Wire.Launch(bloodwright.LaunchOptions { headless: false, ..blood_browser() }), bloodwright.Browser.Live } { bloodwright.version()? }
+        }
+        assert refusal(r) == "could not start Chrome: Blood Browser has no window; set headless: true, or use Chrome"
+    }
+}

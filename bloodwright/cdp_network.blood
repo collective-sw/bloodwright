@@ -16,14 +16,27 @@ priv fn cdp_traffic_command(session: str) -> Command {
 }
 
 /// Chrome keeps the bodies of all answers from now on, up to 100 MB each and 500 MB together, also when
-/// the page goes elsewhere.
+/// the page goes elsewhere. Blood Browser has no such command, and there only the bodies that it still has
+/// are recorded.
 priv fn cdp_keep_bodies(session: str) needs { Browser } fails { Error } {
-    let _ = cdp_call(
+    let r = try cdp_call(
         session,
         "Network.configureDurableMessages",
         r#"{"maxTotalBufferSize":500000000,"maxResourceBufferSize":100000000}"#,
         COMMAND_TIMEOUT_MS
-    )?
+    )
+    match move r {
+        .Ok(_) => {},
+        .Err(e) => if !cdp_is_unknown_command(e) { fail e },
+    }
+}
+
+/// Whether `e` says that the browser does not have the command at all.
+priv fn cdp_is_unknown_command(e: Error) -> bool {
+    match e {
+        .Protocol { method, detail } => detail.contains("'$method' wasn't found"),
+        _ => false,
+    }
 }
 
 /// Stops every request that fits one of `patterns` until it is answered. Those of before no longer
@@ -106,12 +119,14 @@ priv fn read_news(method: str, event: std.json.Cursor, raw: str) -> News fails {
             if params.str_or("name", "")? != "load" { return .Nothing }
             .DocumentLoaded { loader: params.str_or("loaderId", "")? }
         },
-        "Page.downloadWillBegin" => {
+        // Chrome says both, and Blood Browser only the second, which names no session.
+        "Page.downloadWillBegin" | "Browser.downloadWillBegin" => {
             let params = event.field("params")?
             .DownloadBegun {
                 id: params.field("guid")?.as_str()?,
                 name: params.str_or("suggestedFilename", "")?,
-                url: params.str_or("url", "")?
+                url: params.str_or("url", "")?,
+                frame: params.str_or("frameId", "")?,
             }
         },
         "Browser.downloadProgress" => {

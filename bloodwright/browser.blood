@@ -64,6 +64,7 @@ pub service Browser {
     /// Whether this connection has started the browser and is its only user.
     fn owns_browser() -> bool { false }
     fn launch_proxy() -> Option<Proxy> { .None }
+    fn temp_profile() -> str { "" }
     /// Whether a context is recorded for the trace viewer of Playwright.
     fn is_tracing() -> bool
     fn note_trace(move note: TraceNote)
@@ -161,6 +162,7 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     }
     fn owns_browser() -> bool { Wire.owns_browser() }
     fn launch_proxy() -> Option<Proxy> { Wire.launch_proxy() }
+    fn temp_profile() -> str { Wire.temp_profile() }
     fn is_tracing() -> bool { live_tracing(mux) }
     fn note_trace(move note: TraceNote) { live_trace(mux, move note) }
     fn look_at(page: str, target: str) fails { Error } { look_all_over(mux, page, target)? }
@@ -378,7 +380,8 @@ priv fn frame_is_at(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, held: 
 {
     let ask = cdp_metrics_command(held.holder)
     let metrics = plain_call(mux, held.holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
-    let hit = try { cdp_hit_command(held.holder, metrics, x, y)? } catch { bad => fail unexpected_reply(ask.method, bad) }
+    let blood = is_blood(mux)?
+    let hit = try { cdp_hit_command(held.holder, metrics, x, y, blood)? } catch { bad => fail unexpected_reply(ask.method, bad) }
     let found: str = match try plain_call(mux, held.holder, hit.method, hit.params, COMMAND_TIMEOUT_MS) {
         .Ok(found) => found,
         // There is nothing at all.
@@ -387,6 +390,16 @@ priv fn frame_is_at(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, held: 
     }
     let (same, frame) = try { cdp_read_hit(found, held.owner)? } catch { bad => fail unexpected_reply(hit.method, bad) }
     same || std.sync.Shared.with_mutex(mux) { mut m => life_is_within(m.life, page, frame, held.frame) }
+}
+
+/// Whether the browser is Blood Browser. It is asked once.
+priv fn is_blood(mux: std.sync.Shared<std.sync.Mutex<Mux>>) -> bool needs { Wire, std.sys.Clock } fails { Error } {
+    let told = std.sync.Shared.with_mutex(mux) { mut m => m.life.is_blood }
+    if told is .Some(known) { return known }
+    let ask = cdp_version_command()
+    let blood = cdp_tells_blood(plain_call(mux, ask.session, ask.method, ask.params, COMMAND_TIMEOUT_MS)?)
+    std.sync.Shared.with_mutex(mux) { mut m => m.life.is_blood = .Some(blood) }
+    blood
 }
 
 /// One command of the library's own, on the way to the command of a test. It leaves the questions
