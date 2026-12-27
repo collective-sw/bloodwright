@@ -106,7 +106,12 @@ pub fn Frame.content(f: Frame) -> str needs { Browser } fails { Error } { await_
 pub fn Frame.set_content(f: Frame, html: str) needs { Browser } fails { Error } {
     if f.id == f.page.target { return f.page.set_content(html)? }
     let page = await_scripts(f)?
-    cdp_set_document(page.session, f.id, html, page_time(f.page))?
+    if cdp_is_blood_browser()? {
+        // It would write over the whole page.
+        page.run("document.open(); document.write(${json_string(html)}); document.close()")?
+    } else {
+        cdp_set_document(page.session, f.id, html, page_time(f.page))?
+    }
     page.wait_for_load_state(.Load)?
 }
 

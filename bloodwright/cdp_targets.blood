@@ -132,6 +132,28 @@ priv fn cdp_start_command(session: str) -> Command {
     Command { session: session.clone(), method: "Runtime.runIfWaitingForDebugger", params: "{}" }
 }
 
+/// Asks a frame with a session of its own what it shows. `cdp_frames_seen` reads the reply.
+priv fn cdp_frame_tree_command(session: str) -> Command {
+    Command { session: session.clone(), method: "Page.getFrameTree", params: "{}" }
+}
+
+/// What the reply to `Page.getFrameTree` says, as the events of those frames would. Nothing for one that
+/// cannot be read.
+priv fn cdp_frames_seen(reply: str) -> Vec<Seen> {
+    try { read_frame_tree(std.json.Cursor.new(reply).field("result")?.field("frameTree")?)? } catch { std.json.Bad { .. } => [] }
+}
+
+priv fn read_frame_tree(tree: std.json.Cursor) -> Vec<Seen> fails { std.json.Bad } {
+    let all: Vec<Seen> = [read_frame_shown(tree)?]
+    let .Some(kids) = tree.opt_field("childFrames")? else { return all }
+    while kids.next_elem()? is .Some(kid) {
+        let frame = kid.clone().field("frame")?
+        all.push(.FrameAttached { id: frame.field("id")?.as_str()?, parent: frame.str_or("parentId", "")? })
+        all.append_move(read_frame_tree(kid)?)
+    }
+    all
+}
+
 /// Gives up a session. Its target goes on.
 priv fn cdp_detach_command(session: str) -> Command {
     Command { session: "", method: "Target.detachFromTarget", params: json_object([str_field("sessionId", session)]) }

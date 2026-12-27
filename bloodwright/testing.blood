@@ -121,6 +121,7 @@ pub layer Wire.Usual: Wire
         std.sync.Shared.with_mutex(cell) { mut browser => ws_recv(mut browser.ws, deadline_ns)? }
     }
     fn owns_browser() -> bool { std.sync.Shared.with_mutex(cell) { mut browser => browser.chrome.is_some() } }
+    fn temp_profile() -> str { temp_profile_of(cell) }
 }
 
 priv fn usual_browser() -> std.sync.Shared<std.sync.Mutex<LiveBrowser>>

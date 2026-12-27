@@ -1,0 +1,72 @@
+// A document that sends its frame on before it has loaded. Chrome then fires no `load` for it, or fires it
+// once the frame stays after all. Blood Browser fires it at once, and here that waits, so that `goto`
+// goes along to the document that comes.
+
+namespace bloodwright
+
+/// `frame` is on its way from `from`, which has not loaded.
+priv struct Leaving {
+    session: str,
+    frame: str,
+    from: str,
+    /// The `load` event of `from`, once it is there.
+    held: Option<str> = .None,
+    /// Whether the end of the loading of `from` itself was told too.
+    stopped: bool = false,
+}
+
+/// What becomes of an event.
+priv enum Passage {
+    /// It is taken in as always.
+    Goes,
+    /// It is kept for later.
+    Waits,
+    /// It is taken in, and after it this one that has waited.
+    Frees(str),
+}
+
+/// What an event says of a frame that leaves its document.
+priv enum Departure {
+    Starts { frame: str, loader: str },
+    Arrives { frame: str },
+    Loads { frame: str, loader: str },
+    Stops { frame: str },
+    Other,
+}
+
+priv fn mux_pass(mut m: Mux, session: str, method: str, event: str) -> Passage {
+    match cdp_departure(method, event) {
+        .Starts { frame, loader } => {
+            let .Some(from) = unloaded(m.life, owner_of(m.life, session), frame) else { return .Goes }
+            m.leaving.retain({ one => one.frame != frame })
+            if from != loader { m.leaving.push(Leaving { session: session.clone(), frame, from }) }
+        },
+        .Arrives { frame } => m.leaving.retain({ one => one.frame != frame }),
+        .Loads { frame, loader } => for one in mut m.leaving {
+            if one.frame == frame && one.from == loader && one.held.is_none() {
+                one.held = .Some(event.clone())
+                return .Waits
+            }
+        },
+        .Stops { frame } => for i in 0..m.leaving.len() {
+            if m.leaving[i].frame != frame { continue }
+            if m.leaving[i].held.is_some() && !m.leaving[i].stopped {
+                m.leaving[i].stopped = true
+                return .Goes
+            }
+            // Nothing came of it: an error, a download, or an answer without a document.
+            let over = m.leaving.remove(i) ?? return .Goes
+            return if over.held is .Some(load) { .Frees(load.clone()) } else { .Goes }
+        },
+        .Other => {},
+    }
+    .Goes
+}
+
+/// The document of `frame`, when that has not loaded yet.
+priv fn unloaded(l: Life, session: str, frame: str) -> Option<str> {
+    let at = life_page(l, session) ?? return .None
+    let i = frame_index(l.pages[at], frame) ?? return .None
+    let state = l.pages[at].frames[i]
+    if state.loaded || state.loader.is_empty() { .None } else { .Some(state.loader.clone()) }
+}

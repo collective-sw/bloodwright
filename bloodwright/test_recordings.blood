@@ -112,7 +112,8 @@ priv fn test_step_number(t: ContextTrace, id: u64) -> Option<u64> {
 /// Notes the end of a step. One that was skipped at its beginning has done nothing and is not told at all.
 priv fn news_of_end(mut news: Vec<StepNews>, id: u64, now: u64, skipped: bool) {
     if skipped && !news.is_empty() && news[news.len() - 1] is .Began { id: last, .. } && last == id {
-        news.truncate(news.len() - 1); return
+        news.truncate(news.len() - 1)
+        return
     }
     news.push(.Ended { id, at: now })
 }

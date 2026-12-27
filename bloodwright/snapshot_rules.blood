@@ -329,8 +329,9 @@ priv fn ruled(options: SnapshotOptions, rules: SnapshotRules, kind: SnapshotKind
     o
 }
 
-/// How this run treats baselines. `1` is as `changed`, and `0` is without any update. The variable is what somebody has typed for this run, and the project is
-/// what is always so.
+/// How this run treats baselines. `1` is as `changed`. `0` changes none and still writes those that are
+/// missing, unless the project says `none`. The variable is what somebody has typed for this run, and the
+/// project is what is always so.
 priv fn update_mode(name: str, project: Option<UpdateMode>) -> UpdateMode needs { std.sys.Env } fails { Error } {
     match std.sys.Env.var_non_empty("BLOODWRIGHT_UPDATE_SNAPSHOTS") {
         .None => project ?? UpdateMode.Missing,

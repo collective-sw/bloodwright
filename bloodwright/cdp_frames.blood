@@ -95,10 +95,11 @@ priv fn cdp_climbed(reply: str) -> u64 fails { std.json.Bad } { std.json.Cursor.
 priv fn cdp_metrics_command(session: str) -> Command { Command { session: session.clone(), method: "Page.getLayoutMetrics", params: "{}" } }
 
 /// Asks what is at a point of the window. Chrome counts from the start of the document, so this needs
-/// the reply to `cdp_metrics_command`.
-priv fn cdp_hit_command(session: str, metrics: str, x: f64, y: f64) -> Command fails { std.json.Bad } {
+/// the reply to `cdp_metrics_command`. Blood Browser counts from the start of the window.
+priv fn cdp_hit_command(session: str, metrics: str, x: f64, y: f64, from_window: bool) -> Command fails { std.json.Bad } {
     let view = std.json.Cursor.new(metrics).field("cssVisualViewport")?
-    let (left, top) = ((x + view.f64_or("pageX", 0.0)?).floor(), (y + view.f64_or("pageY", 0.0)?).floor())
+    let (from_x, from_y): (f64, f64) = if from_window { (0.0, 0.0) } else { (view.f64_or("pageX", 0.0)?, view.f64_or("pageY", 0.0)?) }
+    let (left, top) = ((x + from_x).floor(), (y + from_y).floor())
     Command { session: session.clone(), method: "DOM.getNodeForLocation", params: json_object([num_field("x", left.to_i64()), num_field("y", top.to_i64())]) }
 }
 

@@ -83,6 +83,22 @@ priv fn cdp_version() -> str needs { Browser } fails { Error } {
     cdp_command<VersionReply>("", "Browser.getVersion", "{}", COMMAND_TIMEOUT_MS)?.product
 }
 
+priv fn cdp_version_command() -> Command { Command { session: "", method: "Browser.getVersion", params: "{}" } }
+
+/// Whether the reply to `Browser.getVersion` is from Blood Browser, which calls itself Chrome in `product`.
+priv fn cdp_names_blood_browser(reply: str) -> bool fails { Error } {
+    let revision = try { std.json.Cursor.new(reply).str_or("revision", "")? } catch { bad => fail unexpected_reply("Browser.getVersion", bad) }
+    revision.starts_with("blood-browser")
+}
+
+priv fn cdp_is_blood_browser() -> bool needs { Browser } fails { Error } {
+    let ask = cdp_version_command()
+    cdp_names_blood_browser(cdp_call(ask.session, ask.method, ask.params, COMMAND_TIMEOUT_MS)?)?
+}
+
+/// Whether a person can see the pages. Blood Browser never has a window.
+priv fn cdp_has_windows() -> bool needs { Browser } fails { Error } { !cdp_user_agent()?.contains("Headless") && !cdp_is_blood_browser()? }
+
 @derive(std.Json)
 priv struct AgentReply { userAgent: str }
 
@@ -127,7 +143,7 @@ priv fn cdp_is_setup(method: str) -> bool {
     if method.starts_with("Emulation.set") || method.starts_with("Network.set") || method.starts_with("Network.emulate") || cdp_adds_up(method) {
         return true
     }
-    method == "Page.setLifecycleEventsEnabled" || method == "Page.setBypassCSP" || method == "Network.configureDurableMessages" || method == "Page.setInterceptFileChooserDialog" || method == "Target.setAutoAttach"
+    method == "Page.setLifecycleEventsEnabled" || method == "Page.setBypassCSP" || method == "Page.setInterceptFileChooserDialog" || method == "Target.setAutoAttach"
 }
 
 /// Whether a set up command of this kind is about the requests of a page. A context makes these for

@@ -230,16 +230,45 @@ test "a channel names one browser, before the environment does" {
         "/home/ada/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta"
     ]
     assert channel_candidates("/home/ada", "chromium-headless-shell")? == ["chrome-headless-shell", "chromium-headless-shell"]
+    assert channel_candidates("/home/ada", "blood-browser")? == ["blood-browser", "/home/ada/.local/bin/blood-browser", "/usr/local/bin/blood-browser"]
     let env = std.sys.EnvMap.from([("BLOODWRIGHT_CHROME", "/opt/env")])?
     provide { std.sys.Env.Fixed(move env), Installed("/usr/bin/chromium") } {
         assert chrome_path(LaunchOptions { channel: "chromium" })? == "/usr/bin/chromium"
         assert chrome_path(LaunchOptions { channel: "chromium", executable: "/opt/mine" })? == "/opt/mine"
         assert chrome_path()? == "/opt/env"
-        assert message(try chrome_path(LaunchOptions { channel: "opera" })) == "could not start Chrome: the channel \"opera\" is not known; use \"chrome\", \"chrome-beta\", \"chrome-dev\", \"chrome-canary\", \"chromium\" or \"chromium-headless-shell\""
+        assert message(try chrome_path(LaunchOptions { channel: "opera" })) == "could not start Chrome: the channel \"opera\" is not known; use \"chrome\", \"chrome-beta\", \"chrome-dev\", \"chrome-canary\", \"chromium\", \"chromium-headless-shell\" or \"blood-browser\""
     }
     provide { std.sys.Env.Empty, Installed("") } {
         assert message(try chrome_path(LaunchOptions { channel: "chrome-dev" })) == "could not start Chrome: the channel \"chrome-dev\" is not installed"
     }
+}
+
+@tag("unit")
+test "Blood Browser is known by its channel or by the name of its program" {
+    assert takes_blood_browser_flags(LaunchOptions { channel: "blood-browser" }, "/opt/mine")
+    assert takes_blood_browser_flags(LaunchOptions {}, "/opt/blood-browser") && takes_blood_browser_flags(LaunchOptions {}, "blood-browser")
+    assert !takes_blood_browser_flags(LaunchOptions {}, "/opt/blood-browser/chrome")
+    assert !takes_blood_browser_flags(LaunchOptions { channel: "chrome" }, "/opt/blood-browser")
+}
+
+@tag("unit")
+test "Blood Browser gets only the flags that it knows" {
+    assert blood_browser_flags(LaunchOptions { args: ["--lang=de"] }, "/tmp/p", 9222) == [
+        "serve", "--cdp", "--user-data-dir=/tmp/p", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=9222",
+        "--shared", "--no-startup-window", "--lang=de"
+    ]
+    let flags = blood_browser_flags(LaunchOptions { proxy: .Some(Proxy { server: "127.0.0.1:3128", bypass: [".shop.test"] }), ignore_default_args: ["--shared"] }, "/tmp/p")
+    assert flags.contains("--proxy-server=127.0.0.1:3128") && flags.contains("--proxy-bypass-list=<-loopback>,.shop.test")
+    assert !flags.contains("--shared") && flags[0] == "serve"
+}
+
+@tag("unit")
+test "what Blood Browser cannot do is refused before it starts" {
+    assert message(try check_blood_browser(LaunchOptions { headless: false })) == "could not start Chrome: Blood Browser has no window; set headless: true, or use Chrome"
+    assert message(try check_blood_browser(LaunchOptions { env: [("BLOOD_BROWSER_TOKEN", "x")] })) == "could not start Chrome: BLOOD_BROWSER_TOKEN in env would lock Bloodwright out of the browser"
+    assert message(try check_blood_browser(LaunchOptions { args: ["--token=x"] })) == "could not start Chrome: --token in args would lock Bloodwright out of the browser"
+    assert message(try check_blood_browser(LaunchOptions { args: ["--host=0.0.0.0"] })) == "could not start Chrome: \"--host=0.0.0.0\" in args would let other machines control the browser"
+    assert (try check_blood_browser(LaunchOptions { args: ["--host=127.0.0.1", "--lang=de"] })) is .Ok(_)
 }
 
 @tag("unit")

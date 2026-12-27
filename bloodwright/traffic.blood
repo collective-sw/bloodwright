@@ -465,7 +465,10 @@ pub fn Response.status_text(r: Response) -> str { status_words(r.record.answer) 
 pub fn Response.ok(r: Response) -> bool { r.status >= 200 && r.status <= 299 }
 
 /// The headers of the answer without those about cookies, with names in small letters.
-pub fn Response.headers(r: Response) -> Vec<(str, str)> { joined_headers(shown_headers(r)) }
+pub fn Response.headers(r: Response) -> Vec<(str, str)> {
+    // Chrome leaves these out by itself.
+    [row.clone() for row in joined_headers(shown_headers(r)) if row.0 != "set-cookie"]
+}
 
 priv fn shown_headers(r: Response) -> Vec<(str, str)> {
     try { let params = kept(r.record.answer)?; header_rows(answer_in(params)?.field("headers")?)? } catch { std.json.Bad { .. } => [] }

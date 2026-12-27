@@ -30,8 +30,9 @@ priv fn write_html(report: Report, folder: str, title: str, base: str = "") need
         if !(std.sys.Fs.read_text(index) ?? "").contains(HTML_MARK) {
             fail Trouble { message: "$index is not a report of bloodwright-test, so it is not overwritten; choose another outputFolder" }
         }
-        // The files of the last report. Nothing else is ever put there.
-        if std.sys.Fs.exists("$folder/data") ?? false {
+        // The files of the last report. Nothing else is ever put there. They stay when this report shows them again.
+        let reused = report.cases.any({ c => c.attempts.any({ a => a.attachments.any({ x => x.path.starts_with("$folder/data/") }) }) })
+        if !reused && (std.sys.Fs.exists("$folder/data") ?? false) {
             try { std.sys.Fs.remove_tree("$folder/data")? } catch { e =>
                 fail io_trouble("cannot delete the files of the last html report", e)
             }

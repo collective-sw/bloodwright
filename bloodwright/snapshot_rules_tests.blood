@@ -204,7 +204,7 @@ test "ignoreSnapshots lets every snapshot pass, and writes none" {
             body.expect(.AriaSnapshot("- list"))?
             body.expect_not(.AriaSnapshot("- list"))?
         } }
-        assert result.error == "" && !std.sys.Fs.exists("snapshots")?
+        assert result.error == "" && !std.sys.Fs.exists("snapshots")? && !std.sys.Fs.exists("test-results")?
         // A name that cannot be is still told.
         assert attempt_test("t") { => try { expect_snapshot("a/b", "1")? } }.status == .Failed
     }

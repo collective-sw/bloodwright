@@ -221,7 +221,9 @@ priv fn before_page_closes(session: str) needs { Browser } fails { Error } {
     let owner = Browser.page_state(context)
     // Chrome keeps the bodies while one page of the context is left to ask. One that is closing is still
     // a member until its last event is here.
-    if owner.members.any({ other => !owner.recorder.pages.any({ closing => closing.session == other }) }) { return }
+    // Blood Browser forgets those of a page with the page.
+    let last = !owner.members.any({ other => !owner.recorder.pages.any({ closing => closing.session == other }) })
+    if !last && !cdp_is_blood_browser()? { return }
     for one in Browser.exchanges(context, .Recorded) {
         if wants_body(owner.recorder.runs, one) && body_from(owner.recorder, [session.clone()], one)? is .Some(bytes) {
             Browser.change_page(context, .Recorder(.Body { number: one.request.record.number, bytes }))

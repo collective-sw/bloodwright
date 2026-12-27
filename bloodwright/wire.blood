@@ -15,6 +15,8 @@ pub service Wire {
     fn owns_browser() -> bool { false }
     /// The proxy that this browser was started with.
     fn launch_proxy() -> Option<Proxy> { .None }
+    /// The profile that is deleted with the browser, if this connection has started it with one.
+    fn temp_profile() -> str { "" }
 }
 
 /// One scripted answer of the fake connection, used up by the first command named `method`.
@@ -234,6 +236,10 @@ priv fn connect_or_launch(options: LaunchOptions) -> std.sync.Shared<std.sync.Mu
     std.sync.Shared.new_mutex(LiveBrowser { ws: move ws, chrome: .None })
 }
 
+priv fn temp_profile_of(cell: std.sync.Shared<std.sync.Mutex<LiveBrowser>>) -> str {
+    std.sync.Shared.with_mutex(cell) { mut browser => if browser.chrome is .Some(ours) { ours.temp_profile.clone() } else { "" } }
+}
+
 priv fn stop(move cell: std.sync.Shared<std.sync.Mutex<LiveBrowser>>)
     needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
@@ -261,6 +267,7 @@ pub layer Wire.Launch(move options: LaunchOptions): Wire
     }
     fn owns_browser() -> bool { true }
     fn launch_proxy() -> Option<Proxy> { options.proxy.clone() }
+    fn temp_profile() -> str { temp_profile_of(cell) }
 }
 
 /// The fast default for tests: connects to the browser named by `$BLOODWRIGHT_ENDPOINT` when
@@ -286,4 +293,5 @@ pub layer Wire.Auto(move options: LaunchOptions): Wire
         let own = std.sync.Shared.with_mutex(cell) { mut browser => browser.chrome.is_some() }
         if own { options.proxy.clone() } else { .None }
     }
+    fn temp_profile() -> str { temp_profile_of(cell) }
 }

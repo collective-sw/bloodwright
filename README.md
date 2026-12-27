@@ -1,8 +1,30 @@
-# Bloodwright
+<h1><img src="docs/logo.svg" alt="Bloodwright" width="482"></h1>
 
 Bloodwright is a browser automation library for the [Blood](https://github.com/anomalyco/blood) programming language. It drives Chrome over the Chrome DevTools Protocol, for people who write browser tests and scripts in Blood. It starts Chrome and always stops it, opens isolated contexts and pages, finds elements, clicks, types, reads, runs JavaScript with typed results and takes screenshots. Every action waits until the page is ready for it, so a test never needs to sleep.
 
+## Quick links
+
+- **Docs:** [Getting started](docs/getting-started.md) · [Guides](docs/README.md#guides) · [API reference](docs/api/README.md)
+- **Examples:** [38 tests of a React dashboard](examples/shadcn-admin) · [A login test](e2e/login_tests.blood) · [A scraper](e2e/scraper.blood)
+- **More:** [Playwright coverage](COVERAGE.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/collective-sw/bloodwright/releases)
+
 Releases are Git tags, listed with their notes on the [releases page](https://github.com/collective-sw/bloodwright/releases).
+
+## Fast
+
+The same tests in the same Chrome, Bloodwright against Playwright with its default workers. Less is better.
+
+| | Bloodwright | Playwright | |
+|---|---|---|---|
+| Inside a login test, browser already running | **81 ms** | 140 ms | 42% less time |
+| 20 login tests, whole command, 4 core Linux | **2.1 s** | 3.1 s | 31% less time |
+| 175 tests of a real web app, whole command, 10 core Mac | **9.4 s** | 11.5 s | 18% less time |
+
+- **A click takes 17 ms,** and that includes watching that the button is at rest. An action goes on about 3 ms after its element is ready.
+- **One browser serves the whole run.** The rows for 20 and 175 tests use a shared browser that was already running. Starting it takes about 0.1 s, once. The row for 175 tests is from an earlier version, before clicks got faster.
+- **Where Playwright is faster:** one test after an edit, 1.4 s against 2.0 s, because `blood test` builds a program first. The first build takes about 11 s on that Linux machine.
+
+[Speed](#speed) has all the numbers, how they were measured, and a script to repeat the login test on your machine.
 
 ## How much of Playwright it covers
 
@@ -19,12 +41,12 @@ Counted against Playwright for Chrome. Firefox and WebKit are out of scope. [COV
 - The 7 rows of Playwright Test that are not built belong to JavaScript and TypeScript only, or to other browsers.
 - Of the 61 rows done for writing tests, 8 are done by Blood itself or by `blood test`, not by a call of the same name.
 
-Next to the library there is a runner with workers, retries, projects, shards, reports and a UI mode, and there are trace files for Playwright's trace viewer, videos, and a code recorder. This page explains the base of the library. The guides for the rest are not published yet.
+Next to the library there is a runner with workers, retries, projects, shards, reports and a UI mode, and there are trace files for Playwright's trace viewer, videos, and a code recorder. This page explains the base of the library. [The documentation](docs/README.md) has a [getting started guide](docs/getting-started.md), guides for the rest and an [API reference](docs/api/README.md) with an example of every call.
 
 ## Requirements
 
 - **Blood 0.0.23.** Blood changes quickly, so Bloodwright is pinned to exactly this version. The `toolchain` line below makes `blood` switch to it.
-- **Chrome, or `chrome-headless-shell`,** which starts faster. Bloodwright does not download a browser. It uses the one that `BLOODWRIGHT_CHROME` names, and otherwise looks in the usual places. The tests ran on `chrome-headless-shell` 159.0.8154.6.
+- **Chrome, or `chrome-headless-shell`,** which starts faster. Bloodwright does not download a browser. It uses the one that `BLOODWRIGHT_CHROME` names, and otherwise looks in the usual places. The tests ran on `chrome-headless-shell` 159.0.8154.6. [Blood Browser](docs/guides/blood-browser.md) works too, with some limits.
 - **macOS on Apple silicon, or Linux.** All tests pass on both. Windows is not supported.
 
 ## Install
@@ -50,7 +72,15 @@ Package {
 }
 ```
 
-Then run `blood pkg lock` in the folder of the package. It fetches Bloodwright and the packages of Blood that it uses, and writes `package.lock`. The `grants` give access to the packages that Bloodwright brings along. `blood pkg add` refuses to add Bloodwright until they are there.
+Then run `blood pkg lock` in the folder of the package. It fetches Bloodwright and the packages of Blood that it uses, and writes `package.lock`. The `grants` give access to the packages that Bloodwright brings along.
+
+In a package that you already have, `blood pkg add` can write the dependency for you. Add the `toolchain` and `grants` lines above to your `package.blood` first, because Blood refuses to add Bloodwright without the grants. If your package has `caps`, they must include those above. Then run:
+
+```sh
+blood pkg add github:collective-sw/bloodwright@v0.1.0 --path bloodwright --caps Clock,Env,Fs,Net,Process,Random,Scheduler
+```
+
+It also writes `package.lock`, so you do not need `blood pkg lock`.
 
 There is no `workspace.blood` in this form, so `blood test` runs in the folder of the package itself, and the page address in the quick start becomes `file://$folder/$name`.
 
@@ -412,11 +442,13 @@ Run everything from the root of the repository. The library is in `bloodwright/`
 | Command | What it does |
 |---|---|
 | `blood check && blood lint bloodwright e2e runner codegen` | Checks the code |
-| `blood test --skip-tag chrome` | Runs the unit tests, which need no browser |
+| `blood test --skip-tag chrome --skip-tag blood-browser` | Runs the unit tests, which need no browser |
 | `blood test --tag chrome` | Runs the tests in Chrome, on local pages only. Set `BLOODWRIGHT_CHROME` first |
+| `blood test --tag blood-browser` | Runs the tests in Blood Browser. `blood-browser` must be on the `PATH` |
 | `tools/soak.sh 20` | Runs the Chrome tests 20 times and lists every test that failed even once |
 | `tools/leak-check.sh` | Checks that no Chrome process and no temporary profile is left after a normal exit, a failure, a trap or `kill -9` |
 | `tools/bench.sh` | Measures single actions, and fails when one is over its budget |
+| `tools/docs-check.py` | Compiles the examples in `docs/`, and checks its links and that the API reference has every public call |
 | `tools/check-cdp-strings.sh` | Checks that only `bloodwright/cdp.blood` and the `bloodwright/cdp_*.blood` files beside it name Chrome DevTools Protocol methods (`cdp_session.blood`, the public `CDPSession`, may not) |
 | `tools/check-test-helpers.sh` | Runs tests that fail on purpose and checks what they print and leave behind |
 | `tools/runner-check.sh` | Builds `bloodwright-test` and runs it in every way that its guide names. Needs python3 |
@@ -452,11 +484,11 @@ In a shell you keep using, run `tools/stop-browser.sh` and then `unset BLOODWRIG
 
 ## Speed
 
-All numbers are from one machine: an Apple M4 with 10 cores, macOS, `chrome-headless-shell` 159.0.8154.6, all pages local. Expect others on yours.
+All numbers are with `chrome-headless-shell` 159.0.8154.6 and local pages. Each part names its machine. Expect other numbers on yours.
 
 ### Single actions
 
-From `tools/bench.sh`, a release build, the middle one of nine runs:
+From `tools/bench.sh` on an Apple M4 with 10 cores and macOS, a release build, the middle one of nine runs:
 
 | Action | Time |
 |---|---|
@@ -476,34 +508,36 @@ In a Linux container on the same machine, the small test with a browser of its o
 
 ### The same login test in Playwright
 
-The test opens a context and a page, goes to `login.html`, fills in two fields, clicks, waits for the new address and checks the heading and the title. Both sides used the same browser program, headless, with its sandbox on. Playwright was 1.65.1, the release made for this browser, on Node 22.23.4. Each number is the median of 12 runs, with the range in brackets. The times inside the test come from more samples where one run has several tests.
+The test opens a context and a page, goes to `login.html`, fills in two fields, clicks, waits for the new address and checks the heading and the title. Both sides used the same browser program, headless, with its sandbox on. The machine was a Linux container with 4 cores of an Intel Xeon at 2.1 GHz. Bloodwright ran on Blood 0.0.23. Playwright was 1.65.1, the release made for this browser, on Node 22.24.0. Each number is the median of 8 runs, with the range in brackets. The times inside the test come from more samples where one run has several tests.
 
 | Milliseconds, less is better | Bloodwright | Playwright |
 |---|---|---|
 | **One test, whole command** (`blood test`, `npx playwright test`) | | |
-| Nothing changed since the last run | 1026 (1022 to 1087) | 704 (700 to 716) |
-| After a small edit | 1250 (1129 to 1337) | 730 (726 to 736) |
-| After running a different choice of tests | 2854 (2769 to 2990) | not measured |
-| First run, with an empty build store | 2819 (2742 to 2963) | not measured |
+| Nothing changed since the last run | 1266 (1248 to 1335) | 1290 (1266 to 1349) |
+| After a small edit | 2048 (1877 to 2224) | 1437 (1392 to 1540) |
+| After running a different choice of tests | 8768 (8356 to 10582) | not measured |
+| First run, with an empty build store | 11419 (10943 to 11990) | not measured |
 | **Inside the test, from the new context to the last check** | | |
-| Browser just started | 68 (67 to 75) | 104 (102 to 104) |
-| Browser already in use, one test at a time | 69 (63 to 81) | 83 (65 to 93) |
-| While 20 tests share the machine | 120 (71 to 146) | 120 (93 to 225) |
+| Browser just started | 82 (67 to 91) | 166 (160 to 178) |
+| Browser already in use, one test at a time | 81 (69 to 91) | 140 (118 to 179) |
+| While 20 tests share the machine | 144 (95 to 186) | 165 (122 to 282) |
 | **20 login tests, whole command** | | |
-| Bloodwright with a browser for each test, Playwright with 1 worker | 2172 (2144 to 2328) | 2320 (2243 to 2387) |
-| Bloodwright with a shared browser, Playwright with its default workers | 1232 (1204 to 1331) | 1325 (1301 to 1347) |
+| Bloodwright with a browser for each test, Playwright with 1 worker | 2637 (2395 to 3098) | 4360 (4073 to 4932) |
+| Bloodwright with a shared browser, Playwright with its default workers | 2132 (2014 to 2203) | 3098 (2892 to 3581) |
 
-- **Playwright is faster for a single test,** by about 0.3 s when nothing has changed and 0.5 s after an edit. `blood test` has to check and link a program first. When it cannot reuse the last one, that takes about 2 s more.
-- **Inside the test Bloodwright is a little faster, and with 20 tests at once they are the same.** Over 20 tests the whole commands are within 10 percent of each other.
-- **The rows for 20 tests are not quite alike.** Bloodwright runs tests at the same time in both rows, Playwright only in the second one. The shared browser was already running, and starting it takes another 125 ms once.
+- **Inside the test Bloodwright takes 42 percent less time** on a browser that is already running.
+- **20 tests take 31 percent less time** with a shared browser than with Playwright's default workers. The shared browser was already running, and starting it takes another 113 ms once.
+- **The rows for 20 tests are not quite alike.** Bloodwright runs tests at the same time in both rows, Playwright only in the second one, where it uses half of the cores unless told otherwise.
+- **Playwright is faster after an edit,** by about 0.6 s. `blood test` has to check and link a program first. When it cannot reuse the last one, that takes several seconds more.
 - **This is a tiny test of one local page.** On a real site the server and the page take most of the time, and that is the same for both.
-- "Empty build store" means a new `.blood` folder. Blood itself, its standard library and the `http` package were already on the machine.
+- **The lead depends on the machine.** An older version of Bloodwright on an Apple M4 with 10 cores took 7 percent less time than Playwright for the 20 tests (1232 against 1325 ms), and Playwright was 0.3 s faster there for one test that had not changed.
+- "Empty build store" means that Blood had built nothing yet. Blood itself, its standard library and the `http` package were already on the machine.
 
-`tools/compare/run.mjs` measures all of this again. It copies the tests to a work folder outside this repository and installs Playwright there from npm, without its browsers:
+`tools/compare/run.mjs` measures all of this again. It copies the tests to a work folder outside this repository and installs Playwright there from npm, without its browsers. Blood builds into a cache in that folder too, so your own cache is left alone:
 
 ```sh
 export BLOODWRIGHT_CHROME=/path/to/chrome-headless-shell
-node tools/compare/run.mjs /path/to/a/work/folder 12
+node tools/compare/run.mjs /path/to/a/work/folder 8
 ```
 
 ### A real suite
@@ -525,7 +559,7 @@ A web app with 176 Playwright tests was ported to Bloodwright test for test. Bot
 ## Limits
 
 - Blood cannot keep a function for later, so nothing takes a callback. Events are read from a log (`page.events`, `page.wait_for_event`), and a route answers with a fixed reply, is held for the test (`route_manual`), or asks a `RouteHandler` service. A handler for an overlay does a fixed action: a click, a key or a script.
-- Chrome only. There is no Firefox and no Safari.
+- Chrome, and [Blood Browser](docs/guides/blood-browser.md) with some limits. There is no Firefox and no Safari.
 - The code recorder, the inspector window, `--headed` and `--debug` were tried in Chrome for Testing with input sent through the browser, not yet by a person's hand.
 - Each test is a process of its own. So `once` and `start_helper` share a text or a program between the tests of a group, not a variable or a page, and the runner hears of a test when it ends only if the test uses `page_test` or `run_test`.
 - UI mode has no picking of locators and no view of the source code.

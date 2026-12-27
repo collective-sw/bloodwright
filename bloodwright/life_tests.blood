@@ -153,6 +153,25 @@ test "a late word from the process that a frame came from does not take its docu
 }
 
 @tag("unit")
+test "a frame that was not held is asked what it shows" {
+    let tree = r#"{"frameTree":{"frame":{"id":"F1","parentId":"T1","name":"kid","loaderId":"L-F1","url":"http://b/kid"},"childFrames":[{"frame":{"id":"F2","parentId":"F1","name":"leaf","loaderId":"L-F2","url":"http://b/leaf"}}]}}"#
+    let script = open_browser([
+        [navigated("S1", "T1", "", ""), in_session("S1", "Page.frameAttached", r#"{"frameId":"F1","parentFrameId":"T1"}"#), attached("S1", "S2", "F1", "iframe", "", false)],
+        ["{\"id\":1000000006,\"result\":$tree,\"sessionId\":\"S2\"}"],
+    ], [])
+    provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
+        let page = new_context()?.new_page()?
+        assert next_batch()?[0] == r#"{"method":"Page.getFrameTree","sessionId":"S2","params":{}}"#
+        let _ = next_batch()?
+        assert [one.name.clone() for one in Browser.frames("S1")] == ["", "kid", "leaf"]
+        for id in ["F1", "F2"] {
+            let .Some(.FrameAttached(frame)) = Browser.next_event(query_page(page, .FrameAttached)) else { fail wrong_event("test") }
+            assert frame.id == id
+        }
+    }
+}
+
+@tag("unit")
 test "a click in a frame scrolls to the point and moves it to where the frame is" {
     let box = r#"{"model":{"content":[35,105,335,105,335,305,35,305],"border":[30,100,340,100,340,310,30,310],"width":310,"height":210}}"#
     let script = open_browser([[navigated("S1", "T1", "", ""), navigated("S1", "F2", "T1", "near"), scope_made("S1", "F2", 2)]], [

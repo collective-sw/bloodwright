@@ -64,6 +64,7 @@ pub service Browser {
     /// Whether this connection has started the browser and is its only user.
     fn owns_browser() -> bool { false }
     fn launch_proxy() -> Option<Proxy> { .None }
+    fn temp_profile() -> str { "" }
     /// Whether a context is recorded for the trace viewer of Playwright.
     fn is_tracing() -> bool
     fn note_trace(move note: TraceNote)
@@ -161,6 +162,7 @@ pub layer Browser.Live: Browser needs { Wire, std.sys.Clock } {
     }
     fn owns_browser() -> bool { Wire.owns_browser() }
     fn launch_proxy() -> Option<Proxy> { Wire.launch_proxy() }
+    fn temp_profile() -> str { Wire.temp_profile() }
     fn is_tracing() -> bool { live_tracing(mux) }
     fn note_trace(move note: TraceNote) { live_trace(mux, move note) }
     fn look_at(page: str, target: str) fails { Error } { look_all_over(mux, page, target)? }
@@ -204,7 +206,11 @@ priv fn send_command(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, me
 
 /// Sends one command whose reply nobody waits for. It is dropped as a late one.
 priv fn send_told(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, params: str) needs { Wire } fails { Error } {
-    let id = std.sync.Shared.with_mutex(mux) { mut m => mux_next_told_id(mut m) }
+    let id = std.sync.Shared.with_mutex(mux) { mut m =>
+        let id = mux_next_told_id(mut m)
+        if method == cdp_frame_tree_command(session).method { m.trees.push((id, session.clone())) }
+        id
+    }
     Wire.send(encode_command(id, session, method, params))?
 }
 
@@ -378,7 +384,8 @@ priv fn frame_is_at(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, held: 
 {
     let ask = cdp_metrics_command(held.holder)
     let metrics = plain_call(mux, held.holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
-    let hit = try { cdp_hit_command(held.holder, metrics, x, y)? } catch { bad => fail unexpected_reply(ask.method, bad) }
+    let from_window = is_blood_browser(mux)?
+    let hit = try { cdp_hit_command(held.holder, metrics, x, y, from_window)? } catch { bad => fail unexpected_reply(ask.method, bad) }
     let found: str = match try plain_call(mux, held.holder, hit.method, hit.params, COMMAND_TIMEOUT_MS) {
         .Ok(found) => found,
         // There is nothing at all.
@@ -387,6 +394,16 @@ priv fn frame_is_at(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, held: 
     }
     let (same, frame) = try { cdp_read_hit(found, held.owner)? } catch { bad => fail unexpected_reply(hit.method, bad) }
     same || std.sync.Shared.with_mutex(mux) { mut m => life_is_within(m.life, page, frame, held.frame) }
+}
+
+/// Whether the browser is Blood Browser. It is asked once.
+priv fn is_blood_browser(mux: std.sync.Shared<std.sync.Mutex<Mux>>) -> bool needs { Wire, std.sys.Clock } fails { Error } {
+    let told = std.sync.Shared.with_mutex(mux) { mut m => m.life.is_blood_browser }
+    if told is .Some(known) { return known }
+    let ask = cdp_version_command()
+    let found = cdp_names_blood_browser(plain_call(mux, ask.session, ask.method, ask.params, COMMAND_TIMEOUT_MS)?)?
+    std.sync.Shared.with_mutex(mux) { mut m => m.life.is_blood_browser = .Some(found) }
+    found
 }
 
 /// One command of the library's own, on the way to the command of a test. It leaves the questions
@@ -474,6 +491,8 @@ priv fn live_pause(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ms: u64, asking: b
 priv fn keep_reply(mux: std.sync.Shared<std.sync.Mutex<Mux>>, id: u64, frame: str) needs { Wire } fails { Error } {
     let next = std.sync.Shared.with_mutex(mux) { mut m => mux_keep_reply(mut m, id, frame) }
     if next is .Some(one) { send_told(mux, one.session, one.method, one.params)? }
+    let more = std.sync.Shared.with_mutex(mux) { mut m => mux_keep_tree(mut m, id, frame) }
+    for one in more { send_told(mux, one.session, one.method, one.params)? }
 }
 
 /// Every event passes here once, on arrival: remembered if it is about the state of its page or the
@@ -492,6 +511,20 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
         if ended is .Some(end) { std.sync.Shared.with_mutex(mux) { mut m => mux_end_session(mut m, end) } }
         return ended
     }
+    match (std.sync.Shared.with_mutex(mux) { mut m => mux_pass(mut m, session, method, frame) }) {
+        .Goes => {},
+        .Waits => return .None,
+        .Frees(load) => {
+            let _ = take_in(mux, session, method, frame, now)?
+            return take_in(mux, session, LOAD_TOLD, load, now)?
+        },
+    }
+    take_in(mux, session, method, frame, now)?
+}
+
+priv fn take_in(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str, frame: str, now: u64) -> Option<SessionEnd>
+    needs { Wire } fails { Error }
+{
     if cdp_is_picture(method) {
         let answer = std.sync.Shared.with_mutex(mux) { mut m => mux_screencast(mut m, session, frame, exact_ms_of(now)) }
         if answer is .Some(one) {
@@ -513,8 +546,11 @@ priv fn on_event(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method
     let news = cdp_news(method, frame)
     let now_ms = now / NS_PER_MS
     let answer = std.sync.Shared.with_mutex(mux) { mut m =>
-        let page = owner_of(m.life, session)
-        if m.tracer.on { tracer_hears(mut m, session, seen, news, exact_ms_of(now)) }
+        // Of a download, the browser tells the frame and not the session.
+        let known = if news is .DownloadBegun { id, frame: began_in, .. } { new_download_page(mut m, session, id, began_in) } else { Option.Some(session.clone()) }
+        let .Some(from) = known else { return Option<Answer>.None }
+        let page = owner_of(m.life, from)
+        if m.tracer.on { tracer_hears(mut m, from, seen, news, exact_ms_of(now)) }
         let needed = mux_hear(mut m, page, news.clone(), now_ms)
         if m.tracer.on && needed is .Some(wanted) { tracer_answers(mut m, session, wanted, exact_ms_of(now)) }
         needed
