@@ -1,0 +1,64 @@
+// What a program that keeps a browser open for someone else asks for, such as bloodwright-mcp.
+
+namespace e2e
+
+@tag("chrome")
+test "events since the last navigation leave out those before it, and requests keep their numbers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/router/list")?
+            page.run("console.log('one'); history.pushState({}, '', '#x')")?
+            assert page.events_since_navigation(.Console)?.len() == 1
+            let before = page.events_since_navigation(.Request)?
+            page.reload()?
+            page.run("console.log('two')")?
+            let said = page.events_since_navigation(.Console)?
+            assert said.len() == 1 && said[0] is .Console(message) && message.text == "two"
+            assert page.console_messages()?.len() == 2
+            let after = page.events_since_navigation(.Request)?
+            assert after[0] is .Request(first) && first.number() == before.len() + 1 && first.is_navigation()
+            assert page.events_since_navigation(.Response)?.len() <= after.len()
+        }?
+        let other = context.new_page()?
+        assert page.id() == page.clone().with_timeout(5).id() && page.id() != other.id()
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a download that has begun can be taken without a wait" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { accept_downloads: true })?
+        let page = context.new_page()?
+        page.set_content("<a href='data:text/plain,hi' download='hi.txt'>Get</a>")?
+        assert page.take_download_start()?.is_none()
+        page.locator("a").click()?
+        page.wait_ms(200)?
+        let .Some(begun) = page.take_download_start()? else { fail bloodwright.Error.Check { detail: "no download has begun" } }
+        assert begun.suggested_name == "hi.txt" && page.take_download_start()?.is_none()
+        let _ = begun.finish()?
+        assert begun.is_over()
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a storage state takes the place of what a context has" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/router/list")?
+            page.run("localStorage.setItem('a', '1'); document.cookie = 'c=1'")?
+            let state = context.storage_state()?
+            page.run("localStorage.setItem('b', '2'); document.cookie = 'd=2'")?
+            context.set_storage_state(state)?
+            assert page.eval<str>("JSON.stringify(localStorage) + document.cookie")? == "{\"a\":\"1\"}c=1"
+            context.set_storage_state(bloodwright.StorageState {})?
+            assert page.eval<str>("JSON.stringify(localStorage) + document.cookie")? == "{}"
+        }?
+        context.close()?
+    }
+}

@@ -244,6 +244,10 @@ pub fn Request.is_navigation(r: Request) -> bool {
     }
 }
 
+/// Its place among all requests of the page, from 1. It keeps it when older ones are forgotten, and
+/// each step of a redirect has one of its own.
+pub fn Request.number(r: Request) -> u64 { r.record.number }
+
 /// Chrome's id of the frame that sent it. Empty when it has none.
 pub fn Request.frame_id(r: Request) -> str { kept_text(r.record.sent, "frameId") ?? "" }
 

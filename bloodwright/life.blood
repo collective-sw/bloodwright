@@ -64,6 +64,8 @@ priv struct PageLife {
     asked_for: str = "",
     frames: Vec<FrameState> = [],
     scopes: Vec<Scope> = [],
+    /// The serial of the last log entry before the document that it shows.
+    navigated_at: u64 = 0,
 }
 
 priv struct Logged {
@@ -203,7 +205,7 @@ pub enum EventSource {
 
 /// Which events are asked for. `about` is empty for all of the kind. `text` must be a part of a
 /// console message or an error.
-pub struct EventQuery { priv source: EventSource, priv kind: EventKind, priv about: str = "", priv text: str = "" }
+pub struct EventQuery { priv source: EventSource, priv kind: EventKind, priv about: str = "", priv text: str = "", priv since_navigation: bool = false }
 
 /// Where a session name leads. `scope` is there for a frame that has a document.
 @derive(Eq, Show)
@@ -337,7 +339,13 @@ priv fn is_asked(entry: Logged, query: EventQuery) -> bool {
     }
 }
 
-priv fn life_events(l: Life, query: EventQuery) -> Vec<Event> { [entry.event.clone() for entry in l.log if is_asked(entry, query)] }
+priv fn life_events(l: Life, query: EventQuery) -> Vec<Event> {
+    let after: u64 = 0
+    if query.since_navigation && query.source is .Page(session) {
+        for one in l.pages { if one.page.session == session { after = one.navigated_at } }
+    }
+    [entry.event.clone() for entry in l.log if entry.serial > after && is_asked(entry, query)]
+}
 
 /// The oldest that no wait of the same page or context has returned.
 priv fn life_next_event(mut l: Life, query: EventQuery) -> Option<Event> {
@@ -645,7 +653,10 @@ priv fn page_saw(mut l: Life, i: u64, from: str, worker: str, move seen: Seen) {
             let state = FrameState { id, parent, name, url, loader, failed, ready: restored, loaded: restored, home: from.clone() }
             l.pages[i].scopes.retain({ scope => scope.frame != state.id || scope.session == from })
             l.pages[i].frames[at] = state.clone()
-            if state.id == page.target { announce(mut l, i) }
+            if state.id == page.target {
+                announce(mut l, i)
+                l.pages[i].navigated_at = l.last_serial
+            }
             log_page(mut l, i, state.id, .FrameNavigated, .FrameNavigated(frame_value(page, state)))
         },
         .FrameMoved { id, url } => {

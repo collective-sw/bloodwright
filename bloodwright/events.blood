@@ -218,6 +218,31 @@ pub fn Page.events(p: Page, kind: EventKind) -> Vec<Event> needs { Browser } fai
     }
 }
 
+/// As `events`, only those since the page last went to another document.
+pub fn Page.events_since_navigation(p: Page, kind: EventKind) -> Vec<Event> needs { Browser } fails { Error } {
+    check_kind("events_since_navigation", kind, is_page_kind(kind), "a page")?
+    match kind {
+        .Request | .Response | .RequestFinished | .RequestFailed | .Download => {
+            let first: u64 = 0
+            for one in p.requests("**")? { if one.is_navigation() && one.frame_id() == p.target { first = one.number() } }
+            [event.clone() for event in p.events(kind)? if number_in(event) >= first]
+        },
+        _ => {
+            settle_any(p)?
+            Browser.events(EventQuery { since_navigation: true, ..query_page(p, kind) })
+        },
+    }
+}
+
+/// The number of the request that the event is about.
+priv fn number_in(event: Event) -> u64 {
+    match event {
+        .Request(request) | .RequestFinished(request) | .RequestFailed(request) => request.number(),
+        .Response(response) => response.record.number,
+        _ => 0,
+    }
+}
+
 /// The next event of this kind. Waits for it if it has not happened yet.
 ///
 /// Call it after the action that causes the event. It returns the oldest one that it has not returned

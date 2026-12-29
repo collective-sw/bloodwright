@@ -49,6 +49,9 @@ pub fn Page.opener(p: Page) -> Option<Page> needs { Browser } fails { Error } {
     Browser.origin(p.session).1
 }
 
+/// Chrome's id of the page. Two values are of the same page when their ids are equal.
+pub fn Page.id(p: Page) -> str { p.target.clone() }
+
 /// Whether the page is closed, by the test or by itself. One that has crashed is not.
 pub fn Page.is_closed(p: Page) -> bool needs { Browser } fails { Error } {
     match try settle(p) {
