@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### New
+
+- **An MCP server.** With `bloodwright-mcp` a language model drives a browser, from Claude Code, Cursor and other clients of the Model Context Protocol. Its tools and options are those of Playwright's MCP server: [the guide](https://github.com/collective-sw/bloodwright/blob/main/docs/guides/mcp.md) says how to add it, and what is different.
+- `page.snapshot_with_refs` writes the page and its frames as a tree with a ref for each element, and finds an element by its ref.
+- `page.on_dialog(.Ask)` leaves dialogs open until `page.answer_dialog`. `page.open_dialog` gives the one that is open.
+- `context.attach_pages` takes in the tabs that a browser has already.
+- `context.set_storage_state`, `page.events_since_navigation`, `page.take_download_start`, `downloading.is_over`, `request.number` and `page.id`.
+
+### Changed
+
+- A file input without a label has the name "Choose File", as in Playwright.
+
+### Fixed
+
+- A response from `page.events(.Response)` and from `goto_with` knows its request, its headers and its body. It had only its address and status.
+
 ## 0.1.1
 
 Bloodwright can start Blood Browser in place of Chrome. It is pinned to Blood 0.0.23, as 0.1.0 is.

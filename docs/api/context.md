@@ -84,6 +84,18 @@ The open pages, oldest first, with the pop ups among them.
 let count = context.pages()?.len()
 ```
 
+### Context.attach_pages
+
+`Context.attach_pages()`
+
+Takes in the tabs that the context has already, such as those that a person has opened in a browser that `Wire.Connect` joined. From then on they are among `pages`, and `close` closes them too. What happened in them before is not known.
+
+```blood
+let context = bloodwright.default_context()?
+context.attach_pages()?
+let count = context.pages()?.len()
+```
+
 ### Context.close
 
 `Context.close()`
@@ -310,6 +322,16 @@ The cookies and the local storage of every site that the pages have visited. Ses
 
 ```blood
 let state = context.storage_state()?
+```
+
+### Context.set_storage_state
+
+`Context.set_storage_state(state: StorageState)`
+
+Puts a state in the place of the cookies and the local storage that the context has. Pages that are open see it when they look again.
+
+```blood
+context.set_storage_state(bloodwright.load_storage_state("ada.json")?)?
 ```
 
 ### StorageState.save

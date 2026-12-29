@@ -86,7 +86,7 @@ There is no `workspace.blood` in this form, so `blood test` runs in the folder o
 
 ### Install the programs
 
-`bloodwright-test`, the test runner, and `bloodwright-codegen`, the code recorder, are programs of their own. Each release has them in one archive for `macos-arm64` and one for `linux-x64`, which needs glibc 2.34 or newer:
+`bloodwright-test`, the test runner, `bloodwright-codegen`, the code recorder, and `bloodwright-mcp`, the [MCP server](docs/guides/mcp.md) with which a language model drives a browser, are programs of their own. Each release has them in one archive for `macos-arm64` and one for `linux-x64`, which needs glibc 2.34 or newer:
 
 ```sh
 version=0.1.1 target=linux-x64
@@ -96,7 +96,9 @@ export PATH="$PWD/bloodwright-$version-$target/bin:$PATH"
 bloodwright-test --version
 ```
 
-Or build them in a copy of this repository: `blood build runner.main --release -o bloodwright-test` and `blood build codegen.main --release -o bloodwright-codegen`.
+`bloodwright-mcp` is not in 0.1.1 yet.
+
+Or build them in a copy of this repository: `blood build runner.main --release -o bloodwright-test`, `blood build codegen.main --release -o bloodwright-codegen` and `blood build mcp_server.main --release -o bloodwright-mcp`.
 
 ### Use a local copy
 
@@ -441,7 +443,7 @@ Run everything from the root of the repository. The library is in `bloodwright/`
 
 | Command | What it does |
 |---|---|
-| `blood check && blood lint bloodwright e2e runner codegen` | Checks the code |
+| `blood check && blood lint bloodwright e2e runner codegen mcp_server` | Checks the code |
 | `blood test --skip-tag chrome --skip-tag blood-browser` | Runs the unit tests, which need no browser |
 | `blood test --tag chrome` | Runs the tests in Chrome, on local pages only. Set `BLOODWRIGHT_CHROME` first |
 | `blood test --tag blood-browser` | Runs the tests in Blood Browser. `blood-browser` must be on the `PATH` |
@@ -454,6 +456,7 @@ Run everything from the root of the repository. The library is in `bloodwright/`
 | `tools/runner-check.sh` | Builds `bloodwright-test` and runs it in every way that its guide names. Needs python3 |
 | `tools/reports-check.sh` | Builds `bloodwright-test` and checks reporters that are programs, `show-report` and UI mode. Needs python3 |
 | `tools/codegen-check.sh` | Builds `bloodwright-codegen`, records three sessions without a window, and runs the tests that it wrote |
+| `tools/mcp-check.sh` | Builds `bloodwright-mcp` and talks to it as an MCP client does. Needs python3 |
 | `tools/consumer-check.sh` | Makes a project that fetches the library as a package from the last commit, and runs a test in it |
 | `node tools/compare/run.mjs <work folder>` | Times the login test against Playwright. Needs Node and npm |
 
@@ -465,7 +468,7 @@ Blood remembers the results of tests that passed. Set `BLOOD_NO_VERDICT_CACHE=1`
 2. Merge to `main` and wait until its `ci` run passes. The release itself does not run the tests in Chrome.
 3. Tag that commit and push the tag: `git tag v0.1.1 && git push origin v0.1.1`. A tag such as `v0.1.1-rc.1` makes a prerelease. The `release` workflow checks the library, builds the programs and publishes the release.
 
-The workflow stops before it publishes when the tag and the version of the package differ. A build of `bloodwright-test` that is not of a release says 0.1.0.
+The workflow stops before it publishes when the tag and the version of the package differ. A build of `bloodwright-test` or `bloodwright-mcp` that is not of a release says 0.1.0.
 
 Never move a tag that is published, because the lock files of users hold its contents. Fix a mistake in a new version.
 
