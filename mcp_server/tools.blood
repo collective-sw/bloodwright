@@ -1,0 +1,297 @@
+// What the server tells a client that it can do. The names and the arguments are those of Playwright's MCP
+// server, so that a prompt or a client written for one works with the other.
+
+namespace mcp_server
+
+/// A tool, and the word for `--caps` that it needs. An empty one: it is always there.
+struct Offer { cap: str, tool: mcp.Tool }
+
+/// One argument, as JSON Schema.
+struct Property { name: str, schema: str, needed: bool }
+
+const TARGET: str = "Which element: its ref from the page snapshot, such as \"e12\", or else a CSS selector or a locator such as by_role(\"button\").named(\"Save\") that fits one element"
+const ELEMENT: str = "The element in words, for the person who allows the call"
+const SAVE_AS: str = "A file to save the result to, in place of sending it. Relative to the folder that the server runs in"
+
+fn text(name: str, about: str) -> Property { property(name, "string", about) }
+fn number(name: str, about: str) -> Property { property(name, "number", about) }
+fn whole(name: str, about: str) -> Property { property(name, "integer", about) }
+fn flag(name: str, about: str) -> Property { property(name, "boolean", about) }
+
+fn property(name: str, kind: str, about: str) -> Property {
+    Property { name: name.clone(), schema: "{\"type\":\"$kind\",\"description\":${std.json.encode(about)}}", needed: false }
+}
+
+fn choice(name: str, words: Vec<str>, about: str) -> Property {
+    Property { name: name.clone(), schema: "{\"type\":\"string\",\"enum\":${std.json.encode(words)},\"description\":${std.json.encode(about)}}", needed: false }
+}
+
+/// One of `words`, or null.
+fn setting(name: str, words: Vec<str>, about: str) -> Property {
+    let kinds = "[{\"type\":\"string\",\"enum\":${std.json.encode(words)}},{\"type\":\"null\"}]"
+    Property { name: name.clone(), schema: "{\"anyOf\":$kinds,\"description\":${std.json.encode(about)}}", needed: false }
+}
+
+fn texts(name: str, about: str) -> Property {
+    Property { name: name.clone(), schema: "{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":${std.json.encode(about)}}", needed: false }
+}
+
+fn needed(p: Property) -> Property { Property { name: p.name.clone(), schema: p.schema.clone(), needed: true } }
+
+fn target() -> Property { needed(text("target", TARGET)) }
+fn element() -> Property { text("element", ELEMENT) }
+
+fn object_schema(properties: Vec<Property>) -> str {
+    let parts = std.text.join(["${std.json.encode(p.name)}:${p.schema}" for p in properties], ",")
+    let must = [p.name.clone() for p in properties if p.needed]
+    let required = if must.is_empty() { "" } else { ",\"required\":${std.json.encode(must)}" }
+    "{\"type\":\"object\",\"properties\":{$parts}$required,\"additionalProperties\":false}"
+}
+
+/// `reads`: the tool changes nothing in the page, so a client can allow it without asking.
+fn offer(cap: str, name: str, title: str, reads: bool, about: str, properties: Vec<Property> = []) -> Offer fails { mcp.Error } {
+    let hints = mcp.Tool.Annotations {
+        title: .Some(title.clone()),
+        read_only_hint: .Some(reads),
+        destructive_hint: .Some(!reads),
+        open_world_hint: .Some(true)
+    }
+    let tool = mcp.Tool.new(name.clone(), about.clone(), mcp.Schema.parse(object_schema(properties))?)
+    Offer { cap: cap.clone(), tool: tool.with_title(title.clone()).with_annotations(hints) }
+}
+
+/// The tools for a server that was started with these `--caps`.
+fn tools_for(caps: Vec<str>) -> Vec<mcp.Tool> fails { mcp.Error } {
+    let all: Vec<mcp.Tool> = []
+    for group in [page_tools()?, action_tools()?, look_tools()?, mouse_tools()?, file_tools()?, check_tools()?, storage_tools()?, network_tools()?] {
+        for one in group { if one.cap.is_empty() || caps.contains(one.cap) { all.push(one.tool.clone()) } }
+    }
+    all
+}
+
+fn page_tools() -> Vec<Offer> fails { mcp.Error } {
+    [
+        offer("", "browser_navigate", "Navigate to a URL", false, "Go to an address in the current tab", [needed(text("url", "The address"))])?,
+        offer("", "browser_navigate_back", "Go back", false, "Go back to the page before this one in the history of the tab")?,
+        offer("", "browser_tabs", "Manage tabs", false, "List the tabs of the browser, open a new one, or select or close one", [
+            needed(choice("action", ["list", "new", "close", "select"], "What to do")),
+            whole("index", "The number of the tab in the list, for select and close. Without it, close is for the current tab"),
+            text("url", "The address to open in a new tab"),
+        ])?,
+        offer("", "browser_resize", "Resize browser window", false, "Give the page another size", [
+            needed(number("width", "Width in pixels")), needed(number("height", "Height in pixels")),
+        ])?,
+        offer("", "browser_emulate_media", "Emulate media features", false,
+            "Set what the page is told about the wishes of its reader, such as a dark color scheme. What is left out stays as it is, and null takes a setting back", [
+            setting("colorScheme", ["light", "dark"], "prefers-color-scheme"),
+            setting("reducedMotion", ["reduce", "no-preference"], "prefers-reduced-motion"),
+            setting("forcedColors", ["active", "none"], "forced-colors"),
+            setting("contrast", ["more", "no-preference"], "prefers-contrast"),
+            setting("media", ["screen", "print"], "The CSS media type"),
+        ])?,
+        offer("", "browser_close", "Close browser", false, "Close the browser with all its tabs. The next call starts a new one")?,
+    ]
+}
+
+fn action_tools() -> Vec<Offer> fails { mcp.Error } {
+    let field = object_schema([
+        element(), target(), needed(text("name", "The field in words")),
+        needed(choice("type", FIELD_KINDS, "What kind of field it is")),
+        needed(text("value", "The value. For a checkbox or a radio button true or false, for a combobox the text of the option")),
+    ])
+    let fields = Property { name: "fields", schema: "{\"type\":\"array\",\"items\":$field,\"description\":\"The fields\"}", needed: true }
+    [
+        offer("", "browser_click", "Click", false, "Click an element of the page", [
+            element(), target(), flag("doubleClick", "Click twice"),
+            choice("button", ["left", "right", "middle"], "The mouse button. Default: left"),
+            Property {
+                name: "modifiers",
+                schema: "{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"Alt\",\"Control\",\"ControlOrMeta\",\"Meta\",\"Shift\"]},\"description\":\"Keys to hold meanwhile\"}",
+                needed: false
+            },
+        ])?,
+        offer("", "browser_hover", "Hover mouse", false, "Move the mouse over an element", [element(), target()])?,
+        offer("", "browser_drag", "Drag mouse", false, "Drag one element and drop it on another", [
+            text("startElement", ELEMENT), needed(text("startTarget", TARGET)), text("endElement", ELEMENT), needed(text("endTarget", TARGET)),
+        ])?,
+        offer("", "browser_type", "Type text", false, "Put text into a field, in place of what it holds", [
+            element(), target(), needed(text("text", "The text")), flag("submit", "Press Enter afterwards"),
+            flag("slowly", "Type one character after the other at the end of what is there, for a page that listens to the keys"),
+        ])?,
+        offer("", "browser_fill_form", "Fill form", false, "Fill in several fields at once", [fields])?,
+        offer("", "browser_select_option", "Select option", false, "Pick options of a dropdown", [
+            element(), target(), needed(texts("values", "The values or the labels of the options")),
+        ])?,
+        offer("", "browser_press_key", "Press a key", false, "Press a key on the keyboard", [
+            needed(text("key", "Its name or its character, such as ArrowLeft, a or Control+A")),
+        ])?,
+        offer("", "browser_evaluate", "Evaluate JavaScript", false, "Run JavaScript in the page and get what it returns", [
+            element(), text("target", TARGET),
+            needed(text("function", "() => { … }, or (element) => { … } with a target. An expression works too")),
+            choice("format", ["json", "string", "default"], "How to write the result: with JSON.stringify, with String, or as JSON if it can be"),
+            text("filename", SAVE_AS),
+        ])?,
+        offer("", "browser_handle_dialog", "Handle a dialog", false, "Answer the open dialog of the page", [
+            needed(flag("accept", "Accept it, or dismiss it")), text("promptText", "What to type into a prompt"),
+        ])?,
+        offer("", "browser_wait_for", "Wait for", true, "Wait until text is there or gone, or some time has passed. With both texts, the first to happen counts", [
+            number("time", "Seconds to wait, at most 30. With a text, how long to wait for it at most"),
+            text("text", "The text that has to come"), text("textGone", "The text that has to go"),
+        ])?,
+    ]
+}
+
+const FIELD_KINDS: Vec<str> = ["textbox", "checkbox", "radio", "combobox", "slider"]
+
+fn look_tools() -> Vec<Offer> fails { mcp.Error } {
+    [
+        offer("", "browser_snapshot", "Page snapshot", true,
+            "Get the page as a tree of roles and names, with a ref for each element that can be acted on. To act on the page, this is better than a screenshot", [
+            text("target", "Only this element and what is in it. $TARGET"), whole("depth", "How many levels of the tree to show"),
+            flag("boxes", "Tell where each element is: [box=x,y,width,height] in CSS pixels"), text("filename", SAVE_AS),
+        ])?,
+        offer("", "browser_find", "Find in page snapshot", true,
+            "Search the page snapshot. Gives the lines that fit with a few around them and the way to them from the top, which is shorter than the whole snapshot", [
+            text("text", "Text to look for, in any mix of capitals. Give this or regex"),
+            text("regex", "Regular expression to look for, such as \"total: \\\\d+\" or \"/error/i\""),
+            whole("maxResults", "How many matches to show. Default: all"), text("filename", SAVE_AS),
+        ])?,
+        offer("", "browser_take_screenshot", "Take a screenshot", true, "Take a picture of the page. To act on the page, use browser_snapshot", [
+            element(), text("target", "Only this element. $TARGET"),
+            choice("type", ["png", "jpeg"], "The format. Default: that of the filename, or png"),
+            text("filename", "The file to save it to. Default: page-<time> in the output folder"),
+            flag("fullPage", "All of the page, and not only what is in view"),
+            choice("scale", ["css", "device"], "One pixel for each CSS pixel, or for each pixel of the screen. Default: css"),
+            flag("omitBackground", "Leave out the white background, for a png with transparent parts"),
+        ])?,
+        offer("", "browser_console_messages", "Get console messages", true, "Get what the page has written to the console, and its errors", [
+            choice("level", LEVELS, "The least bad messages to tell. Each level has the worse ones too. Default: info"),
+            flag("all", "Also those from before the last navigation"), text("filename", SAVE_AS),
+        ])?,
+        offer("", "browser_network_requests", "List network requests", true, "List the requests of the page since it was loaded, with a number for each", [
+            flag("static", "Also images, scripts and the like that came without an error"),
+            text("filter", "Only addresses that this regular expression fits, such as \"/api/.*user\""),
+            flag("all", "Also those from before the last navigation"), text("filename", SAVE_AS),
+        ])?,
+        offer("", "browser_network_request", "Show network request details", true, "Get the headers or a body of one request", [
+            needed(whole("index", "Its number in browser_network_requests")),
+            choice("part", REQUEST_PARTS, "Only this part. Without it, all but the bodies"), text("filename", SAVE_AS),
+        ])?,
+        offer("pdf", "browser_pdf_save", "Save as PDF", true, "Save the page as a PDF", [
+            text("filename", "The file to save it to. Default: page-<time>.pdf in the output folder"),
+        ])?,
+        offer("devtools", "browser_start_tracing", "Start tracing", true, "Record what happens in the browser, for the trace viewer")?,
+        offer("devtools", "browser_stop_tracing", "Stop tracing", true, "End the recording and save it")?,
+    ]
+}
+
+const REQUEST_PARTS: Vec<str> = ["request-headers", "request-body", "response-headers", "response-body"]
+
+fn mouse_tools() -> Vec<Offer> fails { mcp.Error } {
+    let button = choice("button", ["left", "right", "middle"], "The mouse button. Default: left")
+    let x = needed(number("x", "From the left, in CSS pixels"))
+    let y = needed(number("y", "From the top, in CSS pixels"))
+    [
+        offer("vision", "browser_mouse_move_xy", "Move mouse", false, "Move the mouse to a place in the page", [x.clone(), y.clone()])?,
+        offer("vision", "browser_mouse_click_xy", "Click", false, "Click at a place in the page", [
+            x.clone(), y.clone(), button.clone(), whole("clickCount", "How many clicks. Default: 1"),
+            number("delay", "How long to hold the button, in milliseconds"),
+        ])?,
+        offer("vision", "browser_mouse_drag_xy", "Drag mouse", false, "Hold the left mouse button from one place to another", [
+            needed(number("startX", "From the left, where it starts")), needed(number("startY", "From the top, where it starts")),
+            needed(number("endX", "From the left, where it ends")), needed(number("endY", "From the top, where it ends")),
+        ])?,
+        offer("vision", "browser_mouse_down", "Press mouse down", false, "Press a mouse button and hold it", [button.clone()])?,
+        offer("vision", "browser_mouse_up", "Press mouse up", false, "Let go of a mouse button", [button.clone()])?,
+        offer("vision", "browser_mouse_wheel", "Scroll mouse wheel", false, "Turn the mouse wheel", [
+            needed(number("deltaX", "Pixels to the right")), needed(number("deltaY", "Pixels down")),
+        ])?,
+    ]
+}
+
+fn file_tools() -> Vec<Offer> fails { mcp.Error } {
+    let data = Property {
+        name: "data",
+        schema: "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"},\"description\":\"Texts by their MIME type, such as {\\\"text/plain\\\": \\\"hello\\\"}\"}",
+        needed: false
+    }
+    [
+        offer("", "browser_file_upload", "Upload files", false, "Give files to the open file chooser", [
+            texts("paths", "The files, with their whole paths. Without it, the file chooser is canceled"),
+        ])?,
+        offer("", "browser_drop", "Drop files or data onto an element", false, "Drop files or data on an element, as if they came from outside of the page", [
+            element(), target(), texts("paths", "The files, with their whole paths"), data,
+        ])?,
+    ]
+}
+
+fn check_tools() -> Vec<Offer> fails { mcp.Error } {
+    [
+        offer("testing", "browser_generate_locator", "Create locator for element", true, "Get the locator to write in a test for an element", [element(), target()])?,
+        offer("testing", "browser_verify_element_visible", "Verify element visible", true, "Check that an element is there", [
+            needed(text("role", "Its role, as the snapshot has it")), needed(text("accessibleName", "Its name, as the snapshot has it")),
+        ])?,
+        offer("testing", "browser_verify_text_visible", "Verify text visible", true, "Check that a text is there. browser_verify_element_visible is better if it can be used", [
+            needed(text("text", "The text")),
+        ])?,
+        offer("testing", "browser_verify_list_visible", "Verify list visible", true, "Check that a list has these items", [
+            needed(element()), needed(text("target", "The list. $TARGET")), needed(texts("items", "The texts of the items")),
+        ])?,
+        offer("testing", "browser_verify_value", "Verify value", true, "Check the value of a field", [
+            needed(choice("type", FIELD_KINDS, "What kind of field it is")), needed(element()), target(),
+            needed(text("value", "The value. For a checkbox or a radio button true or false")),
+        ])?,
+    ]
+}
+
+fn storage_tools() -> Vec<Offer> fails { mcp.Error } {
+    let all = [
+        offer("storage", "browser_storage_state", "Save storage state", true, "Save the cookies and the local storage of all sites to a file", [
+            text("filename", "The file. Default: storage-state-<time>.json in the output folder"),
+        ])?,
+        offer("storage", "browser_set_storage_state", "Restore storage state", false, "Put the cookies and the local storage from a file in place of the ones there are", [
+            needed(text("filename", "The file that browser_storage_state has saved")),
+        ])?,
+        offer("storage", "browser_cookie_list", "List cookies", true, "List the cookies", [
+            text("domain", "Only those of this domain"), text("path", "Only those of this path"),
+        ])?,
+        offer("storage", "browser_cookie_get", "Get cookie", true, "Get a cookie", [needed(text("name", "Its name"))])?,
+        offer("storage", "browser_cookie_set", "Set cookie", false, "Set a cookie", [
+            needed(text("name", "Its name")), needed(text("value", "Its value")), text("domain", "Default: that of the page"), text("path", "Default: /"),
+            number("expires", "The end of its life, in seconds since 1970"), flag("httpOnly", "Hide it from JavaScript"), flag("secure", "Send it over https only"),
+            choice("sameSite", ["Strict", "Lax", "None"], "Whether other sites can send it"),
+        ])?,
+        offer("storage", "browser_cookie_delete", "Delete cookie", false, "Delete a cookie", [
+            needed(text("name", "Its name")), text("domain", "Only the one of this domain"), text("path", "Only the one of this path"),
+        ])?,
+        offer("storage", "browser_cookie_clear", "Clear cookies", false, "Delete all cookies")?,
+    ]
+    for (word, store) in [("localstorage", "localStorage"), ("sessionstorage", "sessionStorage")] {
+        all.push(offer("storage", "browser_${word}_list", "List $store", true, "List what $store holds for the site of the page")?)
+        all.push(offer("storage", "browser_${word}_get", "Get $store item", true, "Get an item of $store", [needed(text("key", "Its key"))])?)
+        all.push(offer("storage", "browser_${word}_set", "Set $store item", false, "Set an item of $store", [needed(text("key", "Its key")), needed(text("value", "Its value"))])?)
+        all.push(offer("storage", "browser_${word}_delete", "Delete $store item", false, "Delete an item of $store", [needed(text("key", "Its key"))])?)
+        all.push(offer("storage", "browser_${word}_clear", "Clear $store", false, "Delete all that $store holds for the site of the page")?)
+    }
+    all
+}
+
+fn network_tools() -> Vec<Offer> fails { mcp.Error } {
+    [
+        offer("network", "browser_network_state_set", "Set network state", false, "Take the network away from the browser, or give it back", [
+            needed(choice("state", ["online", "offline"], "With offline, every request fails")),
+        ])?,
+        offer("network", "browser_route", "Mock network requests", false,
+            "Answer the requests to some addresses in place of the server, let them fail, or change their headers", [
+            needed(text("pattern", "The addresses, such as \"**/api/users\" or \"**/*.{png,jpg}\"")),
+            whole("status", "The status of the answer. Default: 200"), text("body", "The body of the answer"),
+            text("contentType", "The content type of the answer, such as application/json"),
+            texts("headers", "Headers as \"Name: value\", for the answer. Without status, body and contentType, for the request to the server"),
+            choice("abort", [name.clone() for (name, _) in ABORTS], "Let the requests fail in this way"),
+        ])?,
+        offer("network", "browser_route_list", "List network routes", true, "List what browser_route has set")?,
+        offer("network", "browser_unroute", "Remove network routes", false, "Take back what browser_route has set", [
+            text("pattern", "The pattern as it was given. Without it, all of them"),
+        ])?,
+    ]
+}

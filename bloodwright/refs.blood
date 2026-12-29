@@ -107,7 +107,7 @@ priv fn ref_lines(page: Page, root: Locator, options: RefSnapshotOptions, frames
         let line = tree.lines[i].clone()
         let kids: Vec<str> = []
         for frame in tree.frames {
-            if frame.line == i { kids = lines_of_frame(page, frame.ref, line, options, frames)? }
+            if frame.line == i { kids = lines_of_frame(page, frame.ref, line, options, frames) }
         }
         lines.push(if kids.is_empty() { line } else { "$line:" })
         lines.append_move(kids)
@@ -117,7 +117,7 @@ priv fn ref_lines(page: Page, root: Locator, options: RefSnapshotOptions, frames
 
 /// What is in the frame that `line` shows, or nothing.
 priv fn lines_of_frame(page: Page, ref: str, line: str, options: RefSnapshotOptions, frames: Vec<RefSpace>) -> Vec<str>
-    needs { Browser } fails { Error }
+    needs { Browser }
 {
     let level = (index_of(line, "-") ?? 0) / 2 + 1
     if options.depth is .Some(n) && n < level { return [] }

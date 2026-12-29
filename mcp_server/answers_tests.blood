@@ -1,0 +1,50 @@
+namespace mcp_server
+
+test "the parts of an answer that have nothing to say are left out" {
+    assert join_sections([
+        Section { title: "Error", lines: [] },
+        Section { title: "Result", lines: ["a", "b"] },
+        Section { title: "Ran Bloodwright code", lines: ["page.reload()?"], fence: "blood" },
+    ]) == "### Result\na\nb\n### Ran Bloodwright code\n```blood\npage.reload()?\n```"
+}
+
+const LIST: str = "- main [ref=e1]:\n  - list [ref=e2]:\n    - text: 1\n    - text: 2\n    - text: 3\n    - text: 4\n    - text: 5\n    - text: 6\n    - text: 7\n    - text: 8\n    - text: 9\n    - text: end"
+
+test "what is found is shown with the lines around it and the elements it is in" {
+    assert found_text(lines_of(LIST), [], "\"x\"", 5) == "No matches found for \"x\"."
+    assert found_text(lines_of(LIST), [11], "\"end\"", 5) == "Found 1 match for \"end\":\n\n- main [ref=e1]:\n  - list [ref=e2]:\n    - text: 7\n    - text: 8\n    - text: 9\n    - text: end"
+    let two = found_text(lines_of(LIST), [2, 11], "\"x\"", 1)
+    assert two.starts_with("Found 2 matches for \"x\" (showing first 1):") && !two.contains("end")
+}
+
+test "a pattern is read as JavaScript has it" {
+    assert read_regex("/END/i")?.find("the end").is_some()
+    assert read_regex("END")?.find("the end").is_none()
+    assert read_regex("a/b")?.find("a/b").is_some()
+    let why = try { let _ = read_regex("(")?; "" } catch { Refused { why } => why.clone() }
+    assert why.starts_with("\"(\" is not a regular expression")
+}
+
+test "the name of a download leads nowhere else" {
+    assert safe_name("data.txt") == ("data", ".txt")
+    assert safe_name("../../.bashrc") == ("-..-", ".bashrc")
+    assert safe_name("") == ("download", "")
+    assert safe_name("..") == ("download", "")
+    let (start, ending) = safe_name("Übersicht 1.pdf")
+    assert start == "-bersicht-1" && ending == ".pdf"
+}
+
+test "paths are told from the folder of the server" {
+    let f = Files { work: "/w", output: "/w/.bloodwright-mcp", own_output: true, any: false }
+    assert f.shown("/w/a.png") == "./a.png" && f.shown("/w/.bloodwright-mcp/a.png") == ".bloodwright-mcp/a.png"
+    assert f.shown("/other/a.png") == "/other/a.png" && f.shown("/wide/a") == "/wide/a"
+    assert joined("/w", "../x") == "/x" && joined("/w", "/y/z") == "/y/z"
+}
+
+test "every tool has a schema that says which arguments it needs" {
+    let few = tools_for([])?
+    let all = tools_for(CAPS)?
+    assert few.len() < all.len() && few.any({ tool => tool.name == "browser_navigate" })
+    for tool in few { assert all.any({ other => other.name == tool.name }) }
+    assert !few.any({ tool => tool.name == "browser_mouse_wheel" }) && all.any({ tool => tool.name == "browser_mouse_wheel" })
+}

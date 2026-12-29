@@ -1,0 +1,365 @@
+// The tools that look at the page and change nothing.
+
+namespace mcp_server
+
+fn take_snapshot(mut d: Desk, mut r: Reply, call: SnapshotCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let of: Option<bloodwright.Locator> = if call.target.is_empty() { .None } else { .Some(d.find(call.target)?.locator) }
+    let _ = d.page()?
+    r.showing = .Whole(Shown { of, depth: call.depth, boxes: call.boxes, filename: call.filename.clone() })
+}
+
+/// How many lines before and after a match are shown.
+const AROUND: u64 = 3
+
+fn find_text(mut d: Desk, mut r: Reply, call: FindCall) needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { Refused, bloodwright.Error, std.sys.IoError } {
+    if call.text.is_empty() == call.regex.is_empty() { fail Refused { why: "Give either \"text\" or \"regex\"." } }
+    if call.max_results == .Some(0) { fail Refused { why: "\"maxResults\" must be a positive integer." } }
+    let page = d.page()?
+    let i = d.here() ?? return
+    let pattern: Option<regex.PcreMatcher> = if call.regex.is_empty() { .None } else { .Some(read_regex(call.regex)?) }
+    let taken = page.snapshot_with_refs()?
+    // The refs that are told here must work.
+    d.tabs[i].snapshot = .Some(taken.clone())
+    let query = if call.regex.is_empty() { "\"${call.text}\"" } else if call.regex.starts_with("/") { call.regex.clone() } else { "/${call.regex}/" }
+    let wanted = call.text.lower()
+    let lines = lines_of(taken.text)
+    let hits: Vec<u64> = []
+    for k in 0..lines.len() {
+        let fits = if pattern is .Some(own) { own.find(lines[k]).is_some() } else { lines[k].lower().contains(wanted) }
+        if fits { hits.push(k) }
+    }
+    r.tell(d, "Find results", found_text(lines, hits, query, call.max_results ?? hits.len()), call.filename)?
+}
+
+/// A pattern as JavaScript has it: "total: \d+" or "/error/i".
+fn read_regex(text: str) -> regex.PcreMatcher fails { Refused } {
+    let pattern = text.clone()
+    let end = text.len()
+    while end > 1 && text.byte(end - 1) >= 'a' && text.byte(end - 1) <= 'z' { end -= 1 }
+    if text.starts_with("/") && end > 1 && text.byte(end - 1) == '/' {
+        let flags = std.text.join([flag.clone() for flag in ["i", "m", "s"] if text[end..text.len()].contains(flag)], "")
+        pattern = "${if flags.is_empty() { "" } else { "(?$flags)" }}${text[1..end - 1]}"
+    }
+    try { regex.compile_pcre(pattern)? } catch {
+        regex.Refused { why, .. } => fail Refused { why: "\"$text\" is not a regular expression: $why" },
+    }
+}
+
+/// The lines `hits` with those around them, each piece under the elements that it is in.
+fn found_text(lines: Vec<str>, hits: Vec<u64>, query: str, most: u64) -> str {
+    if hits.is_empty() { return "No matches found for $query." }
+    let word = if hits.len() == 1 { "match" } else { "matches" }
+    let shown = [hits[i] for i in 0..(if most < hits.len() { most } else { hits.len() })]
+    let first = if shown.len() < hits.len() { " (showing first ${shown.len()})" } else { "" }
+    let pieces: Vec<(u64, u64)> = []
+    let ways: Vec<u64> = []
+    for hit in shown {
+        let start = hit.saturating_sub(AROUND)
+        let end = if hit + AROUND < lines.len() { hit + AROUND } else { lines.len() - 1 }
+        if !pieces.is_empty() && start <= pieces[pieces.len() - 1].1 + 1 { pieces[pieces.len() - 1].1 = end } else { pieces.push((start, end)) }
+        ways.push(hit)
+        for above in elements_around(lines, hit) { ways.push(above) }
+    }
+    let out: Vec<str> = []
+    for (start, end) in pieces {
+        let rows = elements_around(lines, start)
+        for k in start..end + 1 { rows.push(k) }
+        let text: Vec<str> = []
+        for k in 0..rows.len() {
+            // What was left out before a line that is not on the way to a match.
+            if k > 0 && rows[k] > rows[k - 1] + 1 && !ways.contains(rows[k]) && !ways.contains(rows[k - 1]) { text.push("${spaces(indent_of(lines[rows[k]]))}...") }
+            text.push(lines[rows[k]].clone())
+        }
+        out.push(std.text.join(text, "\n"))
+    }
+    "Found ${hits.len()} $word for $query$first:\n\n${std.text.join(out, "\n\n----\n\n")}"
+}
+
+/// The lines of the elements that line `at` is in, the outermost first.
+fn elements_around(lines: Vec<str>, at: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let depth = indent_of(lines[at])
+    let k = at
+    while k > 0 && depth > 0 {
+        k -= 1
+        if indent_of(lines[k]) < depth { found.push(k); depth = indent_of(lines[k]) }
+    }
+    [found[found.len() - 1 - i] for i in 0..found.len()]
+}
+
+/// That of a JPEG, of 100.
+const QUALITY: u64 = 90
+
+fn take_picture(mut d: Desk, mut r: Reply, call: ShotCall)
+    needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { Refused, bloodwright.Error, std.sys.IoError }
+{
+    let name = call.filename.lower()
+    let kind = if !call.kind.is_empty() { call.kind.clone() } else if name.ends_with(".jpg") || name.ends_with(".jpeg") { "jpeg" } else { "png" }
+    if !(kind is "png" | "jpeg") { fail Refused { why: "$kind is no format for a screenshot; use png or jpeg" } }
+    if !(call.scale is "css" | "device") { fail Refused { why: "${call.scale} is no scale; use css or device" } }
+    if call.full_page && !call.target.is_empty() { fail Refused { why: "fullPage cannot be used with element screenshots." } }
+    let page = d.page()?
+    let scale: bloodwright.ShotScale = if call.scale == "device" { .Device } else { .Css }
+    let options = bloodwright.ShotOptions { full_page: call.full_page, omit_background: call.omit_background, scale, ..bloodwright.ShotOptions {} }
+    let (bytes, whom) = if call.target.is_empty() {
+        (if kind == "jpeg" { page.screenshot_jpeg(QUALITY, options)?.bytes } else { page.screenshot(options)?.bytes }, "page")
+    } else {
+        let found = d.find(call.target)?
+        (if kind == "jpeg" { found.locator.screenshot_jpeg(QUALITY, options)?.bytes } else { found.locator.screenshot(options)?.bytes }, "page.${found.code}")
+    }
+    let path = d.files.to_write(call.filename, "page", ".$kind")?
+    std.sys.Fs.write(path, bytes)?
+    let title = if !call.target.is_empty() { "Screenshot of element" } else if call.full_page { "Screenshot of full page" } else { "Screenshot of viewport" }
+    r.results.push(link(d, title, path))
+    if bytes.len() <= LARGEST_PICTURE {
+        r.pictures.push(.Image { data_base64: std.enc.base64_str(bytes, .Standard), mime_type: "image/$kind" })
+    } else if d.o.pictures {
+        r.results.push("The picture is too large to send along. A jpeg is smaller, and so is one of a single element.")
+    }
+    let given: Vec<str> = ["scale: .${if call.scale == "device" { "Device" } else { "Css" }}"]
+    if call.full_page { given.push("full_page: true") }
+    if call.omit_background { given.push("omit_background: true") }
+    let written = "bloodwright.ShotOptions { ${std.text.join(given, ", ")} }"
+    r.code.push("let picture = $whom.${if kind == "jpeg" { "screenshot_jpeg($QUALITY, $written)" } else { "screenshot($written)" }}?")
+}
+
+struct ConsoleLine { level: Level, text: str }
+
+/// What the page has written to the console, and then the errors that it has not caught.
+fn console_lines(page: bloodwright.Page, all: bool) -> Vec<ConsoleLine> needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let lines: Vec<ConsoleLine> = []
+    for kind in [bloodwright.EventKind.Console, bloodwright.EventKind.PageError] {
+        let events = if all { page.events(kind)? } else { page.events_since_navigation(kind)? }
+        for event in events {
+            match event {
+                .Console(m) => lines.push(ConsoleLine { level: message_level(m.kind), text: "[${m.kind.upper()}] ${m.text} @ ${m.location.url}:${m.location.line + 1}" }),
+                .PageError(e) => lines.push(ConsoleLine { level: .Error, text: if e.stack.is_empty() { e.message.clone() } else { e.stack.clone() } }),
+                _ => {},
+            }
+        }
+    }
+    lines
+}
+
+fn message_level(kind: str) -> Level {
+    match kind {
+        "error" | "assert" => .Error,
+        "warning" => .Warning,
+        "clear" | "debug" | "endGroup" | "profile" | "profileEnd" | "startGroup" | "startGroupCollapsed" | "trace" => .Debug,
+        _ => .Info,
+    }
+}
+
+fn severity(level: Level) -> u64 {
+    match level {
+        .Error => 0,
+        .Warning => 1,
+        .Info => 2,
+        .Debug => 3,
+    }
+}
+
+fn tell_console(mut d: Desk, mut r: Reply, call: ConsoleCall) needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { Refused, bloodwright.Error, std.sys.IoError } {
+    if !call.level.is_empty() && !LEVELS.contains(call.level) { fail Refused { why: "${call.level} is no level; use ${std.text.join(LEVELS, ", ")}" } }
+    let level = if call.level.is_empty() { d.o.console_level } else { level_named(call.level) }
+    let lines = console_lines(d.page()?, call.all)?
+    let errors = [one.level for one in lines if one.level is .Error].len()
+    let warnings = [one.level for one in lines if one.level is .Warning].len()
+    let wanted = [one.text.clone() for one in lines if severity(one.level) <= severity(level)]
+    let out: Vec<str> = ["Total messages: ${lines.len()} (Errors: $errors, Warnings: $warnings)"]
+    if wanted.len() != lines.len() { out.push("Returning ${wanted.len()} messages for level \"${LEVELS[severity(level)]}\"") }
+    out.push("")
+    for text in wanted { out.push(text.clone()) }
+    r.tell(d, "Console", std.text.join(out, "\n"), call.filename)?
+}
+
+/// Writes any value as text. JSON leaves out much of what a script can return.
+const WRITE_JS: str = r#"(value, format) => {
+  const isPlain = (v, seen) => {
+    if (v === null || typeof v === "string" || typeof v === "boolean") return true;
+    if (typeof v === "number") return Number.isFinite(v) && !Object.is(v, -0);
+    if (typeof v !== "object" || seen.has(v)) return false;
+    if (!Array.isArray(v) && Object.getPrototypeOf(v) !== Object.prototype) return false;
+    return Object.values(v).every(item => isPlain(item, new Set([...seen, v])));
+  };
+  const show = (v, indent, seen) => {
+    if (typeof v === "string") return JSON.stringify(v);
+    if (typeof v === "bigint") return v + "n";
+    if (Object.is(v, -0)) return "-0";
+    if (typeof v === "function") return `[Function: ${v.name || "(anonymous)"}]`;
+    if (v === null || typeof v !== "object") return String(v);
+    if (seen.has(v)) return "[Circular]";
+    if (v instanceof Date) return isNaN(v) ? "Invalid Date" : v.toISOString();
+    if (v instanceof RegExp) return String(v);
+    if (v instanceof Error) return v.stack || String(v);
+    if (v instanceof Node) return v instanceof Element ? v.cloneNode(false).outerHTML : `[${v.nodeName}]`;
+    const inner = new Set([...seen, v]), next = indent + "  ";
+    const wrap = (name, open, parts, close) => name + (parts.length ? `${open}\n${parts.map(p => next + p).join(",\n")}\n${indent}${close}` : open + close);
+    if (Array.isArray(v)) return wrap("", "[", v.map(item => show(item, next, inner)), "]");
+    if (v instanceof Map) return wrap(`Map(${v.size}) `, "{", [...v].map(([k, item]) => `${show(k, next, inner)} => ${show(item, next, inner)}`), "}");
+    if (v instanceof Set) return wrap(`Set(${v.size}) `, "{", [...v].map(item => show(item, next, inner)), "}");
+    const kind = v.constructor?.name;
+    return wrap(kind && kind !== "Object" ? kind + " " : "", "{", Object.entries(v).map(([k, item]) => `${k}: ${show(item, next, inner)}`), "}");
+  };
+  if (format === "string") return String(value);
+  if (format !== "json" && !isPlain(value, new Set())) return show(value, "", new Set());
+  const text = JSON.stringify(value, null, 2);
+  if (text === undefined) throw new Error("the result cannot be written as JSON");
+  return text;
+}"#
+
+/// How long a script may take.
+const SCRIPT_MS: u64 = 60_000
+
+fn evaluate(mut d: Desk, mut r: Reply, call: EvaluateCall)
+    needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { Refused, bloodwright.Error, std.sys.IoError }
+{
+    if !(call.format is "json" | "string" | "default") { fail Refused { why: "${call.format} is no format; use json, string or default" } }
+    let code = call.code.trim().clone()
+    while code.ends_with(";") { code = code[0..code.len() - 1].trim().clone() }
+    if code.is_empty() { fail Refused { why: "There is no function to run." } }
+    let page = d.page()?
+    let found: Option<Found> = if call.target.is_empty() { .None } else { .Some(d.find(call.target)?) }
+    let before = last_request(page)?
+    let given = if found.is_some() { "el" } else { "" }
+    // The line break is for a comment at the end of the code.
+    let js = "(async () => { const made = ($code\n); return ($WRITE_JS)(await (typeof made === \"function\" ? made($given) : made), ${std.json.encode(call.format)}); })()"
+    let result = if found is .Some(one) { try one.locator.clone().with_timeout(SCRIPT_MS).eval<str>(js) } else { try page.clone().with_timeout(SCRIPT_MS).eval<str>(js) }
+    d.settle(page, before, if result is .Err(e) { .Err(e.clone()) } else { .Ok(()) })?
+    if result is .Ok(text) {
+        let called = if ["(", "async", "function"].any({ start => code.starts_with(start) }) || code.contains("=>") { "($code)(${if found.is_some() { "el" } else { "" }})" } else { code.clone() }
+        r.code.push("page${if found is .Some(one) { ".${one.code}" } else { "" }}.eval<std.json.Value>(${blood_string(called)})?")
+        r.tell(d, "Evaluation result", text, call.filename)?
+    }
+}
+
+fn save_pdf(mut d: Desk, mut r: Reply, call: ToFile) needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { Refused, bloodwright.Error, std.sys.IoError } {
+    let bytes = d.page()?.pdf()?.bytes
+    let path = d.files.to_write(call.filename, "page", ".pdf")?
+    std.sys.Fs.write(path, bytes)?
+    r.results.push(link(d, "Page as pdf", path))
+    r.code.push("let paper = page.pdf()?")
+}
+
+fn start_tracing(mut d: Desk, mut r: Reply) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    if d.tracing { fail Refused { why: "Tracing has been started already" } }
+    d.context.tracing().start(bloodwright.TraceRecording { screenshots: true, snapshots: true, ..bloodwright.TraceRecording {} })?
+    d.tracing = true
+    r.results.push("Trace recording started. browser_stop_tracing saves it.")
+}
+
+fn stop_tracing(mut d: Desk, mut r: Reply) needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { Refused, bloodwright.Error, std.sys.IoError } {
+    if !d.tracing { fail Refused { why: "Tracing has not been started" } }
+    let path = d.files.to_write("", "trace", ".zip")?
+    d.tracing = false
+    d.context.tracing().stop(path)?
+    r.results.push("Trace recording stopped. Open it with npx playwright show-trace.")
+    r.results.push(link(d, "Trace", path))
+}
+
+// ---- Requests ----
+
+/// The longest `data:` address that is told in full.
+const LONGEST_DATA: u64 = 100
+
+fn shown_address(url: str) -> str {
+    if !url.starts_with("data:") || url.len() <= LONGEST_DATA { return url.clone() }
+    let end = LONGEST_DATA
+    while !url.is_char_boundary(end) { end -= 1 }
+    "${url[0..end]}..."
+}
+
+/// The answers that have come, each with the number of its request.
+fn answers(page: bloodwright.Page) -> Vec<(u64, bloodwright.Response)> needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let all: Vec<(u64, bloodwright.Response)> = []
+    for event in page.events(.Response)? { if event is .Response(one) { all.push((one.request().number(), one.clone())) } }
+    all
+}
+
+fn answer_to(all: Vec<(u64, bloodwright.Response)>, number: u64) -> Option<bloodwright.Response> {
+    for (n, response) in all { if n == number { return .Some(response.clone()) } }
+    .None
+}
+
+fn list_requests(mut d: Desk, mut r: Reply, call: RequestsCall)
+    needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { Refused, bloodwright.Error, std.sys.IoError }
+{
+    let page = d.page()?
+    let filter: Option<regex.PcreMatcher> = if call.filter.is_empty() { .None } else { .Some(read_regex(call.filter)?) }
+    let events = if call.all { page.events(.Request)? } else { page.events_since_navigation(.Request)? }
+    let come = answers(page)?
+    let lines: Vec<str> = []
+    let hidden: u64 = 0
+    for event in events {
+        let .Request(one) = event else { continue }
+        let response = answer_to(come, one.number())
+        let failure: Option<str> = if response.is_some() { .None } else { one.failure()? }
+        let good = response is .Some(there) && there.status < 400
+        if !call.with_static && good && !(one.resource_type() is "xhr" | "fetch") { hidden += 1; continue }
+        if filter is .Some(pattern) && pattern.find(one.url).is_none() { continue }
+        let end = if response is .Some(there) { " => [${there.status}] ${there.status_text()}" } else if failure is .Some(why) { " => [FAILED] $why" } else { "" }
+        lines.push("${one.number()}. [${one.method}] ${shown_address(one.url)}$end")
+    }
+    if hidden > 0 {
+        lines.push("\nNote: $hidden static request${if hidden == 1 { "" } else { "s" }} not shown, run with \"static\" option to see ${if hidden == 1 { "it" } else { "them" }}.")
+    }
+    r.tell(d, "Network", std.text.join(lines, "\n"), call.filename)?
+}
+
+fn show_request(mut d: Desk, mut r: Reply, call: RequestCall)
+    needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { Refused, bloodwright.Error, std.sys.IoError }
+{
+    let page = d.page()?
+    let wanted: Option<bloodwright.Request> = .None
+    for one in page.requests("**")? { if one.number() == call.index { wanted = .Some(one.clone()) } }
+    let request = wanted ?? fail Refused { why: "Request #${call.index} not found. Use browser_network_requests to see available indexes." }
+    let response = answer_to(answers(page)?, call.index)
+    match call.part {
+        "" => r.tell(d, "Request", request_details(call.index, request, response)?, call.filename)?,
+        "request-headers" => r.tell(d, "Request headers", header_text(request.headers()), call.filename)?,
+        "request-body" => {
+            let body = lost_or_none(try request.post_data_bytes())? ?? .None
+            if body is .Some(bytes) { tell_body(d, mut r, "Request body", bytes, call.filename)? }
+        },
+        "response-headers" => if response is .Some(there) { r.tell(d, "Response headers", header_text(there.headers()), call.filename)? },
+        "response-body" => if response is .Some(there) { tell_body(d, mut r, "Response body", there.body()?, call.filename)? },
+        _ => fail Refused { why: "${call.part} is no part of a request; use ${std.text.join(REQUEST_PARTS, ", ")}" },
+    }
+}
+
+fn tell_body(d: Desk, mut r: Reply, title: str, bytes: Vec<u8>, filename: str) needs { std.sys.Fs, std.sys.Clock } fails { Refused, std.sys.IoError } {
+    if !filename.is_empty() {
+        let path = d.files.to_write(filename, "", "")?
+        std.sys.Fs.write(path, bytes)?
+        r.results.push(link(d, title, path))
+        return
+    }
+    let words: Option<str> = try std.text.from_utf8_slice(bytes)
+    r.results.push(words ?? "${bytes.len()} bytes that are not text. Give a filename to save them.")
+}
+
+fn header_text(headers: Vec<(str, str)>) -> str { std.text.join(["$name: $value" for (name, value) in headers], "\n") }
+
+fn request_details(number: u64, request: bloodwright.Request, response: Option<bloodwright.Response>) -> str needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let lines: Vec<str> = ["#$number [${request.method}] ${shown_address(request.url)}", "", "  General"]
+    if response is .Some(there) { lines.push("    status:    [${there.status}] ${there.status_text()}") } else if request.failure()? is .Some(why) { lines.push("    status:    [FAILED] $why") }
+    let took = request.timing()?.response_end
+    if took >= 0.0 { lines.push("    duration:  ${(took + 0.5).to_u64()}ms") }
+    lines.push("    type:      ${request.resource_type()}")
+    let answered = if response is .Some(there) { there.headers() } else { [] }
+    for (name, value) in answered { if name == "content-type" { lines.push("    mimeType:  ${value.split(";")[0].trim()}") } }
+    for (title, headers) in [("Request headers", request.headers()), ("Response headers", answered)] {
+        if headers.is_empty() { continue }
+        lines.push("")
+        lines.push("  $title")
+        for (name, value) in headers { lines.push("    $name: $value") }
+    }
+    let hints: Vec<str> = []
+    if request.post_data.is_some() { hints.push(body_hint("request")) }
+    if response is .Some(there) && !(there.status is 204 | 304) { hints.push(body_hint("response")) }
+    if !hints.is_empty() { lines.push("") }
+    lines.append_move(move hints)
+    std.text.join(lines, "\n")
+}
+
+fn body_hint(whose: str) -> str { "Call browser_network_request with part=\"$whose-body\" to read the $whose body." }

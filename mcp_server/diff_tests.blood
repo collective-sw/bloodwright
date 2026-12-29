@@ -1,0 +1,30 @@
+namespace mcp_server
+
+const SHOP: str = "- generic [ref=e1]:\n  - heading \"Shop\" [level=1] [ref=e2]\n  - list [ref=e3]:\n    - listitem [ref=e4]: Bread\n  - button \"Add\" [ref=e5]"
+
+test "a snapshot that is the same has no changes" { assert diff_snapshots(SHOP, SHOP).is_empty() }
+
+test "a new element shows under the elements around it" {
+    let now = SHOP.replace("Bread\n", "Bread\n    - listitem [ref=e6]: Milk\n")
+    assert diff_snapshots(SHOP, now) == ["  - generic [ref=e1]:", "    - list [ref=e3]:", "      ...", "+     - listitem [ref=e6]: Milk"]
+}
+
+test "an element that has gone and one that has changed" {
+    let now = SHOP.replace("    - listitem [ref=e4]: Bread\n", "").replace("- list [ref=e3]:", "- list [ref=e3]").replace("\"Add\"", "\"Add\" [disabled]")
+    assert diff_snapshots(SHOP, now) == [
+        "  - generic [ref=e1]:", "-   - list [ref=e3]:", "+   - list [ref=e3]", "-     - listitem [ref=e4]: Bread",
+        "-   - button \"Add\" [ref=e5]", "+   - button \"Add\" [disabled] [ref=e5]",
+    ]
+}
+
+test "another page is new from the first line on" {
+    assert diff_snapshots("- generic [ref=e1]: a", "- generic [ref=f1e1]: a") == ["- - generic [ref=e1]: a", "+ - generic [ref=f1e1]: a"]
+    assert diff_snapshots("", "- text: hi") == ["+ - text: hi"]
+}
+
+test "refs are told from other words" {
+    for good in ["e1", "e12", "f1e2", "f10e20"] { assert is_ref(good) }
+    for bad in ["", "e", "f1", "fe1", "e1x", "x1", "f1e", "button", "E1"] { assert !is_ref(bad) }
+    assert ref_in("- button \"a [ref=e9]\" [ref=e3]:") == .Some("e3")
+    assert ref_in("- text: hi") == .None
+}

@@ -1,0 +1,219 @@
+// The tools that `--caps` adds: storage, network and testing.
+
+namespace mcp_server
+
+fn save_storage(mut d: Desk, mut r: Reply, call: ToFile) needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { Refused, bloodwright.Error, std.sys.IoError } {
+    let state = d.context.storage_state()?
+    let path = d.files.to_write(call.filename, "storage-state", ".json")?
+    state.save(path)?
+    r.results.push(link(d, "Storage state", path))
+    r.code.push("context.storage_state()?.save(${blood_string(d.files.shown(path))})?")
+}
+
+fn restore_storage(mut d: Desk, mut r: Reply, call: ToFile) needs { bloodwright.Browser, std.sys.Fs } fails { Refused, bloodwright.Error, std.sys.IoError } {
+    let path = d.files.named(call.filename)?
+    d.context.set_storage_state(bloodwright.load_storage_state(path)?)?
+    r.results.push("Storage state restored from ${call.filename}")
+    r.code.push("context.set_storage_state(bloodwright.load_storage_state(${blood_string(call.filename)})?)?")
+}
+
+fn cookie_line(c: bloodwright.Cookie) -> str { "${c.name}=${c.value} (domain: ${c.domain}, path: ${c.path})" }
+
+fn list_cookies(d: Desk, mut r: Reply, call: CookieCall) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let lines = [cookie_line(c) for c in d.context.cookies()? if (call.domain.is_empty() || c.domain.contains(call.domain)) && (call.path.is_empty() || c.path.starts_with(call.path))]
+    r.results.push(if lines.is_empty() { "No cookies found" } else { std.text.join(lines, "\n") })
+}
+
+fn get_cookie(d: Desk, mut r: Reply, name: str) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let found = [c.clone() for c in d.context.cookies()? if c.name == name]
+    if found.is_empty() { r.results.push("Cookie '$name' not found") }
+    for c in found {
+        let expires = if c.expires is .Some(end) { "$end" } else { "at the end of the session" }
+        let site = match c.same_site { .Some(.Strict) => "Strict", .Some(.Lax) => "Lax", .Some(.None) => "None", .None => "not set" }
+        r.results.push("${c.name}=${c.value} (domain: ${c.domain}, path: ${c.path}, httpOnly: ${c.http_only}, secure: ${c.secure}, sameSite: $site, expires: $expires)")
+    }
+}
+
+fn set_cookie(mut d: Desk, mut r: Reply, call: SetCookieCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let domain = if !call.domain.is_empty() { call.domain.clone() } else {
+        let host = d.page()?.eval<str>("location.hostname")?
+        if host.is_empty() { fail Refused { why: "The page has no site for the cookie. Navigate to one first, or give a domain." } }
+        host
+    }
+    let same_site: Option<bloodwright.SameSite> = match call.same_site {
+        "" => .None,
+        "Strict" => .Some(.Strict),
+        "Lax" => .Some(.Lax),
+        "None" => .Some(.None),
+        _ => fail Refused { why: "${call.same_site} is no value for sameSite; use Strict, Lax or None" },
+    }
+    let expires: Option<u64> = if call.expires is .Some(end) && end >= 0.0 { .Some(end.to_u64()) } else { .None }
+    d.context.add_cookies([bloodwright.Cookie {
+        name: call.name.clone(),
+        value: call.value.clone(),
+        domain,
+        path: if call.path.is_empty() { "/" } else { call.path.clone() },
+        http_only: call.http_only,
+        secure: call.secure,
+        same_site,
+        expires
+    }])?
+    r.results.push("Cookie '${call.name}' set")
+}
+
+fn unless_empty(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+fn delete_cookie(d: Desk, mut r: Reply, call: CookieCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    if call.name.is_empty() { fail Refused { why: "The cookie needs a name" } }
+    d.context.clear_cookies_where(bloodwright.CookieFilter { name: .Some(call.name.clone()), domain: unless_empty(call.domain), path: unless_empty(call.path) })?
+    r.results.push("Cookie '${call.name}' deleted")
+}
+
+/// `word` is that of the tool: list, get, set, delete or clear. `store` is `localStorage` or `sessionStorage`.
+fn use_store(mut d: Desk, mut r: Reply, store: str, word: str, call: ItemCall) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = d.page()?
+    let key = std.json.encode(call.key)
+    match word {
+        "list" => {
+            let items = page.eval<Vec<Vec<str>>>("Object.entries($store)")?
+            r.results.push(if items.is_empty() { "No $store items found" } else { std.text.join(["${item[0]}=${item[1]}" for item in items], "\n") })
+        },
+        "get" => {
+            let value = page.eval<Option<str>>("$store.getItem($key)")?
+            r.results.push(if value is .Some(text) { "${call.key}=$text" } else { "$store key '${call.key}' not found" })
+        },
+        "set" => run_in(page, mut r, "$store.setItem($key, ${std.json.encode(call.value)})")?,
+        "delete" => run_in(page, mut r, "$store.removeItem($key)")?,
+        _ => run_in(page, mut r, "$store.clear()")?,
+    }
+}
+
+fn run_in(page: bloodwright.Page, mut r: Reply, js: str) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    r.code.push("page.run(${blood_string(js)})?")
+    page.run(js)?
+}
+
+fn set_network(d: Desk, mut r: Reply, state: str) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    if !(state is "online" | "offline") { fail Refused { why: "$state is no state; use online or offline" } }
+    d.context.set_offline(state == "offline")?
+    r.results.push("Network is now $state")
+    r.code.push("context.set_offline(${state == "offline"})?")
+}
+
+const ABORTS: Vec<(str, bloodwright.AbortReason)> = [
+    ("failed", .Failed), ("aborted", .Aborted), ("accessdenied", .AccessDenied), ("addressunreachable", .AddressUnreachable),
+    ("blockedbyclient", .BlockedByClient), ("blockedbyresponse", .BlockedByResponse), ("connectionaborted", .ConnectionAborted),
+    ("connectionclosed", .ConnectionClosed), ("connectionfailed", .ConnectionFailed), ("connectionrefused", .ConnectionRefused),
+    ("connectionreset", .ConnectionReset), ("internetdisconnected", .InternetDisconnected), ("namenotresolved", .NameNotResolved), ("timedout", .TimedOut),
+]
+
+fn set_route(mut d: Desk, mut r: Reply, call: RouteCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let reply = read_reply(call)?
+    if d.routes.any({ one => one.pattern == call.pattern }) { d.context.unroute(call.pattern)? }
+    d.context.route(call.pattern, reply)?
+    d.routes.retain({ one => one.pattern != call.pattern })
+    d.routes.push(call.clone())
+    r.results.push("Route added for pattern: ${call.pattern}")
+}
+
+fn read_reply(call: RouteCall) -> bloodwright.Reply fails { Refused } {
+    let headers: Vec<(str, str)> = []
+    for line in call.headers {
+        let at: Option<u64> = try line.find(":")
+        let .Some(end) = at else { fail Refused { why: "\"$line\" is no header; write it as \"Name: value\"" } }
+        headers.push((line[0..end].trim().clone(), line[end + 1..line.len()].trim().clone()))
+    }
+    let mocks = call.status.is_some() || call.body.is_some() || !call.content_type.is_empty()
+    if !call.abort.is_empty() {
+        if mocks || !headers.is_empty() { fail Refused { why: "A request that is aborted gets no answer; leave out the rest" } }
+        for (name, reason) in ABORTS { if name == call.abort { return .AbortWith(reason) } }
+        fail Refused { why: "${call.abort} is no reason; use ${std.text.join([name.clone() for (name, _) in ABORTS], ", ")}" }
+    }
+    if mocks {
+        let body = call.body.clone() ?? ""
+        let status = call.status ?? 200
+        if status < 200 || status > 599 { fail Refused { why: "$status is no status for an answer" } }
+        return .Respond(bloodwright.Fulfillment { status, headers, content_type: call.content_type.clone(), body: std.bytes.of_str(body) })
+    }
+    if headers.is_empty() { fail Refused { why: "Say what to do with the requests: give abort, status, body, contentType or headers" } }
+    // Another route below this one, such as that of --allowed-origins, still counts.
+    .FallbackWith(bloodwright.Overrides { set_headers: headers })
+}
+
+fn list_routes(d: Desk, mut r: Reply) {
+    if d.routes.is_empty() { r.results.push("No active routes"); return }
+    for i in 0..d.routes.len() {
+        let one = d.routes[i].clone()
+        let parts: Vec<str> = []
+        if !one.abort.is_empty() { parts.push("abort=${one.abort}") }
+        if one.status is .Some(status) { parts.push("status=$status") }
+        if one.body is .Some(body) { parts.push("body=${body.len()} bytes") }
+        if !one.content_type.is_empty() { parts.push("contentType=${one.content_type}") }
+        if !one.headers.is_empty() { parts.push("headers=${std.text.join(one.headers, "; ")}") }
+        r.results.push("${i + 1}. ${one.pattern} (${std.text.join(parts, ", ")})")
+    }
+}
+
+fn remove_routes(mut d: Desk, mut r: Reply, call: UnrouteCall) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let gone = [one.pattern.clone() for one in d.routes if call.pattern.is_empty() || one.pattern == call.pattern]
+    for pattern in gone { d.context.unroute(pattern)? }
+    d.routes.retain({ one => !gone.contains(one.pattern) })
+    r.results.push("Removed ${gone.len()} route(s)${if call.pattern.is_empty() { "" } else { " for pattern: ${call.pattern}" }}")
+}
+
+// ---- Checks for a test ----
+
+fn verify_element(mut d: Desk, mut r: Reply, call: SeenCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    for frame in d.page()?.frames()? {
+        let found = frame.by_role(call.role).named(call.accessible_name)
+        if (lost_or_none(try found.count())? ?? 0) == 0 { continue }
+        let one = found.first()
+        if !one.is_visible()? { continue }
+        let code = lost_or_none(try one.suggest())? ?? "by_role(${blood_string(call.role)}).named(${blood_string(call.accessible_name)})"
+        r.code.push("page.$code.expect(.Visible)?")
+        r.results.push("Done")
+        return
+    }
+    fail Refused { why: "Element with role \"${call.role}\" and accessible name \"${call.accessible_name}\" not found" }
+}
+
+fn verify_text(mut d: Desk, mut r: Reply, words: str) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    for frame in d.page()?.frames()? {
+        let found = frame.by_text(words).filter_visible()
+        if (lost_or_none(try found.count())? ?? 0) == 0 { continue }
+        let code = lost_or_none(try found.first().suggest())? ?? "by_text(${blood_string(words)}).first()"
+        r.code.push("page.$code.expect(.Visible)?")
+        r.results.push("Done")
+        return
+    }
+    fail Refused { why: "Text \"$words\" not found" }
+}
+
+fn verify_list(mut d: Desk, mut r: Reply, call: ListCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let list = d.find(call.target)?
+    for item in call.items {
+        if list.locator.by_text(item).count()? == 0 { fail Refused { why: "Item \"$item\" not found" } }
+        r.code.push("page.${list.code}.by_text(${blood_string(item)}).expect(.Visible)?")
+    }
+    r.results.push("Done")
+}
+
+fn verify_value(mut d: Desk, mut r: Reply, call: ValueCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let found = d.find(call.target)?
+    if call.kind is "checkbox" | "radio" {
+        let want = read_truth(call.value)?
+        let on = found.locator.is_checked()?
+        if on != want { fail Refused { why: "Expected value \"$want\", but got \"$on\"" } }
+        r.code.push("page.${found.code}.${if want { "expect" } else { "expect_not" }}(.Checked)?")
+    } else {
+        let value = found.locator.value()?
+        if value != call.value { fail Refused { why: "Expected value \"${call.value}\", but got \"$value\"" } }
+        r.code.push("page.${found.code}.expect(.Value(${blood_string(value)}))?")
+    }
+    r.results.push("Done")
+}
+
+fn generate_locator(mut d: Desk, mut r: Reply, target: str) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let found = d.find(target)?
+    r.results.push("page.${lost_or_none(try found.locator.suggest())? ?? found.code}")
+}

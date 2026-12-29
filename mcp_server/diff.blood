@@ -1,0 +1,152 @@
+// What has changed between two snapshots of a page. A model that knows the first one needs no more.
+
+namespace mcp_server
+
+/// Beyond so many pairs of lines, looking for the best match takes too long.
+const MOST_PAIRS: u64 = 250_000
+
+/// One element of a snapshot with all that is in it: the lines from `start` up to `end`.
+@derive(Copy)
+struct Branch { start: u64, end: u64 }
+
+/// The lines that are gone start with "- ", new ones with "+ " and the elements around them with "  ". What
+/// was left out before a new line shows as "...". Empty when nothing has changed.
+fn diff_snapshots(before: str, after: str) -> Vec<str> {
+    let old = lines_of(before)
+    let new = lines_of(after)
+    let out: Vec<str> = []
+    diff_branches(old, branches(old, 0, old.len()), new, branches(new, 0, new.len()), mut out)
+    out
+}
+
+fn lines_of(text: str) -> Vec<str> { if text.is_empty() { [] } else { [line.clone() for line in text.split("\n")] } }
+
+fn indent_of(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' { n += 1 }
+    n
+}
+
+fn branches(lines: Vec<str>, start: u64, end: u64) -> Vec<Branch> {
+    let found: Vec<Branch> = []
+    let at = start
+    while at < end {
+        let next = at + 1
+        while next < end && indent_of(lines[next]) > indent_of(lines[at]) { next += 1 }
+        found.push(Branch { start: at, end: next })
+        at = next
+    }
+    found
+}
+
+fn text_of(lines: Vec<str>, one: Branch) -> str { std.text.join([lines[i].clone() for i in one.start..one.end], "\n") }
+
+/// What makes an element the same one in both snapshots: its ref, or else everything about it.
+fn identity(lines: Vec<str>, one: Branch) -> str { ref_in(lines[one.start]) ?? text_of(lines, one) }
+
+/// The `e12` of a line with `[ref=e12]`. A name in quotes can have the same text in it, and comes first.
+fn ref_in(line: str) -> Option<str> {
+    let parts = line.split(" [ref=")
+    if parts.len() < 2 { return .None }
+    let last = parts[parts.len() - 1].clone()
+    let ref = last.split("]")[0].clone()
+    if is_ref(ref) { .Some(ref) } else { .None }
+}
+
+/// Whether it is written as a ref: `e12`, or `f1e12` in a frame.
+fn is_ref(text: str) -> bool {
+    let at: u64 = 0
+    if at < text.len() && text.byte(at) == 'f' {
+        let frame = skip_digits(text, at + 1)
+        if frame == at + 1 { return false }
+        at = frame
+    }
+    if at >= text.len() || text.byte(at) != 'e' { return false }
+    let end = skip_digits(text, at + 1)
+    end > at + 1 && end == text.len()
+}
+
+fn skip_digits(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+    at
+}
+
+fn diff_branches(old: Vec<str>, before: Vec<Branch>, new: Vec<str>, after: Vec<Branch>, mut out: Vec<str>) {
+    let skipped = false
+    for (a, b) in align([identity(old, one) for one in before], [identity(new, one) for one in after]) {
+        match (a, b) {
+            (.Some(i), .Some(j)) => {
+                let (was, is) = (before[i], after[j])
+                if text_of(old, was) == text_of(new, is) { skipped = true; continue }
+                if old[was.start] == new[is.start] {
+                    out.push("  ${new[is.start]}")
+                } else {
+                    out.push("- ${old[was.start]}")
+                    out.push("+ ${new[is.start]}")
+                }
+                diff_branches(old, branches(old, was.start + 1, was.end), new, branches(new, is.start + 1, is.end), mut out)
+            },
+            (.Some(i), .None) => { for line in before[i].start..before[i].end { out.push("- ${old[line]}") } },
+            (.None, .Some(j)) => {
+                if skipped { out.push("  ${spaces(indent_of(new[after[j].start]))}...") }
+                for line in after[j].start..after[j].end { out.push("+ ${new[line]}") }
+            },
+            (.None, .None) => {},
+        }
+        skipped = false
+    }
+}
+
+fn spaces(n: u64) -> str { std.text.join([" " for _ in 0..n], "") }
+
+/// Pairs what is the same in both, in order. What is in one alone has `None` beside it.
+fn align(before: Vec<str>, after: Vec<str>) -> Vec<(Option<u64>, Option<u64>)> {
+    let start: u64 = 0
+    while start < before.len() && start < after.len() && before[start] == after[start] { start += 1 }
+    let tail: u64 = 0
+    while before.len() - tail > start && after.len() - tail > start && before[before.len() - 1 - tail] == after[after.len() - 1 - tail] { tail += 1 }
+    let pairs: Vec<(Option<u64>, Option<u64>)> = [(.Some(i), .Some(i)) for i in 0..start]
+    let n = before.len() - tail - start
+    let m = after.len() - tail - start
+    let i: u64 = 0
+    let j: u64 = 0
+    if n * m <= MOST_PAIRS {
+        let common = common_lengths(before, after, start, n, m)
+        while i < n && j < m {
+            if before[start + i] == after[start + j] {
+                pairs.push((.Some(start + i), .Some(start + j)))
+                i += 1
+                j += 1
+            } else if common[(i + 1) * (m + 1) + j] >= common[i * (m + 1) + j + 1] {
+                pairs.push((.Some(start + i), .None))
+                i += 1
+            } else {
+                pairs.push((.None, .Some(start + j)))
+                j += 1
+            }
+        }
+    }
+    while i < n { pairs.push((.Some(start + i), .None)); i += 1 }
+    while j < m { pairs.push((.None, .Some(start + j))); j += 1 }
+    for k in 0..tail { pairs.push((.Some(start + n + k), .Some(start + m + k))) }
+    pairs
+}
+
+/// For each place in both, how many of the entries from there on can be paired. A table with `m + 1` columns.
+fn common_lengths(before: Vec<str>, after: Vec<str>, start: u64, n: u64, m: u64) -> Vec<u64> {
+    let table: Vec<u64> = [0 for _ in 0..(n + 1) * (m + 1)]
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            let here = i * (m + 1) + j
+            let down = table[here + m + 1]
+            let right = table[here + 1]
+            table[here] = if before[start + i] == after[start + j] { table[here + m + 2] + 1 } else if down > right { down } else { right }
+        }
+    }
+    table
+}

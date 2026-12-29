@@ -40,6 +40,11 @@ priv fn open_page(context: str, timeout_ms: u64, options: ContextOptions) -> Pag
     let target = cdp_create_target(context)?
     errdefer close_target_quietly(target)
     let session = cdp_attach(target)?
+    page_of_target(session, target, context, timeout_ms, options)?
+}
+
+/// Sets up the tab `target`, to which `session` is attached.
+priv fn page_of_target(session: str, target: str, context: str, timeout_ms: u64, options: ContextOptions) -> Page needs { Browser } fails { Error } {
     let page = Page {
         session: session.clone(),
         target: target.clone(),
@@ -58,8 +63,34 @@ priv fn open_page(context: str, timeout_ms: u64, options: ContextOptions) -> Pag
     set_up_page(session, context, options)?
     screencast_page(session, false)?
     add_context_scripts(page, context)?
-    Browser.change_life(.PageOpened(session))
+    Browser.change_life(.PageOpened(session.clone()))
     page
+}
+
+/// Takes in the tabs that the context has already, such as those that a person has opened in a browser that
+/// `Wire.Connect` joined. From then on they are among `pages`, and `close` closes them too.
+///
+/// What happened in them before is not known: no console, no requests. A tab that does not answer is left out.
+pub fn Context.attach_pages(c: Context) needs { Browser } fails { Error } {
+    trace_context_call(c.id, "attach_pages")
+    for target in cdp_context_tabs(c.id)? {
+        if knows_target(c, target) { continue }
+        let taken: Result<(), Error> = try attach_page(c, target)
+        if taken is .Err(e) && e is .Closed { fail e.clone() }
+    }
+}
+
+priv fn knows_target(c: Context, target: str) -> bool needs { Browser } { Browser.pages(c.id).any({ page => page.target == target }) }
+
+priv fn attach_page(c: Context, target: str) needs { Browser } fails { Error } {
+    let session = cdp_attach(target)?
+    // A page that another one of ours has opened is set up when its session begins.
+    if knows_target(c, target) { return }
+    errdefer detach_quietly(session)
+    let page = page_of_target(session, target, c.id, c.timeout_ms, c.options)?
+    find_early_frames(page)?
+    if c.chosen { page.set_default_timeout(c.timeout_ms) }
+    if c.chosen_load { page.set_default_navigation_timeout(c.options.navigation_timeout_ms) }
 }
 
 priv fn close_target_quietly(target: str) needs { Browser } { cdp_close_target(target) ?? return }

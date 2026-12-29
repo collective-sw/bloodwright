@@ -1,0 +1,137 @@
+// What a call gives back. The parts and their titles are those of Playwright's MCP server: `### Result`,
+// `### Page`, `### Snapshot` and so on.
+
+namespace mcp_server
+
+/// The largest picture that is sent along, in bytes. A model takes none that is much larger, and gets the path.
+const LARGEST_PICTURE: u64 = 3_500_000
+
+/// Changes that are longer than this are no help next to a new snapshot.
+const MOST_CHANGES: u64 = 4_000
+
+/// What to tell about the page besides the result.
+enum Showing {
+    Nothing,
+    /// Where the page is, a file with its snapshot, and what has changed in it.
+    Changes,
+    Whole(Shown),
+}
+
+struct Shown { of: Option<bloodwright.Locator> = .None, depth: Option<u64> = .None, boxes: bool = false, filename: str = "" }
+
+struct Reply {
+    errors: Vec<str> = [],
+    results: Vec<str> = [],
+    /// The same in Blood, for a test.
+    code: Vec<str> = [],
+    showing: Showing = .Nothing,
+    pictures: Vec<mcp.Content> = [],
+    /// Whether the browser is to be closed now.
+    closes: bool = false,
+}
+
+struct Section { title: str, lines: Vec<str>, fence: str = "" }
+
+/// The parts in their order. One without lines is left out.
+fn join_sections(sections: Vec<Section>) -> str {
+    let out: Vec<str> = []
+    for one in sections {
+        if one.lines.is_empty() { continue }
+        out.push("### ${one.title}")
+        if !one.fence.is_empty() { out.push("```${one.fence}") }
+        for line in one.lines { out.push(line.clone()) }
+        if !one.fence.is_empty() { out.push("```") }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The answer to a call, in the words of the protocol.
+fn tool_result(o: Options, r: Reply, text: str) -> mcp.Tool.Result {
+    let content: Vec<mcp.Content> = [.Text { text: text.clone() }]
+    if o.pictures { for picture in r.pictures { content.push(picture.clone()) } }
+    mcp.Tool.Result { content, status: if r.errors.is_empty() { .Ok } else { .Error } }
+}
+
+/// Tells `text`, or writes it to the file that the call names.
+fn Reply.tell(mut r: Reply, d: Desk, title: str, text: str, filename: str) needs { std.sys.Fs, std.sys.Clock } fails { Refused, std.sys.IoError } {
+    if filename.is_empty() { r.results.push(text.clone()); return }
+    let path = d.files.to_write(filename, "", "")?
+    std.sys.write_text(path, text)?
+    r.results.push(link(d, title, path))
+}
+
+fn link(d: Desk, title: str, path: str) -> str { "- [$title](${d.files.shown(path)})" }
+
+/// Writes the answer, and remembers what the client knows now about the page.
+fn finish_reply(mut d: Desk, mut r: Reply) -> str needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { Refused, bloodwright.Error, std.sys.IoError } {
+    let shows = !(r.showing is .Nothing)
+    d.sync()?
+    let news = d.take_news()?
+    let changed = d.read_headers()?
+    let sections: Vec<Section> = []
+    if (shows || changed) && !r.closes {
+        if d.tabs.len() != 1 { sections.push(Section { title: "Open tabs", lines: d.tab_lines() }) }
+        if d.here() is .Some(i) { sections.push(Section { title: "Page", lines: page_lines(d.tabs[i].header) }) }
+    }
+    let modal = d.modal()?
+    sections.push(Section { title: "Modal state", lines: modal_lines(modal) })
+    if shows && modal.is_none() && d.here().is_some() { add_snapshot(mut d, mut r, mut sections)? }
+    sections.push(Section { title: "Events", lines: news })
+    let all: Vec<Section> = [
+        Section { title: "Error", lines: r.errors.clone() },
+        Section { title: "Result", lines: r.results.clone() },
+        Section { title: "Ran Bloodwright code", lines: if d.o.code { r.code.clone() } else { [] }, fence: "blood" },
+    ]
+    all.append_move(move sections)
+    join_sections(all)
+}
+
+fn add_snapshot(mut d: Desk, mut r: Reply, mut sections: Vec<Section>)
+    needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { Refused, bloodwright.Error, std.sys.IoError }
+{
+    let asked: Option<Shown> = if r.showing is .Whole(shown) { .Some(shown.clone()) } else { .None }
+    if asked.is_none() && !d.o.snapshots { return }
+    let shown = asked.clone() ?? Shown {}
+    let i = d.here() ?? return
+    let page = d.tabs[i].page.clone()
+    let taken = match try page.snapshot_with_refs(bloodwright.RefSnapshotOptions { of: shown.of.clone(), depth: shown.depth, boxes: shown.boxes }) {
+        .Ok(taken) => taken.clone(),
+        .Err(.Closed { during }) => fail .Closed { during: during.clone() },
+        .Err(e) => {
+            // The page went on while it was read. What the call has done stays done.
+            if asked.is_some() { fail e.clone() }
+            sections.push(Section { title: "Snapshot", lines: ["- The page could not be read: ${e.message()}. Try browser_snapshot."] })
+            return
+        },
+    }
+    d.tabs[i].snapshot = .Some(taken.clone())
+    // Part of a page cannot be compared with all of it.
+    let whole = shown.of.is_none() && shown.depth.is_none()
+    let before = d.tabs[i].known.clone()
+    let comparable = whole && before is .Some(b) && b.boxes == shown.boxes
+    let changes: Vec<str> = if comparable && before is .Some(b) { diff_snapshots(b.text, taken.text) } else { [] }
+    let title = "Snapshot"
+    if whole {
+        let revision = if comparable && changes.is_empty() && before is .Some(b) { b.revision } else { d.revision += 1; d.revision }
+        d.tabs[i].known = .Some(Known { revision, text: taken.text.clone(), boxes: shown.boxes })
+        title = "Snapshot r$revision"
+    }
+    if asked.is_some() && shown.filename.is_empty() {
+        sections.push(Section { title, lines: [taken.text.clone()], fence: "yaml" })
+        return
+    }
+    let path = d.files.to_write(shown.filename, "page", ".yml")?
+    std.sys.write_text(path, taken.text)?
+    sections.push(Section { title, lines: [link(d, "Snapshot", path)] })
+    if asked.is_some() { return }
+    if comparable && before is .Some(b) {
+        let size: u64 = 0
+        for line in changes { size += line.len() + 1 }
+        let since = "Snapshot changes since r${b.revision}"
+        if changes.is_empty() {
+            sections.push(Section { title: since, lines: ["- None"] })
+        } else if size <= MOST_CHANGES && size < taken.text.len() {
+            sections.push(Section { title: since, lines: changes, fence: "diff" })
+        }
+    }
+}

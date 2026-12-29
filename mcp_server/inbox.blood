@@ -1,0 +1,103 @@
+// Standard input and output: the messages of the client come in, and the answers go out, one for each line.
+//
+// The runner that comes with the package `mcp` waits for the client and for nothing else. A browser needs to be
+// heard meanwhile: it waits for an answer to a dialog or to a request that has a route.
+
+namespace mcp_server
+
+const READ_BYTES: u64 = 65_536
+const NS_PER_MS: u64 = 1_000_000
+
+struct Inbox {
+    session: mcp.Session,
+    framer: mcp.LineFramer,
+    poller: std.sys.Poller,
+    /// `false` when standard input is a file, which cannot be waited for and always has something to read.
+    polls: bool,
+    /// The calls that no one has begun with.
+    calls: Vec<mcp.Tool.Call>,
+    /// Whether the client is gone.
+    ended: bool,
+}
+
+fn open_inbox(move session: mcp.Session) -> Inbox needs { std.sys.Poll } fails { mcp.Error, std.sys.IoError } {
+    let framer = mcp.LineFramer.new(session.max_message_bytes())?
+    let poller = std.sys.Poll.open()?
+    let polls = (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))).is_ok()
+    Inbox { session: move session, framer: move framer, poller: move poller, polls, calls: [], ended: false }
+}
+
+/// Reads what the client has sent, and waits so long for it. `None`: until there is something.
+fn Inbox.listen(mut i: Inbox, wait_ms: Option<u64>) needs { std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    if i.ended { return }
+    if i.polls {
+        let events: Vec<std.sys.PollEvent> = []
+        let wait_ns: Option<u64> = if wait_ms is .Some(ms) { .Some(ms * NS_PER_MS) } else { .None }
+        if std.sys.Poll.wait(mut i.poller, mut events, wait_ns)? == 0 { return }
+    }
+    let read = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in_max(mut read, READ_BYTES)? == 0 {
+        i.ended = true
+        let line = std.bytes.Bytes.new()
+        match i.framer.finish_into(mut line) {
+            .Line => take_message(mut i, line),
+            .TooLong => i.session.reject_oversized(),
+            .Empty => {},
+        }
+        return i.send()?
+    }
+    let at: u64 = 0
+    while at < read.len() {
+        let line = std.bytes.Bytes.new()
+        match i.framer.feed(read.view_range(at, read.len()), mut line) {
+            .Line(used) => { at += used; take_message(mut i, line) },
+            .TooLong(used) => { at += used; i.session.reject_oversized() },
+            .NeedMore => { at = read.len() },
+        }
+    }
+    i.send()?
+}
+
+fn take_message(mut i: Inbox, line: std.bytes.Bytes) {
+    match i.session.feed(line.view_of()) {
+        .Some(.CallTool(call)) => i.calls.push(call.clone()),
+        .Some(.Cancelled { call: .Some(id), .. }) => { i.calls.retain({ one => one.id != id }) },
+        _ => {},
+    }
+}
+
+/// Writes what the session has to say.
+fn Inbox.send(mut i: Inbox) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !i.session.has_outbound() { return }
+    for message in i.session.take_outbound() {
+        let line = std.bytes.Bytes.new()
+        line.push_bytes(message.bytes.view_of())
+        line.push_byte('\n')
+        match try std.sys.Stdio.write_out_no_sigpipe(line.view_of()) {
+            .Ok(_) => {},
+            .Err(e) => {
+                if !(e.kind is .BrokenPipe) { fail e.clone() }
+                i.ended = true
+                i.calls = []
+                return
+            },
+        }
+    }
+}
+
+fn Inbox.answer(mut i: Inbox, id: mcp.CallId, move result: mcp.Tool.Result) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = i.session.reply_tool(id, move result)
+    i.send()?
+}
+
+/// The oldest call that no one has begun with.
+fn Inbox.take(mut i: Inbox) -> Option<mcp.Tool.Call> { try i.calls.remove(0) }
+
+/// The next call, however long it takes. `None`: the client is gone.
+fn Inbox.wait(mut i: Inbox) -> Option<mcp.Tool.Call> needs { std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        if i.take() is .Some(call) { return .Some(call) }
+        if i.ended { return .None }
+        i.listen(.None)?
+    }
+}

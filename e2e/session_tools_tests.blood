@@ -19,7 +19,8 @@ test "events since the last navigation leave out those before it, and requests k
             assert page.console_messages()?.len() == 2
             let after = page.events_since_navigation(.Request)?
             assert after[0] is .Request(first) && first.number() == before.len() + 1 && first.is_navigation()
-            assert page.events_since_navigation(.Response)?.len() <= after.len()
+            let answers = page.events_since_navigation(.Response)?
+            assert answers[0] is .Response(answer) && answer.request().number() == before.len() + 1 && answer.status_text() == "OK"
         }?
         let other = context.new_page()?
         assert page.id() == page.clone().with_timeout(5).id() && page.id() != other.id()
@@ -60,5 +61,19 @@ test "a storage state takes the place of what a context has" {
             assert page.eval<str>("JSON.stringify(localStorage) + document.cookie")? == "{}"
         }?
         context.close()?
+    }
+}
+
+@tag("chrome")
+test "the tabs that a browser has already can be taken in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Launch(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let first = bloodwright.default_context()?
+        let page = first.new_page()?
+        page.set_content("<title>Mine</title><iframe name=inner srcdoc='<p>In'></iframe>")?
+        page.run("window.open('about:blank')")?
+        let known = first.pages()?.len()
+        first.attach_pages()?
+        assert first.pages()?.len() == known
+        first.close()?
     }
 }

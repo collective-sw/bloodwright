@@ -1,0 +1,163 @@
+// The arguments of the tools, as a client sends them. What has a default can be left out.
+
+namespace mcp_server
+
+@derive(std.Json)
+struct AtUrl { url: str }
+
+@derive(std.Json)
+struct TabsCall { action: str, index: Option<u64> = .None, url: str = "" }
+
+@derive(Copy, std.Json)
+struct SizeCall { width: f64, height: f64 }
+
+/// A setting that is null and one that is not there are different, so the call is read in two ways.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct MediaCall {
+    color_scheme: Option<str> = .None,
+    reduced_motion: Option<str> = .None,
+    forced_colors: Option<str> = .None,
+    contrast: Option<str> = .None,
+    media: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ClickCall { target: str, double_click: bool = false, button: str = "left", modifiers: Vec<str> = [] }
+
+@derive(std.Json)
+struct OnTarget { target: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct DragCall { start_target: str, end_target: str }
+
+@derive(std.Json)
+struct TypeCall { target: str, text: str, submit: bool = false, slowly: bool = false }
+
+@derive(std.Json)
+struct FormCall { fields: Vec<FormField> }
+
+@derive(std.Json)
+struct FormField { target: str, name: str, @std.Json(rename: "type") kind: str, value: str }
+
+@derive(std.Json)
+struct SelectCall { target: str, values: Vec<str> }
+
+@derive(std.Json)
+struct KeyCall { key: str }
+
+@derive(std.Json)
+struct EvaluateCall { target: str = "", @std.Json(rename: "function") code: str, format: str = "default", filename: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct DialogCall { accept: bool, prompt_text: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct WaitCall { time: Option<f64> = .None, text: str = "", text_gone: str = "" }
+
+@derive(std.Json)
+struct SnapshotCall { target: str = "", depth: Option<u64> = .None, boxes: bool = false, filename: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct FindCall { text: str = "", regex: str = "", max_results: Option<u64> = .None, filename: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ShotCall {
+    target: str = "",
+    @std.Json(rename: "type") kind: str = "",
+    filename: str = "",
+    full_page: bool = false,
+    scale: str = "css",
+    omit_background: bool = false,
+}
+
+@derive(std.Json)
+struct ConsoleCall { level: str = "", all: bool = false, filename: str = "" }
+
+@derive(std.Json)
+struct RequestsCall { @std.Json(rename: "static") with_static: bool = false, filter: str = "", all: bool = false, filename: str = "" }
+
+@derive(std.Json)
+struct RequestCall { index: u64, part: str = "", filename: str = "" }
+
+@derive(std.Json)
+struct ToFile { filename: str = "" }
+
+@derive(Copy, std.Json)
+struct PlaceCall { x: f64, y: f64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ClickAtCall { x: f64, y: f64, button: str = "left", click_count: u64 = 1, delay: f64 = 0.0 }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+struct DragAtCall { start_x: f64, start_y: f64, end_x: f64, end_y: f64 }
+
+@derive(std.Json)
+struct ButtonCall { button: str = "left" }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+struct WheelCall { delta_x: f64, delta_y: f64 }
+
+@derive(std.Json)
+struct UploadCall { paths: Option<Vec<str>> = .None }
+
+@derive(std.Json)
+struct DropCall { target: str, paths: Vec<str> = [], data: Option<std.json.Value> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SeenCall { role: str, accessible_name: str }
+
+@derive(std.Json)
+struct TextCall { text: str }
+
+@derive(std.Json)
+struct ListCall { target: str, items: Vec<str> }
+
+@derive(std.Json)
+struct ValueCall { @std.Json(rename: "type") kind: str, target: str, value: str }
+
+@derive(std.Json)
+struct CookieCall { name: str = "", domain: str = "", path: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SetCookieCall {
+    name: str,
+    value: str,
+    domain: str = "",
+    path: str = "",
+    expires: Option<f64> = .None,
+    http_only: bool = false,
+    secure: bool = false,
+    same_site: str = "",
+}
+
+@derive(std.Json)
+struct ItemCall { key: str = "", value: str = "" }
+
+@derive(std.Json)
+struct StateCall { state: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct RouteCall {
+    pattern: str,
+    status: Option<u64> = .None,
+    body: Option<str> = .None,
+    content_type: str = "",
+    headers: Vec<str> = [],
+    abort: str = "",
+}
+
+@derive(std.Json)
+struct UnrouteCall { pattern: str = "" }
