@@ -465,6 +465,10 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
       if (attached && !(el.isConnected && el.ownerDocument.defaultView)) stop({ state: "invalid", detail: "the element is not attached to the document any more" });
       return [el];
     },
+    "ref": (_, ref) => {
+      const el = globalThis[Symbol.for("bloodwright.refs")]?.now.get(ref);
+      return el?.isConnected ? [el] : stop({ state: "invalid", detail: `${JSON.stringify(ref)} is not in the page any more: take a new snapshot` });
+    },
   };
   const keepText = (found, words, want) => { const test = matcher(words); return found.filter(el => test(fullText(el)) === want); };
   // A locator in a locator is searched in the documents where we are, unless it goes into frames.

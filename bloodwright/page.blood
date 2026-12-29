@@ -425,11 +425,37 @@ pub fn Page.wait_ms(p: Page, ms: u64) needs { Browser } fails { Error } {
 ///
 /// Until this is called they are dismissed. The question whether a page with unsaved changes may be
 /// left, `beforeunload`, always gets a yes. A dialog is answered during the next call that talks to
-/// the browser, whichever that is, so the page never hangs on one.
+/// the browser, whichever that is, so the page never hangs on one. With `.Ask` it stays open until
+/// `answer_dialog`.
 pub fn Page.on_dialog(p: Page, move answer: DialogAnswer) needs { Browser } fails { Error } {
     // Those that are open already get the answer of before.
     settle(p)?
     Browser.change_page(p.session, .AnswerDialogs(move answer))
+}
+
+/// The dialog that waits for `Page.answer_dialog`, after `on_dialog(.Ask)`. `None` when there is none.
+pub fn Page.open_dialog(p: Page) -> Option<Dialog> needs { Browser } fails { Error } {
+    settle(p)?
+    Browser.page_state(p.session).open_dialog.clone()
+}
+
+/// Answers the dialog that is open, after `on_dialog(.Ask)`. Later ones still stay open.
+pub fn Page.answer_dialog(p: Page, answer: DialogAnswer) needs { Browser } fails { Error } {
+    trace_call(p.session, "answer_dialog")
+    trace_over(try answer_open_dialog(p, answer))?
+}
+
+priv fn answer_open_dialog(p: Page, answer: DialogAnswer) needs { Browser } fails { Error } {
+    settle(p)?
+    let state = Browser.page_state(p.session)
+    let .Some(dialog) = state.open_dialog else { fail .Protocol { method: "answer_dialog", detail: "no dialog is open" } }
+    let .Some(said) = answer_dialog(answer, dialog.kind) else {
+        fail .Protocol { method: "answer_dialog", detail: "Ask is no answer: use Accept, AcceptWith or Dismiss" }
+    }
+    // The page can open the next dialog before Chrome has replied.
+    Browser.change_page(p.session, .DialogClosed)
+    let reply = auto_reply(said)
+    let _ = Browser.call(state.open_dialog_session, reply.method, reply.params, COMMAND_TIMEOUT_MS)?
 }
 
 /// Every dialog that the page has opened so far, oldest first. Does not wait for more.
@@ -443,7 +469,7 @@ pub fn Page.dialogs(p: Page) -> Vec<Dialog> needs { Browser } fails { Error } {
 /// The next dialog of the page. Waits for it if it has not opened yet.
 ///
 /// Every dialog is returned once, oldest first, so call it after the action that opens one. It has
-/// been answered when this returns.
+/// been answered when this returns, unless `on_dialog(.Ask)` leaves it open.
 pub fn Page.wait_for_dialog(p: Page) -> Dialog needs { Browser } fails { Error } {
     trace_step(p.session, "wait_for_dialog")
     let deadline = Browser.now_ms().saturating_add(page_time(p))
@@ -474,7 +500,8 @@ priv fn settle(p: Page) needs { Browser } fails { Error } {
     let r = try cdp_evaluate(p.session, "0", COMMAND_TIMEOUT_MS)
     match move r {
         .Ok(_) => {},
-        .Err(e) => if !is_context_lost(e) { fail e },
+        // A page with an open dialog has nothing more to tell.
+        .Err(e) => if !is_context_lost(e) && !is_dialog_open(e) { fail e },
     }
 }
 

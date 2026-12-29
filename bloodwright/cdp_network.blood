@@ -53,6 +53,7 @@ priv fn cdp_news(method: str, event: str) -> News {
 
 priv fn read_news(method: str, event: std.json.Cursor, raw: str) -> News fails { std.json.Bad } {
     match method {
+        "Page.javascriptDialogClosed" => .DialogClosed,
         "Page.javascriptDialogOpening" => {
             let dialog = event.field("params")?
             .DialogOpened {

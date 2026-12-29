@@ -1,0 +1,151 @@
+// The page as text for a reader that cannot see it, such as a language model, with a name for every
+// element that it may want to act on.
+
+namespace bloodwright
+
+pub struct RefSnapshotOptions {
+    /// Only this element and what is in it.
+    pub of: Option<Locator> = .None,
+    /// How many levels of the tree to show. `None`: all.
+    pub depth: Option<u64> = .None,
+    /// Whether each element says where it is, in CSS pixels: `[box=x,y,width,height]`.
+    pub boxes: bool = false,
+}
+
+/// The tree of a page, with a ref such as `e12` for each element that can be acted on.
+pub struct RefSnapshot {
+    pub text: str,
+    priv frames: Vec<RefSpace>,
+}
+
+/// A document whose refs start with `prefix`. That of the page itself has none.
+priv struct RefSpace { prefix: str, frame: str, parent: str, document: Page }
+
+@derive(std.Json)
+priv struct RefTree { lines: Vec<str>, frames: Vec<RefFrame> }
+
+@derive(std.Json)
+priv struct RefFrame { ref: str, line: u64 }
+
+/// The page and its frames as a tree of roles and names. As `aria_snapshot`, with more in it:
+///
+///     - generic [active] [ref=e1]:
+///       - link "Guests" [ref=e2] [cursor=pointer]:
+///         - /url: /guests
+///       - iframe [ref=e3]:
+///         - button "Pay" [ref=f1e2]
+///
+/// An element keeps its ref for as long as its document is there, so two snapshots can be compared. An
+/// element that cannot be clicked, because it has no size or lets the mouse through, has none.
+pub fn Page.snapshot_with_refs(p: Page, options: RefSnapshotOptions = RefSnapshotOptions {}) -> RefSnapshot needs { Browser } fails { Error } {
+    trace_call(p.session, "snapshot_with_refs")
+    trace_over(try take_ref_snapshot(whole_page(p), options))?
+}
+
+/// The element with this ref. `None` when the snapshot cannot have given it. Using the locator fails once
+/// the element is gone.
+pub fn RefSnapshot.locator(s: RefSnapshot, ref: str) -> Option<Locator> {
+    let prefix = ref_prefix(ref) ?? return .None
+    for space in s.frames { if space.prefix == prefix { return .Some(locate(space.document, .Ref(ref.clone()))) } }
+    .None
+}
+
+/// The `f1` of `f1e2`.
+priv fn ref_prefix(ref: str) -> Option<str> {
+    let at = index_of(ref, "e") ?? return .None
+    let prefix = ref[0..at].clone()
+    let known = prefix.is_empty() || (prefix.starts_with("f") && is_count(prefix[1..at]))
+    if known && is_count(ref[at + 1..ref.len()]) { .Some(prefix) } else { .None }
+}
+
+priv fn is_count(text: str) -> bool { let n: Option<u64> = try std.num.parse_u64(text); n.is_some() }
+
+priv fn take_ref_snapshot(page: Page, options: RefSnapshotOptions) -> RefSnapshot needs { Browser } fails { Error } {
+    let frames = number_frames(page)?
+    let root = if options.of is .Some(l) { l.clone() } else { whole_document(page) }
+    let lines = ref_lines(page, root, options, frames)?
+    RefSnapshot { text: std.text.join(lines, "\n"), frames: move frames }
+}
+
+/// A document that is no HTML has no body.
+priv fn whole_document(p: Page) -> Locator { p.locator("body, :root:not(:has(body))") }
+
+/// Gives every frame its prefix, and writes it into the document of the frame. The page keeps the numbers.
+priv fn number_frames(page: Page) -> Vec<RefSpace> needs { Browser } fails { Error } {
+    settle(page)?
+    let spaces: Vec<RefSpace> = [RefSpace { prefix: "", frame: page.target.clone(), parent: "", document: page.clone() }]
+    let inner = [state.clone() for state in Browser.frames(page.session) if !state.parent.is_empty()]
+    if inner.is_empty() { return spaces }
+    let ids = json_array([json_string(state.id) for state in inner])
+    let numbers = page.eval<Vec<u64>>("(all => $ids.map(id => all.frames[id] ??= ++all.framed))($REF_TABLE_JS(window))")?
+    for i in 0..inner.len() {
+        let prefix = "f${numbers[i]}"
+        let document = Page { session: frame_session(page.session, inner[i].id), ..page.clone() }
+        // A frame that is still on its way to its document is left empty.
+        let done = try cdp_run(document.session, "void ($REF_TABLE_JS(window).prefix = \"$prefix\")", COMMAND_TIMEOUT_MS)
+        if done is .Ok(_) { spaces.push(RefSpace { prefix, frame: inner[i].id.clone(), parent: inner[i].parent.clone(), document }) }
+    }
+    spaces
+}
+
+/// Gives the table of refs of a document, from its window.
+priv const REF_TABLE_JS: str = r#"(view => view[Symbol.for("bloodwright.refs")] ??=
+  { prefix: "", last: 0, of: new WeakMap(), now: new Map(), frames: {}, framed: 0 })"#
+
+/// The lines for `root`, with those of the frames in it.
+priv fn ref_lines(page: Page, root: Locator, options: RefSnapshotOptions, frames: Vec<RefSpace>) -> Vec<str>
+    needs { Browser } fails { Error }
+{
+    let depth = if options.depth is .Some(n) { num_field("depth", n) } else { NO_FIELD }
+    let arg = json_object([depth, bool_field("boxes", options.boxes)])
+    let look = "(el, options, tools) => $ARIA_JS.withRefs($REF_TABLE_JS(el.ownerDocument.defaultView), el, JSON.parse(options), tools)"
+    let wait = locator_wait(root, "snapshot_with_refs")
+    let json = wait_ready(mut wait, root.session, chain_with_roles_js(root, .One, look, arg, true))?.value ?? ""
+    let tree = try { std.json.decode<RefTree>(json)? } catch { bad => fail .Decode { detail: bad.format() } }
+    let lines: Vec<str> = []
+    for i in 0..tree.lines.len() {
+        let line = tree.lines[i].clone()
+        let kids: Vec<str> = []
+        for frame in tree.frames {
+            if frame.line == i { kids = lines_of_frame(page, frame.ref, line, options, frames)? }
+        }
+        lines.push(if kids.is_empty() { line } else { "$line:" })
+        lines.append_move(kids)
+    }
+    lines
+}
+
+/// What is in the frame that `line` shows, or nothing.
+priv fn lines_of_frame(page: Page, ref: str, line: str, options: RefSnapshotOptions, frames: Vec<RefSpace>) -> Vec<str>
+    needs { Browser } fails { Error }
+{
+    let level = (index_of(line, "-") ?? 0) / 2 + 1
+    if options.depth is .Some(n) && n < level { return [] }
+    let depth: Option<u64> = if options.depth is .Some(n) { .Some(n - level) } else { .None }
+    let .Some(document) = frame_with_ref(page, ref, frames) else { return [] }
+    let inner = RefSnapshotOptions { of: .None, depth, boxes: options.boxes }
+    // A frame can go, or go on to another document, at any time.
+    let .Ok(inside) = try ref_lines(page, whole_document(document), inner, frames) else { return [] }
+    ["${"  ".repeat(level)}$one" for one in inside]
+}
+
+/// The document in the `<iframe>` that has this ref.
+priv fn frame_with_ref(page: Page, ref: str, frames: Vec<RefSpace>) -> Option<Page> needs { Browser } {
+    let prefix = ref_prefix(ref) ?? return .None
+    for around in frames {
+        if around.prefix != prefix { continue }
+        for space in frames {
+            if space.parent != around.frame { continue }
+            if (try ref_of_frame(around.document.session, space.frame)) is .Ok(theirs) && theirs == ref { return .Some(space.document.clone()) }
+        }
+    }
+    .None
+}
+
+/// The ref of the element that a frame is in, in the document of `holder`.
+priv fn ref_of_frame(holder: str, frame: str) -> str needs { Browser } fails { Error } {
+    let object = cdp_frame_element(holder, frame)?
+    let answer = try cdp_call_on(holder, object, "el => $REF_TABLE_JS(window).of.get(el) ?? \"\"", true)
+    cdp_release(holder, object)?
+    std.json.decode<str>((answer?).json ?? "\"\"") ?? ""
+}

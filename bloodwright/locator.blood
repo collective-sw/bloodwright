@@ -37,6 +37,8 @@ pub enum By {
     Last,
     /// The element of an `ElementHandle`.
     Kept(KeptElement),
+    /// The element with this ref in a `RefSnapshot`.
+    Ref(str),
 }
 
 /// How a text is compared. All but `Pattern` ignore how it is spaced.
@@ -233,6 +235,7 @@ priv fn step_call(by: By, index: Option<u64>) -> str {
         .Enter => "content_frame()",
         .Owner => "owner()",
         .Kept(kept) => kept.call.clone(),
+        .Ref(ref) => "ref ${quoted(ref)}",
     }
     if index is .Some(i) { "$call.nth($i)" } else { call }
 }

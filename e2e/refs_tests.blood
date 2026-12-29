@@ -1,0 +1,75 @@
+namespace e2e
+
+const REF_PAGE: str = r##"<title>Shop</title><style>#gone { display: none } .thumb { cursor: pointer }</style>
+  <h1>Guests</h1><div><div><a href="/ada">Ada</a></div></div><p id="gone">Nobody</p>
+  <div class="thumb"><b>One</b> and <span>two</span></div>
+  <span aria-hidden="true">Seen</span><input placeholder="Name"><div style="pointer-events: none"><i>Not me</i></div>
+  <iframe srcdoc="<button onclick='parent.hit = 1'>Pay</button><iframe srcdoc='<p>Deep</p>'></iframe>"></iframe>"##
+
+fn at_ref(snapshot: bloodwright.RefSnapshot, ref: str) -> bloodwright.Locator fails { bloodwright.Error } {
+    bloodwright.must("the ref $ref", snapshot.locator(ref).ok_or("no such ref"))?
+}
+
+const REF_TREE: str = r##"- generic [active] [ref=e1]:
+  - heading "Guests" [level=1] [ref=e2]
+  - link "Ada" [ref=e5] [cursor=pointer]:
+    - /url: /ada
+  - generic [ref=e6] [cursor=pointer]:
+    - generic [ref=e7]: One
+    - text: and
+    - generic [ref=e8]: two
+  - generic [ref=e9]: Seen
+  - textbox "Name" [ref=e10]
+  - generic:
+    - generic: Not me
+  - iframe [ref=e11]:
+    - generic [active] [ref=f1e1]:
+      - button "Pay" [ref=f1e2]
+      - iframe [ref=f1e3]:
+        - generic [active] [ref=f2e1]:
+          - paragraph [ref=f2e2]: Deep"##
+
+@tag("chrome")
+test "a snapshot with refs has the frames in it, and its refs lead back to the elements" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(REF_PAGE)?
+        let first = page.snapshot_with_refs()?
+        assert first.text == REF_TREE
+        at_ref(first, "f1e2")?.click()?
+        assert page.eval<u64>("hit")? == 1
+        assert at_ref(first, "f2e2")?.text()? == "Deep"
+        assert at_ref(first, "f1e2")?.suggest()? == "frame_locator(\"iframe\").by_role(\"button\").named(\"Pay\")"
+        assert first.locator("f3e1").is_none() && first.locator("e").is_none() && first.locator("#x").is_none()
+
+        // The refs stay, and what is new gets new ones.
+        page.run("document.querySelector('h1').remove(); document.body.append(document.createElement('hr'))")?
+        let second = page.snapshot_with_refs(bloodwright.RefSnapshotOptions { depth: .Some(1) })?
+        assert second.text.contains("- link \"Ada\" [ref=e5]") && !second.text.contains("/url") && second.text.contains("- separator [ref=e12]")
+        assert !second.text.contains("f1e1")
+        assert message(try at_ref(second, "e2")?.with_timeout(2_000).click()).contains("\"e2\" is not in the page any more: take a new snapshot")
+
+        let part = page.snapshot_with_refs(bloodwright.RefSnapshotOptions { of: .Some(at_ref(first, "f1e3")?), boxes: true })?
+        assert part.text.starts_with("- iframe [ref=f1e3] [box=") && part.text.contains("    - paragraph [ref=f2e2] [box=")
+        context.close()?
+    }
+}
+
+@tag("chrome")
+test "a snapshot with refs shows a page without HTML, and a frame of another site" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.goto("data:text/xml,<guests><guest>Ada</guest></guests>")?
+        assert page.snapshot_with_refs()?.text.contains("Ada")
+        with_site() { port =>
+            page.goto("http://127.0.0.1:$port/router/list")?
+            page.set_content("<iframe src='http://localhost:$port/router/list'></iframe>")?
+            let tree = page.snapshot_with_refs()?
+            assert tree.text.contains("  - iframe [ref=e2]:\n    - generic [active] [ref=f1e1]")
+            assert at_ref(tree, "f1e1")?.text()? != ""
+        }?
+        context.close()?
+    }
+}
