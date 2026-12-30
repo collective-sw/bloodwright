@@ -444,7 +444,7 @@ Run everything from the root of the repository. The library is in `bloodwright/`
 | Command | What it does |
 |---|---|
 | `blood check && blood lint bloodwright e2e runner codegen mcp_server` | Checks the code |
-| `blood test --skip-tag chrome --skip-tag blood-browser` | Runs the unit tests, which need no browser |
+| `blood test --skip-tag chrome --skip-tag blood-browser --skip-tag kitesurf` | Runs the unit tests, which need no browser |
 | `blood test --tag chrome` | Runs the tests in Chrome, on local pages only. Set `BLOODWRIGHT_CHROME` first |
 | `blood test --tag blood-browser` | Runs the tests in Blood Browser. `blood-browser` must be on the `PATH` |
 | `tools/soak.sh 20` | Runs the Chrome tests 20 times and lists every test that failed even once |
