@@ -80,6 +80,8 @@ These have no error of their own, or a wait for them ends in a timeout:
 - Elements of a frame from the same site that has no scripts cannot be found by a locator. `eval` on its `Frame` works.
 - The document of a frame can come after the `load` event of the page. Wait for something in it.
 - A page that has no address is at `https://kitesurf.local/` and not at `about:blank`.
+- Pages from files (`file://`) do not open. Serve them over HTTP.
+- A console message that a timer writes can arrive only after the next call to the page, so `wait_for_console` can miss its time.
 - `device_scale_factor` does not make screenshots larger.
 - `set_http_credentials` answers no server. Send an `Authorization` header with `set_extra_http_headers`.
 - `set_extra_http_headers` reaches documents, and not what the scripts of a page fetch.
@@ -88,5 +90,7 @@ These have no error of their own, or a wait for them ends in a timeout:
 - `browser_name()` is `"chromium"` and `version()` says `Chrome/...`, because Kitesurf gives itself out as Chrome.
 - `default_context` is a new and empty context. Nothing in Kitesurf stays when the connection ends.
 - Pages can look different from Chrome, so keep snapshots of pictures apart.
+
+Of the 484 tests that Bloodwright runs in Chrome, about 185 pass in Kitesurf (version of December 2026, built from its source, with the pages served over HTTP). Most of the others need something from this list, and many check only one such thing among others that work. These pages were not tested with the Kitesurf that Cloudflare hosts.
 
 Cloudflare has a list of [what Kitesurf supports](https://developers.cloudflare.com/browser-run/kitesurf/).

@@ -40,6 +40,10 @@ test "what Bloodwright works around in Kitesurf" {
                     page.locator(field).fill(text)?
                     assert page.locator(field).value()? == text
                 }
+                // It names the element in a shadow root as the active one of the document, and none in the root.
+                page.run("const host = document.createElement('div'); host.attachShadow({ mode: 'open' }).innerHTML = '<label>Guest <input></label>'; document.body.prepend(host)")?
+                page.by_label("Guest").fill("Ada")?
+                assert page.by_label("Guest").value()? == "Ada"
                 // It has no `visualViewport`.
                 assert page.screenshot(bloodwright.ShotOptions { full_page: true })?.decode()?.height() > 3000
                 page.run("console.log('mine')")?
