@@ -96,6 +96,7 @@ fn click(mut d: Desk, mut r: Reply, call: ClickCall) needs { bloodwright.Browser
     let written = if given.is_empty() { "" } else { "bloodwright.ClickOptions { ${std.text.join(given, ", ")} }" }
     r.showing = .Changes
     r.code.push("page.${found.code}.${if call.double_click { "dblclick" } else { "click" }}($written)?")
+    d.point_out(if call.double_click { "Double click" } else { "Click" }, found, true)?
     let before = last_request(page)?
     let done = if call.double_click { try found.locator.dblclick(options) } else { try found.locator.click(options) }
     d.settle(page, before, done)?
@@ -124,6 +125,7 @@ fn read_modifier(word: str) -> bloodwright.Modifier fails { Refused } {
 fn hover(mut d: Desk, mut r: Reply, target: str) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
     let found = d.find(target)?
     r.code.push("page.${found.code}.hover()?")
+    d.point_out("Hover", found, true)?
     found.locator.hover()?
 }
 
@@ -133,6 +135,8 @@ fn drag(mut d: Desk, mut r: Reply, call: DragCall) needs { bloodwright.Browser }
     let page = d.page()?
     r.showing = .Changes
     r.code.push("page.${from.code}.drag_to(page.${to.code})?")
+    d.point_out("Drag", from, true)?
+    d.point_out("Drop on", to, true)?
     let before = last_request(page)?
     d.settle(page, before, try from.locator.drag_to(to.locator))?
 }
@@ -140,6 +144,7 @@ fn drag(mut d: Desk, mut r: Reply, call: DragCall) needs { bloodwright.Browser }
 fn type_text(mut d: Desk, mut r: Reply, call: TypeCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
     let found = d.find(call.target)?
     let page = d.page()?
+    d.point_out("Type into", found, false)?
     let before = last_request(page)?
     if call.slowly {
         r.code.push("page.${found.code}.press_sequentially(${blood_string(call.text)})?")
@@ -171,6 +176,8 @@ fn fill(mut r: Reply, found: Found, text: str) needs { bloodwright.Browser } fai
 fn fill_form(mut d: Desk, mut r: Reply, call: FormCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
     for field in call.fields {
         let found = d.find(field.target)?
+        let checks = field.kind is "checkbox" | "radio"
+        d.point_out(if field.kind == "combobox" { "Select in" } else if checks { "Check" } else { "Fill" }, found, checks)?
         match field.kind {
             "textbox" | "slider" => fill(mut r, found, field.value)?,
             "checkbox" | "radio" => {
@@ -202,6 +209,7 @@ fn select_options(mut d: Desk, mut r: Reply, call: SelectCall) needs { bloodwrig
     let choices = [bloodwright.OptionChoice.Either(value.clone()) for value in call.values]
     let written = std.text.join([".Either(${blood_string(value)})" for value in call.values], ", ")
     r.code.push(if call.values.len() == 1 { "page.${found.code}.select_option(${blood_string(call.values[0])})?" } else { "page.${found.code}.select_options([$written])?" })
+    d.point_out("Select in", found, false)?
     let before = last_request(page)?
     let picked = try found.locator.select_options(choices)
     d.settle(page, before, if picked is .Err(e) { .Err(e.clone()) } else { .Ok(()) })?
@@ -210,6 +218,7 @@ fn select_options(mut d: Desk, mut r: Reply, call: SelectCall) needs { bloodwrig
 fn press_key(mut d: Desk, mut r: Reply, key: str) needs { bloodwright.Browser } fails { bloodwright.Error } {
     let page = d.page()?
     r.code.push("page.press(${blood_string(key)})?")
+    d.point_at("Press $key", .None)?
     let before = last_request(page)?
     let done = try page.press(key)
     if key == "Enter" {
@@ -357,6 +366,7 @@ fn drop_on(mut d: Desk, mut r: Reply, call: DropCall) needs { bloodwright.Browse
         })
     }
     r.showing = .Changes
+    d.point_out("Drop on", found, true)?
     let before = last_request(page)?
     let taken = try found.locator.eval<bool>("($DROP_JS)(${std.json.encode(files)}, $data)")
     if taken is .Ok(false) { fail Refused { why: "The element did not accept the drop" } }
@@ -371,6 +381,7 @@ fn mouse_click(mut d: Desk, mut r: Reply, call: ClickAtCall) needs { bloodwright
         ", bloodwright.MouseOptions { button: .${button_name(options.button)}, click_count: ${call.click_count}, delay_ms: ${options.delay_ms} }"
     }
     r.code.push("page.mouse_click(${decimal(call.x)}, ${decimal(call.y)}$written)?")
+    d.point_at("Click", .Some((call.x, call.y)))?
     let before = last_request(page)?
     d.settle(page, before, try page.mouse_click(call.x, call.y, options))?
 }
@@ -396,6 +407,8 @@ fn mouse_drag(mut d: Desk, mut r: Reply, call: DragAtCall) needs { bloodwright.B
     r.code.push("page.mouse_down()?")
     r.code.push("page.mouse_move(${decimal(call.end_x)}, ${decimal(call.end_y)})?")
     r.code.push("page.mouse_up()?")
+    d.point_at("Drag", .Some((call.start_x, call.start_y)))?
+    d.point_at("Drop", .Some((call.end_x, call.end_y)))?
     let before = last_request(page)?
     d.settle(page, before, try drag_mouse(page, call))?
 }

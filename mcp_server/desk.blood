@@ -17,6 +17,11 @@ struct Desk {
     /// What browser_route has set, by pattern.
     routes: Vec<RouteCall> = [],
     tracing: bool = false,
+    filming: Option<Filming> = .None,
+    /// Whether the video shows where the mouse goes, also without browser_video_show_actions.
+    cursor_only: bool = false,
+    /// Hears what the person does, until browser_stop_recording.
+    recorder: Option<bloodwright.CodeRecorder> = .None,
 }
 
 struct Tab {
@@ -29,6 +34,10 @@ struct Tab {
     downloads: Vec<Loading> = [],
     /// What browser_emulate_media has set.
     media: bloodwright.Media = bloodwright.Media {},
+    /// What browser_video_show_actions has set.
+    notes: Option<Notes> = .None,
+    /// Where the drawn mouse was last.
+    cursor: Option<(f64, f64)> = .None,
 }
 
 @derive(Eq)

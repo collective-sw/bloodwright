@@ -144,13 +144,15 @@ fn attend(o: Options, mut inbox: Inbox, first: mcp.Tool.Call, mut waiting: Optio
     while next is .Some(call) {
         waiting = .Some(call.id)
         let (r, text) = run_call(mut desk, call)?
+        if move std.mem.take(mut r.sheet) is .Some(sheet) { text = hear_notes(mut desk, mut inbox, call.id, sheet, mut r)? }
         // Whoever reads the answer can rely on it that the browser is gone.
         if r.closes { leave(desk)? }
         waiting = .None
         inbox.answer(call.id, tool_result(o, r, text))?
         if r.closes { return }
-        next = next_call(mut inbox)?
+        next = next_call(mut desk, mut inbox)?
     }
+    let _ = save_video(mut desk)?
     leave(desk)?
 }
 
@@ -160,7 +162,7 @@ fn leave(d: Desk) needs { bloodwright.Browser } fails { bloodwright.Error } {
 }
 
 /// Waits for the next call, and lets the browser work meanwhile. `None`: the client is gone.
-fn next_call(mut inbox: Inbox) -> Option<mcp.Tool.Call>
+fn next_call(mut d: Desk, mut inbox: Inbox) -> Option<mcp.Tool.Call>
     needs { bloodwright.Browser, std.sys.Poll, std.sys.Stdio } fails { bloodwright.Error, std.sys.IoError }
 {
     let rounds: u64 = 0
@@ -169,6 +171,7 @@ fn next_call(mut inbox: Inbox) -> Option<mcp.Tool.Call>
         if inbox.ended { return .None }
         inbox.listen(.Some(if rounds < BUSY_ROUNDS { LISTEN_MS } else { LISTEN_LONG_MS }))?
         bloodwright.Browser.pause(1)?
+        d.hear_person()?
         rounds += 1
     }
 }

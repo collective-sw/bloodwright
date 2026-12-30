@@ -80,7 +80,17 @@ These are always there:
 | `testing` | Checks, and `browser_generate_locator` |
 | `storage` | Cookies, local and session storage, and files with a login |
 | `network` | Made up answers to requests, and going offline |
-| `devtools` | Playwright traces |
+| `devtools` | Playwright traces, videos, highlights, and what needs a person at the browser: recording and notes |
+
+## Work with a person at the browser
+
+These tools come with `--caps devtools`.
+
+- `browser_highlight` draws a frame around an element, and `browser_hide_highlight` takes it away.
+- `browser_start_recording` records what you do in the browser, and `browser_stop_recording` gives it to the model as Blood code. The code has all that you type, also passwords.
+- `browser_annotate` opens a window with a picture of the page. Draw boxes on it, write what you mean, and press Send. The model waits meanwhile, then gets your notes and the picture. This needs a browser with a window. If your client gives up on a call after a minute or so, raise that limit first.
+
+For a video, `browser_start_video` and `browser_stop_video` write a `.webm` file for each tab. `browser_video_chapter` shows a card with a title over the page. `browser_video_show_actions` shows the name of each action and a mouse that travels to it.
 
 ## Options
 
@@ -125,7 +135,10 @@ A page can contain text that tries to give the model orders. So:
 ## What is different
 
 - The code in the answers is Blood, not JavaScript.
-- These tools are missing: `browser_run_code_unsafe`, because Blood is compiled, and those that record a video, mark elements on the page or wait for a person.
+- Two tools are missing. `browser_run_code_unsafe` runs code in the server, and Blood is compiled. `browser_resume` goes on with a Playwright test that was stopped in the debugger, and Bloodwright's tests have no such connection. [`page.pause`](debugging.md) has buttons for that.
+- Videos are `.webm`, or `.mov` if the file name says so, and not `.mp4`. There is no `fps`: a video has at most 25 pictures a second.
+- `browser_annotate` opens a window of the same browser and not the Playwright Dashboard.
+- A highlight goes when its page goes to another document.
 - The server speaks over standard input and output only. There is no `--port`, no configuration file and no browser extension.
 - `--browser` knows Chrome, Chromium and Blood Browser. Firefox, WebKit and Edge are out of scope.
 - Traces are one zip file, for `npx playwright show-trace`.

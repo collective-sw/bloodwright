@@ -63,7 +63,7 @@ fn offer(cap: str, name: str, title: str, reads: bool, about: str, properties: V
 /// The tools for a server that was started with these `--caps`.
 fn tools_for(caps: Vec<str>) -> Vec<mcp.Tool> fails { mcp.Error } {
     let all: Vec<mcp.Tool> = []
-    for group in [page_tools()?, action_tools()?, look_tools()?, mouse_tools()?, file_tools()?, check_tools()?, storage_tools()?, network_tools()?] {
+    for group in [page_tools()?, action_tools()?, look_tools()?, mouse_tools()?, file_tools()?, check_tools()?, storage_tools()?, network_tools()?, watcher_tools()?] {
         for one in group { if one.cap.is_empty() || caps.contains(one.cap) { all.push(one.tool.clone()) } }
     }
     all
@@ -293,5 +293,44 @@ fn network_tools() -> Vec<Offer> fails { mcp.Error } {
         offer("network", "browser_unroute", "Remove network routes", false, "Take back what browser_route has set", [
             text("pattern", "The pattern as it was given. Without it, all of them"),
         ])?,
+    ]
+}
+
+/// For a person who watches the browser, now or later in a video.
+fn watcher_tools() -> Vec<Offer> fails { mcp.Error } {
+    let size = object_schema([needed(number("width", "In pixels")), needed(number("height", "In pixels"))])
+    let style = object_schema([
+        text("point", "CSS for a mark where the mouse goes, such as \"width: 20px; height: 20px; border-radius: 50%; background: red\". Without it there is none"),
+        text("highlight", "CSS for a box over the element, such as \"outline: 2px solid red\". Without it there is none"),
+        text("title", "CSS for the words, such as \"font-size: 16px\""),
+    ])
+    [
+        offer("devtools", "browser_highlight", "Highlight element", true, "Draw a frame around an element, for the person who watches. It stays until it is hidden or the page changes", [
+            element(), target(), text("style", "CSS for the frame, such as \"outline: 2px dashed red\""),
+        ])?,
+        offer("devtools", "browser_hide_highlight", "Hide element highlight", true, "Take away what browser_highlight has drawn", [
+            element(), text("target", "The element, as it was given to browser_highlight. Without it, all highlights go"),
+        ])?,
+        offer("devtools", "browser_annotate", "Annotate the current page", true,
+            "Ask the person at the browser to mark places on a picture of the page and to write notes, and wait for that. Gives the notes, the picture with the marks and a snapshot. Needs a browser with a window")?,
+        offer("devtools", "browser_start_recording", "Start recording user actions", true,
+            "Record what the person does in the browser, as Blood code. For a person who wants to show how something is done. When they say that they are done, call browser_stop_recording")?,
+        offer("devtools", "browser_stop_recording", "Stop recording user actions", true, "End the recording and get the code")?,
+        offer("devtools", "browser_start_video", "Start video", true, "Record a video of the browser, one file for each tab", [
+            text("filename", "The file: .webm, or .mov, which is larger. Default: video-<time>.webm in the output folder"),
+            Property { name: "size", schema: size, needed: false },
+            flag("cursor", "Draw a mouse that travels to each click. Each action takes 800 ms longer then"),
+        ])?,
+        offer("devtools", "browser_stop_video", "Stop video", true, "End the video and save it")?,
+        offer("devtools", "browser_video_chapter", "Video chapter", true, "Show a card with a title over the whole page for a moment, as the start of a chapter in a video", [
+            needed(text("title", "The title")), text("description", "A line below it"), number("duration", "How long to show it, in milliseconds. Default: 2000"),
+        ])?,
+        offer("devtools", "browser_video_show_actions", "Show action overlays", true, "From now on, show the name of each action in the current tab before it is done, for a video or for the person who watches", [
+            number("duration", "How long to show each one, in milliseconds. Default: 500"),
+            choice("position", CORNERS, "Where the name of the action stands. Default: top-right"),
+            choice("cursor", ["none", "pointer"], "pointer draws a mouse that travels to each click. Default: pointer"),
+            Property { name: "style", schema: style, needed: false },
+        ])?,
+        offer("devtools", "browser_video_hide_actions", "Hide action overlays", true, "End what browser_video_show_actions has started")?,
     ]
 }

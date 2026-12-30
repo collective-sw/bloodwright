@@ -958,13 +958,16 @@ let code = page.locator("#t-17").suggest()?
 
 ### highlight, hide_highlight
 
-- `Locator.highlight()`
+- `Locator.highlight(options: HighlightOptions?)`
+- `Locator.hide_highlight()`
 - `Page.hide_highlight()`
 
-Draws a frame around every match, and takes the frames away. For work on a test.
+Draws a frame around every match, and takes the frames away: those of one locator, or all. For work on a test.
 
 ```blood
 page.locator("li").highlight()?
+page.locator("h1").highlight(add: true, style: "outline: 2px dashed red")?
+page.locator("li").hide_highlight()?
 page.hide_highlight()?
 ```
 
@@ -1021,6 +1024,19 @@ How a click goes.
 
 ```blood
 page.locator("#map").click(position: .Some(bloodwright.Point { x: 10.0, y: 20.0 }), modifiers: [.Shift])?
+```
+
+### HighlightOptions
+
+How `highlight` draws.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `style` | `str` | `""` | CSS for the frames, such as `"outline: 2px dashed red"`. |
+| `add` | `bool` | `false` | Leaves the frames of other locators where they are. |
+
+```blood
+page.locator("li").highlight(bloodwright.HighlightOptions { add: true })?
 ```
 
 ### HoverOptions

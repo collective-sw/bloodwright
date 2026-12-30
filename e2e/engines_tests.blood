@@ -90,6 +90,18 @@ test "highlight draws around every match and takes no clicks" {
         assert page.eval<u64>(there)? == 1
         page.hide_highlight()?
         assert page.eval<u64>(there)? == 0
+        // With `add` they stand together, and each goes alone.
+        let both = bloodwright.HighlightOptions { add: true, style: "outline: 3px dashed red" }
+        page.locator("button").first().highlight(both)?
+        let one = page.screenshot()?.bytes
+        page.locator("button").last().highlight(both)?
+        let two = page.screenshot()?.bytes
+        assert two != one && page.eval<u64>(there)? == 1
+        page.locator("button").last().hide_highlight()?
+        assert page.screenshot()?.bytes == one
+        // Another locator for the same element will do.
+        page.by_text("A").hide_highlight()?
+        assert page.eval<u64>(there)? == 0
         page.locator("#none").highlight()?
         assert page.eval<u64>(there)? == 0
         assert refusal(try page.locator("li[").highlight()).contains("li[")

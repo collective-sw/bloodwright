@@ -1,0 +1,49 @@
+// Tools for work with a person who sits in front of the browser: highlights, and recording what the person does.
+
+namespace mcp_server
+
+fn highlight(mut d: Desk, mut r: Reply, call: HighlightCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let found = d.find(call.target)?
+    found.locator.highlight(bloodwright.HighlightOptions { style: call.style.clone(), add: true })?
+    r.results.push("Highlighted ${found.code}")
+}
+
+fn hide_highlight(mut d: Desk, mut r: Reply, target: str) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    if target.is_empty() {
+        d.page()?.hide_highlight()?
+        r.results.push("Hid page highlight")
+        return
+    }
+    let found = d.find(target)?
+    found.locator.hide_highlight()?
+    r.results.push("Hid highlight for ${found.code}")
+}
+
+fn start_recording(mut d: Desk, mut r: Reply) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    if d.recorder.is_some() { fail Refused { why: "Recording is already in progress." } }
+    let page = d.page()?
+    d.recorder = .Some(d.context.record()?)
+    page.bring_to_front()?
+    r.results.push("Recording started. Call browser_stop_recording to retrieve the recorded actions.")
+}
+
+fn stop_recording(mut d: Desk, mut r: Reply) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    if move std.mem.take(mut d.recorder) is .Some(taken) {
+        let recorder = move taken
+        recorder.stop()?
+        let steps = bloodwright.recorded_steps(recorder.actions())
+        r.results.push(if steps.is_empty() { "Recording stopped. No actions were recorded." } else { "Recording stopped. Recorded actions:\n\n```blood\n${std.text.join(steps, "\n")}\n```" })
+        r.showing = .Whole(Shown {})
+        return
+    }
+    fail Refused { why: "No recording in progress, use browser_start_recording to start one." }
+}
+
+/// Takes in what the person has done. Needed often, because it asks the page as it is now.
+fn Desk.hear_person(mut d: Desk) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    if move std.mem.take(mut d.recorder) is .Some(taken) {
+        let recorder = move taken
+        let _ = lost_or_none(try recorder.poll())?
+        d.recorder = .Some(move recorder)
+    }
+}

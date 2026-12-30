@@ -1,0 +1,211 @@
+// Notes of the person at the browser: a picture of the page in a window of its own, on which the person draws
+// boxes and writes what they mean.
+
+namespace mcp_server
+
+/// The window that waits for the person. It is in a context of its own, so it is no tab of the client, and the
+/// page cannot reach it.
+struct Sheet {
+    context: bloodwright.Context,
+    page: bloodwright.Page,
+    title: str,
+    url: str,
+    size: bloodwright.Viewport,
+    snapshot: str,
+}
+
+/// What the person has sent.
+@derive(std.Json)
+struct Notice { sent: bool, words: str, marks: Vec<Mark> }
+
+@derive(std.Json)
+struct Mark { x: i64, y: i64, width: i64, height: i64, text: str }
+
+/// How often to look whether the person is done.
+const SHEET_LOOK_MS: u64 = 100
+
+fn annotate(mut d: Desk, mut r: Reply) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let sheet = open_sheet(d.page()?)?
+    // The page itself can claim to be any browser, and this one cannot.
+    if sheet.page.eval<bool>("navigator.userAgent.includes('Headless')")? {
+        sheet.context.close()?
+        fail Refused { why: "The browser has no window in which a person could draw. Start the server without --headless." }
+    }
+    r.sheet = .Some(sheet)
+}
+
+fn open_sheet(page: bloodwright.Page) -> Sheet needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let words = page.eval<Vec<str>>("[document.title, location.href]")?
+    let size = page.viewport()?
+    let picture = std.enc.base64_str(page.screenshot()?.bytes, .Standard)
+    let snapshot = page.snapshot_with_refs()?.text
+    let context = bloodwright.new_context()?
+    errdefer context.clone().close() ?? ()
+    let sheet = context.new_page()?
+    sheet.set_content(SHEET_HTML)?
+    sheet.run("open_picture(${std.json.encode("data:image/png;base64,$picture")}, ${size.width}, ${size.height})")?
+    Sheet { context, page: sheet, title: words[0].clone(), url: words[1].clone(), size, snapshot }
+}
+
+/// Waits for the person, and gives the answer to the call. The client can take the call back meanwhile.
+fn hear_notes(mut d: Desk, mut inbox: Inbox, id: mcp.CallId, sheet: Sheet, mut r: Reply) -> str
+    needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { bloodwright.Error, std.sys.IoError }
+{
+    while !sheet.page.is_closed()? {
+        if inbox.ended || inbox.dropped == .Some(id) { r.results.push("Annotation cancelled."); break }
+        if sheet.notice()? is .Some(notice) {
+            if !notice.sent || (notice.marks.is_empty() && notice.words.is_empty()) { break }
+            let picture = lost_or_none(try sheet.picture())? ?? []
+            if (try tell_notes(d, mut r, sheet, notice, picture)) is .Err(e) { r.errors.push("${e.kind.message()} ${e.path}") }
+            break
+        }
+        inbox.listen(.Some(SHEET_LOOK_MS))?
+        bloodwright.Browser.pause(1)?
+    }
+    if r.results.is_empty() && r.errors.is_empty() { r.results.push("No annotations were submitted.") }
+    // The person may have closed it already.
+    let _ = lost_or_none(try sheet.context.clone().close())?
+    if d.here() is .Some(i) { let _ = lost_or_none(try d.tabs[i].page.bring_to_front())? }
+    answer_text(mut d, mut r)?
+}
+
+/// `None`: the person is not done yet.
+fn Sheet.notice(s: Sheet) -> Option<Notice> needs { bloodwright.Browser } fails { bloodwright.Error } {
+    // A window that is closed right now is seen in the next round.
+    lost_or_none(try s.page.eval<Option<Notice>>("globalThis.notice"))? ?? .None
+}
+
+/// The page with the marks on it.
+fn Sheet.picture(s: Sheet) -> Vec<u8> needs { bloodwright.Browser } fails { bloodwright.Error } {
+    s.page.run("lay_flat()")?
+    s.page.locator("#picture").screenshot()?.bytes
+}
+
+/// `picture` is empty when the person has closed the window too soon for it.
+fn tell_notes(d: Desk, mut r: Reply, sheet: Sheet, notice: Notice, picture: Vec<u8>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !notice.words.is_empty() { r.results.push(notice.words.clone()) }
+    r.results.push("${sheet.title} @ ${sheet.url} (${sheet.size.width}x${sheet.size.height})")
+    for one in notice.marks { r.results.push("  { x: ${one.x}, y: ${one.y}, width: ${one.width}, height: ${one.height} }: ${one.text}") }
+    let name = "annotations-${time_word()}"
+    if !picture.is_empty() {
+        let image = d.files.free_name(name, ".png")?
+        std.sys.Fs.write(image, picture)?
+        r.results.push(link(d, "Annotation image", image))
+    }
+    if !picture.is_empty() && picture.len() <= LARGEST_PICTURE { r.pictures.push(.Image { data_base64: std.enc.base64_str(picture, .Standard), mime_type: "image/png" }) }
+    let tree = d.files.free_name(name, ".yml")?
+    std.sys.write_text(tree, sheet.snapshot)?
+    r.results.push(link(d, "Annotation snapshot", tree))
+}
+
+/// `notice` is null until the person presses Send or Cancel.
+const SHEET_HTML: str = r##"<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Notes for the assistant</title>
+<style>
+  :root { color-scheme: light dark; --ink: light-dark(rgb(42, 15, 18), rgb(245, 232, 230)); --ground: light-dark(rgb(253, 250, 248), rgb(27, 17, 18)); --line: light-dark(rgb(226, 212, 209), rgb(74, 48, 50)); --blood: light-dark(rgb(184, 24, 40), rgb(255, 118, 122)); --quiet: light-dark(rgb(110, 82, 82), rgb(190, 164, 162)); }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: flex; background: var(--ground); color: var(--ink); font: 14px/1.45 system-ui, sans-serif; }
+  main { flex: 1; overflow: auto; padding: 12px; }
+  #picture { position: relative; cursor: crosshair; user-select: none; touch-action: none; overflow: hidden; outline: 1px solid var(--line); }
+  #picture img { display: block; width: 100%; height: 100%; pointer-events: none; }
+  .box { position: absolute; border: 2px solid rgb(214, 28, 48); background: rgb(214 28 48 / .08); }
+  .box b { position: absolute; left: -2px; top: -2px; min-width: 20px; padding: 0 5px; text-align: center; background: rgb(214, 28, 48); color: white; font: 600 12px/18px system-ui, sans-serif; }
+  aside { width: 300px; display: flex; flex-direction: column; gap: 10px; padding: 12px; border-left: 1px solid var(--line); overflow: auto; }
+  aside[hidden] { display: none; }
+  p { margin: 0; color: var(--quiet); }
+  ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+  li { display: grid; grid-template-columns: auto 1fr auto; gap: 6px; align-items: start; }
+  li b { min-width: 1.4em; padding-top: 5px; color: var(--blood); }
+  textarea { width: 100%; resize: vertical; font: inherit; color: inherit; background: none; border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px; }
+  button { font: inherit; color: inherit; background: none; border: 1px solid var(--line); border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+  button:hover { border-color: var(--blood); }
+  button:focus-visible, textarea:focus-visible { outline: 2px solid var(--blood); outline-offset: 1px; }
+  #send { background: var(--blood); border-color: var(--blood); color: var(--ground); }
+  .buttons { display: flex; gap: 6px; }
+</style>
+<main><div id="picture"><img alt="The page"></div></main>
+<aside>
+  <p>Draw a box around each place that you mean, and write a note for it.</p>
+  <ol id="notes"></ol>
+  <label for="words">About all of it</label>
+  <textarea id="words" rows="3"></textarea>
+  <div class="buttons"><button id="send">Send</button><button id="cancel">Cancel</button></div>
+</aside>
+<script>
+  globalThis.notice = null;
+  const by = id => document.getElementById(id), picture = by("picture");
+  let marks = [], drawn = null, zoom = 1;
+  function open_picture(source, width, height) {
+    picture.querySelector("img").src = source;
+    picture.style.width = width + "px";
+    picture.style.height = height + "px";
+    fit();
+  }
+  // A page that is wider than the room for it is shown smaller. The places are those in the page.
+  function fit() {
+    zoom = Math.min(1, (document.querySelector("main").clientWidth - 24) / parseFloat(picture.style.width));
+    picture.style.zoom = zoom;
+  }
+  // Only the picture, in its own size, to take it with the marks.
+  function lay_flat() {
+    onresize = null;
+    document.querySelector("aside").hidden = true;
+    document.body.style.cssText = "display: block; height: auto";
+    document.querySelector("main").style.cssText = "overflow: visible; padding: 0";
+    picture.style.zoom = 1;
+  }
+  onresize = fit;
+  const place = event => {
+    const at = picture.getBoundingClientRect();
+    return [Math.min(Math.max(event.clientX - at.x, 0), at.width) / zoom, Math.min(Math.max(event.clientY - at.y, 0), at.height) / zoom];
+  };
+  const shape = mark => Object.assign(mark.box.style, { left: mark.x + "px", top: mark.y + "px", width: mark.width + "px", height: mark.height + "px" });
+  const number = () => marks.forEach((mark, i) => { mark.box.querySelector("b").textContent = mark.row.querySelector("b").textContent = i + 1; });
+  const remove = mark => {
+    mark.box.remove();
+    mark.row?.remove();
+    marks = marks.filter(one => one !== mark);
+    number();
+  };
+  picture.onpointerdown = event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    picture.setPointerCapture(event.pointerId);
+    const box = document.createElement("div");
+    box.className = "box";
+    box.append(document.createElement("b"));
+    picture.append(box);
+    drawn = { from: place(event), box, x: 0, y: 0, width: 0, height: 0 };
+  };
+  picture.onpointermove = event => {
+    if (!drawn) return;
+    const [x, y] = place(event), [left, top] = drawn.from;
+    Object.assign(drawn, { x: Math.round(Math.min(x, left)), y: Math.round(Math.min(y, top)), width: Math.round(Math.abs(x - left)), height: Math.round(Math.abs(y - top)) });
+    shape(drawn);
+  };
+  picture.onpointercancel = () => { drawn?.box.remove(); drawn = null; };
+  picture.onpointerup = () => {
+    const mark = drawn;
+    drawn = null;
+    // A click is no box.
+    if (!mark || mark.width < 4 || mark.height < 4) return mark?.box.remove();
+    mark.row = document.createElement("li");
+    const text = mark.text = document.createElement("textarea"), gone = document.createElement("button");
+    text.rows = 2;
+    text.setAttribute("aria-label", "Note");
+    gone.textContent = "Remove";
+    gone.onclick = () => remove(mark);
+    mark.row.append(document.createElement("b"), text, gone);
+    by("notes").append(mark.row);
+    marks.push(mark);
+    number();
+    text.focus();
+  };
+  by("send").onclick = () => {
+    globalThis.notice = { sent: true, words: by("words").value.trim(), marks: marks.map(({ x, y, width, height, text }) => ({ x, y, width, height, text: text.value.trim() })) };
+  };
+  by("cancel").onclick = () => { globalThis.notice = { sent: false, words: "", marks: [] }; };
+</script>
+</html>"##

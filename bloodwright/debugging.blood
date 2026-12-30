@@ -1,13 +1,31 @@
 namespace bloodwright
 
+@derive(Eq, Show)
+pub struct HighlightOptions {
+    /// CSS for the frames, such as "outline: 2px dashed red". It comes after that of `highlight` itself.
+    pub style: str = "",
+    /// Leaves the frames of other locators where they are.
+    pub add: bool = false,
+}
+
 /// Draws a frame around every element that the locator matches now, with the locator beside it.
 ///
-/// The frames follow their elements until the page goes to another document, `hide_highlight` or the next
-/// `highlight` in the same document. They take no clicks and are on screenshots. For work on a test: do not
+/// The frames follow their elements until the page goes to another document, `hide_highlight` or a
+/// `highlight` without `add` in the same document. They take no clicks and are on screenshots. For work on a test: do not
 /// leave it in. No match is no error.
-pub fn Locator.highlight(l: Locator) needs { Browser } fails { Error } {
+pub fn Locator.highlight(l: Locator, options: HighlightOptions = HighlightOptions {}) needs { Browser } fails { Error } {
     let wait = wait_start("highlight", locator_target(l), locator_time(l))
-    let _ = wait_answer(mut wait, l.session, chain_js(l, .Every, LOOK_HIGHLIGHT, locator_target(l)))?
+    let _ = wait_answer(mut wait, l.session, chain_js(l, .Every, LOOK_HIGHLIGHT, highlight_json(l, options)))?
+}
+
+/// Takes away the frames that `highlight` has drawn for this locator or around its elements, and leaves the others.
+pub fn Locator.hide_highlight(l: Locator) needs { Browser } fails { Error } {
+    let wait = wait_start("hide_highlight", locator_target(l), locator_time(l))
+    let _ = wait_answer(mut wait, l.session, chain_js(l, .Every, LOOK_UNHIGHLIGHT, locator_target(l)))?
+}
+
+priv fn highlight_json(l: Locator, options: HighlightOptions) -> str {
+    json_object([str_field("label", locator_target(l)), str_field("style", options.style), bool_field("add", options.add)])
 }
 
 /// Takes away the frames of `Locator.highlight`, in every frame of the page.
@@ -23,33 +41,53 @@ pub fn Page.hide_highlight(p: Page) needs { Browser } fails { Error } {
 
 // ---- JavaScript for the page ----
 
-priv const LOOK_HIGHLIGHT: str = r##"(found, label) => {
+priv const LOOK_HIGHLIGHT: str = r##"(found, given) => {
+  const { label, style, add } = JSON.parse(given);
   const key = Symbol.for("bloodwright.highlight");
-  globalThis[key]?.remove();
+  let host = globalThis[key];
+  if (host && !add) { host.remove(); host = undefined; }
+  host?.forget(label, found);
   if (!found.length) return {};
-  const host = globalThis[key] = document.createElement("bloodwright-highlight");
-  host.style.cssText = "all: initial; position: fixed; inset: 0; pointer-events: none; z-index: 2147483647";
-  const root = host.attachShadow({ mode: "closed" });
-  const marks = found.map(el => {
-    const box = document.createElement("div"), name = document.createElement("div");
-    box.style.cssText = "position: absolute; box-sizing: border-box; background: #6fa8dc7f; outline: 1px solid #3879d9";
-    name.style.cssText = "position: absolute; font: 12px monospace; color: white; background: #3879d9; padding: 1px 4px; white-space: nowrap";
-    name.textContent = label;
-    root.append(box, name);
-    return { el, box, name };
-  });
-  const place = () => {
-    for (const { el, box, name } of marks) {
-      const at = el.getBoundingClientRect(), shown = el.isConnected && at.width > 0 && at.height > 0;
-      box.style.display = name.style.display = shown ? "block" : "none";
-      Object.assign(box.style, { left: `${at.x}px`, top: `${at.y}px`, width: `${at.width}px`, height: `${at.height}px` });
-      Object.assign(name.style, { left: `${at.x}px`, top: `${at.bottom + 2}px` });
-    }
-  };
-  document.documentElement.append(host);
-  place();
+  const fresh = !host?.isConnected;
+  if (fresh) {
+    host = globalThis[key] = document.createElement("bloodwright-highlight");
+    host.style.cssText = "all: initial; position: fixed; inset: 0; pointer-events: none; z-index: 2147483647";
+    const root = host.attachShadow({ mode: "closed" });
+    let marks = [];
+    host.add = (el, label, style) => {
+      const box = document.createElement("div"), name = document.createElement("div");
+      box.style.cssText = `position: absolute; box-sizing: border-box; background: #6fa8dc7f; outline: 1px solid #3879d9; ${style}`;
+      name.style.cssText = "position: absolute; font: 12px monospace; color: white; background: #3879d9; padding: 1px 4px; white-space: nowrap";
+      name.textContent = label;
+      root.append(box, name);
+      marks.push({ el, box, name, label });
+    };
+    host.forget = (label, found) => {
+      const old = marks.filter(mark => mark.label === label || found.includes(mark.el));
+      for (const { box, name } of old) { box.remove(); name.remove(); }
+      marks = marks.filter(mark => !old.includes(mark));
+      if (!marks.length) host.remove();
+    };
+    host.place = () => {
+      for (const { el, box, name } of marks) {
+        const at = el.getBoundingClientRect(), shown = el.isConnected && at.width > 0 && at.height > 0;
+        box.style.display = name.style.display = shown ? "block" : "none";
+        Object.assign(box.style, { left: `${at.x}px`, top: `${at.y}px`, width: `${at.width}px`, height: `${at.height}px` });
+        Object.assign(name.style, { left: `${at.x}px`, top: `${at.bottom + 2}px` });
+      }
+    };
+  }
+  for (const el of found) host.add(el, label, style);
+  if (fresh) document.documentElement.append(host);
+  host.place();
+  if (!fresh) return {};
   const frame = globalThis.__bloodwrightClock?.frame ?? requestAnimationFrame;
-  const follow = () => { if (host.isConnected) { place(); frame(follow); } };
+  const follow = () => { if (host.isConnected) { host.place(); frame(follow); } };
   frame(follow);
+  return {};
+}"##
+
+priv const LOOK_UNHIGHLIGHT: str = r##"(found, label) => {
+  globalThis[Symbol.for("bloodwright.highlight")]?.forget?.(label, found);
   return {};
 }"##

@@ -8,6 +8,7 @@
 - `page.snapshot_with_refs` writes the page and its frames as a tree with a ref for each element, and finds an element by its ref.
 - `page.on_dialog(.Ask)` leaves dialogs open until `page.answer_dialog`. `page.open_dialog` gives the one that is open.
 - `context.attach_pages` takes in the tabs that a browser has already.
+- `locator.highlight` takes a style and can leave other highlights in place, and `locator.hide_highlight` takes away its own.
 - `context.set_storage_state`, `page.events_since_navigation`, `page.take_download_start`, `downloading.is_over`, `request.number` and `page.id`.
 
 ### Changed

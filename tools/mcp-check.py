@@ -172,6 +172,47 @@ def acts():
     check("the end of the input ends the server", c.end() == 0 and gone(f"user-data-dir={c.temporary}/", c.temporary))
 
 
+def films():
+    c = Client("films", "--isolated", "--caps", "devtools")
+    path = lambda name: f"{c.folder}/{name}"
+    is_video = lambda name: os.path.exists(path(name)) and os.path.getsize(path(name)) > 1000 and open(path(name), "rb").read(4) == b"\x1aE\xdf\xa3"
+    c.call("navigate", url=URL)
+    ref = re.search(r'button "Add".*?\[ref=(\w+)\]', c.call("snapshot")).group(1)
+    told = c.call("highlight", target=ref, style="outline: 2px dashed red") + c.call("highlight", target="#item")
+    there = "() => document.querySelectorAll('bloodwright-highlight').length"
+    check("two elements are highlighted", 'Highlighted by_role("button").named("Add")' in told and 'Highlighted locator("#item")' in told and "1" in c.call("evaluate", function=there), told)
+    told = c.call("hide_highlight", target="text=Add")
+    left = c.call("evaluate", function=there)
+    gone_too = c.call("hide_highlight") + c.call("evaluate", function=there)
+    check("one highlight goes, then all", "Hid highlight for" in told and "\n1\n" in left and "Hid page highlight" in gone_too and "\n0\n" in gone_too, told + left + gone_too)
+    told = c.call("start_video", filename="film.mp4") + c.call("stop_video")
+    check("a video needs a format that there is, and a start", ".webm or .mov" in told and "No videos were recorded." in told, told)
+    c.call("start_video", filename="film.webm")
+    told = c.call("start_video")
+    check("there is one video at a time", "already been started" in told, told)
+    told = c.call("video_show_actions", duration=100, style={"highlight": "outline: 2px solid red", "point": "width: 9px; height: 9px; background: red"})
+    began = time.time()
+    told += c.call("video_chapter", title="One", description="Two", duration=200) + c.call("click", target=ref)
+    took = time.time() - began
+    check("a chapter and an action are shown for as long as they should", "Chapter 'One' added." in told and "### Error" not in told and took > 0.6, told)
+    c.call("video_hide_actions")
+    c.call("tabs", action="new", url=URL + "two")
+    told = c.call("stop_video")
+    check("each tab has its video", is_video("film.webm") and is_video("film-2.webm") and "film-2.webm" in told and not os.path.exists(path("film.webm.parts")), told)
+    told = c.call("stop_recording")
+    check("a recording needs a start", "No recording in progress" in told, told)
+    c.call("tabs", action="close")
+    c.call("start_recording")
+    c.call("type", target="#item", text="Tea")
+    told = c.call("stop_recording")
+    check("what is done in the page is recorded as code", 'page.by_role("textbox").named("Item").fill("Tea")?' in told, told)
+    told = c.call("annotate")
+    check("nobody can write notes without a window", told.startswith("### Error") and "no window" in told and "Shop" in c.call("tabs", action="list"), told)
+    c.call("start_video", filename="last.webm")
+    c.call("click", target="text=Add")
+    check("a video that runs at the end is saved", c.end() == 0 and is_video("last.webm"))
+
+
 def profiles():
     c = Client("kept")
     c.call("navigate", url=URL)
@@ -244,7 +285,7 @@ def part(run):
         check(f"{run.__name__} got to its end", False, repr(bad))
 
 
-parts = [threading.Thread(target=part, args=(run,)) for run in (acts, profiles, limits, running_browser)]
+parts = [threading.Thread(target=part, args=(run,)) for run in (acts, films, profiles, limits, running_browser)]
 for one in parts:
     one.start()
 for one in parts:
