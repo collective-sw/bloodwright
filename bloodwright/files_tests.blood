@@ -23,3 +23,10 @@ test "the event of a file chooser names its input" {
     assert cdp_seen("Page.fileChooserOpened", r#"{"params":{"frameId":"F","mode":"selectSingle","backendNodeId":8}}"#) == .FilesAsked { node: 8, several: false }
     assert cdp_seen("Page.fileChooserOpened", r#"{"params":{"frameId":"F"}}"#) == .Nothing
 }
+
+@tag("unit")
+test "what Kitesurf writes about itself into the console is left out, and a page in Chrome can write the same" {
+    let said = r#"{"method":"Runtime.consoleAPICalled","sessionId":"ID","params":{"type":"log","args":[{"type":"string","value":"[kitesurf-nav] x"}]}}"#
+    assert cdp_seen("Runtime.consoleAPICalled", said.replace("ID", "3f0a")) == .Nothing
+    assert cdp_seen("Runtime.consoleAPICalled", said.replace("ID", "3F0A")) is .Said(_)
+}

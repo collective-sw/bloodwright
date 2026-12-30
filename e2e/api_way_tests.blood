@@ -416,6 +416,11 @@ test "Wire.Remote: headers, a certificate that must be good, and no address with
             for endpoint in ["ws://localhost:1/a", "http://localhost:1/a", "localhost:1", ""] {
                 assert refusal(try first_frame(endpoint, "good")).ends_with("only wss:// addresses are supported for a browser on another machine")
             }
+            // What is wrong with an address is told without the key in it.
+            for endpoint in ["wss://h.test/d?token=secret#a", "wss://h.test:0/d?token=secret", "wss://h.test/d?token=secret b", "wss://me:se@secret@h.test/d", "ws://me:secret@h.test/d#secret"] {
+                let said = refusal(try first_frame(endpoint, "good"))
+                assert said.starts_with("could not connect to ") && said.contains("://h.test") && !said.contains("secret")
+            }
         }
     }
     let shown = "${bloodwright.RemoteOptions { headers: [("Authorization", "Bearer secret")] }}"

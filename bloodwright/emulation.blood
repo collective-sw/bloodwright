@@ -164,8 +164,15 @@ priv fn resize_page(session: str, size: Viewport) needs { Browser } fails { Erro
 /// A page may only ask for it with `Permission.Geolocation`.
 pub fn Context.set_geolocation(c: Context, place: Option<Geolocation>) needs { Browser } fails { Error } {
     if place is .Some(known) { check_place("set_geolocation", known)? }
-    note_in_context(c.id, .Geolocation(place))
-    for session in memory_of(c.id).pages { unless_gone(try cdp_set_geolocation(session, place))? }
+    let before = memory_of(c.id).geolocation
+    note_in_context(c.id, .Geolocation(.Some(place)))
+    for session in memory_of(c.id).pages {
+        if (try unless_gone(try cdp_set_geolocation(session, place))) is .Err(e) {
+            // Or no page could be opened any more, because each gets it first.
+            note_in_context(c.id, .Geolocation(before))
+            fail e
+        }
+    }
 }
 
 /// Lets the sites of the context do what `permissions` name without asking. `origin` is the one site

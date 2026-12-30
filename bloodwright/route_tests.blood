@@ -119,11 +119,11 @@ test "what a route cannot send is refused when it is set" {
             (Reply.Respond(Fulfillment { status: 600 }), "the status 600 is not between 200 and 599"),
             (.Respond(Fulfillment { headers: [("X A", "1")] }), "\"X A\" is not the name of a header"),
             (.Respond(Fulfillment { headers: [("", "1")] }), "\"\" is not the name of a header"),
-            (.Respond(Fulfillment { headers: [("X-A", "1\n2")] }), "the header X-A has the value \"1\\n2\", with characters that a header cannot have"),
+            (.Respond(Fulfillment { headers: [("X-A", "1\n2")] }), "the header X-A has characters that a header cannot have"),
             (.ContinueWith(Overrides { url: .Some("/b") }), "the new URL \"/b\" is not a whole one, with its scheme and site"),
             (.ContinueWith(Overrides { method: .Some("NOT ONE") }), "\"NOT ONE\" is not a method"),
             (.FallbackWith(Overrides { headers: .Some([("a:", "")]) }), "\"a:\" is not the name of a header"),
-            (.FallbackWith(Overrides { set_headers: [("b", "\r")] }), "the header b has the value \"\\r\", with characters that a header cannot have"),
+            (.FallbackWith(Overrides { set_headers: [("b", "\r")] }), "the header b has characters that a header cannot have"),
             (.Ask, "nobody is there to ask; provide a RouteHandler and Browser.Answering after Browser.Live"),
         ] {
             assert message(try page.route("**/a", reply)) == "route(\"**/a\"): $why"

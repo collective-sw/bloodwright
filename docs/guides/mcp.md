@@ -102,7 +102,7 @@ For a video, `browser_start_video` and `browser_stop_video` write a `.webm` file
 | `--user-data-dir DIR` | Keeps them in this profile |
 | `--storage-state FILE` | Starts with a [saved login](writing-tests.md) |
 | `--cdp-endpoint URL` | Uses a browser that runs already. An address of another machine must begin with `wss://` or `https://` |
-| `--cdp-header "NAME: VALUE"` | Sent when connecting to such a machine, for a token. Can be given several times |
+| `--cdp-header "NAME: VALUE"` | Sent when connecting to such a machine, for a token, and to no other. Can be given several times |
 | `--device NAME`, `--viewport-size "1280,720"` | Set the size of the page |
 | `--allowed-origins LIST`, `--blocked-origins LIST` | Limit which servers the pages can ask |
 | `--output-dir DIR` | The folder for screenshots, downloads and snapshots. Without it, `.bloodwright-mcp` |

@@ -1,0 +1,22 @@
+namespace mcp_server
+
+fn refused(r: Result<str, bloodwright.Error>) -> str { match r { .Ok(v) => "no error: $v", .Err(e) => e.message() } }
+
+test "where a browser says that it is, and where the headers go" {
+    let told = "wss://a.test/devtools/browser/1?key=2"
+    assert socket_at("https://A.test:443", told, true)? == told
+    assert socket_at("https://a.test:8443/x", "ws://a.test/devtools/browser/1", true)? == "wss://a.test:8443/devtools/browser/1"
+    assert socket_at("https://a.test", "ws://127.0.0.1:9222/devtools/browser/1", true)? == "wss://a.test/devtools/browser/1"
+    assert socket_at("http://127.0.0.1:9222", "ws://127.0.0.1:9222/b", false)? == "ws://127.0.0.1:9222/b"
+    assert socket_at("https://a.test", "wss://b.test/x", false)? == "wss://b.test/x"
+    for other in ["wss://b.test/x", "wss://a.test:8443/x", "wss://a.test.b.test/x", "wss://a.test@b.test/x"] {
+        assert refused(try socket_at("https://a.test", other, true)).contains("--cdp-header is not sent to another server")
+    }
+}
+
+test "the address of a browser, with a key in it" {
+    assert parted("https://a.test/?token=secret#x") == ("https://a.test", "?token=secret")
+    assert parted("http://a.test:1/b/") == ("http://a.test:1/b", "")
+    assert without_address("https://a.test/json/version?token=secret: connection refused") == "connection refused"
+    assert !without_address("\"https://a.test?token=secret\" is not a URL").contains("secret")
+}

@@ -63,15 +63,17 @@ test "a frame in Kitesurf is read, and takes no mouse and no keys" {
             bloodwright.expect_ok(try {
                 let context = bloodwright.new_context()?
                 let page = context.new_page()?
-                page.route("http://shop.test/", .Fulfill { status: 200, content_type: "text/html", body: "<iframe src='http://bank.test/'></iframe>" })?
-                page.route("http://bank.test/", .Fulfill { status: 200, content_type: "text/html", body: "<button onclick=\"this.textContent = 'paid'\">Pay</button><input><script>window.ready = true</script>" })?
+                page.route("http://shop.test/", .Fulfill { status: 200, content_type: "text/html", body: "<b onmousedown='window.down = true' onmouseup='window.down = false'>Coin</b><iframe src='http://bank.test/'></iframe>" })?
+                page.route("http://bank.test/", .Fulfill { status: 200, content_type: "text/html", body: "<button onclick=\"this.textContent = 'paid'\">Pay</button><input><input type=email value=old@bank.test><script>window.ready = true</script>" })?
                 page.goto("http://shop.test/")?
                 let bank = page.frame_locator("iframe")
                 bank.by_role("button").expect(.Text("Pay"))?
-                let field = bank.locator("input")
-                for said in [refusal(try bank.by_role("button").click()), refusal(try field.fill("1")), refusal(try field.press("a"))] {
+                let field = bank.locator("input").first()
+                for said in [refusal(try bank.by_role("button").click()), refusal(try field.fill("1")), refusal(try field.press("a")), refusal(try bank.locator("[type=email]").fill("new@bank.test")), refusal(try page.locator("b").drag_to(bank.by_role("button")))] {
                     assert said.contains("Kitesurf does not pass the mouse and the keys on to frames")
                 }
+                assert bank.locator("[type=email]").value()? == "old@bank.test"
+                assert !page.eval<bool>("window.down")?
                 bank.by_role("button").dispatch_event("click")?
                 bank.by_role("button").expect(.Text("paid"))?
                 context.close()?
@@ -90,6 +92,10 @@ test "what Kitesurf would silently leave out is an error" {
                 page.set_content("<input type=file>")?
                 let ignored = "Kitesurf takes this command and does nothing"
                 assert refusal(try context.set_offline(true)).ends_with(ignored)
+                assert refusal(try context.set_geolocation(.Some(bloodwright.Geolocation { latitude: 1.0, longitude: 2.0 }))).ends_with(ignored)
+                // What was refused is not kept for the next page.
+                context.new_page()?.close()?
+                assert !bloodwright.has_windows()?
                 assert refusal(try context.grant_permissions([.Geolocation])).ends_with(ignored)
                 assert refusal(try page.start_js_coverage()).ends_with(ignored)
                 let german = bloodwright.new_context_with(bloodwright.ContextOptions { locale: "de-DE" })?

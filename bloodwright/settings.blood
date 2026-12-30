@@ -73,11 +73,16 @@ priv fn change_settings(c: Context, move settings: Settings, what: Setting) need
     }
     if !name.is_empty() { trace_context_step(c.id, name, if what is .Offline { "${settings.offline}" } else { "" }) }
     let key = settings_key(c)
+    let before = Browser.page_state(key).settings
     Browser.change_page(key, .Settings(settings.clone()))
     for session in Browser.page_state(key).members {
         let done = try send_setting(session, settings, what)
         // One that was closed meanwhile needs nothing.
-        if move done is .Err(e) && !page_is_gone(e) { fail e }
+        if move done is .Err(e) && !page_is_gone(e) {
+            // Or no page could be opened any more, because each gets the settings first.
+            Browser.change_page(key, .Settings(before))
+            fail e
+        }
     }
 }
 

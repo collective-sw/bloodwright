@@ -93,8 +93,10 @@ pub layer Wire.Fake(move script: Vec<Canned>): Wire, Wire.FakeControl needs { st
 /// The largest message Chrome may send. A full page screenshot can take tens of megabytes.
 priv const MAX_MESSAGE_BYTES: u64 = 256 * 1024 * 1024
 
-/// How long Chrome may take to accept one frame.
+/// How long the browser may take to accept one frame. A large one, such as a file for a page, gets more time:
+/// a browser on another machine can have a slow line, and a frame that is cut off ends the connection.
 priv const SEND_TIMEOUT_MS: u64 = 5_000
+priv const SEND_BYTES_PER_MS: u64 = 100
 
 /// How long to wait for the closing handshake.
 priv const CLOSE_TIMEOUT_MS: u64 = 500
@@ -117,6 +119,8 @@ priv fn dial(endpoint: str, timeout_ms: u64 = 10_000) -> http.WsConn
 
 priv fn dial_failure(e: http.WsConnError) -> str {
     match e {
+        // The words of the package show the whole address, with a key that is in it.
+        .Protocol(.BadUrl { .. }) => "that is not the address of a WebSocket",
         .Protocol(.BadUpgrade { status, .. }) if status != 0 && status != 101 => "the server answered $status and opened no WebSocket",
         .Transport(.Network { err }) => std.text.ascii_lower_str(err.kind.message()),
         .Transport(.Timeout) => "timed out",
@@ -126,7 +130,7 @@ priv fn dial_failure(e: http.WsConnError) -> str {
 }
 
 priv fn ws_send(mut ws: http.WsConn, frame: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    try { ws.send_text(frame, deadline_after(SEND_TIMEOUT_MS))? } catch { e => fail lost(e) }
+    try { ws.send_text(frame, deadline_after(SEND_TIMEOUT_MS + frame.len() / SEND_BYTES_PER_MS))? } catch { e => fail lost(e) }
 }
 
 /// The next text frame, or `None` once `deadline_ns` has passed.
@@ -227,8 +231,26 @@ impl std.Show for RemoteOptions {
     }
 }
 
-/// The address without its query, which can hold a key.
-priv fn shown_endpoint(endpoint: str) -> str { endpoint[0..endpoint.find("?") ?? endpoint.len()].clone() }
+/// The address without the parts that can hold a key: a password before the host, the query and the fragment.
+priv fn shown_endpoint(endpoint: str) -> str {
+    let end = std.num.min(endpoint.find("?") ?? endpoint.len(), endpoint.find("#") ?? endpoint.len())
+    let start = std.num.min(index_after(endpoint, "://", 0), end)
+    let host_end = std.num.min(endpoint.find_from("/", start) ?? end, end)
+    // A password can have an `@` of its own.
+    let host = start
+    loop {
+        let next = index_after(endpoint, "@", host)
+        if next == host || next > host_end { break }
+        host = next
+    }
+    "${endpoint[0..start]}${endpoint[host..end]}"
+}
+
+/// Where `text` goes on after the next `mark`, or `from` without one.
+priv fn index_after(text: str, mark: str, from: u64) -> u64 {
+    let at = text.find_from(mark, from) ?? return from
+    at + mark.len()
+}
 
 priv fn dial_remote(endpoint: str, options: RemoteOptions) -> std.sync.Shared<std.sync.Mutex<http.WsConn>>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error }

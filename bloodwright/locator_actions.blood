@@ -53,7 +53,11 @@ priv fn fill_as(l: Locator, action: str, text: str, options: ForceOptions) needs
 /// it, and in Kitesurf nobody does.
 priv fn ready_for_keys(mut w: Wait, session: str, js: str) needs { Browser } fails { Error } {
     let found = wait_ready(mut w, session, js)?
-    if found.session != session && cdp_can_be_kitesurf(found.session) && cdp_names_kitesurf(cdp_own_revision()?) {
+    refuse_input_in_frame(w, found.session)?
+}
+
+priv fn refuse_input_in_frame(w: Wait, session: str) needs { Browser } fails { Error } {
+    if is_in_frame(session) && cdp_can_be_kitesurf(session) && cdp_names_kitesurf(cdp_own_revision()?) {
         fail .Protocol { method: w.action.clone(), detail: NO_INPUT_IN_FRAMES }
     }
 }

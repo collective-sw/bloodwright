@@ -77,7 +77,8 @@ These have no error of their own, or a wait for them ends in a timeout:
 - There are no pop ups. A link with `target="_blank"` opens in the same page, and `window.open` opens nothing.
 - There are no dialogs. `alert` does nothing, and `confirm` and `prompt` throw in the page.
 - There are no downloads and no file choosers.
-- Elements of a frame from the same site that has no scripts cannot be found by a locator. `eval` on its `Frame` works.
+- Keys that go to the page and not to an element, as with `page.press` and `page.type_text`, are lost while a field in a frame has the focus. So is a click on the `<iframe>` itself.
+- Elements of some frames from the same site, above all of those without scripts, cannot be found by a locator. `eval` on its `Frame` works.
 - The document of a frame can come after the `load` event of the page. Wait for something in it.
 - A page that has no address is at `https://kitesurf.local/` and not at `about:blank`.
 - Pages from files (`file://`) do not open. Serve them over HTTP.

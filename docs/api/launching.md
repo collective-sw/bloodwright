@@ -108,6 +108,8 @@ Connects to a browser on another machine, by its `wss://` address. The certifica
 provide { std.sys.Host, bloodwright.Wire.Remote("wss://browsers.example.com/devtools/browser", bloodwright.RemoteOptions { headers: [("Authorization", "Bearer secret")] }), bloodwright.Browser.Live } { let v = bloodwright.version()? }
 ```
 
+Files are not carried between the machines. `set_input_files` would name files on the disk of that browser, so use `set_input_file_data`. Downloads are saved there too, and `save_as` cannot reach them.
+
 [Use Kitesurf](../guides/kitesurf.md) shows it with the browsers of Cloudflare.
 
 ### Wire.Usual
@@ -298,6 +300,16 @@ The browser that Bloodwright drives: `chromium`.
 
 ```blood
 let name = bloodwright.browser_name()
+```
+
+### has_windows
+
+`has_windows() -> bool`
+
+Whether a person can see the pages. Chrome without a window, Blood Browser and Kitesurf have none.
+
+```blood
+let visible = bloodwright.has_windows()?
 ```
 
 ### chrome_path

@@ -131,12 +131,61 @@ fn socket_address(o: Options) -> str
 {
     let endpoint = o.cdp_endpoint
     if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") { return endpoint.clone() }
-    let base = if endpoint.ends_with("/") { endpoint[0..endpoint.len() - 1].clone() } else { endpoint.clone() }
-    provide { bloodwright.Http.Live } {
-        let api = bloodwright.new_api_context(bloodwright.ApiOptions { headers: o.cdp_headers.clone() })?
-        let answer = api.get("$base/json/version")?
-        answer.json<BrowserInfo>()?.socket
+    let (shown, query) = parted(endpoint)
+    let told = provide { bloodwright.Http.Live } {
+        try {
+            let api = bloodwright.new_api_context(bloodwright.ApiOptions { headers: o.cdp_headers.clone() })?
+            // The headers are for this server, and not for one that it sends us to.
+            let answer = api.get("$shown/json/version$query", bloodwright.ApiCall { max_redirects: .Some(0) })?
+            if answer.status != 200 { fail .Connect { endpoint: shown.clone(), detail: "the server answered ${answer.status}" } }
+            answer.json<BrowserInfo>() ?? fail .Connect { endpoint: shown.clone(), detail: "the server did not tell the address of a browser" }
+        } catch {
+            bloodwright.Error.Protocol { detail, .. } => fail .Connect { endpoint: shown.clone(), detail: without_address(detail) },
+            e => fail e,
+        }
     }
+    socket_at(shown, told.socket, !o.cdp_headers.is_empty())?
+}
+
+/// An address without a slash at its end, and its query.
+fn parted(endpoint: str) -> (str, str) {
+    let whole = endpoint[0..endpoint.find("#") ?? endpoint.len()]
+    let at = whole.find("?") ?? whole.len()
+    let end = if whole[0..at].ends_with("/") { at - 1 } else { at }
+    (whole[0..end].clone(), whole[at..whole.len()].clone())
+}
+
+/// What went wrong, from "ADDRESS: what went wrong". The address can hold a key.
+fn without_address(detail: str) -> str {
+    let at = detail.find(": ") ?? return "that is not the address of a server"
+    detail[at + 2..detail.len()].clone()
+}
+
+/// Where to connect, when the server at `endpoint` names `socket`.
+///
+/// A browser behind a server with TLS does not know of that, and names itself with `ws://`. The headers can be
+/// a password for the server at `endpoint`, so they go to no other.
+fn socket_at(endpoint: str, socket: str, secret: bool) -> str fails { bloodwright.Error } {
+    if !endpoint.starts_with("https://") { return socket.clone() }
+    let host = host_of(endpoint)
+    if socket.starts_with("ws://") {
+        let rest = socket[5..socket.len()]
+        return "wss://$host${rest[rest.find("/") ?? rest.len()..rest.len()]}"
+    }
+    if secret && host_of(socket) != host {
+        fail .Connect { endpoint: endpoint.clone(), detail: "its browser is at ${host_of(socket)}, and --cdp-header is not sent to another server; give the wss:// address of the browser" }
+    }
+    socket.clone()
+}
+
+/// The host and the port, as in "a.test" or "a.test:8443".
+fn host_of(address: str) -> str {
+    let mark = address.find("://") ?? address.len()
+    let start = if mark < address.len() { mark + 3 } else { 0 }
+    let end = start
+    while end < address.len() && address.byte(end) != '/' && address.byte(end) != '?' && address.byte(end) != '#' { end += 1 }
+    let host = std.text.ascii_lower_str(address[start..end].clone())
+    if host.ends_with(":443") { host[0..host.len() - 4].clone() } else { host }
 }
 
 @derive(std.Json)

@@ -120,10 +120,10 @@ priv fn cdp_has_windows() -> bool needs { Browser } fails { Error } {
 /// test would go on as if it had been done.
 priv fn cdp_kitesurf_ignores(method: str, params: str) -> bool {
     match method {
-        "Browser.grantPermissions" | "CSS.startRuleUsageTracking" | "DOM.setFileInputFiles" | "Emulation.setGeolocationOverride"
+        "Browser.grantPermissions" | "CSS.startRuleUsageTracking" | "DOM.setFileInputFiles"
             | "Emulation.setLocaleOverride" | "Emulation.setTimezoneOverride" | "Input.dispatchDragEvent" | "Input.dispatchTouchEvent"
             | "Profiler.startPreciseCoverage" | "Tracing.start" => true,
-        "Emulation.setDefaultBackgroundColorOverride" => params != "{}",
+        "Emulation.setDefaultBackgroundColorOverride" | "Emulation.setGeolocationOverride" => params != "{}",
         "Network.emulateNetworkConditions" => params.contains(r#""offline":true"#),
         "Page.setBypassCSP" => params.contains("true"),
         "Security.setIgnoreCertificateErrors" => params.contains("true"),

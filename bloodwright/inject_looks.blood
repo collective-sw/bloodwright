@@ -189,7 +189,8 @@ priv const LOOK_EDITABLE: str = r#"(el, text, { hiddenWhy, isDisabled, within, f
   if (focused !== el && (field || !focused || !within(focused, el))) return { state: "not taking the focus" };
   if (field) el.select(); else view.getSelection().selectAllChildren(el);
   // Kitesurf, which has this function in each page, types behind the selection in fields of these types.
-  if (view.__ks_import && ["email", "number"].includes(el.type) && el.value) {
+  // In a frame the text would not come, and the field stays as it is.
+  if (view.__ks_import && view.parent === view && ["email", "number"].includes(el.type) && el.value) {
     Object.getOwnPropertyDescriptor(view.HTMLInputElement.prototype, "value").set.call(el, "");
     el.dispatchEvent(new view.Event("input", { bubbles: true, composed: true }));
   }
