@@ -26,8 +26,11 @@ priv fn cdp_dispose_context(context: str) needs { Browser } fails { Error } {
 priv struct DefaultContextReply { defaultBrowserContextId: Option<str> }
 
 priv fn cdp_default_context() -> str needs { Browser } fails { Error } {
-    cdp_command<DefaultContextReply>("", "Target.getBrowserContexts", "{}", COMMAND_TIMEOUT_MS)?.defaultBrowserContextId
-        ?? fail .Protocol { method: "Target.getBrowserContexts", detail: "this Chrome is too old: it does not name its default context" }
+    let named = cdp_command<DefaultContextReply>("", "Target.getBrowserContexts", "{}", COMMAND_TIMEOUT_MS)?.defaultBrowserContextId
+    if named is .Some(id) { return id.clone() }
+    // Its default context has no name either, but it is empty and of this connection alone, as a new one is.
+    if cdp_names_kitesurf(cdp_own_revision()?) { return cdp_create_context()? }
+    fail .Protocol { method: "Target.getBrowserContexts", detail: "this Chrome is too old: it does not name its default context" }
 }
 
 /// The member that names a context. The default one has none.

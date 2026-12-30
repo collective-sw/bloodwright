@@ -299,7 +299,11 @@ test "contexts: a proxy, a folder for downloads and the default context, as exac
         ("Target.createBrowserContext", r#"{"browserContextId":"C1"}"#),
         ("Browser.setDownloadBehavior", "{}"),
         ("Target.getBrowserContexts", r#"{"browserContextIds":[],"defaultBrowserContextId":"D1"}"#),
-        ("Target.getBrowserContexts", r#"{"browserContextIds":[]}"#)
+        ("Target.getBrowserContexts", r#"{"browserContextIds":[]}"#),
+        ("Browser.getVersion", r#"{"revision":"@1234"}"#),
+        ("Target.getBrowserContexts", r#"{"browserContextIds":[]}"#),
+        ("Browser.getVersion", r#"{"revision":"@kitesurf"}"#),
+        ("Target.createBrowserContext", r#"{"browserContextId":"ctx-1"}"#)
     ])
     provide { std.sys.Clock.Test, Wire.Fake(move script), Browser.Live } {
         let _ = new_context_with(ContextOptions { proxy: .Some(Proxy { server: "p:1", bypass: ["a"] }), accept_downloads: true, downloads_dir: "/d" })?
@@ -310,6 +314,8 @@ test "contexts: a proxy, a folder for downloads and the default context, as exac
             r#"{"id":3,"method":"Target.getBrowserContexts","params":{}}"#,
         ]
         assert message(try default_context()) == "Target.getBrowserContexts failed: this Chrome is too old: it does not name its default context"
+        // Kitesurf does not name it either, and gives a new one.
+        assert default_context()?.id == "ctx-1"
         assert message(try new_context_with(ContextOptions { downloads_dir: "/d" })) == "new_context_with failed: downloads_dir needs accept_downloads: true"
         assert message(try new_context_with(ContextOptions { downloads_dir: "d", accept_downloads: true })) == "new_context_with failed: the downloads_dir \"d\" must start at the root, with /"
     }

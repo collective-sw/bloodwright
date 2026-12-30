@@ -31,6 +31,8 @@ env:
   # The linux-x64 program of Blood Browser from npm, and the SHA-256 of its archive.
   BLOOD_BROWSER_VERSION: 0.1.3
   BLOOD_BROWSER_SHA256: 1f76063b1bb55e27de131208485f3aaaa0d2151f61d545e7ffae04ce6ab8c5dc
+  # The image of Kitesurf 2026.12.7.
+  KITESURF_IMAGE: ghcr.io/cloudflare/kitesurf@sha256:1eb607fb2cf06866323eb72e911829c3ca9c682eebea15d3460013e7d5d0ee67
   # Blood remembers the tests that passed. Here they always run.
   BLOOD_NO_VERDICT_CACHE: '1'
 
@@ -50,7 +52,7 @@ jobs:
           blood check
           blood lint bloodwright e2e runner codegen mcp_server
       - name: Tests that need no browser
-        run: blood test --skip-tag chrome --skip-tag blood-browser
+        run: blood test --skip-tag chrome --skip-tag blood-browser --skip-tag kitesurf
       - name: Protocol names stay in one file
         run: tools/check-cdp-strings.sh
 
@@ -138,6 +140,28 @@ jobs:
           BLOOD_JOBS: '2'
           BLOOD_TEST_TIMEOUT_MS: '90000'
         run: blood test --tag blood-browser
+
+  kitesurf:
+    name: Tests in Kitesurf
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: anomalyco/blood/.github/actions/setup-blood@f3fc22cb0beab5bef698feaf274a7d472deb61af # v0.0.23
+      - name: Fetch the packages
+        run: blood pkg fetch
+      - name: Start Kitesurf
+        run: |
+          docker run -d --name kitesurf -p 127.0.0.1:8787:8787 "$KITESURF_IMAGE"
+          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8787/json/version
+      - name: Tests in Kitesurf
+        env:
+          BLOOD_JOBS: '2'
+          BLOOD_TEST_TIMEOUT_MS: '90000'
+        run: blood test --tag kitesurf
+      - name: What Kitesurf said
+        if: failure()
+        run: docker logs kitesurf
 
   # The longest of the check scripts, in two halves. The first one runs every part that the second one
   # does not name, so a new part of the script is not forgotten here.

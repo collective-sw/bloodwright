@@ -101,7 +101,8 @@ For a video, `browser_start_video` and `browser_stop_video` write a `.webm` file
 | `--isolated` | Forgets cookies and storage when the browser closes |
 | `--user-data-dir DIR` | Keeps them in this profile |
 | `--storage-state FILE` | Starts with a [saved login](writing-tests.md) |
-| `--cdp-endpoint URL` | Uses a browser that runs already |
+| `--cdp-endpoint URL` | Uses a browser that runs already. An address of another machine must begin with `wss://` or `https://` |
+| `--cdp-header "NAME: VALUE"` | Sent when connecting to such a machine, for a token, and to no other. Can be given several times |
 | `--device NAME`, `--viewport-size "1280,720"` | Set the size of the page |
 | `--allowed-origins LIST`, `--blocked-origins LIST` | Limit which servers the pages can ask |
 | `--output-dir DIR` | The folder for screenshots, downloads and snapshots. Without it, `.bloodwright-mcp` |
@@ -123,6 +124,8 @@ bloodwright-mcp --cdp-endpoint http://127.0.0.1:9222
 ```
 
 The model sees the tabs that are open. `browser_close` leaves the browser and its tabs as they are.
+
+It can also be [Kitesurf](kitesurf.md#with-the-mcp-server), on this machine or at Cloudflare.
 
 ## When something goes wrong
 

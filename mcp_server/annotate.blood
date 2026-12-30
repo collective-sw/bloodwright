@@ -25,13 +25,10 @@ struct Mark { x: i64, y: i64, width: i64, height: i64, text: str }
 const SHEET_LOOK_MS: u64 = 100
 
 fn annotate(mut d: Desk, mut r: Reply) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
-    let sheet = open_sheet(d.page()?)?
-    // The page itself can claim to be any browser, and this one cannot.
-    if sheet.page.eval<bool>("navigator.userAgent.includes('Headless')")? {
-        sheet.context.close()?
+    if !bloodwright.has_windows()? {
         fail Refused { why: "The browser has no window in which a person could draw. Start the server without --headless." }
     }
-    r.sheet = .Some(sheet)
+    r.sheet = .Some(open_sheet(d.page()?)?)
 }
 
 fn open_sheet(page: bloodwright.Page) -> Sheet needs { bloodwright.Browser } fails { bloodwright.Error } {

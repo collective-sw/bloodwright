@@ -988,7 +988,7 @@ Of 530 members, 473 are done, 37 partly, and 20 are not built. The 20 are the ca
 | Playwright | Status | Bloodwright | Note |
 |---|---|---|---|
 | `connect` | partly | `Wire.Connect(server.ws_endpoint())` | to a browser of launch_server on this machine; not to a server of Playwright, whose protocol is its own |
-| `connectOverCDP` | partly | `Wire.Connect(address), Wire.ConnectWith(address, ConnectOptions)` | this machine only, by its ws:// address |
+| `connectOverCDP` | partly | `Wire.Connect(address), Wire.ConnectWith(address, ConnectOptions), Wire.Remote(address, RemoteOptions)` | by its ws:// address on this machine, and by its wss:// address elsewhere |
 | `executablePath` | done | `bloodwright.chrome_path(options)` |  |
 | `launch` | partly | `Wire.Launch(LaunchOptions)` | the sandbox is always on; no firefoxUserPrefs; handleSIG options and tracesDir are not needed: a helper process ends the browser, and no trace is on the disk before stop |
 | `launchPersistentContext` | partly | `LaunchOptions.profile_dir, bloodwright.persistent_context(ContextOptions)` | limits of launch and newContext |

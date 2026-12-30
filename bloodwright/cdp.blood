@@ -86,19 +86,50 @@ priv fn cdp_version() -> str needs { Browser } fails { Error } {
 
 priv fn cdp_version_command() -> Command { Command { session: "", method: "Browser.getVersion", params: "{}" } }
 
-/// Whether the reply to `Browser.getVersion` is from Blood Browser, which calls itself Chrome in `product`.
-priv fn cdp_names_blood_browser(reply: str) -> bool fails { Error } {
-    let revision = try { std.json.Cursor.new(reply).str_or("revision", "")? } catch { bad => fail unexpected_reply("Browser.getVersion", bad) }
-    revision.starts_with("blood-browser")
+/// The revision in the reply to `Browser.getVersion`. Blood Browser and Kitesurf call themselves Chrome in
+/// `product`, and only this tells them apart.
+priv fn cdp_revision(reply: str) -> str fails { Error } {
+    try { std.json.Cursor.new(reply).str_or("revision", "")? } catch { bad => fail unexpected_reply("Browser.getVersion", bad) }
 }
 
-priv fn cdp_is_blood_browser() -> bool needs { Browser } fails { Error } {
+priv fn cdp_names_blood_browser(revision: str) -> bool { revision.starts_with("blood-browser") }
+
+priv fn cdp_names_kitesurf(revision: str) -> bool { revision == "@kitesurf" }
+
+/// Whether `id`, which the browser made, has small letters. Those of Chrome have none, so that it need not be
+/// asked for its revision.
+priv fn cdp_can_be_kitesurf(id: str) -> bool { id != id.upper() }
+
+priv const NO_INPUT_IN_FRAMES: str = "Kitesurf does not pass the mouse and the keys on to frames; use dispatch_event, or eval on the Frame"
+
+priv fn cdp_own_revision() -> str needs { Browser } fails { Error } {
     let ask = cdp_version_command()
-    cdp_names_blood_browser(cdp_call(ask.session, ask.method, ask.params, COMMAND_TIMEOUT_MS)?)?
+    cdp_revision(cdp_call(ask.session, ask.method, ask.params, COMMAND_TIMEOUT_MS)?)?
 }
 
-/// Whether a person can see the pages. Blood Browser never has a window.
-priv fn cdp_has_windows() -> bool needs { Browser } fails { Error } { !cdp_user_agent()?.contains("Headless") && !cdp_is_blood_browser()? }
+priv fn cdp_is_blood_browser() -> bool needs { Browser } fails { Error } { cdp_names_blood_browser(cdp_own_revision()?) }
+
+/// Whether a person can see the pages. Blood Browser and Kitesurf never have a window.
+priv fn cdp_has_windows() -> bool needs { Browser } fails { Error } {
+    if cdp_user_agent()?.contains("Headless") { return false }
+    let revision = cdp_own_revision()?
+    !cdp_names_blood_browser(revision) && !cdp_names_kitesurf(revision)
+}
+
+/// Whether Kitesurf answers this command and does nothing, where nothing later would tell. Without it, a
+/// test would go on as if it had been done.
+priv fn cdp_kitesurf_ignores(method: str, params: str) -> bool {
+    match method {
+        "Browser.grantPermissions" | "CSS.startRuleUsageTracking" | "DOM.setFileInputFiles"
+            | "Emulation.setLocaleOverride" | "Emulation.setTimezoneOverride" | "Input.dispatchDragEvent" | "Input.dispatchTouchEvent"
+            | "Profiler.startPreciseCoverage" | "Tracing.start" => true,
+        "Emulation.setDefaultBackgroundColorOverride" | "Emulation.setGeolocationOverride" => params != "{}",
+        "Network.emulateNetworkConditions" => params.contains(r#""offline":true"#),
+        "Page.setBypassCSP" => params.contains("true"),
+        "Security.setIgnoreCertificateErrors" => params.contains("true"),
+        _ => false,
+    }
+}
 
 @derive(std.Json)
 priv struct AgentReply { userAgent: str }

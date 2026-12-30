@@ -1,0 +1,107 @@
+// The same library with Kitesurf in the place of Chrome. These tests need one that runs: `BLOODWRIGHT_ENDPOINT`
+// names it, or it is at the address that it has without settings.
+
+namespace e2e
+
+fn kitesurf() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("BLOODWRIGHT_ENDPOINT") ?? "ws://127.0.0.1:8787/devtools/browser" }
+
+@tag("kitesurf")
+test "Kitesurf opens a page, fills a form and takes a picture" {
+    provide { std.sys.Host } {
+        provide { bloodwright.Wire.Connect(kitesurf()), bloodwright.Browser.Live } {
+            bloodwright.expect_ok(try {
+                let context = bloodwright.new_context()?
+                let page = context.new_page()?
+                page.set_content("<title>Lamps</title><label>Name <input id=name value=old></label><button onclick=\"this.textContent = 'Hello ' + document.querySelector('#name').value\">Send</button>")?
+                assert page.title()? == "Lamps"
+                page.by_label("Name").fill("Ada")?
+                page.by_role("button").named("Send").click()?
+                page.by_role("button").expect(.Text("Hello Ada"))?
+                page.by_label("Name").clear()?
+                assert page.locator("#name").value()? == ""
+                assert page.screenshot()?.bytes.len() > 100
+                context.close()?
+            })?
+        }
+    }
+}
+
+@tag("kitesurf")
+test "what Bloodwright works around in Kitesurf" {
+    provide { std.sys.Host } {
+        provide { bloodwright.Wire.Connect(kitesurf()), bloodwright.Browser.Live } {
+            bloodwright.expect_ok(try {
+                // It has no name for its default context.
+                let context = bloodwright.default_context()?
+                let page = context.new_page()?
+                page.set_content("<input id=mail type=email value=old@example.test><input id=count type=number value=5><div style='height: 3000px'></div>")?
+                // It types behind what is selected in such fields.
+                for (field, text) in [("#mail", "ada@example.test"), ("#count", "7"), ("#mail", "")] {
+                    page.locator(field).fill(text)?
+                    assert page.locator(field).value()? == text
+                }
+                // It names the element in a shadow root as the active one of the document, and none in the root.
+                page.run("const host = document.createElement('div'); host.attachShadow({ mode: 'open' }).innerHTML = '<label>Guest <input></label>'; document.body.prepend(host)")?
+                page.by_label("Guest").fill("Ada")?
+                assert page.by_label("Guest").value()? == "Ada"
+                // It has no `visualViewport`.
+                assert page.screenshot(bloodwright.ShotOptions { full_page: true })?.decode()?.height() > 3000
+                page.run("console.log('mine')")?
+                page.wait_for_console("mine")?
+                assert [message.text.clone() for message in page.console_messages()?] == ["mine"]
+                page.pause()?
+                context.close()?
+            })?
+        }
+    }
+}
+
+@tag("kitesurf")
+test "a frame in Kitesurf is read, and takes no mouse and no keys" {
+    provide { std.sys.Host } {
+        provide { bloodwright.Wire.Connect(kitesurf()), bloodwright.Browser.Live } {
+            bloodwright.expect_ok(try {
+                let context = bloodwright.new_context()?
+                let page = context.new_page()?
+                page.route("http://shop.test/", .Fulfill { status: 200, content_type: "text/html", body: "<b onmousedown='window.down = true' onmouseup='window.down = false'>Coin</b><iframe src='http://bank.test/'></iframe>" })?
+                page.route("http://bank.test/", .Fulfill { status: 200, content_type: "text/html", body: "<button onclick=\"this.textContent = 'paid'\">Pay</button><input><input type=email value=old@bank.test><script>window.ready = true</script>" })?
+                page.goto("http://shop.test/")?
+                let bank = page.frame_locator("iframe")
+                bank.by_role("button").expect(.Text("Pay"))?
+                let field = bank.locator("input").first()
+                for said in [refusal(try bank.by_role("button").click()), refusal(try field.fill("1")), refusal(try field.press("a")), refusal(try bank.locator("[type=email]").fill("new@bank.test")), refusal(try page.locator("b").drag_to(bank.by_role("button")))] {
+                    assert said.contains("Kitesurf does not pass the mouse and the keys on to frames")
+                }
+                assert bank.locator("[type=email]").value()? == "old@bank.test"
+                assert !page.eval<bool>("window.down")?
+                bank.by_role("button").dispatch_event("click")?
+                bank.by_role("button").expect(.Text("paid"))?
+                context.close()?
+            })?
+        }
+    }
+}
+
+@tag("kitesurf")
+test "what Kitesurf would silently leave out is an error" {
+    provide { std.sys.Host } {
+        provide { bloodwright.Wire.Connect(kitesurf()), bloodwright.Browser.Live } {
+            bloodwright.expect_ok(try {
+                let context = bloodwright.new_context()?
+                let page = context.new_page()?
+                page.set_content("<input type=file>")?
+                let ignored = "Kitesurf takes this command and does nothing"
+                assert refusal(try context.set_offline(true)).ends_with(ignored)
+                assert refusal(try context.set_geolocation(.Some(bloodwright.Geolocation { latitude: 1.0, longitude: 2.0 }))).ends_with(ignored)
+                // What was refused is not kept for the next page.
+                context.new_page()?.close()?
+                assert !bloodwright.has_windows()?
+                assert refusal(try context.grant_permissions([.Geolocation])).ends_with(ignored)
+                assert refusal(try page.start_js_coverage()).ends_with(ignored)
+                let german = bloodwright.new_context_with(bloodwright.ContextOptions { locale: "de-DE" })?
+                assert refusal(try german.new_page()).ends_with(ignored)
+                context.close()?
+            })?
+        }
+    }
+}

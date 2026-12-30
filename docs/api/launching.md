@@ -98,6 +98,20 @@ Connects as `Wire.Connect` does, with options.
 provide { std.sys.Host, bloodwright.Wire.ConnectWith("ws://127.0.0.1:9222/devtools/browser/abc", bloodwright.ConnectOptions { timeout_ms: 2_000 }), bloodwright.Browser.Live } { let v = bloodwright.version()? }
 ```
 
+### Wire.Remote
+
+Connects to a browser on another machine, by its `wss://` address. The certificate of the server must be good. The browser keeps running afterwards.
+
+`Wire.Remote(endpoint: str, options: RemoteOptions)`
+
+```blood
+provide { std.sys.Host, bloodwright.Wire.Remote("wss://browsers.example.com/devtools/browser", bloodwright.RemoteOptions { headers: [("Authorization", "Bearer secret")] }), bloodwright.Browser.Live } { let v = bloodwright.version()? }
+```
+
+Files are not carried between the machines. `set_input_files` would name files on the disk of that browser, so use `set_input_file_data`. Downloads are saved there too, and `save_as` cannot reach them.
+
+[Use Kitesurf](../guides/kitesurf.md) shows it with the browsers of Cloudflare.
+
 ### Wire.Usual
 
 `Wire.Auto` without options, which is what `ChromeTest` has.
@@ -237,6 +251,20 @@ How `Wire.ConnectWith` connects.
 let options = bloodwright.ConnectOptions { slow_mo_ms: 100 }
 ```
 
+### RemoteOptions
+
+How `Wire.Remote` connects. Printed, it shows the names of the headers and not their values.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `headers` | `Vec<(str, str)>` | `[]` | Sent when the connection is opened, such as `("Authorization", "Bearer ...")`. |
+| `timeout_ms` | `u64` | `30_000` | How long the server may take to accept the connection. |
+| `slow_mo_ms` | `u64` | `0` | As in `LaunchOptions`. |
+
+```blood
+let options = bloodwright.RemoteOptions { headers: [("Authorization", "Bearer secret")], timeout_ms: 60_000 }
+```
+
 ### Proxy
 
 A proxy for the whole browser, or for one context.
@@ -272,6 +300,16 @@ The browser that Bloodwright drives: `chromium`.
 
 ```blood
 let name = bloodwright.browser_name()
+```
+
+### has_windows
+
+`has_windows() -> bool`
+
+Whether a person can see the pages. Chrome without a window, Blood Browser and Kitesurf have none.
+
+```blood
+let visible = bloodwright.has_windows()?
 ```
 
 ### chrome_path

@@ -262,6 +262,9 @@ priv fn live_call(
     send_along(mux, session, method, params)?
     let place = find_spot(mux, session)
     if !place.frame.is_empty() && !place.known { fail .Protocol { method: method.clone(), detail: FRAME_DETACHED } }
+    if !place.frame.is_empty() && cdp_is_input(method) && is_kitesurf(mux, session)? {
+        fail .Protocol { method: method.clone(), detail: NO_INPUT_IN_FRAMES }
+    }
     // Where the command goes and what it says there. `framed`: its failures are those of a frame.
     let (to, said, framed): (str, str, bool) = if place.frame.is_empty() { (session.clone(), params.clone(), false) } else {
         match cdp_home(method) {
@@ -286,7 +289,11 @@ priv fn live_call(
     }
     let reply = try page_call(mux, to, method, said, timeout_ms, true, { request => handler(request) })
     if tracing { trace_reply(mux, method, reply) }
-    if framed { in_frame(move reply)? } else { reply? }
+    let result = if framed { in_frame(move reply)? } else { reply? }
+    if result == "{}" && cdp_kitesurf_ignores(method, params) && is_kitesurf(mux, "$session${cdp_context_in(params)}")? {
+        fail .Protocol { method: method.clone(), detail: "Kitesurf takes this command and does nothing" }
+    }
+    result
 }
 
 /// When the process of a frame ends, the frame can go on in another one. So that is told as a
@@ -384,7 +391,7 @@ priv fn frame_is_at(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, held: 
 {
     let ask = cdp_metrics_command(held.holder)
     let metrics = plain_call(mux, held.holder, ask.method, ask.params, COMMAND_TIMEOUT_MS)?
-    let from_window = is_blood_browser(mux)?
+    let from_window = cdp_names_blood_browser(revision_of(mux)?)
     let hit = try { cdp_hit_command(held.holder, metrics, x, y, from_window)? } catch { bad => fail unexpected_reply(ask.method, bad) }
     let found: str = match try plain_call(mux, held.holder, hit.method, hit.params, COMMAND_TIMEOUT_MS) {
         .Ok(found) => found,
@@ -396,14 +403,18 @@ priv fn frame_is_at(mux: std.sync.Shared<std.sync.Mutex<Mux>>, page: str, held: 
     same || std.sync.Shared.with_mutex(mux) { mut m => life_is_within(m.life, page, frame, held.frame) }
 }
 
-/// Whether the browser is Blood Browser. It is asked once.
-priv fn is_blood_browser(mux: std.sync.Shared<std.sync.Mutex<Mux>>) -> bool needs { Wire, std.sys.Clock } fails { Error } {
-    let told = std.sync.Shared.with_mutex(mux) { mut m => m.life.is_blood_browser }
-    if told is .Some(known) { return known }
+/// The browsers other than Chrome tell what they are in their revision. It is asked once.
+priv fn revision_of(mux: std.sync.Shared<std.sync.Mutex<Mux>>) -> str needs { Wire, std.sys.Clock } fails { Error } {
+    let told = std.sync.Shared.with_mutex(mux) { mut m => m.life.revision.clone() }
+    if told is .Some(known) { return known.clone() }
     let ask = cdp_version_command()
-    let found = cdp_names_blood_browser(plain_call(mux, ask.session, ask.method, ask.params, COMMAND_TIMEOUT_MS)?)?
-    std.sync.Shared.with_mutex(mux) { mut m => m.life.is_blood_browser = .Some(found) }
+    let found = cdp_revision(plain_call(mux, ask.session, ask.method, ask.params, COMMAND_TIMEOUT_MS)?)?
+    std.sync.Shared.with_mutex(mux) { mut m => m.life.revision = .Some(found.clone()) }
     found
+}
+
+priv fn is_kitesurf(mux: std.sync.Shared<std.sync.Mutex<Mux>>, id: str) -> bool needs { Wire, std.sys.Clock } fails { Error } {
+    cdp_can_be_kitesurf(id) && cdp_names_kitesurf(revision_of(mux)?)
 }
 
 /// One command of the library's own, on the way to the command of a test. It leaves the questions

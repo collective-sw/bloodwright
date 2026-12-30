@@ -21,7 +21,7 @@ priv struct Grant { origin: str, permissions: Vec<Permission> }
 
 priv enum ContextChange {
     PageOpened(str),
-    Geolocation(Option<Geolocation>),
+    Geolocation(Option<Option<Geolocation>>),
     /// Adds to what the site may do already.
     Granted(Grant),
     GrantsGone,
@@ -36,7 +36,7 @@ priv enum ContextChange {
 priv fn change_context(mut c: ContextState, move change: ContextChange) {
     match move change {
         .PageOpened(session) => c.pages.push(session),
-        .Geolocation(place) => { c.geolocation = .Some(place) },
+        .Geolocation(said) => { c.geolocation = said },
         .Granted(grant) => {
             for i in 0..c.granted.len() {
                 if c.granted[i].origin != grant.origin { continue }

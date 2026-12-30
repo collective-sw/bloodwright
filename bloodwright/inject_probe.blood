@@ -117,7 +117,8 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
     for (let at = el; at; at = at.getRootNode().host) { const found = at.closest(css); if (found) return found; }
     return null;
   };
-  const focusedIn = el => el.getRootNode().activeElement;
+  // Kitesurf knows it only by the document, which there names the element in the shadow root itself.
+  const focusedIn = el => { const root = el.getRootNode(), top = root.activeElement; return top === null && root.host && el === el.ownerDocument.activeElement ? el : top; };
   // Whether `a` comes before `b`, with a host before what is in it, and that before its children.
   const inOrder = (a, b) => {
     const pathOf = el => { const path = [el]; for (let host = el; (host = host.getRootNode().host);) path.unshift(host); return path; };
@@ -438,7 +439,9 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
       window[Symbol.for("bloodwright.frame")] = frame;
       stop({ state: "another site", element: nameOf(frame), detail: String(done) });
     }
-    return frame.contentDocument.documentElement;
+    const top = frame.contentDocument.documentElement;
+    if (top && !top.getRootNode) no("is a frame whose elements Kitesurf does not lay out; read it with eval on its Frame");
+    return top;
   };
   const byRole = (scopes, name, hidden) => {
     const role = about.known(name);

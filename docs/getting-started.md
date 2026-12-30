@@ -7,7 +7,7 @@ In this guide you install Bloodwright, write a test of a small page and run it i
 You need:
 
 - **Blood 0.0.23.** Bloodwright is pinned to exactly this version.
-- **Chrome or `chrome-headless-shell`.** The second starts faster. Bloodwright does not download a browser. You can also use [Blood Browser](guides/blood-browser.md).
+- **Chrome or `chrome-headless-shell`.** The second starts faster. Bloodwright does not download a browser. You can also use [Blood Browser](guides/blood-browser.md) or [Kitesurf](guides/kitesurf.md).
 - **Linux, or macOS on Apple silicon.** Windows is not supported.
 
 On Linux, run the tests as an ordinary user. Chrome refuses to start as root.

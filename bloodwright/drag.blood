@@ -83,6 +83,7 @@ priv fn drag_from(l: Locator, wait: Wait, mut to_wait: Wait, from: Probe, to_js:
     }
     let r = try {
         let to = wait_ready(mut to_wait, l.session, to_js)?
+        refuse_input_in_frame(wait, to.session)?
         if is_in_frame(to.session) { show_in_window(to.session, to.x ?? 0.0, to.y ?? 0.0)? }
         let (dx, dy) = window_corner(to.session)?
         MouseAt { x: (to.x ?? 0.0) + dx, y: (to.y ?? 0.0) + dy, ..held }
