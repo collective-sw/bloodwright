@@ -45,6 +45,14 @@ priv fn page_time(p: Page) -> u64 needs { Browser } {
     if p.chosen { p.timeout_ms } else { time_or(Browser.times(p.session).timeout_ms, p.timeout_ms) }
 }
 
+/// How long to wait until a page has told what it has done. One that is busy gets longer than the time that was
+/// chosen for a single action.
+priv fn settle_time(p: Page) -> u64 needs { Browser } {
+    let chosen: Option<u64> = if p.chosen { .Some(p.timeout_ms) } else { Browser.times(p.session).timeout_ms }
+    let .Some(ms) = chosen else { return COMMAND_TIMEOUT_MS }
+    if ms == 0 || ms > COMMAND_TIMEOUT_MS { COMMAND_TIMEOUT_MS } else { std.num.max(ms, DEFAULT_TIMEOUT_MS) }
+}
+
 priv fn load_time(p: Page) -> u64 needs { Browser } {
     if p.chosen_load { p.navigation_ms } else { time_or(Browser.times(p.session).load_ms, p.navigation_ms) }
 }

@@ -76,7 +76,7 @@ fn use_store(mut d: Desk, mut r: Reply, store: str, word: str, call: ItemCall) n
     match word {
         "list" => {
             let items = page.eval<Vec<Vec<str>>>("Object.entries($store)")?
-            r.results.push(if items.is_empty() { "No $store items found" } else { std.text.join(["${item[0]}=${item[1]}" for item in items], "\n") })
+            r.results.push(if items.is_empty() { "No $store items found" } else { std.text.join(["${item[0]}=${item[1]}" for item in items if item.len() == 2], "\n") })
         },
         "get" => {
             let value = page.eval<Option<str>>("$store.getItem($key)")?
@@ -107,13 +107,22 @@ const ABORTS: Vec<(str, bloodwright.AbortReason)> = [
     ("connectionreset", .ConnectionReset), ("internetdisconnected", .InternetDisconnected), ("namenotresolved", .NameNotResolved), ("timedout", .TimedOut),
 ]
 
-fn set_route(mut d: Desk, mut r: Reply, call: RouteCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+fn set_route(mut d: Desk, mut r: Reply, asked: RouteCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let call = RouteCall { pattern: own_pattern(asked.pattern), ..asked.clone() }
     let reply = read_reply(call)?
     if d.routes.any({ one => one.pattern == call.pattern }) { d.context.unroute(call.pattern)? }
     d.context.route(call.pattern, reply)?
     d.routes.retain({ one => one.pattern != call.pattern })
     d.routes.push(call.clone())
     r.results.push("Route added for pattern: ${call.pattern}")
+}
+
+/// The library takes a route back by its pattern as it is written. The patterns of `limit_origins` end in three
+/// stars, which mean the same as two, and those of a call do not. So no call can take a limit back.
+fn own_pattern(pattern: str) -> str {
+    let end = pattern.len()
+    while pattern[0..end].ends_with("***") { end -= 1 }
+    pattern[0..end].clone()
 }
 
 fn read_reply(call: RouteCall) -> bloodwright.Reply fails { Refused } {
@@ -155,7 +164,8 @@ fn list_routes(d: Desk, mut r: Reply) {
 }
 
 fn remove_routes(mut d: Desk, mut r: Reply, call: UnrouteCall) needs { bloodwright.Browser } fails { bloodwright.Error } {
-    let gone = [one.pattern.clone() for one in d.routes if call.pattern.is_empty() || one.pattern == call.pattern]
+    let wanted = own_pattern(call.pattern)
+    let gone = [one.pattern.clone() for one in d.routes if wanted.is_empty() || one.pattern == wanted]
     for pattern in gone { d.context.unroute(pattern)? }
     d.routes.retain({ one => !gone.contains(one.pattern) })
     r.results.push("Removed ${gone.len()} route(s)${if call.pattern.is_empty() { "" } else { " for pattern: ${call.pattern}" }}")

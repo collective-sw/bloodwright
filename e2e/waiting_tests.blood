@@ -316,6 +316,34 @@ test "after a crash every call fails at once, and the page can still be closed" 
 }
 
 @tag("chrome")
+test "a page says whether it answers, and one that hangs holds up nobody else" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        let other = context.new_page()?
+        assert page.condition()? == .Ready
+        page.run("console.log('before'); setTimeout(() => { const end = Date.now() + 4000; while (Date.now() < end); }, 20)")?
+        bloodwright.Browser.pause(100)?
+        let started = bloodwright.Browser.now_ms()
+        assert page.clone().with_timeout(200).condition()? == .Hangs
+        assert context.pages()?.len() == 2 && !page.is_closed()? && page.console_messages()?.len() == 1
+        context.set_extra_http_headers([("X-A", "b")])?
+        assert other.eval<u64>("1")? == 1
+        assert message(try page.run("1")).contains("the page does not respond")
+        assert bloodwright.Browser.now_ms() - started < 3_000
+        // It goes on in the end.
+        assert page.condition()? == .Ready
+        assert page.eval<u64>("1")? == 1
+
+        assert (try page.goto("chrome://crash")).is_err()
+        assert page.condition()? == .Crashed && page.open_dialog()?.is_none()
+        page.clone().close()?
+        assert page.condition()? == .Closed && other.condition()? == .Ready
+        context.close()?
+    }
+}
+
+@tag("chrome")
 test "a page that closes itself while it loads ends the wait for it at once" {
     provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
         let context = bloodwright.new_context()?

@@ -96,6 +96,10 @@ fn Files.shown(f: Files, path: str) -> str {
     if rest.contains("/") || rest.starts_with(".") { rest } else { "./$rest" }
 }
 
+/// A name of a file can have 255 bytes, and a number may have to go into it.
+const LONGEST_START: u64 = 120
+const LONGEST_ENDING: u64 = 20
+
 /// The name that a server gives to a download, without what could lead somewhere else: its start and its ending.
 fn safe_name(name: str) -> (str, str) {
     let kept: Vec<str> = []
@@ -109,5 +113,6 @@ fn safe_name(name: str) -> (str, str) {
     if clean.is_empty() { return ("download", "") }
     let at = clean.len()
     while at > 0 && clean.byte(at - 1) != '.' { at -= 1 }
-    if at <= 1 { (clean.clone(), "") } else { (clean[0..at - 1].clone(), clean[at - 1..clean.len()].clone()) }
+    let cut = if at <= 1 || clean.len() - at >= LONGEST_ENDING { clean.len() } else { at - 1 }
+    (clean[0..std.num.min(cut, LONGEST_START)].clone(), clean[cut..clean.len()].clone())
 }

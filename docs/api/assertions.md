@@ -485,7 +485,7 @@ let tree = page.aria_snapshot()?
 - `Page.snapshot_with_refs(options: RefSnapshotOptions?) -> RefSnapshot`
 - `RefSnapshot.locator(ref: str) -> Option<Locator>`
 
-The page and its frames as a tree for a reader that cannot see it, such as a language model. Each element that can be acted on has a ref such as `e12`, and `locator` finds the element again. It keeps its ref for as long as its document is there.
+The page and its frames as a tree for a reader that cannot see it, such as a language model. Each element that can be acted on has a ref such as `e12`, and `locator` finds the element again. It keeps its ref for as long as its document is there. A frame that does not answer within 2 seconds is left empty.
 
 ```blood
 let seen = page.snapshot_with_refs()?

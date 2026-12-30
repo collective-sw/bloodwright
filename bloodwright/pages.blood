@@ -87,7 +87,11 @@ pub fn Page.request_gc(p: Page) needs { Browser } fails { Error } { cdp_collect_
 
 /// The open pages of the context, oldest first, with the pop ups among them.
 pub fn Context.pages(c: Context) -> Vec<Page> needs { Browser } fails { Error } {
-    settle_context(c)?
+    for page in Browser.pages(c.id) {
+        // One that hangs is open too.
+        if (try settle_any(page)) is .Err(e) { if !(e is .Timeout { .. }) { fail e.clone() } }
+    }
+    let _ = cdp_version()?
     Browser.pages(c.id)
 }
 

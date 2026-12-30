@@ -16,8 +16,8 @@ struct Inbox {
     polls: bool,
     /// The calls that no one has begun with.
     calls: Vec<mcp.Tool.Call>,
-    /// The last call that the client does not want any more.
-    dropped: Option<mcp.CallId>,
+    /// The calls that the client does not want any more, since the last answer.
+    dropped: Vec<mcp.CallId>,
     /// Whether the client is gone.
     ended: bool,
 }
@@ -26,7 +26,7 @@ fn open_inbox(move session: mcp.Session) -> Inbox needs { std.sys.Poll } fails {
     let framer = mcp.LineFramer.new(session.max_message_bytes())?
     let poller = std.sys.Poll.open()?
     let polls = (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))).is_ok()
-    Inbox { session: move session, framer: move framer, poller: move poller, polls, calls: [], dropped: .None, ended: false }
+    Inbox { session: move session, framer: move framer, poller: move poller, polls, calls: [], dropped: [], ended: false }
 }
 
 /// Reads what the client has sent, and waits so long for it. `None`: until there is something.
@@ -65,7 +65,7 @@ fn take_message(mut i: Inbox, line: std.bytes.Bytes) {
         .Some(.CallTool(call)) => i.calls.push(call.clone()),
         .Some(.Cancelled { call: .Some(id), .. }) => {
             i.calls.retain({ one => one.id != id })
-            i.dropped = .Some(id)
+            i.dropped.push(id)
         },
         _ => {},
     }
@@ -92,6 +92,7 @@ fn Inbox.send(mut i: Inbox) needs { std.sys.Stdio } fails { std.sys.IoError } {
 
 fn Inbox.answer(mut i: Inbox, id: mcp.CallId, move result: mcp.Tool.Result) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let _ = i.session.reply_tool(id, move result)
+    i.dropped = []
     i.send()?
 }
 

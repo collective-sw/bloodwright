@@ -52,7 +52,7 @@ fn hear_notes(mut d: Desk, mut inbox: Inbox, id: mcp.CallId, sheet: Sheet, mut r
     needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { bloodwright.Error, std.sys.IoError }
 {
     while !sheet.page.is_closed()? {
-        if inbox.ended || inbox.dropped == .Some(id) { r.results.push("Annotation cancelled."); break }
+        if inbox.ended || inbox.dropped.contains(id) { r.results.push("Annotation cancelled."); break }
         if sheet.notice()? is .Some(notice) {
             if !notice.sent || (notice.marks.is_empty() && notice.words.is_empty()) { break }
             let picture = lost_or_none(try sheet.picture())? ?? []

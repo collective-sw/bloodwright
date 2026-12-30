@@ -34,6 +34,36 @@ test "the name of a download leads nowhere else" {
     assert start == "-bersicht-1" && ending == ".pdf"
 }
 
+test "a long name of a download is cut" {
+    let (start, ending) = safe_name("${"a".repeat(400)}.txt")
+    assert start == "a".repeat(120) && ending == ".txt"
+    let (all, none) = safe_name("a.${"b".repeat(400)}")
+    assert all.len() == 120 && none == ""
+}
+
+fn address_of(url: str) -> str { try { checked_address(url, false)? } catch { Refused { why } => why.clone() } }
+
+test "an address is taken as the browser takes it" {
+    assert address_of(" shop.test/a\n") == "https://shop.test/a"
+    assert address_of("localhost:3000") == "http://localhost:3000"
+    assert address_of("shop.test:8080/x") == "https://shop.test:8080/x"
+    assert address_of("shop.test/?to=ftp://x") == "https://shop.test/?to=ftp://x"
+    for right in ["http://a.test/", "HTTPS://a.test/", "about:blank", "data:text/html,<p>a  b", "chrome://version"] { assert address_of(right) == right }
+    for file in ["file:///a", "FILE:///a", " file:///a", "\u{1}file:///a", "fi\tle:///a", "f\r\nile:///a", "view-\nsource:file:///a", "filesystem:file:///a"] {
+        assert address_of(file).contains("protocol is blocked")
+        assert checked_address(file, true)?.lower().contains("file:///a")
+    }
+    assert address_of("gopher://a.test/").contains("is no protocol that this browser opens")
+}
+
+test "no pattern of a call is that of a limit" {
+    for origin in ["https://a.test", "a.test", "http://localhost:*/"] {
+        let limit = origin_pattern(origin)
+        assert limit.ends_with("/***") && own_pattern(limit) != limit && own_pattern(limit).ends_with("/**")
+    }
+    assert own_pattern("***") == "**" && own_pattern("*****") == "**" && own_pattern("**/api/*") == "**/api/*" && own_pattern("") == ""
+}
+
 test "paths are told from the folder of the server" {
     let f = Files { work: "/w", output: "/w/.bloodwright-mcp", own_output: true, any: false }
     assert f.shown("/w/a.png") == "./a.png" && f.shown("/w/.bloodwright-mcp/a.png") == ".bloodwright-mcp/a.png"

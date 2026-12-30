@@ -4,6 +4,7 @@ namespace mcp_server
 
 fn navigate(mut d: Desk, mut r: Reply, url: str) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
     let address = checked_address(url, d.o.any_file)?
+    if d.here() is .Some(i) && !(d.tabs[i].condition is .Ready) { d.replace_tab(i)? }
     let page = d.page()?
     open_address(d, page, address)?
     r.showing = .Changes
@@ -24,17 +25,36 @@ fn open_address(d: Desk, page: bloodwright.Page, address: str) needs { bloodwrig
     let _ = lost_or_none(try page.clone().with_timeout(REQUESTS_MS).wait_for_load_state(.Load))?
 }
 
+/// These show files of this computer.
+const FILE_SCHEMES: Vec<str> = ["file", "view-source", "filesystem"]
+const PAGE_SCHEMES: Vec<str> = ["http", "https", "about", "data", "blob", "chrome"]
+
 /// The address that is meant. "localhost:3000" and "shop.test" are servers.
 fn checked_address(url: str, any_file: bool) -> str fails { Refused } {
-    let address = url.trim().clone()
+    let address = as_the_browser_reads(url)
     if address.is_empty() { fail Refused { why: "The address is empty." } }
     let low = address.lower()
-    if !any_file && ["file:", "view-source:", "filesystem:"].any({ start => low.starts_with(start) }) {
-        let scheme = low.split(":")[0].clone()
+    let end = low.find(":") ?? 0
+    let scheme = if low[0..end].contains("/") || low[0..end].contains("?") { "" } else { low[0..end].clone() }
+    if FILE_SCHEMES.contains(scheme) {
+        if any_file { return address }
         fail Refused { why: "Access to \"$scheme:\" protocol is blocked. Attempted URL: \"$address\"" }
     }
-    if low.contains("://") || ["about:", "data:", "blob:", "chrome:", "file:", "view-source:"].any({ start => low.starts_with(start) }) { return address }
+    if PAGE_SCHEMES.contains(scheme) { return address }
+    if !scheme.is_empty() && low[end..low.len()].starts_with("://") { fail Refused { why: "\"$scheme:\" is no protocol that this browser opens. Attempted URL: \"$address\"" } }
     if low.starts_with("localhost") || low.starts_with("127.") || low.starts_with("[::1]") { "http://$address" } else { "https://$address" }
+}
+
+/// A browser drops control characters and spaces around an address, and tabs and line breaks anywhere in it. So
+/// "fi\nle:" is "file:" to it.
+fn as_the_browser_reads(url: str) -> str {
+    let start: u64 = 0
+    let end = url.len()
+    while start < end && url.byte(start) <= 32 { start += 1 }
+    while end > start && url.byte(end - 1) <= 32 { end -= 1 }
+    let kept = url[start..end].clone()
+    for dropped in ["\t", "\n", "\r"] { kept = kept.replace(dropped, "").clone() }
+    kept
 }
 
 fn navigate_back(mut d: Desk, mut r: Reply) needs { bloodwright.Browser } fails { bloodwright.Error } {
@@ -64,7 +84,7 @@ fn manage_tabs(mut d: Desk, mut r: Reply, call: TabsCall) needs { bloodwright.Br
             if call.index.is_none() { fail Refused { why: "Tab index is required" } }
             if index >= d.tabs.len() { fail Refused { why: "Tab $index not found" } }
             d.current = d.tabs[index].page.id()
-            d.tabs[index].page.bring_to_front()?
+            if d.tabs[index].condition is .Ready { d.tabs[index].page.bring_to_front()? }
         },
         "close" => {
             if index >= d.tabs.len() { fail Refused { why: "Tab $index not found" } }
@@ -72,6 +92,7 @@ fn manage_tabs(mut d: Desk, mut r: Reply, call: TabsCall) needs { bloodwright.Br
             let was_current = page.id() == d.current
             // An open dialog holds the page, which could not close.
             if page.open_dialog()?.is_some() { page.answer_dialog(.Dismiss)? }
+            d.take_downloads(index)?
             page.clone().close()?
             // The client knows of this one, so it is no news.
             d.tabs.retain({ tab => tab.page.id() != page.id() })
@@ -241,6 +262,9 @@ fn answer_dialog(mut d: Desk, mut r: Reply, call: DialogCall) needs { bloodwrigh
 /// The longest that a call waits, whatever it asks for.
 const MOST_SECONDS: f64 = 30.0
 
+/// What browser_wait_for waits for. Without a page it is only the time.
+struct Wait { page: Option<bloodwright.Page>, text: str, text_gone: str, ms: u64, told: str }
+
 fn wait_for(mut d: Desk, mut r: Reply, call: WaitCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
     let asked = call.time ?? 0.0
     if !(asked >= 0.0) { fail Refused { why: "The time to wait cannot be negative" } }
@@ -248,33 +272,60 @@ fn wait_for(mut d: Desk, mut r: Reply, call: WaitCall) needs { bloodwright.Brows
     let seconds = if asked > MOST_SECONDS { MOST_SECONDS } else { asked }
     r.showing = .Changes
     let ms = (seconds * 1000.0).to_u64()
-    if call.text.is_empty() && call.text_gone.is_empty() {
-        bloodwright.Browser.pause(ms)?
-        r.code.push("page.wait_ms($ms)?")
-        r.results.push(if asked > MOST_SECONDS { "Waited for ${decimal(seconds)} seconds (requested ${decimal(asked)}, maximum is $MOST_SECONDS)" } else { "Waited for ${decimal(seconds)} seconds" })
-        return
-    }
-    let page = d.page()?
-    let limit = if ms > 0 { ms } else { d.o.action_ms }
-    let end = bloodwright.Browser.now_ms() + limit
+    let told = if asked > MOST_SECONDS { "Waited for ${decimal(seconds)} seconds (requested ${decimal(asked)}, maximum is $MOST_SECONDS)" } else { "Waited for ${decimal(seconds)} seconds" }
+    let only_time = call.text.is_empty() && call.text_gone.is_empty()
+    let page: Option<bloodwright.Page> = if only_time { .None } else { .Some(d.page()?) }
+    r.wait = .Some(Wait { page, text: call.text.clone(), text_gone: call.text_gone.clone(), ms: if only_time || ms > 0 { ms } else { d.o.action_ms }, told })
+}
+
+/// Waits, and gives the answer to the call. The client is heard meanwhile, and can take the call back.
+fn hear_wait(mut d: Desk, mut inbox: Inbox, id: mcp.CallId, wait: Wait, mut r: Reply) -> str
+    needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { bloodwright.Error, std.sys.IoError }
+{
+    let end = bloodwright.Browser.now_ms() + wait.ms
     loop {
-        if !call.text.is_empty() && is_seen(page, call.text)? {
-            r.code.push("page.by_text(${blood_string(call.text)}).first().wait_for()?")
-            r.results.push("Waited for ${call.text}")
-            return
+        match try wait.is_over(end, mut r) {
+            .Ok(true) => { break },
+            .Ok(false) => {},
+            .Err(e) => {
+                if e is .Closed { fail e.clone() }
+                r.errors.push(e.message())
+                break
+            },
         }
-        if !call.text_gone.is_empty() && !is_seen(page, call.text_gone)? {
-            r.code.push("page.by_text(${blood_string(call.text_gone)}).first().wait_for_hidden()?")
-            r.results.push("Waited for ${call.text_gone}")
-            return
-        }
-        if bloodwright.Browser.now_ms() >= end { break }
-        bloodwright.Browser.pause(REQUEST_LOOK_MS)?
+        if inbox.dropped.contains(id) { r.results.push("The wait was cancelled."); break }
+        inbox.listen(.Some(LISTEN_MS))?
+        bloodwright.Browser.pause(LISTEN_MS)?
     }
+    if !r.errors.is_empty() { r.showing = .Nothing }
+    answer_text(mut d, mut r)?
+}
+
+/// Whether the wait has come to its end, good or bad. Then `r` says which.
+fn Wait.is_over(w: Wait, end: u64, mut r: Reply) -> bool needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let now = bloodwright.Browser.now_ms()
+    let .Some(page) = w.page else {
+        if now < end { return false }
+        r.code.push("page.wait_ms(${w.ms})?")
+        r.results.push(w.told.clone())
+        return true
+    }
+    if !w.text.is_empty() && is_seen(page, w.text)? {
+        r.code.push("page.by_text(${blood_string(w.text)}).first().wait_for()?")
+        r.results.push("Waited for ${w.text}")
+        return true
+    }
+    if !w.text_gone.is_empty() && !is_seen(page, w.text_gone)? {
+        r.code.push("page.by_text(${blood_string(w.text_gone)}).first().wait_for_hidden()?")
+        r.results.push("Waited for ${w.text_gone}")
+        return true
+    }
+    if now < end { return false }
     let wants: Vec<str> = []
-    if !call.text.is_empty() { wants.push("the text \"${call.text}\" to appear") }
-    if !call.text_gone.is_empty() { wants.push("the text \"${call.text_gone}\" to disappear") }
-    fail Refused { why: "Timed out after $limit ms waiting for ${std.text.join(wants, " or ")}" }
+    if !w.text.is_empty() { wants.push("the text \"${w.text}\" to appear") }
+    if !w.text_gone.is_empty() { wants.push("the text \"${w.text_gone}\" to disappear") }
+    r.errors.push("Timed out after ${w.ms} ms waiting for ${std.text.join(wants, " or ")}")
+    true
 }
 
 fn is_seen(page: bloodwright.Page, words: str) -> bool needs { bloodwright.Browser } fails { bloodwright.Error } { page.by_text(words).first().is_visible()? }
@@ -373,7 +424,11 @@ fn drop_on(mut d: Desk, mut r: Reply, call: DropCall) needs { bloodwright.Browse
     d.settle(page, before, if taken is .Err(e) { .Err(e.clone()) } else { .Ok(()) })?
 }
 
+const MOST_CLICKS: u64 = 10
+
 fn mouse_click(mut d: Desk, mut r: Reply, call: ClickAtCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    if call.click_count > MOST_CLICKS { fail Refused { why: "clickCount can be $MOST_CLICKS at most" } }
+    if !(call.delay >= 0.0 && call.delay <= MOST_SECONDS * 1000.0) { fail Refused { why: "The delay must be from 0 to ${MOST_SECONDS * 1000.0} milliseconds" } }
     let options = bloodwright.MouseOptions { button: read_button(call.button)?, click_count: call.click_count, delay_ms: call.delay.to_u64() }
     let page = d.page()?
     r.showing = .Changes

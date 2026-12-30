@@ -36,7 +36,8 @@ priv struct RefFrame { ref: str, line: u64 }
 ///         - button "Pay" [ref=f1e2]
 ///
 /// An element keeps its ref for as long as its document is there, so two snapshots can be compared. An
-/// element that cannot be clicked, because it has no size or lets the mouse through, has none.
+/// element that cannot be clicked, because it has no size or lets the mouse through, has none. A frame that
+/// does not answer within 2 seconds is left empty.
 pub fn Page.snapshot_with_refs(p: Page, options: RefSnapshotOptions = RefSnapshotOptions {}) -> RefSnapshot needs { Browser } fails { Error } {
     trace_call(p.session, "snapshot_with_refs")
     trace_over(try take_ref_snapshot(whole_page(p), options))?
@@ -63,7 +64,8 @@ priv fn is_count(text: str) -> bool { let n: Option<u64> = try std.num.parse_u64
 priv fn take_ref_snapshot(page: Page, options: RefSnapshotOptions) -> RefSnapshot needs { Browser } fails { Error } {
     let frames = number_frames(page)?
     let root = if options.of is .Some(l) { l.clone() } else { whole_document(page) }
-    let lines = ref_lines(page, root, options, frames)?
+    let shown: Vec<str> = []
+    let lines = ref_lines(root, .None, options, frames, mut shown)?
     RefSnapshot { text: std.text.join(lines, "\n"), frames: move frames }
 }
 
@@ -77,23 +79,34 @@ priv fn number_frames(page: Page) -> Vec<RefSpace> needs { Browser } fails { Err
     let inner = [state.clone() for state in Browser.frames(page.session) if !state.parent.is_empty()]
     if inner.is_empty() { return spaces }
     let ids = json_array([json_string(state.id) for state in inner])
-    let numbers = page.eval<Vec<u64>>("(all => $ids.map(id => all.frames[id] ??= ++all.framed))($REF_TABLE_JS(window))")?
+    // A page can have an `Array.prototype.map` of its own.
+    let numbers = page.eval<Vec<u64>>("(all => { const out = []; for (const id of $ids) out[out.length] = all.frames[id] ??= ++all.framed; return out; })($REF_TABLE_JS(window))")?
+    if numbers.len() != inner.len() { fail .Decode { detail: "expected ${inner.len()} numbers of frames, found ${numbers.len()}" } }
+    let end = Browser.now_ms() + FRAMES_WAIT_MS
     for i in 0..inner.len() {
         let prefix = "f${numbers[i]}"
         let document = Page { session: frame_session(page.session, inner[i].id), ..page.clone() }
-        // A frame that is still on its way to its document is left empty.
-        let done = try cdp_run(document.session, "void ($REF_TABLE_JS(window).prefix = \"$prefix\")", COMMAND_TIMEOUT_MS)
+        // A frame that is still on its way to its document, or hangs, is left empty.
+        let wait_ms = std.num.max(end.saturating_sub(Browser.now_ms()), FRAME_WAIT_MS)
+        let done = try cdp_run(document.session, "void ($REF_TABLE_JS(window).prefix = \"$prefix\")", wait_ms)
         if done is .Ok(_) { spaces.push(RefSpace { prefix, frame: inner[i].id.clone(), parent: inner[i].parent.clone(), document }) }
     }
     spaces
 }
 
+/// How long all frames together get to answer, and how long each gets when that is over.
+priv const FRAMES_WAIT_MS: u64 = 2_000
+priv const FRAME_WAIT_MS: u64 = 100
+
 /// Gives the table of refs of a document, from its window.
 priv const REF_TABLE_JS: str = r#"(view => view[Symbol.for("bloodwright.refs")] ??=
   { prefix: "", last: 0, of: new WeakMap(), now: new Map(), frames: {}, framed: 0 })"#
 
-/// The lines for `root`, with those of the frames in it.
-priv fn ref_lines(page: Page, root: Locator, options: RefSnapshotOptions, frames: Vec<RefSpace>) -> Vec<str>
+/// The lines for `root`, with those of the frames in it. `within` is the frame that is read, if that is known.
+///
+/// The document of a frame says itself which frames are in it, and it can lie. So only those count that the
+/// browser knows in it, and each is `shown` once.
+priv fn ref_lines(root: Locator, within: Option<str>, options: RefSnapshotOptions, frames: Vec<RefSpace>, mut shown: Vec<str>) -> Vec<str>
     needs { Browser } fails { Error }
 {
     let depth = if options.depth is .Some(n) { num_field("depth", n) } else { NO_FIELD }
@@ -107,7 +120,7 @@ priv fn ref_lines(page: Page, root: Locator, options: RefSnapshotOptions, frames
         let line = tree.lines[i].clone()
         let kids: Vec<str> = []
         for frame in tree.frames {
-            if frame.line == i { kids = lines_of_frame(page, frame.ref, line, options, frames) }
+            if frame.line == i { kids = lines_of_frame(frame.ref, within, line, options, frames, mut shown) }
         }
         lines.push(if kids.is_empty() { line } else { "$line:" })
         lines.append_move(kids)
@@ -116,27 +129,29 @@ priv fn ref_lines(page: Page, root: Locator, options: RefSnapshotOptions, frames
 }
 
 /// What is in the frame that `line` shows, or nothing.
-priv fn lines_of_frame(page: Page, ref: str, line: str, options: RefSnapshotOptions, frames: Vec<RefSpace>) -> Vec<str>
+priv fn lines_of_frame(ref: str, within: Option<str>, line: str, options: RefSnapshotOptions, frames: Vec<RefSpace>, mut shown: Vec<str>) -> Vec<str>
     needs { Browser }
 {
     let level = (index_of(line, "-") ?? 0) / 2 + 1
     if options.depth is .Some(n) && n < level { return [] }
     let depth: Option<u64> = if options.depth is .Some(n) { .Some(n - level) } else { .None }
-    let .Some(document) = frame_with_ref(page, ref, frames) else { return [] }
+    let .Some(space) = frame_with_ref(ref, within, frames) else { return [] }
+    if shown.contains(space.frame) { return [] }
+    shown.push(space.frame.clone())
     let inner = RefSnapshotOptions { of: .None, depth, boxes: options.boxes }
     // A frame can go, or go on to another document, at any time.
-    let .Ok(inside) = try ref_lines(page, whole_document(document), inner, frames) else { return [] }
+    let .Ok(inside) = try ref_lines(whole_document(space.document), .Some(space.frame.clone()), inner, frames, mut shown) else { return [] }
     ["${"  ".repeat(level)}$one" for one in inside]
 }
 
-/// The document in the `<iframe>` that has this ref.
-priv fn frame_with_ref(page: Page, ref: str, frames: Vec<RefSpace>) -> Option<Page> needs { Browser } {
+/// The frame in the `<iframe>` that has this ref.
+priv fn frame_with_ref(ref: str, within: Option<str>, frames: Vec<RefSpace>) -> Option<RefSpace> needs { Browser } {
     let prefix = ref_prefix(ref) ?? return .None
     for around in frames {
-        if around.prefix != prefix { continue }
+        if around.prefix != prefix || (within is .Some(frame) && frame != around.frame) { continue }
         for space in frames {
             if space.parent != around.frame { continue }
-            if (try ref_of_frame(around.document.session, space.frame)) is .Ok(theirs) && theirs == ref { return .Some(space.document.clone()) }
+            if (try ref_of_frame(around.document.session, space.frame)) is .Ok(theirs) && theirs == ref { return .Some(space.clone()) }
         }
     }
     .None

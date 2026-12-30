@@ -54,6 +54,8 @@ pub struct PageState {
     priv other_buttons: u64 = 0,
     /// The names of the keys that `key_down` holds.
     priv held: Vec<str> = [],
+    /// `Page.condition` got no answer from it.
+    priv hangs: bool = false,
     /// The last one that fits counts.
     priv routes: Vec<Route> = [],
     /// Without its exchanges in a copy that `Browser.page_state` gives. `Browser.exchanges` looks
@@ -181,6 +183,7 @@ pub enum PageChange {
     RawFollowed(Follow),
     Tracing(Option<TracingState>),
     Video(Option<VideoState>),
+    Hangs(bool),
 }
 
 /// What an event says that changes the state of its page.
@@ -286,6 +289,7 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .Recorder(news) => change_recorder(mut s.recorder, move news),
         .DownloadPicked(id) => s.downloads.retain({ one => one.id != id }),
         .Tracing(state) => { s.tracing = state },
+        .Hangs(on) => { s.hangs = on },
         .Video(state) => { s.video = state },
         .Again { id, changes } => {
             for held in s.paused {

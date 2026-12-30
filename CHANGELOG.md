@@ -9,11 +9,13 @@
 - `page.on_dialog(.Ask)` leaves dialogs open until `page.answer_dialog`. `page.open_dialog` gives the one that is open.
 - `context.attach_pages` takes in the tabs that a browser has already.
 - `locator.highlight` takes a style and can leave other highlights in place, and `locator.hide_highlight` takes away its own.
-- `context.set_storage_state`, `page.events_since_navigation`, `page.take_download_start`, `downloading.is_over`, `request.number` and `page.id`.
+- `context.set_storage_state`, `page.events_since_navigation`, `page.take_download_start`, `page.condition`, `downloading.is_over`, `request.number` and `page.id`.
 
 ### Changed
 
 - A file input without a label has the name "Choose File", as in Playwright.
+- A download of a new window that shows nothing is one of the page that has opened the window, as in Playwright. A download goes on when its page is closed.
+- With `with_timeout`, a call such as `page.events` waits for a page that hangs no longer than that time, and at least 5 seconds. It waited 30.
 
 ### Fixed
 

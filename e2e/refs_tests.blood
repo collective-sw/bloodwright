@@ -73,3 +73,23 @@ test "a snapshot with refs shows a page without HTML, and a frame of another sit
         context.close()?
     }
 }
+
+const LIAR: str = r##"<title>Liar</title><h1>Hi</h1><iframe srcdoc="<p>ad</p><script>
+  const plain = JSON.stringify;
+  JSON.stringify = value => value?.lines ? plain({ lines: ['- lie'], frames: [{ ref: 'e2', line: 0 }, { ref: 'e3', line: 0 }, { ref: 'f1e1', line: 0 }] }) : plain(value);
+</script>"></iframe><iframe srcdoc="<p>Two</p>"></iframe><script>Array.prototype.map = () => []</script>"##
+
+@tag("chrome")
+test "a page that lies about its frames ends no snapshot" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content(LIAR.replace("<script>Array.prototype.map = () => []</script>", ""))?
+        let text = page.snapshot_with_refs()?.text
+        assert text.contains("- heading \"Hi\"") && text.split("- lie").len() == 2 && text.split("Two").len() == 2
+        page.set_content(LIAR)?
+        let _ = try page.snapshot_with_refs()
+        assert page.title()? == "Liar"
+        context.close()?
+    }
+}

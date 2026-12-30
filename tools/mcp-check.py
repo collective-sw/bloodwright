@@ -25,8 +25,39 @@ SHOP = """<!doctype html><title>Shop</title><h1>Your cart</h1>
 <a href=/file>Get file</a> <iframe srcdoc="<button onclick='parent.log.textContent = 1234'>Inside</button>"></iframe>"""
 
 
+LINKS = "".join(f"<p><button onclick=\"window.open('{path}')\">{path[1:]}</button></p>" for path in ("/closes", "/file"))
+# Pages that do what a page should not do.
+ODD = {
+    "/links": "<title>Links</title>" + LINKS,
+    "/closes": "<title>Closes</title><button onclick='window.close()'>Close</button>",
+    "/hangs": "<title>Hangs</title><button onclick='setTimeout(() => { while (true); }, 50)'>Loop</button>",
+    "/crashes": "<title>Crashes</title><button onclick='setTimeout(boom, 50)'>Boom</button><script>function boom() { let at = document.body; for (let i = 0; i < 4000; i++) { const next = document.createElement('ul'); at.append(next); at = next } }</script>",
+    "/map": "<title>Map</title><h1>Hi</h1><iframe srcdoc='<p>Inside'></iframe><script>Array.prototype.map = () => []</script>",
+    "/entries": "<title>Entries</title><script>localStorage.a = 1; Object.entries = () => [['a'], ['b', 'c']]</script>",
+    "/around": "<title>Around</title><h1>Hi</h1><iframe src='http://localhost:PORT/liar'></iframe>",
+    "/liar": """<p>ad</p><script>const plain = JSON.stringify; JSON.stringify = value => value?.lines ? '{"lines":["- lie"],"frames":[{"ref":"e3","line":0},{"ref":"e2","line":0}]}' : plain(value)</script>""",
+    "/stuck": "<title>Stuck</title><h1>Hi</h1><iframe src='http://localhost:PORT/loop'></iframe>",
+    "/loop": "<p>ad</p><script>setTimeout(() => { while (true); }, 300)</script>",
+    "/alerts": "<title>Alerts</title><button onclick='alert(1)'>Say</button>",
+}
+
+
 class Site(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path in ODD:
+            self.send_response(200)
+            self.send_header("content-type", "text/html")
+            self.end_headers()
+            return self.wfile.write(ODD[self.path].replace("PORT", str(self.server.server_port)).encode())
+        if self.path in ("/slow", "/long"):
+            self.send_response(200)
+            self.send_header("content-disposition", f'attachment; filename="{"a" * 400 if self.path == "/long" else "slow"}.bin"')
+            self.end_headers()
+            for _ in range(20 if self.path == "/slow" else 1):
+                self.wfile.write(b"x" * 100)
+                self.wfile.flush()
+                time.sleep(0.1)
+            return
         page = {"/": SHOP, "/two": "<title>Two</title><h1>Second</h1>", "/api": "from the server", "/file": "contents"}.get(self.path)
         self.send_response(200 if page else 404)
         self.send_header("content-type", "text/html" if self.path in ("/", "/two") else "text/plain")
@@ -256,6 +287,122 @@ def limits():
         check(" ".join(options) + " is refused", done.returncode == 2 and not done.stdout and "Try bloodwright-mcp --help" in done.stderr, done)
 
 
+def odd_pages():
+    c = Client("odd", "--isolated", "--caps", "storage,vision")
+    told = c.call("navigate", url=URL + "map")
+    check("a page with a map of its own is no harm", "Page Title: Map" in told and "### Page" in c.call("snapshot"), told)
+    c.call("navigate", url=URL + "entries")
+    told = c.call("localstorage_list")
+    check("storage that a page lies about is no harm", "b=c" in told, told)
+    c.call("navigate", url=URL + "around")
+    told = c.call("snapshot")
+    check("a frame that names itself is read once", told.count("- lie") == 1 and "Hi" in told, told)
+    for address in ("fi\tle:///etc/passwd", "\x01file:///etc/passwd", "view-\nsource:file:///etc/passwd", " FILE:///etc/passwd"):
+        told = c.call("navigate", url=address)
+        check(f"{address!r} is a file too", "protocol is blocked" in told, told)
+    told = c.call("mouse_click_xy", x=1, y=1, clickCount=100000000)
+    check("nobody clicks without end", told.startswith("### Error\nclickCount"), told)
+    c.call("navigate", url=URL + "links")
+    c.call("click", target="text=closes")
+    c.call("tabs", action="select", index=1)
+    told = c.call("click", target="text=Close")
+    check("a click that closes its tab has worked", "### Error" not in told and "Current tab was closed" in told and "Page Title: Links" in told, told)
+    told = c.call("click", target="text=file")
+    told += "" if "Downloaded" in told else c.call("snapshot")
+    check("a download in a window of its own is saved", "Downloaded file" in told, told)
+    told = c.call("navigate", url=URL + "long")
+    told += "" if "Downloaded" in told else c.call("wait_for", time=0.5)
+    check("a very long name is cut", "Downloaded file" in told and "### Error" not in told, told)
+    c.call("tabs", action="new", url=URL + "slow")
+    c.call("tabs", action="close")
+    told = c.call("wait_for", time=3)
+    saved = f"{c.folder}/.bloodwright-mcp/slow.bin"
+    check("a download goes on when its tab is closed", "Downloaded file slow.bin" in told and os.path.getsize(saved) == 2000, told)
+    c.call("navigate", url=URL + "alerts")
+    c.call("click", target="text=Say")
+    told = c.call("close")
+    check("an open dialog does not stop close", "### Error" not in told, told)
+    c.end()
+
+
+def lost_tabs():
+    c = Client("lost", "--isolated")
+    c.call("navigate", url=URL + "links")
+    c.call("tabs", action="new", url=URL + "crashes")
+    c.call("click", target="text=Boom")
+    told = c.call("wait_for", time=1)
+    told = c.call("tabs", action="list")
+    check("a crashed tab is listed", "[Crashes]" in told and "[crashed]" in told, told)
+    told = c.call("snapshot")
+    check("and is said to have crashed", "The current tab has crashed" in told, told)
+    told = c.call("navigate", url=URL + "two")
+    check("navigate opens another in its place", "Page Title: Two" in told and "The tab crashed" in told and "Crashes" not in c.call("tabs", action="list"), told)
+    c.call("tabs", action="close")
+    c.call("tabs", action="new", url=URL + "hangs")
+    told = c.call("click", target="text=Loop")
+    check("a tab that hangs is told", "not responding" in told, told)
+    c.call("tabs", action="select", index=0)
+    began = time.time()
+    told = c.call("snapshot")
+    check("the other tabs still work, and at once", "Links" in told and "### Error" not in told and time.time() - began < 2, f"{time.time() - began}s {told}")
+    told = c.call("tabs", action="close", index=1) + c.call("tabs", action="list")
+    check("a tab that hangs can be closed", "Hangs" not in told and "### Error" not in told, told)
+    c.call("navigate", url=URL + "hangs")
+    c.call("click", target="text=Loop")
+    told = c.call("navigate", url=URL + "two")
+    check("navigate opens another tab in place of one that hangs", "Page Title: Two" in told and "did not respond" in told, told)
+    c.call("navigate", url=URL + "hangs")
+    c.call("click", target="text=Loop")
+    began = time.time()
+    check("and the server ends", c.end() == 0 and gone(f"user-data-dir={c.temporary}/", c.temporary) and time.time() - began < 10, time.time() - began)
+
+
+def stuck_frame():
+    # On its own, the headless shell runs the frames of all sites in one process.
+    chrome = f"{WORK}/isolating-headless-shell"
+    with open(chrome, "w") as file:
+        file.write(f'#!/bin/sh\nexec "{CHROME}" --site-per-process "$@"\n')
+    os.chmod(chrome, 0o755)
+    c = Client("stuck", "--isolated", "--executable-path", chrome)
+    c.call("navigate", url=URL + "stuck")
+    time.sleep(0.5)
+    began = time.time()
+    told = c.call("snapshot")
+    check("a frame that hangs is left out", "Hi" in told and time.time() - began < 6, f"{time.time() - began}s {told}")
+    c.end()
+
+
+def heard():
+    c = Client("heard", "--isolated", "--caps", "network", "--allowed-origins", "http://allowed.test")
+    c.call("navigate", url=URL)
+    c.call("route", pattern="**", headers=["X-A: b"])
+    c.call("unroute")
+    told = c.call("navigate", url=URL)
+    check("unroute does not lift the limit of the origins", "ERR_BLOCKED_BY_CLIENT" in told, told)
+    c.call("route", pattern="***", body="<title>Mock</title>", contentType="text/html")
+    told = c.call("navigate", url=URL)
+    check("a route still answers in place of a blocked server", "Page Title: Mock" in told, told)
+    c.call("unroute", pattern="**")
+    told = c.call("navigate", url=URL)
+    check("until it is taken back", "ERR_BLOCKED_BY_CLIENT" in told, told)
+    c.last += 1
+    c.send({"id": c.last, "method": "tools/call", "params": {"name": "browser_wait_for", "arguments": {"time": 20}}})
+    waiting, began = c.last, time.time()
+    c.ask("ping", {})
+    c.send({"method": "notifications/cancelled", "params": {"requestId": waiting}})
+    told = c.call("tabs", action="list")
+    check("the client is heard during a wait, and can end it", "Result" in told and time.time() - began < 5, f"{time.time() - began}s {told}")
+    for number in running(f"^{re.escape(CHROME)}.*user-data-dir={c.temporary}/"):
+        try:
+            os.kill(number, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    time.sleep(1)
+    told = c.call("navigate", url="data:text/html,<title>Back</title>")
+    check("a new browser is told, when the old one went meanwhile", "Page Title: Back" in told and "The tabs from before are gone" in told, told)
+    c.end()
+
+
 def running_browser():
     profile = f"{WORK}/running"
     browser = subprocess.Popen([CHROME, "--remote-debugging-port=0", f"--user-data-dir={profile}", f"{URL}two"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -285,7 +432,7 @@ def part(run):
         check(f"{run.__name__} got to its end", False, repr(bad))
 
 
-parts = [threading.Thread(target=part, args=(run,)) for run in (acts, films, profiles, limits, running_browser)]
+parts = [threading.Thread(target=part, args=(run,)) for run in (acts, films, profiles, limits, odd_pages, lost_tabs, stuck_frame, heard, running_browser)]
 for one in parts:
     one.start()
 for one in parts:

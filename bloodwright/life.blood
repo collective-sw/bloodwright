@@ -762,6 +762,12 @@ priv fn life_origin(l: Life, session: str) -> (str, Option<Page>) {
     (l.pages[i].context.clone(), opener)
 }
 
+/// The page that has opened `session`, while that has shown nothing yet.
+priv fn life_opener_of_empty(l: Life, session: str) -> Option<str> {
+    let .Some(i) = life_page(l, session) else { return .None }
+    if l.pages[i].announced { .None } else { l.pages[i].opener.clone() }
+}
+
 priv fn life_workers(l: Life, source: EventSource) -> Vec<Worker> {
     let found: Vec<Worker> = []
     for kid in l.kids {

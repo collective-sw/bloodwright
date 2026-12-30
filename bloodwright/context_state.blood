@@ -74,6 +74,6 @@ priv fn note_in_context(id: str, move change: ContextChange) needs { Browser } {
 /// setting, and that it is gone is nobody's fault.
 priv fn unless_gone(move r: Result<(), Error>) fails { Error } {
     let .Err(e) = move r else { return }
-    if e is .Protocol { detail, .. } && (detail == PAGE_CLOSED || detail == PAGE_CRASHED) { return }
+    if e is .Protocol { detail, .. } && (detail == PAGE_CLOSED || detail == PAGE_CRASHED || detail == PAGE_HANGS) { return }
     fail e
 }

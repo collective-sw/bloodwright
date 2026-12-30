@@ -30,6 +30,8 @@ struct Reply {
     closes: bool = false,
     /// What the person has to answer first.
     sheet: Option<Sheet> = .None,
+    /// What has to happen first.
+    wait: Option<Wait> = .None,
 }
 
 struct Section { title: str, lines: Vec<str>, fence: str = "" }
@@ -77,7 +79,8 @@ fn finish_reply(mut d: Desk, mut r: Reply) -> str needs { bloodwright.Browser, s
     }
     let modal = d.modal()?
     sections.push(Section { title: "Modal state", lines: modal_lines(modal) })
-    if shows && modal.is_none() && d.here().is_some() { add_snapshot(mut d, mut r, mut sections)? }
+    let answers = d.here() is .Some(i) && d.tabs[i].condition is .Ready
+    if shows && modal.is_none() && answers { add_snapshot(mut d, mut r, mut sections)? }
     sections.push(Section { title: "Events", lines: news })
     let all: Vec<Section> = [
         Section { title: "Error", lines: r.errors.clone() },

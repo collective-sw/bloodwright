@@ -124,12 +124,19 @@ bloodwright-mcp --cdp-endpoint http://127.0.0.1:9222
 
 The model sees the tabs that are open. `browser_close` leaves the browser and its tabs as they are.
 
+## When something goes wrong
+
+- A tab that has crashed or does not answer says so in the list of tabs, and the other tabs go on. `browser_navigate` opens a new tab in its place.
+- If the browser was closed, the next call starts a new one and says that the earlier tabs are gone.
+- The server hears the client while `browser_wait_for` and `browser_annotate` wait, so both can be cancelled. A call that does something in the page comes to its end first.
+
 ## Stay safe
 
 A page can contain text that tries to give the model orders. So:
 
 - The model reads and writes files only in the folder that the server runs in and in the output folder, and it cannot open `file:` addresses. `--allow-unrestricted-file-access` lifts both limits.
-- `--allowed-origins` and `--blocked-origins` help against mistakes. They are no wall against a page that means harm.
+- That folder is usually your project, so the model can also write files there that other programs run, such as `.git/hooks/pre-commit` or `.mcp.json`. Start the server in a folder of its own if a model without supervision uses it.
+- `--allowed-origins` and `--blocked-origins` help against mistakes. No call of the model takes them back, but they are no wall against a page that means harm.
 - `browser_evaluate` runs any JavaScript in the page, with the logins that the browser has. Use `--isolated` for sites that you do not trust.
 
 ## What is different

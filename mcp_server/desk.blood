@@ -20,18 +20,22 @@ struct Desk {
     filming: Option<Filming> = .None,
     /// Whether the video shows where the mouse goes, also without browser_video_show_actions.
     cursor_only: bool = false,
+    /// The downloads that are not over, also those of tabs that are closed.
+    downloads: Vec<bloodwright.Downloading> = [],
     /// Hears what the person does, until browser_stop_recording.
     recorder: Option<bloodwright.CodeRecorder> = .None,
 }
 
 struct Tab {
     page: bloodwright.Page,
+    condition: bloodwright.PageCondition = .Ready,
+    /// Whether its dialogs and file choosers wait for the client.
+    prepared: bool = false,
     header: Header = Header {},
     /// The last snapshot, which gives the refs their meaning.
     snapshot: Option<bloodwright.RefSnapshot> = .None,
     /// The last snapshot of the whole page.
     known: Option<Known> = .None,
-    downloads: Vec<Loading> = [],
     /// What browser_emulate_media has set.
     media: bloodwright.Media = bloodwright.Media {},
     /// What browser_video_show_actions has set.
@@ -41,12 +45,9 @@ struct Tab {
 }
 
 @derive(Eq)
-struct Header { title: str = "", url: str = "about:blank", status: str = "", crashed: bool = false, errors: u64 = 0, warnings: u64 = 0, current: bool = false }
+struct Header { title: str = "", url: str = "about:blank", status: str = "", lost: str = "", errors: u64 = 0, warnings: u64 = 0, current: bool = false }
 
 struct Known { revision: u64, text: str, boxes: bool }
-
-/// A file on its way to `path`.
-struct Loading { file: bloodwright.Downloading, path: str }
 
 /// What the page waits for. Nothing else can be done with it meanwhile.
 enum Modal { Dialog(bloodwright.Dialog), Chooser(bloodwright.FileChooser) }
@@ -69,20 +70,21 @@ fn open_desk(o: Options) -> Desk needs { bloodwright.Browser, std.sys.Fs, std.sy
 /// ones come last.
 fn limit_origins(context: bloodwright.Context, o: Options) needs { bloodwright.Browser } fails { bloodwright.Error } {
     if !o.allowed_origins.is_empty() {
-        context.route("**", .AbortWith(.BlockedByClient))?
+        context.route("***", .AbortWith(.BlockedByClient))?
         for origin in o.allowed_origins { context.route(origin_pattern(origin), .Continue)? }
     }
     for origin in o.blocked_origins { context.route(origin_pattern(origin), .AbortWith(.BlockedByClient))? }
 }
 
-/// "https://shop.test", "http://localhost:*" or only a host.
+/// "https://shop.test", "http://localhost:*" or only a host. `own_pattern` says what the third star is for.
 fn origin_pattern(origin: str) -> str {
     let plain = if origin.ends_with("/") { origin[0..origin.len() - 1].clone() } else { origin.clone() }
-    if plain.contains("://") { "$plain/**" } else { "*://$plain/**" }
+    if plain.contains("://") { "$plain/***" } else { "*://$plain/***" }
 }
 
 /// Takes in tabs that have come, and drops those that are gone.
 fn Desk.sync(mut d: Desk) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    for i in 0..d.tabs.len() { d.look_at(i)? }
     let pages = d.context.pages()?
     let ids = [page.id() for page in pages]
     let place: u64 = 0
@@ -90,16 +92,38 @@ fn Desk.sync(mut d: Desk) needs { bloodwright.Browser } fails { bloodwright.Erro
     if !d.current.is_empty() && !ids.contains(d.current) && place < d.tabs.len() {
         d.news.push("- Current tab was closed: ${d.tabs[place].header.url}")
     }
+    for i in 0..d.tabs.len() { if !ids.contains(d.tabs[i].page.id()) { d.take_downloads(i)? } }
     d.tabs.retain({ tab => ids.contains(tab.page.id()) })
     for page in pages {
         if d.tabs.any({ tab => tab.page.id() == page.id() }) { continue }
-        page.on_dialog(.Ask)?
-        page.catch_file_choosers()?
         d.tabs.push(Tab { page: page.clone() })
+        d.look_at(d.tabs.len() - 1)?
     }
     if !ids.contains(d.current) {
         d.current = if d.tabs.is_empty() { "" } else { d.tabs[if place < d.tabs.len() { place } else { d.tabs.len() - 1 }].page.id() }
     }
+}
+
+/// Asks a tab whether it answers. One that did not before gets less time.
+fn Desk.look_at(mut d: Desk, i: u64) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = d.tabs[i].page.clone()
+    let ms = if d.tabs[i].condition is .Hangs { LOOK_AGAIN_MS } else if page.id() == d.current { std.num.max(d.o.action_ms, LOOK_MS) } else { LOOK_MS }
+    let now = page.clone().with_timeout(ms).condition()?
+    d.tabs[i].condition = now
+    if d.tabs[i].prepared || !(now is .Ready) { return }
+    let set = try { page.on_dialog(.Ask)?; page.catch_file_choosers()? }
+    d.tabs[i].prepared = lost_or_none(move set)?.is_some()
+}
+
+/// Opens a tab in place of one that has crashed or hangs.
+fn Desk.replace_tab(mut d: Desk, i: u64) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let what = if d.tabs[i].condition is .Crashed { "crashed" } else { "did not respond" }
+    d.news.push("- The tab $what, so this is a new one: ${d.tabs[i].header.url}")
+    let old = d.tabs[i].page.clone()
+    d.take_downloads(i)?
+    d.new_tab()?
+    let _ = lost_or_none(try old.clone().close())?
+    d.tabs.retain({ tab => tab.page.id() != old.id() })
 }
 
 /// The place of the current tab in the list.
@@ -138,39 +162,43 @@ fn modal_lines(modal: Option<Modal>) -> Vec<str> {
     }
 }
 
-/// Saves downloads, and gives all news. Each is told once.
-fn Desk.take_news(mut d: Desk) -> Vec<str> needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error, std.sys.IoError } {
-    for i in 0..d.tabs.len() {
-        while d.tabs[i].page.take_download_start()? is .Some(file) {
-            let (start, ending) = safe_name(file.suggested_name)
-            d.news.push("- Downloading file ${file.suggested_name} ...")
-            let path = d.files.free_name(start, ending)?
-            // Holds the name for a second download of the same file.
-            std.sys.write_text(path, "")?
-            d.tabs[i].downloads.push(Loading { file: file.clone(), path })
-        }
-        let running: Vec<Loading> = []
-        for one in d.tabs[i].downloads {
-            if !one.file.is_over() { running.push(one.clone()); continue }
-            let name = one.file.suggested_name.clone()
-            match try save_download(one) {
-                .Ok(_) => d.news.push("- Downloaded file $name to \"${d.files.shown(one.path)}\""),
-                .Err(.Closed { during }) => fail .Closed { during: during.clone() },
-                .Err(e) => {
-                    std.sys.Fs.remove(one.path) ?? ()
-                    d.news.push("- Could not download file $name: ${e.message()}")
-                },
-            }
-        }
-        d.tabs[i].downloads = running
+/// Takes in the downloads that a tab has begun.
+fn Desk.take_downloads(mut d: Desk, i: u64) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    while d.tabs[i].page.take_download_start()? is .Some(file) {
+        d.news.push("- Downloading file ${file.suggested_name} ...")
+        d.downloads.push(file.clone())
     }
+}
+
+/// Saves downloads, and gives all news. Each is told once.
+fn Desk.take_news(mut d: Desk) -> Vec<str> needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    for i in 0..d.tabs.len() { d.take_downloads(i)? }
+    let running: Vec<bloodwright.Downloading> = []
+    for one in std.mem.take(mut d.downloads) {
+        if !one.is_over() { running.push(one.clone()); continue }
+        let name = one.suggested_name.clone()
+        match try save_download(d.files, one) {
+            .Ok(path) => d.news.push("- Downloaded file $name to \"${d.files.shown(path)}\""),
+            .Err(why) => d.news.push("- Could not download file $name: ${why.why}"),
+        }
+    }
+    d.downloads = running
     std.mem.take(mut d.news)
 }
 
-fn save_download(one: Loading) needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
-    let file = one.file.finish()?
-    file.save_as(one.path)?
-    file.delete()?
+/// Gives the path of the file.
+fn save_download(files: Files, one: bloodwright.Downloading) -> str needs { bloodwright.Browser, std.sys.Fs } fails { Refused } {
+    let (start, ending) = safe_name(one.suggested_name)
+    try {
+        let file = one.finish()?
+        let path = files.free_name(start, ending)?
+        file.save_as(path)?
+        file.delete()?
+        path
+    } catch {
+        std.sys.IoError { kind, path } => fail Refused { why: "${kind.message()} $path" },
+        e => fail Refused { why: e.message() },
+    }
 }
 
 /// Looks at every tab. Whether one of them is not as the client knows it.
@@ -186,13 +214,11 @@ fn Desk.read_headers(mut d: Desk) -> bool needs { bloodwright.Browser } fails { 
 
 fn read_header(tab: Tab, current: bool) -> Header needs { bloodwright.Browser } fails { bloodwright.Error } {
     let page = tab.page.clone()
-    let h = Header { current, ..tab.header.clone() }
-    if page.open_dialog()?.is_none() {
-        // A page that hangs or has crashed says neither.
-        let said: Option<Vec<str>> = lost_or_none(try page.clone().with_timeout(LOOK_MS).eval<Vec<str>>("[document.title, location.href]"))?
-        if said is .Some(words) { h.title = words[0].clone(); h.url = words[1].clone() }
+    let h = Header { current, lost: lost_word(tab.condition), ..tab.header.clone() }
+    if h.lost.is_empty() && page.open_dialog()?.is_none() {
+        let said: Option<Vec<str>> = lost_or_none(try page.eval<Vec<str>>("[document.title, location.href]"))?
+        if said is .Some(words) && words.len() == 2 { h.title = words[0].clone(); h.url = words[1].clone() }
     }
-    h.crashed = !page.events_since_navigation(.Crash)?.is_empty()
     h.status = ""
     for event in page.events_since_navigation(.Response)? {
         if event is .Response(response) && response.frame_id() == page.id() && response.request().is_navigation() {
@@ -205,8 +231,13 @@ fn read_header(tab: Tab, current: bool) -> Header needs { bloodwright.Browser } 
     h
 }
 
-/// How long to look at a page that does not answer.
+/// How long to wait for a page that does not answer.
 const LOOK_MS: u64 = 2_000
+const LOOK_AGAIN_MS: u64 = 200
+
+fn lost_word(condition: bloodwright.PageCondition) -> str {
+    match condition { .Crashed => "crashed", .Hangs => "not responding", _ => "" }
+}
 
 /// `None` for any error but the loss of the browser.
 fn lost_or_none<T>(move result: Result<T, bloodwright.Error>) -> Option<T> fails { bloodwright.Error } {
@@ -219,7 +250,7 @@ fn lost_or_none<T>(move result: Result<T, bloodwright.Error>) -> Option<T> fails
 fn page_lines(h: Header) -> Vec<str> {
     let lines = ["- Page URL: ${h.url}"]
     if !h.title.is_empty() { lines.push("- Page Title: ${h.title}") }
-    if h.crashed { lines.push("- Page status: crashed") }
+    if !h.lost.is_empty() { lines.push("- Page status: ${h.lost}") }
     if !h.status.is_empty() { lines.push("- HTTP status: ${h.status}") }
     if h.errors + h.warnings > 0 { lines.push("- Console: ${h.errors} errors, ${h.warnings} warnings") }
     lines
@@ -234,8 +265,8 @@ fn Desk.tab_lines(d: Desk) -> Vec<str> {
 
 fn tab_line(i: u64, h: Header) -> str {
     let current = if h.current { " (current)" } else { "" }
-    let crashed = if h.crashed { " [crashed]" } else { "" }
-    "- $i:$current [${h.title}](${h.url})$crashed"
+    let lost = if h.lost.is_empty() { "" } else { " [${h.lost}]" }
+    "- $i:$current [${h.title}](${h.url})$lost"
 }
 
 /// An element that a call names, and the locator for it in Blood.
@@ -299,12 +330,13 @@ fn last_request(page: bloodwright.Page) -> u64 needs { bloodwright.Browser } fai
 
 /// Waits until the page is done with what an action has set off: a new document, or requests.
 ///
-/// An action that has opened a dialog did what it could, whatever it says.
+/// An action that has opened a dialog, closed the page or made it hang did what it could, whatever it says. The
+/// answer tells the rest.
 fn Desk.settle(d: Desk, page: bloodwright.Page, before: u64, done: Result<(), bloodwright.Error>) needs { bloodwright.Browser } fails { bloodwright.Error } {
-    if page.open_dialog()?.is_some() { return }
+    if !still_answers(page)? || page.open_dialog()?.is_some() { return }
     if done is .Err(e) { fail e.clone() }
     bloodwright.Browser.pause(d.o.settle_ms)?
-    if page.is_closed()? || page.open_dialog()?.is_some() { return }
+    if !still_answers(page)? || page.open_dialog()?.is_some() { return }
     let sent = [one.clone() for one in page.requests("**")? if one.number() > before]
     if sent.is_empty() { return }
     if sent.any({ one => one.is_navigation() }) {
@@ -337,4 +369,8 @@ fn still_running(page: bloodwright.Page, before: u64) -> bool needs { bloodwrigh
         }
     }
     page.requests("**")?.any({ one => one.number() > before && !over.contains(one.number()) })
+}
+
+fn still_answers(page: bloodwright.Page) -> bool needs { bloodwright.Browser } fails { bloodwright.Error } {
+    page.clone().with_timeout(LOOK_MS).condition()? is .Ready
 }

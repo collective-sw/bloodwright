@@ -422,6 +422,9 @@ priv const DIALOG_OPEN: str = "a dialog is open, and the page stands still until
 
 priv fn is_dialog_open(e: Error) -> bool { e is .Protocol { detail, .. } && detail == DIALOG_OPEN }
 
+/// How long to wait for a reply from a page that `Page.condition` found hanging.
+priv const HANGING_MS: u64 = 500
+
 /// Whether a dialog that `DialogAnswer.Ask` left open keeps this command from running.
 priv fn waits_for_dialog(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str) -> bool {
     if cdp_runs_beside_dialog(method) { return false }
@@ -445,11 +448,16 @@ priv fn page_call(
 ) -> str
     needs { Wire, std.sys.Clock } fails { Error }
 {
-    let crashed = std.sync.Shared.with_mutex(mux) { mut m => m.crashed.contains(session) }
+    let (crashed, hangs) = std.sync.Shared.with_mutex(mux) { mut m =>
+        let page = owner_of(m.life, session)
+        (m.crashed.contains(session), m.pages.any({ one => one.hangs && one.session == page }))
+    }
     if crashed { fail .Protocol { method: method.clone(), detail: PAGE_CRASHED } }
     if waits_for_dialog(mux, session, method) { fail .Protocol { method: method.clone(), detail: DIALOG_OPEN } }
     let now = std.sys.Clock.now()
-    let deadline = now.saturating_add(timeout_ms.saturating_mul(NS_PER_MS))
+    // Chrome keeps the command for when the page goes on.
+    let patience_ms = if hangs { std.num.min(timeout_ms, HANGING_MS) } else { timeout_ms }
+    let deadline = now.saturating_add(patience_ms.saturating_mul(NS_PER_MS))
     if cdp_is_input(method) {
         let now_ms = now / NS_PER_MS
         std.sync.Shared.with_mutex(mux) { mut m => mux_touch(mut m, session, now_ms) }
@@ -482,6 +490,7 @@ priv fn page_call(
             },
         }
     }
+    if hangs { fail .Protocol { method: method.clone(), detail: PAGE_HANGS } }
     fail .Timeout { action: method.clone(), target: "", waited_ms: timeout_ms, last: "" }
 }
 

@@ -196,7 +196,9 @@ pub fn Context.record(c: Context, options: RecorderOptions = RecorderOptions {})
     Browser.change_life(.Recording { context: c.id.clone(), commands: commands.clone(), tabs: false })
     let open = Browser.pages(c.id)
     for page in open {
-        for command in commands { let _ = cdp_call(page.session, command.method, command.params, COMMAND_TIMEOUT_MS)? }
+        for command in commands {
+            unless_gone(try { let _ = cdp_call(page.session, command.method, command.params, COMMAND_TIMEOUT_MS)? })?
+        }
     }
     if options.follow_tabs { Browser.change_life(.Recording { context: c.id.clone(), commands, tabs: true }) }
     // These were there before, however they came.

@@ -466,7 +466,7 @@ pub fn Page.on_dialog(p: Page, move answer: DialogAnswer) needs { Browser } fail
 
 /// The dialog that waits for `Page.answer_dialog`, after `on_dialog(.Ask)`. `None` when there is none.
 pub fn Page.open_dialog(p: Page) -> Option<Dialog> needs { Browser } fails { Error } {
-    settle(p)?
+    settle_any(p)?
     Browser.page_state(p.session).open_dialog.clone()
 }
 
@@ -528,12 +528,43 @@ pub fn Page.wait_for_dialog(p: Page) -> Dialog needs { Browser } fails { Error }
 ///
 /// They come over one connection in order, so they are all here when the answer to a question is.
 priv fn settle(p: Page) needs { Browser } fails { Error } {
-    let r = try cdp_evaluate(p.session, "0", COMMAND_TIMEOUT_MS)
+    // What it has sent was read when `Page.condition` waited for it.
+    if Browser.page_state(p.session).hangs { return }
+    let r = try cdp_evaluate(p.session, "0", settle_time(p))
     match move r {
         .Ok(_) => {},
         // A page with an open dialog has nothing more to tell.
         .Err(e) => if !is_context_lost(e) && !is_dialog_open(e) { fail e },
     }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PageCondition {
+    /// It answers, or an open dialog holds it.
+    Ready,
+    /// It has not answered in time: a script that does not end, or one that takes long.
+    Hangs,
+    Crashed,
+    Closed,
+}
+
+/// Asks the page for an answer, and waits for it as long as for an action.
+///
+/// After `Hangs` no call waits long for the page, until `condition` is asked again and it answers. Calls that
+/// only tell what it has done so far, such as `events`, do not wait at all.
+pub fn Page.condition(p: Page) -> PageCondition needs { Browser } fails { Error } {
+    Browser.change_page(p.session, .Hangs(false))
+    let r = try cdp_evaluate(p.session, "0", std.num.min(COMMAND_TIMEOUT_MS, page_time(p)))
+    let condition: PageCondition = match move r {
+        .Ok(_) => .Ready,
+        .Err(e) if is_context_lost(e) || is_dialog_open(e) => .Ready,
+        .Err(.Timeout { .. }) => .Hangs,
+        .Err(.Protocol { detail, .. }) if detail == PAGE_CLOSED => .Closed,
+        .Err(.Protocol { detail, .. }) if detail == PAGE_CRASHED => .Crashed,
+        .Err(e) => fail e,
+    }
+    if condition is .Hangs { Browser.change_page(p.session, .Hangs(true)) }
+    condition
 }
 
 // ---- Screenshots ----

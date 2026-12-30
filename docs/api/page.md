@@ -717,6 +717,27 @@ Whether the page is closed, by the test or by itself.
 let gone = page.is_closed()?
 ```
 
+### condition
+
+`Page.condition() -> PageCondition`
+
+Asks the page for an answer, and waits for it as long as for an action. After `Hangs` no call waits long for the page, until you ask again and it answers. So one page that hangs does not hold up the work with the others.
+
+```blood
+if page.condition()? is .Crashed { page.clone().close()? }
+```
+
+### PageCondition
+
+- `Ready`: the page answers, or an open dialog holds it.
+- `Hangs`: it has not answered in time. A script does not end, or takes long.
+- `Crashed`
+- `Closed`
+
+```blood
+let gone = page.condition()? == bloodwright.PageCondition.Closed
+```
+
 ### wait_for_close
 
 `Page.wait_for_close()`

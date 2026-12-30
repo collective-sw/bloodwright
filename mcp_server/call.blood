@@ -10,8 +10,8 @@ fn run_call(mut d: Desk, call: mcp.Tool.Call) -> (Reply, str) needs { bloodwrigh
         r.code = []
         r.showing = .Nothing
     }
-    // The answer has to wait for the person.
-    if r.sheet.is_some() { return (r, "") }
+    // The answer comes later, and the client is heard meanwhile.
+    if r.sheet.is_some() || r.wait.is_some() { return (r, "") }
     let text = answer_text(mut d, mut r)?
     (r, text)
 }
@@ -37,6 +37,7 @@ fn broken_reply(mut r: Reply, why: str) -> str {
 fn attempt(mut d: Desk, mut r: Reply, call: mcp.Tool.Call) -> Option<str> needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { bloodwright.Error } {
     try {
         d.sync()?
+        check_condition(d, call.name)?
         check_modal(d, call.name)?
         do_call(mut d, mut r, call)?
         .None
@@ -53,6 +54,18 @@ fn attempt(mut d: Desk, mut r: Reply, call: mcp.Tool.Call) -> Option<str> needs 
             .Some(if e is .Script { detail } { detail.clone() } else { e.message() })
         },
     }
+}
+
+/// With a tab that has crashed or hangs, nothing can be done but to leave it.
+fn check_condition(d: Desk, name: str) fails { Refused } {
+    if name is "browser_tabs" | "browser_close" | "browser_navigate" | "browser_console_messages" | "browser_network_requests" | "browser_network_request" | "browser_start_video" | "browser_stop_video" | "browser_stop_tracing" { return }
+    let i = d.here() ?? return
+    let what = match d.tabs[i].condition {
+        .Crashed => "has crashed",
+        .Hangs => "does not respond",
+        _ => return,
+    }
+    fail Refused { why: "The current tab $what. Go to an address with browser_navigate, which opens a new tab in its place, or choose another tab with browser_tabs." }
 }
 
 /// While a dialog or a file chooser is open, only the tool for it works on the page.
