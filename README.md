@@ -46,7 +46,7 @@ Next to the library there is a runner with workers, retries, projects, shards, r
 ## Requirements
 
 - **Blood 0.0.23.** Blood changes quickly, so Bloodwright is pinned to exactly this version. The `toolchain` line below makes `blood` switch to it.
-- **Chrome, or `chrome-headless-shell`,** which starts faster. Bloodwright does not download a browser. It uses the one that `BLOODWRIGHT_CHROME` names, and otherwise looks in the usual places. The tests ran on `chrome-headless-shell` 159.0.8154.6. [Blood Browser](docs/guides/blood-browser.md) works too, with some limits.
+- **Chrome, or `chrome-headless-shell`,** which starts faster. Bloodwright does not download a browser. It uses the one that `BLOODWRIGHT_CHROME` names, and otherwise looks in the usual places. The tests ran on `chrome-headless-shell` 159.0.8154.6. [Blood Browser](docs/guides/blood-browser.md) works too, with some limits, and [Kitesurf](docs/guides/kitesurf.md) with more.
 - **macOS on Apple silicon, or Linux.** All tests pass on both. Windows is not supported.
 
 ## Install
@@ -153,7 +153,7 @@ Blood gives a package only the capabilities that you name. Your package must hav
 | Capability | Why it is needed |
 |---|---|
 | `.Process` | Starts Chrome and a small `/bin/sh` watchdog that stops it, even when your program crashes |
-| `.Net` | The WebSocket to Chrome, on this machine only |
+| `.Net` | The WebSocket to Chrome, on this machine unless you use `Wire.Remote` |
 | `.Clock` | Timeouts and pauses |
 | `.Random` | WebSocket keys and the name of the temporary profile |
 | `.Env` | Reads `BLOODWRIGHT_CHROME`, `BLOODWRIGHT_ENDPOINT`, `HOME` and `TMPDIR`, and for snapshots `BLOODWRIGHT_SNAPSHOT_DIR` and `BLOODWRIGHT_UPDATE_SNAPSHOTS` |
@@ -305,7 +305,7 @@ pub fn main() -> () fails { bloodwright.Error, std.sys.IoError } {
 
 - **JavaScript.** `undefined` and `null` decode as `None`, so ask for an `Option<T>` where they can occur. Write an object as `({ a: 1 })`. `eval` and `run` have 30 seconds.
 - **Dialogs.** None of them can hang a test. `alert`, `confirm` and `prompt` are dismissed at once. The question a page may ask before it is left is answered with yes, so the navigation goes on.
-- **The connection.** `Wire.Launch` always starts a browser. `Wire.Connect(address)` uses a running one, on this machine only. `Wire.Auto` picks between the two. `LaunchOptions` sets `executable`, `headless`, `profile_dir`, `args` and `start_timeout_ms`.
+- **The connection.** `Wire.Launch` always starts a browser. `Wire.Connect(address)` uses a running one, on this machine only. `Wire.Auto` picks between the two. `Wire.Remote(address, options)` uses one on another machine, over TLS and with headers of yours. `LaunchOptions` sets `executable`, `headless`, `profile_dir`, `args` and `start_timeout_ms`.
 
 ### Find, act and read
 
@@ -447,6 +447,7 @@ Run everything from the root of the repository. The library is in `bloodwright/`
 | `blood test --skip-tag chrome --skip-tag blood-browser --skip-tag kitesurf` | Runs the unit tests, which need no browser |
 | `blood test --tag chrome` | Runs the tests in Chrome, on local pages only. Set `BLOODWRIGHT_CHROME` first |
 | `blood test --tag blood-browser` | Runs the tests in Blood Browser. `blood-browser` must be on the `PATH` |
+| `blood test --tag kitesurf` | Runs the tests in Kitesurf, at `ws://127.0.0.1:8787/devtools/browser` or where `BLOODWRIGHT_ENDPOINT` says |
 | `tools/soak.sh 20` | Runs the Chrome tests 20 times and lists every test that failed even once |
 | `tools/leak-check.sh` | Checks that no Chrome process and no temporary profile is left after a normal exit, a failure, a trap or `kill -9` |
 | `tools/bench.sh` | Measures single actions, and fails when one is over its budget |
@@ -561,7 +562,7 @@ A web app with 176 Playwright tests was ported to Bloodwright test for test. Bot
 ## Limits
 
 - Blood cannot keep a function for later, so nothing takes a callback. Events are read from a log (`page.events`, `page.wait_for_event`), and a route answers with a fixed reply, is held for the test (`route_manual`), or asks a `RouteHandler` service. A handler for an overlay does a fixed action: a click, a key or a script.
-- Chrome, and [Blood Browser](docs/guides/blood-browser.md) with some limits. There is no Firefox and no Safari.
+- Chrome, and [Blood Browser](docs/guides/blood-browser.md) and [Kitesurf](docs/guides/kitesurf.md) with limits. There is no Firefox and no Safari.
 - The code recorder, the inspector window, `--headed` and `--debug` were tried in Chrome for Testing with input sent through the browser, not yet by a person's hand.
 - Each test is a process of its own. So `once` and `start_helper` share a text or a program between the tests of a group, not a variable or a page, and the runner hears of a test when it ends only if the test uses `page_test` or `run_test`.
 - UI mode has no picking of locators and no view of the source code.

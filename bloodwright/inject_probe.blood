@@ -438,7 +438,9 @@ priv const PROBE_JS: str = r#"(async (by, want, index, every, look, arg, roles) 
       window[Symbol.for("bloodwright.frame")] = frame;
       stop({ state: "another site", element: nameOf(frame), detail: String(done) });
     }
-    return frame.contentDocument.documentElement;
+    const top = frame.contentDocument.documentElement;
+    if (top && !top.getRootNode) no("is a frame without scripts, whose elements Kitesurf does not lay out; read it with eval on its Frame");
+    return top;
   };
   const byRole = (scopes, name, hidden) => {
     const role = about.known(name);

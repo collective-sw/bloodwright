@@ -487,7 +487,7 @@ Each message names the action and target and the last observed state, and quotes
 
 ## 7. Security
 
-- **Loopback only.** `--remote-debugging-address=127.0.0.1 --remote-debugging-port=0`: the OS picks the port and the address is read from stderr [T]. `Wire.Connect` accepts only `127.0.0.1`, `::1` and `localhost` [A].
+- **Loopback only.** `--remote-debugging-address=127.0.0.1 --remote-debugging-port=0`: the OS picks the port and the address is read from stderr [T]. `Wire.Connect` accepts only `127.0.0.1`, `::1` and `localhost` [A]. `Wire.Remote` goes to other machines, only by `wss://`.
 - **No DNS or TLS.** The dial runs inside `provide { std.sys.TlsRoots.Empty, http.LiteralLookup }` [T], so the unaudited TLS code [D] is never run.
 - **Exposure.** A local process that learns the port and the random browser id controls the browser. Only the pipe transport removes the port, and it failed 2.1.
 - **Temporary profile.** `$TMPDIR/bloodwright-<random>`, created by Chrome, deleted by the watchdog on every exit path [T]. A profile the user names is never deleted. Chrome 136+ ignores the debugging switches on the default profile [D].

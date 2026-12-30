@@ -219,7 +219,8 @@ priv fn area_js(shot: Shot) -> str {
 /// The part of the document that is wanted. `x` is how large a CSS pixel of it is on a page that was
 /// zoomed with two fingers, and `y` how many pixels of the screen it has.
 priv const AREA_JS: str = r#"((clip, whole) => {
-  const view = visualViewport, root = document.documentElement, body = document.body ?? root;
+  // Kitesurf has no such view, and no zoom.
+  const view = globalThis.visualViewport ?? { pageLeft: scrollX, pageTop: scrollY, scale: 1 }, root = document.documentElement, body = document.body ?? root;
   const most = name => Math.max(...["scroll", "offset", "client"].flatMap(kind => [root[kind + name], body[kind + name]]));
   const area = whole ? { x: 0, y: 0, width: most("Width"), height: most("Height") }
     // The window has scroll bars, and the view of a page that was zoomed with two fingers has none.

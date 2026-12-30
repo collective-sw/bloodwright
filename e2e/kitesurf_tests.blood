@@ -25,3 +25,73 @@ test "Kitesurf opens a page, fills a form and takes a picture" {
         }
     }
 }
+
+@tag("kitesurf")
+test "what Bloodwright works around in Kitesurf" {
+    provide { std.sys.Host } {
+        provide { bloodwright.Wire.Connect(kitesurf()), bloodwright.Browser.Live } {
+            bloodwright.expect_ok(try {
+                // It has no name for its default context.
+                let context = bloodwright.default_context()?
+                let page = context.new_page()?
+                page.set_content("<input id=mail type=email value=old@example.test><input id=count type=number value=5><div style='height: 3000px'></div>")?
+                // It types behind what is selected in such fields.
+                for (field, text) in [("#mail", "ada@example.test"), ("#count", "7"), ("#mail", "")] {
+                    page.locator(field).fill(text)?
+                    assert page.locator(field).value()? == text
+                }
+                // It has no `visualViewport`.
+                assert page.screenshot(bloodwright.ShotOptions { full_page: true })?.decode()?.height() > 3000
+                page.run("console.log('mine')")?
+                page.wait_for_console("mine")?
+                assert [message.text.clone() for message in page.console_messages()?] == ["mine"]
+                page.pause()?
+                context.close()?
+            })?
+        }
+    }
+}
+
+@tag("kitesurf")
+test "a frame in Kitesurf is read, and takes no mouse and no keys" {
+    provide { std.sys.Host } {
+        provide { bloodwright.Wire.Connect(kitesurf()), bloodwright.Browser.Live } {
+            bloodwright.expect_ok(try {
+                let context = bloodwright.new_context()?
+                let page = context.new_page()?
+                page.route("http://shop.test/", .Fulfill { status: 200, content_type: "text/html", body: "<iframe src='http://bank.test/'></iframe>" })?
+                page.route("http://bank.test/", .Fulfill { status: 200, content_type: "text/html", body: "<button onclick=\"this.textContent = 'paid'\">Pay</button><input><script>window.ready = true</script>" })?
+                page.goto("http://shop.test/")?
+                let bank = page.frame_locator("iframe")
+                bank.by_role("button").expect(.Text("Pay"))?
+                let field = bank.locator("input")
+                for said in [refusal(try bank.by_role("button").click()), refusal(try field.fill("1")), refusal(try field.press("a"))] {
+                    assert said.contains("Kitesurf does not pass the mouse and the keys on to frames")
+                }
+                bank.by_role("button").dispatch_event("click")?
+                bank.by_role("button").expect(.Text("paid"))?
+                context.close()?
+            })?
+        }
+    }
+}
+
+@tag("kitesurf")
+test "what Kitesurf would silently leave out is an error" {
+    provide { std.sys.Host } {
+        provide { bloodwright.Wire.Connect(kitesurf()), bloodwright.Browser.Live } {
+            bloodwright.expect_ok(try {
+                let context = bloodwright.new_context()?
+                let page = context.new_page()?
+                page.set_content("<input type=file>")?
+                let ignored = "Kitesurf takes this command and does nothing"
+                assert refusal(try context.set_offline(true)).ends_with(ignored)
+                assert refusal(try context.grant_permissions([.Geolocation])).ends_with(ignored)
+                assert refusal(try page.start_js_coverage()).ends_with(ignored)
+                let german = bloodwright.new_context_with(bloodwright.ContextOptions { locale: "de-DE" })?
+                assert refusal(try german.new_page()).ends_with(ignored)
+                context.close()?
+            })?
+        }
+    }
+}

@@ -172,7 +172,7 @@ priv fn cdp_scrolled(session: str) -> (f64, f64) needs { Browser } fails { Error
 // ---- The `<iframe>` of a frame ----
 
 @derive(std.Json)
-priv struct NodeRow { frameId: Option<str> }
+priv struct NodeRow { frameId: Option<str>, backendNodeId: Option<u64>, localName: Option<str> }
 
 @derive(std.Json)
 priv struct NodeReply { node: NodeRow }
@@ -187,10 +187,20 @@ priv fn cdp_frame_of(session: str, frame: str, timeout_ms: u64) -> str needs { B
     let r = try cdp_command<NodeReply>(session, "DOM.describeNode", object, timeout_ms)
     Browser.tell(session, "Runtime.releaseObject", object)?
     match move r {
-        .Ok(described) => described.node.frameId ?? "",
+        .Ok(described) => if described.node.frameId is .Some(id) { id.clone() } else { frame_shown_by(session, described.node) },
         .Err(.Protocol { detail, .. }) if detail != PAGE_CLOSED && detail != PAGE_CRASHED => fail cdp_context_lost(),
         .Err(e) => fail e,
     }
+}
+
+/// Kitesurf does not say which frame an `<iframe>` shows, only which `<iframe>` shows a frame.
+priv fn frame_shown_by(session: str, node: NodeRow) -> str needs { Browser } {
+    if node.localName != .Some("iframe") && node.localName != .Some("frame") { return "" }
+    for frame in Browser.frames(session) {
+        if frame.parent.is_empty() { continue }
+        if (try cdp_frame_owner(session, frame.id)) is .Ok(owner) && node.backendNodeId == .Some(owner) { return frame.id.clone() }
+    }
+    ""
 }
 
 priv fn cdp_frame_in(session: str, scope: u64) -> str needs { Browser } fails { Error } {

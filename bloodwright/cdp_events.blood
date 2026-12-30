@@ -57,6 +57,8 @@ priv fn read_seen(method: str, event: std.json.Cursor) -> Seen fails { std.json.
             let all = params.field("args")?
             while all.next_elem()? is .Some(one) { values.push(read_remote(one)?) }
             let text = std.text.join([value.text.clone() for value in values], " ")
+            // Kitesurf writes about itself into the console of the page.
+            if text.starts_with("[kitesurf-") { return .Nothing }
             .Said(Saying { kind: params.str_or("type", "log")?, text, location: stack_top(params)?, values })
         },
         "Log.entryAdded" => {

@@ -43,10 +43,19 @@ priv fn fill_as(l: Locator, action: str, text: str, options: ForceOptions) needs
     trace_param(action, text)
     if options.force { wait.heeds = false }
     let look = if options.force { "$FORCED_JS($LOOK_EDITABLE)" } else { LOOK_EDITABLE }
-    let _ = wait_ready(mut wait, l.session, chain_js(l, .One, of_field(look), text))?
+    ready_for_keys(mut wait, l.session, chain_js(l, .One, of_field(look), text))?
     // As Playwright does it. Blood Browser ignores an empty text.
     if text.is_empty() { return press_key(wait, l.session, find_key("Delete")?)? }
     try { cdp_insert_text(l.session, text, answer_time(wait))? } catch { e => fail during(wait, e, NO_REPLY) }
+}
+
+/// Waits until the element has taken the focus. Keys go to the page, which hands them to the frame that has
+/// it, and in Kitesurf nobody does.
+priv fn ready_for_keys(mut w: Wait, session: str, js: str) needs { Browser } fails { Error } {
+    let found = wait_ready(mut w, session, js)?
+    if found.session != session && cdp_can_be_kitesurf(found.session) && cdp_names_kitesurf(cdp_own_revision()?) {
+        fail .Protocol { method: w.action.clone(), detail: NO_INPUT_IN_FRAMES }
+    }
 }
 
 /// A look at the field of a `<label>`, when the element is one or is in one and is no field or button
@@ -81,7 +90,7 @@ pub fn Locator.press(l: Locator, key: str, options: PressOptions = PressOptions 
     let known = find_chord(key)?
     let wait = watching_wait(l, "press")
     trace_param("press", key)
-    let _ = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_PRESS, ""))?
+    ready_for_keys(mut wait, l.session, chain_js(l, .One, LOOK_PRESS, ""))?
     let down = keys_down(l.session)
     if known.modifiers.is_empty() && options.modifiers.is_empty() && options.delay_ms == 0 && down == 0 {
         return press_key(wait, l.session, known.key)?
@@ -170,7 +179,7 @@ priv fn edit_command(code: str, held: u64) -> str {
 pub fn Locator.press_sequentially(l: Locator, text: str, delay_ms: u64 = 0) needs { Browser } fails { Error } {
     let wait = locator_wait(l, "press_sequentially")
     trace_param("press_sequentially", text)
-    let _ = wait_ready(mut wait, l.session, chain_js(l, .One, LOOK_FOCUS, ""))?
+    ready_for_keys(mut wait, l.session, chain_js(l, .One, LOOK_FOCUS, ""))?
     let at: u64 = 0
     while at < text.len() {
         let end = at + 1
