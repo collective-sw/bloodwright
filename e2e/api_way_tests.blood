@@ -117,6 +117,19 @@ fn meet_socks(socket: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<str> needs {
     .Some("socks ${ask[1]} ${std.text.from_utf8_slice(ask[5..end]) ?? ""}:$port\n")
 }
 
+/// Opens a WebSocket for whoever asks for one with the right password. Its first message is the request.
+fn socket_opened(request: str) -> Option<Vec<u8>> {
+    let mark = "\r\nSec-WebSocket-Key: "
+    let at = std.text.ascii_lower_str(request).find(std.text.ascii_lower_str(mark)) ?? return .None
+    if !request.contains("Authorization: Bearer good\r\n") { return .Some(std.bytes.of_str("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")) }
+    let start = at + mark.len()
+    let key = request[start..request.find_from("\r\n", start) ?? request.len()].trim()
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n")
+    http.ws_encode_frame_into(mut out, true, 1, std.bytes.of_str(request), .None)
+    .Some(out.into_vec())
+}
+
 /// A server with TLS as the official package has it.
 fn safe_talk(socket: std.os.Fd, papers: Papers, said: str, mut rx: std.bytes.Bytes) needs { std.sys.Net } {
     try {
@@ -139,7 +152,8 @@ fn safe_talk(socket: std.os.Fd, papers: Papers, said: str, mut rx: std.bytes.Byt
             let more = match try session.open(mut rx, mut plain, mut back) { .Ok(.NeedMore) => read_more(socket, mut rx), .Ok(_) => true, .Err(_) => false }
             if !more { session.close_notify(mut back); return }
         }
-        let answer = echoed(said, std.text.from_utf8_slice(plain.view_of()) ?? "")
+        let asked = std.text.from_utf8_slice(plain.view_of()) ?? ""
+        let answer = socket_opened(asked) ?? echoed(said, asked)
         let tx = std.bytes.Bytes.with_capacity(tls.sealed_len(answer.len()) + 64)
         let _ = session.seal(answer, mut tx)
         session.close_notify(mut tx)
@@ -373,6 +387,39 @@ test "API requests over TLS: a certificate is checked, unless a request says oth
             }?
         }
     }
+}
+
+fn first_frame(endpoint: str, password: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodwright.Error }
+{
+    let options = bloodwright.RemoteOptions { headers: [("Authorization", "Bearer $password")], timeout_ms: 5_000 }
+    provide { bloodwright.Wire.Remote(endpoint.clone(), move options) } {
+        bloodwright.Wire.recv(std.sys.Clock.now() + 5_000_000_000)? ?? "nothing"
+    }
+}
+
+@tag("unit")
+test "Wire.Remote: headers, a certificate that must be good, and no address without TLS" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.TlsRoots.Test } {
+            let papers = papers()
+            with_door(.Safe, papers) { port =>
+                let endpoint = "wss://localhost:$port/browser?browser=kitesurf&key=hidden"
+                let stranger = refusal(try first_frame(endpoint, "good"))
+                assert stranger.starts_with("could not connect to wss://localhost:$port/browser: ") && stranger.contains("UnknownIssuer")
+                std.sys.TlsRoots.Test.set_pem(std.bytes.of_str(papers.authority))
+                let asked = first_frame(endpoint, "good")?
+                assert asked.starts_with("GET /browser?browser=kitesurf&key=hidden HTTP/1.1\r\n") && asked.contains("Authorization: Bearer good\r\n")
+                assert refusal(try first_frame(endpoint, "bad")) == "could not connect to wss://localhost:$port/browser: the server answered 401 and opened no WebSocket"
+                assert refusal(try first_frame("wss://127.0.0.1:$port/browser", "good")).contains("NameMismatch")
+            }?
+            for endpoint in ["ws://localhost:1/a", "http://localhost:1/a", "localhost:1", ""] {
+                assert refusal(try first_frame(endpoint, "good")).ends_with("only wss:// addresses are supported for a browser on another machine")
+            }
+        }
+    }
+    let shown = "${bloodwright.RemoteOptions { headers: [("Authorization", "Bearer secret")] }}"
+    assert shown.contains("Authorization") && !shown.contains("secret")
 }
 
 @tag("unit")

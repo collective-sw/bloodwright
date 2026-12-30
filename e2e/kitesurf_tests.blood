@@ -1,0 +1,27 @@
+// The same library with Kitesurf in the place of Chrome. These tests need one that runs: `BLOODWRIGHT_ENDPOINT`
+// names it, or it is at the address that it has without settings.
+
+namespace e2e
+
+fn kitesurf() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("BLOODWRIGHT_ENDPOINT") ?? "ws://127.0.0.1:8787/devtools/browser" }
+
+@tag("kitesurf")
+test "Kitesurf opens a page, fills a form and takes a picture" {
+    provide { std.sys.Host } {
+        provide { bloodwright.Wire.Connect(kitesurf()), bloodwright.Browser.Live } {
+            bloodwright.expect_ok(try {
+                let context = bloodwright.new_context()?
+                let page = context.new_page()?
+                page.set_content("<title>Lamps</title><label>Name <input id=name value=old></label><button onclick=\"this.textContent = 'Hello ' + document.querySelector('#name').value\">Send</button>")?
+                assert page.title()? == "Lamps"
+                page.by_label("Name").fill("Ada")?
+                page.by_role("button").named("Send").click()?
+                page.by_role("button").expect(.Text("Hello Ada"))?
+                page.by_label("Name").clear()?
+                assert page.locator("#name").value()? == ""
+                assert page.screenshot()?.bytes.len() > 100
+                context.close()?
+            })?
+        }
+    }
+}

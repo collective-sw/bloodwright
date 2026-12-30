@@ -22,6 +22,12 @@ test "options as Playwright's server has them" {
     assert o.permissions == [.Geolocation, .Clipboard] && o.console_level == .Error && !o.pictures && !o.code
 }
 
+test "a browser on another machine, with headers" {
+    let o = read_options(["--cdp-endpoint=wss://a.test/browser?browser=kitesurf", "--cdp-header", "Authorization: Bearer a:b", "--cdp-header=X-One:1"])?
+    assert o.cdp_endpoint == "wss://a.test/browser?browser=kitesurf"
+    assert o.cdp_headers == [("Authorization", "Bearer a:b"), ("X-One", "1")]
+}
+
 test "what is wrong is told" {
     assert why_not(["--nonsense"]) == "there is no option --nonsense"
     assert why_not(["--headless=yes"]) == "--headless takes no value"
@@ -32,6 +38,9 @@ test "what is wrong is told" {
     assert why_not(["--device", "Fridge"]).starts_with("there is no device Fridge")
     assert why_not(["--isolated", "--user-data-dir", "p"]).starts_with("--isolated keeps nothing")
     assert why_not(["--cdp-endpoint", "localhost:9222"]).starts_with("localhost:9222 is not the address")
+    assert why_not(["--cdp-header", "A: b"]) == "--cdp-header needs --cdp-endpoint"
+    assert why_not(["--cdp-endpoint", "wss://a.test", "--cdp-header", "token"]).starts_with("--cdp-header needs a name and a value")
+    assert why_not(["--cdp-endpoint", "ws://localhost:9222", "--cdp-header", "A: b"]).starts_with("--cdp-header is sent only to")
     assert why_not(["--cdp-endpoint", "http://localhost:9222", "--headless"]).starts_with("--headless is for a browser that this program starts")
 }
 

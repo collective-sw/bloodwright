@@ -83,8 +83,13 @@ fn drive(o: Options, mut inbox: Inbox, first: mcp.Tool.Call, news: Vec<str>, mut
             defer { if move lock is .Some(file) { std.sys.Fs.close(move file) ?? () } }
             provide { bloodwright.Wire.Launch(launch_options(o, headless, profile)), bloodwright.Browser.Live } { attend(o, mut inbox, first, news, mut waiting)? }
         } else {
-            let address = socket_address(o.cdp_endpoint)?
-            provide { bloodwright.Wire.Connect(address), bloodwright.Browser.Live } { attend(o, mut inbox, first, news, mut waiting)? }
+            let address = socket_address(o)?
+            if address.starts_with("wss://") {
+                let remote = bloodwright.RemoteOptions { headers: o.cdp_headers.clone() }
+                provide { bloodwright.Wire.Remote(address, remote), bloodwright.Browser.Live } { attend(o, mut inbox, first, news, mut waiting)? }
+            } else {
+                provide { bloodwright.Wire.Connect(address), bloodwright.Browser.Live } { attend(o, mut inbox, first, news, mut waiting)? }
+            }
         }
         .None
     } catch {
@@ -121,13 +126,14 @@ fn lock_profile(profile: str) -> std.os.Fd needs { std.sys.Fs } fails { Refused,
 }
 
 /// A browser tells the address of its socket at an address of its own.
-fn socket_address(endpoint: str) -> str
+fn socket_address(o: Options) -> str
     needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { bloodwright.Error }
 {
-    if endpoint.starts_with("ws://") { return endpoint.clone() }
+    let endpoint = o.cdp_endpoint
+    if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") { return endpoint.clone() }
     let base = if endpoint.ends_with("/") { endpoint[0..endpoint.len() - 1].clone() } else { endpoint.clone() }
     provide { bloodwright.Http.Live } {
-        let api = bloodwright.new_api_context()?
+        let api = bloodwright.new_api_context(bloodwright.ApiOptions { headers: o.cdp_headers.clone() })?
         let answer = api.get("$base/json/version")?
         answer.json<BrowserInfo>()?.socket
     }
