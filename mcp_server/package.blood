@@ -1,0 +1,16 @@
+/// `bloodwright-mcp`: a server for the Model Context Protocol. A language model drives a browser with it.
+Package {
+    name: "mcp_server"
+    entry: "mcp_server.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "bloodwright",
+            source: .Path { path: "../bloodwright" },
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "mcp", source: .Blood, caps: [] }
+        // browser_find and the filter of browser_network_requests take regular expressions.
+        Dep { name: "regex", source: .Blood, caps: [] }
+    ]
+}

@@ -85,3 +85,32 @@ test "the question whether a page may be left gets a yes, and is remembered" {
         context.close()?
     }
 }
+
+@tag("chrome")
+test "with Ask a dialog stays open until it is answered, and the page stands still" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let context = bloodwright.new_context()?
+        let page = context.new_page()?
+        page.set_content("<button onclick=\"said = [prompt('name?', 'ada'), confirm('sure?')]\">Go</button><a onclick=\"setTimeout(() => said = confirm('late'))\">Late</a>")?
+        page.on_dialog(.Ask)?
+        assert page.open_dialog()?.is_none()
+        assert message(try page.answer_dialog(.Accept)) == "answer_dialog failed: no dialog is open"
+        page.locator("button").click()?
+        let .Some(first) = page.open_dialog()? else { fail bloodwright.Error.Selector { target: "prompt", detail: "is not open" } }
+        assert first == dialog("prompt", "name?") && first.default_value == "ada"
+        let still = "a dialog is open, and the page stands still until Page.answer_dialog"
+        assert message(try page.eval<u64>("1")) == "Runtime.evaluate failed: $still"
+        assert message(try page.answer_dialog(.Ask)).contains("Ask is no answer")
+        page.answer_dialog(.AcceptWith("Bob"))?
+        assert page.wait_for_dialog()?.message == "name?" && page.wait_for_dialog()?.message == "sure?"
+        assert page.open_dialog()?.is_some()
+        page.answer_dialog(.Dismiss)?
+        assert page.open_dialog()?.is_none()
+        assert page.eval<str>("said.join()")? == "Bob,false"
+        page.locator("a").click()?
+        assert page.wait_for_dialog()?.message == "late"
+        page.answer_dialog(.Accept)?
+        assert page.eval<bool>("said")?
+        context.close()?
+    }
+}

@@ -170,6 +170,16 @@ let kind = request.resource_type()
 let opens = request.is_navigation()
 ```
 
+### Request.number
+
+`Request.number() -> u64`
+
+Its place among all requests of the page, from 1.
+
+```blood
+let place = page.wait_for_request("**")?.number()
+```
+
 ### Request.redirected_from, Request.redirected_to
 
 - `Request.redirected_from() -> Option<Request>`

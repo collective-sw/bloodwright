@@ -1,0 +1,376 @@
+// The browser as the client sees it: its tabs, which of them is the current one, and what the client has been
+// told about each.
+
+namespace mcp_server
+
+struct Desk {
+    o: Options,
+    files: Files,
+    context: bloodwright.Context,
+    tabs: Vec<Tab> = [],
+    /// The id of the current tab. Empty: there is none.
+    current: str = "",
+    /// The number of the last snapshot.
+    revision: u64 = 0,
+    /// Lines about tabs and downloads that the client does not know yet.
+    news: Vec<str> = [],
+    /// What browser_route has set, by pattern.
+    routes: Vec<RouteCall> = [],
+    tracing: bool = false,
+    filming: Option<Filming> = .None,
+    /// Whether the video shows where the mouse goes, also without browser_video_show_actions.
+    cursor_only: bool = false,
+    /// The downloads that are not over, also those of tabs that are closed.
+    downloads: Vec<bloodwright.Downloading> = [],
+    /// Hears what the person does, until browser_stop_recording.
+    recorder: Option<bloodwright.CodeRecorder> = .None,
+}
+
+struct Tab {
+    page: bloodwright.Page,
+    condition: bloodwright.PageCondition = .Ready,
+    /// Whether its dialogs and file choosers wait for the client.
+    prepared: bool = false,
+    header: Header = Header {},
+    /// The last snapshot, which gives the refs their meaning.
+    snapshot: Option<bloodwright.RefSnapshot> = .None,
+    /// The last snapshot of the whole page.
+    known: Option<Known> = .None,
+    /// What browser_emulate_media has set.
+    media: bloodwright.Media = bloodwright.Media {},
+    /// What browser_video_show_actions has set.
+    notes: Option<Notes> = .None,
+    /// Where the drawn mouse was last.
+    cursor: Option<(f64, f64)> = .None,
+}
+
+@derive(Eq)
+struct Header { title: str = "", url: str = "about:blank", status: str = "", lost: str = "", errors: u64 = 0, warnings: u64 = 0, current: bool = false }
+
+struct Known { revision: u64, text: str, boxes: bool }
+
+/// What the page waits for. Nothing else can be done with it meanwhile.
+enum Modal { Dialog(bloodwright.Dialog), Chooser(bloodwright.FileChooser) }
+
+fn open_desk(o: Options) -> Desk needs { bloodwright.Browser, std.sys.Fs, std.sys.Env } fails { bloodwright.Error, std.sys.IoError } {
+    let files = open_files(o)?
+    let options = context_options(o)
+    // Only a profile of its own is a place for files that nobody has named yet.
+    if !o.isolated || !o.cdp_endpoint.is_empty() { options.downloads_dir = "${files.output}/.downloads" }
+    if !o.storage_state.is_empty() { options.storage_state = .Some(bloodwright.load_storage_state(o.storage_state)?) }
+    let opened = if o.cdp_endpoint.is_empty() { bloodwright.persistent_context(options)? } else { bloodwright.default_context(options)? }
+    let context = opened.with_timeout(o.action_ms)
+    for path in o.init_scripts { context.add_init_script_file(path)? }
+    limit_origins(context, o)?
+    if !o.cdp_endpoint.is_empty() { context.attach_pages()? }
+    Desk { o: o.clone(), files, context }
+}
+
+/// Lets the pages ask only the origins that the options allow. The last route that fits counts, so the blocked
+/// ones come last.
+fn limit_origins(context: bloodwright.Context, o: Options) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    if !o.allowed_origins.is_empty() {
+        context.route("***", .AbortWith(.BlockedByClient))?
+        for origin in o.allowed_origins { context.route(origin_pattern(origin), .Continue)? }
+    }
+    for origin in o.blocked_origins { context.route(origin_pattern(origin), .AbortWith(.BlockedByClient))? }
+}
+
+/// "https://shop.test", "http://localhost:*" or only a host. `own_pattern` says what the third star is for.
+fn origin_pattern(origin: str) -> str {
+    let plain = if origin.ends_with("/") { origin[0..origin.len() - 1].clone() } else { origin.clone() }
+    if plain.contains("://") { "$plain/***" } else { "*://$plain/***" }
+}
+
+/// Takes in tabs that have come, and drops those that are gone.
+fn Desk.sync(mut d: Desk) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    for i in 0..d.tabs.len() { d.look_at(i)? }
+    let pages = d.context.pages()?
+    let ids = [page.id() for page in pages]
+    let place: u64 = 0
+    for i in 0..d.tabs.len() { if d.tabs[i].page.id() == d.current { place = i } }
+    if !d.current.is_empty() && !ids.contains(d.current) && place < d.tabs.len() {
+        d.news.push("- Current tab was closed: ${d.tabs[place].header.url}")
+    }
+    for i in 0..d.tabs.len() { if !ids.contains(d.tabs[i].page.id()) { d.take_downloads(i)? } }
+    d.tabs.retain({ tab => ids.contains(tab.page.id()) })
+    for page in pages {
+        if d.tabs.any({ tab => tab.page.id() == page.id() }) { continue }
+        d.tabs.push(Tab { page: page.clone() })
+        d.look_at(d.tabs.len() - 1)?
+    }
+    if !ids.contains(d.current) {
+        d.current = if d.tabs.is_empty() { "" } else { d.tabs[if place < d.tabs.len() { place } else { d.tabs.len() - 1 }].page.id() }
+    }
+}
+
+/// Asks a tab whether it answers. One that did not before gets less time.
+fn Desk.look_at(mut d: Desk, i: u64) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = d.tabs[i].page.clone()
+    let ms = if d.tabs[i].condition is .Hangs { LOOK_AGAIN_MS } else if page.id() == d.current { std.num.max(d.o.action_ms, LOOK_MS) } else { LOOK_MS }
+    let now = page.clone().with_timeout(ms).condition()?
+    d.tabs[i].condition = now
+    if d.tabs[i].prepared || !(now is .Ready) { return }
+    let set = try { page.on_dialog(.Ask)?; page.catch_file_choosers()? }
+    d.tabs[i].prepared = lost_or_none(move set)?.is_some()
+}
+
+/// Opens a tab in place of one that has crashed or hangs.
+fn Desk.replace_tab(mut d: Desk, i: u64) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let what = if d.tabs[i].condition is .Crashed { "crashed" } else { "did not respond" }
+    d.news.push("- The tab $what, so this is a new one: ${d.tabs[i].header.url}")
+    let old = d.tabs[i].page.clone()
+    d.take_downloads(i)?
+    d.new_tab()?
+    let _ = lost_or_none(try old.clone().close())?
+    d.tabs.retain({ tab => tab.page.id() != old.id() })
+}
+
+/// The place of the current tab in the list.
+fn Desk.here(d: Desk) -> Option<u64> {
+    for i in 0..d.tabs.len() { if d.tabs[i].page.id() == d.current { return .Some(i) } }
+    .None
+}
+
+/// The page of the current tab. Opens one if there is none.
+fn Desk.page(mut d: Desk) -> bloodwright.Page needs { bloodwright.Browser } fails { bloodwright.Error } {
+    if d.here() is .Some(i) { return d.tabs[i].page.clone() }
+    d.new_tab()?
+}
+
+fn Desk.new_tab(mut d: Desk) -> bloodwright.Page needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = d.context.new_page()?
+    d.current = page.id()
+    d.sync()?
+    page
+}
+
+fn Desk.modal(d: Desk) -> Option<Modal> needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let i = d.here() ?? return .None
+    let page = d.tabs[i].page.clone()
+    if page.open_dialog()? is .Some(dialog) { return .Some(.Dialog(dialog)) }
+    let choosers = page.events_since_navigation(.FileChooser)?
+    if choosers.is_empty() { return .None }
+    if choosers[choosers.len() - 1] is .FileChooser(chooser) { .Some(.Chooser(chooser.clone())) } else { .None }
+}
+
+fn modal_lines(modal: Option<Modal>) -> Vec<str> {
+    match modal {
+        .None => [],
+        .Some(.Dialog(dialog)) => ["- [\"${dialog.kind}\" dialog with message \"${dialog.message}\"]: can be handled by browser_handle_dialog"],
+        .Some(.Chooser(_)) => ["- [File chooser]: can be handled by browser_file_upload"],
+    }
+}
+
+/// Takes in the downloads that a tab has begun.
+fn Desk.take_downloads(mut d: Desk, i: u64) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    while d.tabs[i].page.take_download_start()? is .Some(file) {
+        d.news.push("- Downloading file ${file.suggested_name} ...")
+        d.downloads.push(file.clone())
+    }
+}
+
+/// Saves downloads, and gives all news. Each is told once.
+fn Desk.take_news(mut d: Desk) -> Vec<str> needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error } {
+    for i in 0..d.tabs.len() { d.take_downloads(i)? }
+    let running: Vec<bloodwright.Downloading> = []
+    for one in std.mem.take(mut d.downloads) {
+        if !one.is_over() { running.push(one.clone()); continue }
+        let name = one.suggested_name.clone()
+        match try save_download(d.files, one) {
+            .Ok(path) => d.news.push("- Downloaded file $name to \"${d.files.shown(path)}\""),
+            .Err(why) => d.news.push("- Could not download file $name: ${why.why}"),
+        }
+    }
+    d.downloads = running
+    std.mem.take(mut d.news)
+}
+
+/// Gives the path of the file.
+fn save_download(files: Files, one: bloodwright.Downloading) -> str needs { bloodwright.Browser, std.sys.Fs } fails { Refused } {
+    let (start, ending) = safe_name(one.suggested_name)
+    try {
+        let file = one.finish()?
+        let path = files.free_name(start, ending)?
+        file.save_as(path)?
+        file.delete()?
+        path
+    } catch {
+        std.sys.IoError { kind, path } => fail Refused { why: "${kind.message()} $path" },
+        e => fail Refused { why: e.message() },
+    }
+}
+
+/// Looks at every tab. Whether one of them is not as the client knows it.
+fn Desk.read_headers(mut d: Desk) -> bool needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let changed = false
+    for i in 0..d.tabs.len() {
+        let now = read_header(d.tabs[i], d.tabs[i].page.id() == d.current)?
+        if now != d.tabs[i].header { changed = true }
+        d.tabs[i].header = now
+    }
+    changed
+}
+
+fn read_header(tab: Tab, current: bool) -> Header needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = tab.page.clone()
+    let h = Header { current, lost: lost_word(tab.condition), ..tab.header.clone() }
+    if h.lost.is_empty() && page.open_dialog()?.is_none() {
+        let said: Option<Vec<str>> = lost_or_none(try page.eval<Vec<str>>("[document.title, location.href]"))?
+        if said is .Some(words) && words.len() == 2 { h.title = words[0].clone(); h.url = words[1].clone() }
+    }
+    h.status = ""
+    for event in page.events_since_navigation(.Response)? {
+        if event is .Response(response) && response.frame_id() == page.id() && response.request().is_navigation() {
+            h.status = if response.ok() { "" } else { "${response.status} ${response.status_text()}".trim().clone() }
+        }
+    }
+    let lines = console_lines(page, false)?
+    h.errors = [one.level for one in lines if one.level is .Error].len()
+    h.warnings = [one.level for one in lines if one.level is .Warning].len()
+    h
+}
+
+/// How long to wait for a page that does not answer.
+const LOOK_MS: u64 = 2_000
+const LOOK_AGAIN_MS: u64 = 200
+
+fn lost_word(condition: bloodwright.PageCondition) -> str {
+    match condition { .Crashed => "crashed", .Hangs => "not responding", _ => "" }
+}
+
+/// `None` for any error but the loss of the browser.
+fn lost_or_none<T>(move result: Result<T, bloodwright.Error>) -> Option<T> fails { bloodwright.Error } {
+    match move result {
+        .Ok(value) => .Some(value),
+        .Err(e) => { if e is .Closed { fail e }; .None },
+    }
+}
+
+fn page_lines(h: Header) -> Vec<str> {
+    let lines = ["- Page URL: ${h.url}"]
+    if !h.title.is_empty() { lines.push("- Page Title: ${h.title}") }
+    if !h.lost.is_empty() { lines.push("- Page status: ${h.lost}") }
+    if !h.status.is_empty() { lines.push("- HTTP status: ${h.status}") }
+    if h.errors + h.warnings > 0 { lines.push("- Console: ${h.errors} errors, ${h.warnings} warnings") }
+    lines
+}
+
+const NO_TABS: str = "No open tabs. Navigate to a URL to create one."
+
+fn Desk.tab_lines(d: Desk) -> Vec<str> {
+    if d.tabs.is_empty() { return [NO_TABS] }
+    [tab_line(i, d.tabs[i].header) for i in 0..d.tabs.len()]
+}
+
+fn tab_line(i: u64, h: Header) -> str {
+    let current = if h.current { " (current)" } else { "" }
+    let lost = if h.lost.is_empty() { "" } else { " [${h.lost}]" }
+    "- $i:$current [${h.title}](${h.url})$lost"
+}
+
+/// An element that a call names, and the locator for it in Blood.
+struct Found { locator: bloodwright.Locator, code: str }
+
+/// Finds what `target` names, now, so that a wrong name is no wait.
+fn Desk.find(mut d: Desk, target: str) -> Found needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let page = d.page()?
+    if is_ref(target) {
+        let gone = Refused { why: "Ref $target not found in the current page snapshot. Try capturing new snapshot." }
+        let i = d.here() ?? fail gone
+        let snapshot = d.tabs[i].snapshot.clone() ?? fail gone
+        let locator = snapshot.locator(target) ?? fail gone
+        if (lost_or_none(try locator.count())? ?? 0) == 0 { fail gone }
+        let code = lost_or_none(try locator.suggest())? ?? "locator(${blood_string(target)})"
+        return Found { locator, code }
+    }
+    let plain = if target.starts_with("page.") { target[5..target.len()].clone() } else { target.clone() }
+    let is_code = ["by_", "locator(", "frame_locator("].any({ start => plain.starts_with(start) })
+    let locator = if is_code { page.locator_from_code(plain)? } else { page.locator(plain) }
+    let hint = if ref_in(" $target") is .Some(ref) { " To use the element with [ref=$ref] from the page snapshot, pass \"$ref\" as the target." } else { "" }
+    if locator.count()? == 0 { fail Refused { why: "\"$target\" does not match any elements.$hint" } }
+    Found { locator, code: if is_code { plain } else { "locator(${blood_string(plain)})" } }
+}
+
+/// `text` as it is written in Blood.
+fn blood_string(text: str) -> str {
+    let parts: Vec<str> = ["\""]
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 32 && c != '"' && c != '\\' && c != '$' && c != 127 { continue }
+        parts.push(text[start..i].clone())
+        parts.push(match c {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '$' => "$$$$",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            _ => "\\u{${std.enc.hex_str([c])}}",
+        })
+        start = i + 1
+    }
+    parts.push(text[start..text.len()].clone())
+    parts.push("\"")
+    std.text.join(parts, "")
+}
+
+/// How long the requests that an action sets off may take.
+const REQUESTS_MS: u64 = 5_000
+/// How long a page that an action leads to may take to load.
+const LOADING_MS: u64 = 10_000
+const REQUEST_LOOK_MS: u64 = 50
+
+/// The number of the last request of the page. What comes after it was set off by what is done next.
+fn last_request(page: bloodwright.Page) -> u64 needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let requests = page.requests("**")?
+    if requests.is_empty() { 0 } else { requests[requests.len() - 1].number() }
+}
+
+/// Waits until the page is done with what an action has set off: a new document, or requests.
+///
+/// An action that has opened a dialog, closed the page or made it hang did what it could, whatever it says. The
+/// answer tells the rest.
+fn Desk.settle(d: Desk, page: bloodwright.Page, before: u64, done: Result<(), bloodwright.Error>) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    if !still_answers(page)? || page.open_dialog()?.is_some() { return }
+    if done is .Err(e) { fail e.clone() }
+    bloodwright.Browser.pause(d.o.settle_ms)?
+    if !still_answers(page)? || page.open_dialog()?.is_some() { return }
+    let sent = [one.clone() for one in page.requests("**")? if one.number() > before]
+    if sent.is_empty() { return }
+    if sent.any({ one => one.is_navigation() }) {
+        let _ = lost_or_none(try page.clone().with_timeout(LOADING_MS).wait_for_load_state(.Load))?
+        return
+    }
+    let waited: u64 = 0
+    while waited < REQUESTS_MS && page.open_dialog()?.is_none() {
+        if !still_running(page, before)? { break }
+        bloodwright.Browser.pause(REQUEST_LOOK_MS)?
+        waited += REQUEST_LOOK_MS
+    }
+    bloodwright.Browser.pause(d.o.settle_ms)?
+}
+
+/// Whether a request after `before` has no answer yet. Of what a page can use while it comes, such as an
+/// image, the start of the answer is enough.
+fn still_running(page: bloodwright.Page, before: u64) -> bool needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let over: Vec<u64> = []
+    for kind in [bloodwright.EventKind.RequestFinished, bloodwright.EventKind.RequestFailed, bloodwright.EventKind.Response] {
+        for event in page.events(kind)? {
+            match event {
+                .RequestFinished(one) | .RequestFailed(one) => over.push(one.number()),
+                .Response(response) => {
+                    let one = response.request()
+                    if !(one.resource_type() is "document" | "stylesheet" | "script" | "xhr" | "fetch") { over.push(one.number()) }
+                },
+                _ => {},
+            }
+        }
+    }
+    page.requests("**")?.any({ one => one.number() > before && !over.contains(one.number()) })
+}
+
+fn still_answers(page: bloodwright.Page) -> bool needs { bloodwright.Browser } fails { bloodwright.Error } {
+    page.clone().with_timeout(LOOK_MS).condition()? is .Ready
+}

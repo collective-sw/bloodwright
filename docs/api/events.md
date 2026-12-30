@@ -45,6 +45,16 @@ let loads = page.events(.Load)?.len()
 let pages = context.events(.Page)?.len()
 ```
 
+### Page.events_since_navigation
+
+`Page.events_since_navigation(kind: EventKind) -> Vec<Event>`
+
+As `events`, only those since the page last went to another document.
+
+```blood
+let errors = page.events_since_navigation(.PageError)?.len()
+```
+
 ### Page.forget_events
 
 `Page.forget_events(kind: EventKind)`
@@ -284,6 +294,19 @@ Every dialog so far.
 let count = page.dialogs()?.len()
 ```
 
+### Page.open_dialog, Page.answer_dialog
+
+- `Page.open_dialog() -> Option<Dialog>`
+- `Page.answer_dialog(answer: DialogAnswer)`
+
+The dialog that waits for an answer after `on_dialog(.Ask)`, and the answer to it. Nothing else can be done with the page until then.
+
+```blood
+page.on_dialog(.Ask)?
+page.by_role("button").named("Delete").click()?
+if page.open_dialog()? is .Some(dialog) { page.answer_dialog(if dialog.kind == "confirm" { .Accept } else { .Dismiss })? }
+```
+
 ### AskedDialog.page
 
 `AskedDialog.page() -> Page`
@@ -303,6 +326,7 @@ How dialogs are answered.
 | `Dismiss` | `confirm` gives `false` and `prompt` gives `null`. This is how every page starts. |
 | `Accept` | `confirm` gives `true` and `prompt` gives an empty text. |
 | `AcceptWith(str)` | `confirm` gives `true` and `prompt` gives this text. |
+| `Ask` | The dialog stays open until `Page.answer_dialog`. |
 
 ```blood
 page.on_dialog(bloodwright.DialogAnswer.AcceptWith("Ada"))?

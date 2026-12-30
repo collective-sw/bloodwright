@@ -1,0 +1,239 @@
+// Videos, and what can be drawn over the page for whoever watches one: chapters, and a note for each action.
+
+namespace mcp_server
+
+/// A video that is being made.
+struct Filming { recordings: bloodwright.TestRecordings, path: str }
+
+/// How to point out the actions in the current tab.
+@derive(Eq)
+struct Notes { duration_ms: u64, position: str, cursor: bool, point: str, highlight: str, title: str }
+
+const NOTE_MS: f64 = 500.0
+/// With this, whoever watches can follow the mouse.
+const CURSOR_MS: u64 = 800
+const CHAPTER_MS: f64 = 2_000.0
+const LONGEST_SHOW_MS: f64 = 30_000.0
+const LARGEST_VIDEO: f64 = 10_000.0
+
+const CORNERS: Vec<str> = ["top-left", "top", "top-right", "bottom-left", "bottom", "bottom-right"]
+
+fn start_video(mut d: Desk, mut r: Reply, call: VideoCall) needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { Refused, bloodwright.Error, std.sys.IoError } {
+    if d.filming.is_some() { fail Refused { why: "Video recording has already been started." } }
+    let moving = call.filename.ends_with(".mov")
+    if !(call.filename.is_empty() || moving || call.filename.ends_with(".webm")) {
+        fail Refused { why: "The name of the video must end with .webm or .mov: ${call.filename}" }
+    }
+    let size: Option<bloodwright.Viewport> = if call.size is .Some(one) {
+        if !(one.width >= 1.0 && one.height >= 1.0 && one.width <= LARGEST_VIDEO && one.height <= LARGEST_VIDEO) { fail Refused { why: "${one.width} by ${one.height} is no size for a video" } }
+        .Some(bloodwright.Viewport { width: one.width.to_u64(), height: one.height.to_u64() })
+    } else { .None }
+    let path = d.files.to_write(call.filename, "video", ".webm")?
+    let _ = d.page()?
+    let recordings = d.context.start_recordings(bloodwright.RecordingPlan {
+        video: .On,
+        video_size: size,
+        video_format: if moving { .MotionJpeg } else { .WebM }
+    })?
+    d.filming = .Some(Filming { recordings: move recordings, path })
+    if call.cursor { d.cursor_only = true }
+    r.results.push("Video recording started.")
+}
+
+fn stop_video(mut d: Desk, mut r: Reply) needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error, std.sys.IoError } {
+    let paths = save_video(mut d)?
+    if paths.is_empty() { r.results.push("No videos were recorded.") }
+    for path in paths { r.results.push(link(d, "Video", path)) }
+}
+
+/// Ends the video and gives its files, one for each tab: "a.webm", "a-2.webm".
+fn save_video(mut d: Desk) -> Vec<str> needs { bloodwright.Browser, std.sys.Fs } fails { bloodwright.Error, std.sys.IoError } {
+    let paths: Vec<str> = []
+    d.cursor_only = false
+    if move std.mem.take(mut d.filming) is .Some(filming) {
+        // The recordings have names of their own, so they come into a folder beside the file first.
+        let folder = "${filming.path}.parts"
+        let path = filming.path.clone()
+        let files = filming.recordings.finish(.Passed { folder: folder.clone() })?
+        let n: u64 = 1
+        for i in 0..files.len() {
+            let to = path.clone()
+            if i > 0 { loop { n += 1; to = numbered(path, n); if !std.sys.Fs.exists(to)? { break } } }
+            std.sys.Fs.rename(files[i].path, to)?
+            paths.push(to)
+        }
+        std.sys.Fs.remove(folder) ?? ()
+    }
+    paths
+}
+
+/// "a/b.webm" and 2 give "a/b-2.webm".
+fn numbered(path: str, n: u64) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '.' && path.byte(at - 1) != '/' { at -= 1 }
+    if at == 0 || path.byte(at - 1) == '/' { return "$path-$n" }
+    "${path[0..at - 1]}-$n${path[at - 1..path.len()]}"
+}
+
+fn add_chapter(mut d: Desk, mut r: Reply, call: ChapterCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let ms = shown_for(call.duration, CHAPTER_MS)?
+    let page = d.page()?
+    draw(page, "chapter(${std.json.encode(call.title)}, ${std.json.encode(call.description)}, $ms)")?
+    bloodwright.Browser.pause(ms)?
+    draw(page, "endChapter()")?
+    bloodwright.Browser.pause(FADE_MS)?
+    r.results.push("Chapter '${call.title}' added.")
+}
+
+const FADE_MS: u64 = 300
+
+fn show_actions(mut d: Desk, mut r: Reply, call: NotesCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    if !CORNERS.contains(call.position) { fail Refused { why: "${call.position} is no position; use ${std.text.join(CORNERS, ", ")}" } }
+    if !(call.cursor is "pointer" | "none") { fail Refused { why: "${call.cursor} is no cursor; use pointer or none" } }
+    let duration_ms = shown_for(call.duration, NOTE_MS)?
+    let page = d.page()?
+    let i = d.here() ?? return
+    d.tabs[i].notes = .Some(Notes {
+        duration_ms,
+        position: call.position.clone(),
+        cursor: call.cursor == "pointer",
+        point: call.style.point.clone(),
+        highlight: call.style.highlight.clone(),
+        title: call.style.title.clone(),
+    })
+    if call.cursor == "none" { draw(page, "forget()")? }
+    r.results.push("Action annotations enabled.")
+}
+
+fn hide_actions(mut d: Desk, mut r: Reply) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = d.page()?
+    if d.here() is .Some(i) { d.tabs[i].notes = .None }
+    draw(page, "forget()")?
+    r.results.push("Action annotations disabled.")
+}
+
+fn shown_for(asked: Option<f64>, otherwise: f64) -> u64 fails { Refused } {
+    let ms = asked ?? otherwise
+    if !(ms >= 0.0 && ms <= LONGEST_SHOW_MS) { fail Refused { why: "The duration must be from 0 to $LONGEST_SHOW_MS milliseconds" } }
+    ms.to_u64()
+}
+
+/// The notes that the next action of the current tab gets.
+fn Desk.notes(d: Desk) -> Option<Notes> {
+    let i = d.here() ?? return .None
+    if d.tabs[i].notes is .Some(notes) { return .Some(notes.clone()) }
+    if !d.cursor_only { return .None }
+    .Some(Notes { duration_ms: CURSOR_MS, position: "", cursor: true, point: "", highlight: "", title: "" })
+}
+
+/// Shows whoever watches which element comes next. `aims`: the mouse goes there.
+fn Desk.point_out(mut d: Desk, action: str, found: Found, aims: bool) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let .Some(notes) = d.notes() else { return }
+    // The action itself tells what is wrong with an element that has no place.
+    let quick = found.locator.clone().with_timeout(LOOK_MS)
+    let _ = lost_or_none(try quick.scroll_into_view())?
+    let box = lost_or_none(try quick.bounding_box())?
+    let point: Option<(f64, f64)> = if aims && box is .Some(at) { .Some((at.x + at.width / 2.0, at.y + at.height / 2.0)) } else { .None }
+    note(mut d, notes, "$action ${found.code}", box, point)?
+}
+
+/// The same for the keyboard, or for the mouse at a place.
+fn Desk.point_at(mut d: Desk, action: str, point: Option<(f64, f64)>) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    if d.notes() is .Some(notes) { note(mut d, notes, action, .None, point)? }
+}
+
+fn note(mut d: Desk, notes: Notes, words: str, box: Option<bloodwright.Rect>, point: Option<(f64, f64)>) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let i = d.here() ?? return
+    let page = d.tabs[i].page.clone()
+    let place = if box is .Some(at) { "[${at.x}, ${at.y}, ${at.width}, ${at.height}]" } else { "null" }
+    let to = if point is .Some((x, y)) { "[$x, $y]" } else { "null" }
+    let from = if d.tabs[i].cursor is .Some((x, y)) { "[$x, $y]" } else { "null" }
+    let look = "{ position: ${std.json.encode(notes.position)}, cursor: ${notes.cursor}, point: ${std.json.encode(notes.point)}, highlight: ${std.json.encode(notes.highlight)}, title: ${std.json.encode(notes.title)} }"
+    // A page that cannot be drawn on is no reason to leave out the action.
+    let _ = lost_or_none(try draw(page, "note(${std.json.encode(words)}, $place, $to, $from, $look, ${notes.duration_ms})"))?
+    bloodwright.Browser.pause(notes.duration_ms)?
+    let _ = lost_or_none(try draw(page, "endNote()"))?
+    if notes.cursor && point.is_some() { d.tabs[i].cursor = point }
+}
+
+fn draw(page: bloodwright.Page, what: str) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let _ = page.clone().with_timeout(LOOK_MS).eval<bool>("(($STAGE_JS)().$what, true)")?
+}
+
+/// Gives what draws over the page. It has no markup and no style sheet, which the page could forbid.
+const STAGE_JS: str = r##"() => {
+  const key = Symbol.for("bloodwright.mcp");
+  if (globalThis[key]?.host.isConnected) return globalThis[key];
+  const host = document.createElement("bloodwright-stage");
+  host.style.cssText = "all: initial; position: fixed; inset: 0; pointer-events: none; z-index: 2147483647";
+  const root = host.attachShadow({ mode: "closed" });
+  document.documentElement.append(host);
+  const add = (into, style, text = "") => {
+    const el = document.createElement("div");
+    el.style.cssText = style;
+    el.textContent = text;
+    into.append(el);
+    return el;
+  };
+  const font = "font-family: system-ui, sans-serif";
+  const corners = {
+    "top-left": "top: 6px; left: 6px", "top": "top: 6px; left: 50%; transform: translateX(-50%)", "top-right": "top: 6px; right: 6px",
+    "bottom-left": "bottom: 6px; left: 6px", "bottom": "bottom: 6px; left: 50%; transform: translateX(-50%)", "bottom-right": "bottom: 6px; right: 6px"
+  };
+  let notes = [], card, cursor;
+  return globalThis[key] = {
+    host,
+    chapter(title, description, ms) {
+      card?.remove();
+      card = add(root, "position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; backdrop-filter: blur(2px)");
+      const panel = add(card, "background: rgb(0 0 0 / .7); border: 1px solid rgb(255 255 255 / .15); border-radius: 16px; padding: 40px 56px; max-width: 560px; box-shadow: 0 8px 32px rgb(0 0 0 / .4); text-align: center");
+      add(panel, `${font}; color: white; font-size: 28px; font-weight: 600; line-height: 1.3`, title);
+      if (description) add(panel, `${font}; color: rgb(255 255 255 / .7); font-size: 15px; line-height: 1.5; margin-top: 12px`, description);
+      card.animate([{ opacity: 0 }, { opacity: 1 }], { duration: Math.min(300, ms) });
+    },
+    endChapter() {
+      const old = card;
+      card = undefined;
+      old?.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 300, fill: "forwards" }).finished.then(() => old.remove(), () => old.remove());
+    },
+    note(words, box, to, from, look, ms) {
+      this.endNote();
+      if (box && look.highlight) {
+        const [x, y, width, height] = box;
+        notes.push(add(root, `position: absolute; box-sizing: border-box; left: ${x}px; top: ${y}px; width: ${width}px; height: ${height}px; ${look.highlight}`));
+      }
+      if (to && look.cursor) {
+        if (!cursor) {
+          cursor = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          cursor.setAttribute("viewBox", "0 0 20 26");
+          cursor.style.cssText = "position: absolute; left: 0; top: 0; width: 20px; height: 26px; filter: drop-shadow(0 1px 2px rgb(0 0 0 / .5))";
+          const shape = document.createElementNS("http://www.w3.org/2000/svg", "path");
+          shape.setAttribute("d", "M1 1 L1 20 L6 15.5 L9.5 24 L13 22.5 L9.5 14.5 L16.5 14.5 Z");
+          shape.setAttribute("fill", "white");
+          shape.setAttribute("stroke", "black");
+          shape.setAttribute("stroke-width", "1.5");
+          cursor.append(shape);
+          root.append(cursor);
+        }
+        const at = ([x, y]) => `translate(${x - 1}px, ${y - 1}px)`;
+        cursor.style.transform = at(to);
+        if (from) cursor.animate([{ transform: at(from) }, { transform: at(to) }], { duration: ms * .8, easing: "ease-in-out" });
+      }
+      if (to && look.point) {
+        const spot = add(root, `position: absolute; left: ${to[0]}px; top: ${to[1]}px; width: 0; height: 0; display: flex; align-items: center; justify-content: center`);
+        add(spot, `flex: none; box-sizing: border-box; ${look.point}`);
+        notes.push(spot);
+      }
+      if (look.position) notes.push(add(root, `position: absolute; ${corners[look.position]}; max-width: calc(100% - 12px); box-sizing: border-box; padding: 6px 10px; border-radius: 6px; background: rgb(0 0 0 / .8); color: white; font: 14px/1.4 system-ui, sans-serif; overflow-wrap: anywhere; ${look.title}`, words));
+    },
+    endNote() {
+      for (const one of notes) one.remove();
+      notes = [];
+    },
+    forget() {
+      this.endNote();
+      cursor?.remove();
+      cursor = undefined;
+    }
+  };
+}"##

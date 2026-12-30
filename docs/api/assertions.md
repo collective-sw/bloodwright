@@ -480,6 +480,40 @@ The page as a tree of roles and names, for `expect(.AriaSnapshot(..))` or a base
 let tree = page.aria_snapshot()?
 ```
 
+### Page.snapshot_with_refs, RefSnapshot.locator
+
+- `Page.snapshot_with_refs(options: RefSnapshotOptions?) -> RefSnapshot`
+- `RefSnapshot.locator(ref: str) -> Option<Locator>`
+
+The page and its frames as a tree for a reader that cannot see it, such as a language model. Each element that can be acted on has a ref such as `e12`, and `locator` finds the element again. It keeps its ref for as long as its document is there. A frame that does not answer within 2 seconds is left empty.
+
+```blood
+let seen = page.snapshot_with_refs()?
+if seen.locator("e2") is .Some(found) { found.click()? }
+```
+
+### RefSnapshotOptions
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `of` | `Option<Locator>` | `.None` | Only this element and what is in it. |
+| `depth` | `Option<u64>` | `.None` | How many levels of the tree to show. `None`: all. |
+| `boxes` | `bool` | `false` | Whether each element says where it is, in CSS pixels: `[box=x,y,width,height]`. |
+
+```blood
+let top = page.snapshot_with_refs(bloodwright.RefSnapshotOptions { depth: .Some(2) })?.text.clone()
+```
+
+### RefSnapshot
+
+| Field | Type | Meaning |
+|---|---|---|
+| `text` | `str` | The tree. |
+
+```blood
+let seen: bloodwright.RefSnapshot = page.snapshot_with_refs()?
+```
+
 ### Locator.expect_aria_snapshot, Locator.expect_not_aria_snapshot
 
 - `Locator.expect_aria_snapshot(name: str, options: SnapshotOptions?)`

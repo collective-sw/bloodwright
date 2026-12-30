@@ -142,7 +142,8 @@ priv const ROLES_JS: str = r#"(() => {
     if (tag === "input") {
       if (["button", "submit", "reset"].includes(el.type)) return el.value.trim() || { submit: "Submit", reset: "Reset" }[el.type] || title;
       if (el.type === "image") return attr(el, "alt") || title || "Submit";
-      if (["checkbox", "radio", "range", "color", "file"].includes(el.type)) return title;
+      if (el.type === "file") return title || "Choose File";
+      if (["checkbox", "radio", "range", "color"].includes(el.type)) return title;
     }
     if (tag === "input" || tag === "textarea") return title || attr(el, "placeholder") || attr(el, "aria-placeholder");
     if (tag === "img" || tag === "area") return attr(el, "alt") || (el.hasAttribute("alt") ? "" : title);

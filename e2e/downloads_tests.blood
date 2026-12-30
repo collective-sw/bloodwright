@@ -51,6 +51,27 @@ test "a download can be watched, finished and broken off" {
 }
 
 @tag("chrome")
+test "the download of a window that shows nothing is that of its opener, and it goes on without its page" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let context = bloodwright.new_context_with(bloodwright.ContextOptions { accept_downloads: true })?
+        let page = context.new_page()?
+        page.run("open('http://127.0.0.1:$port/plan'); 0")?
+        with_half_a_file(listener) { socket =>
+            let coming = page.wait_for_download_start()?
+            assert context.pages()?.len() == 1
+            page.clone().close()?
+            assert page.is_closed()? && !coming.is_over()
+            std.sys.Net.send(socket, std.bytes.of_str("done"))?
+            assert std.text.from_utf8_lossy(coming.finish()?.read()?) == "halfdone"
+        }?
+        context.close()?
+    }
+}
+
+@tag("chrome")
 test "the file of a download can be read, copied and deleted" {
     provide { std.sys.Host, std.tasks.PoolTasks, Site, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
         let folder = new_profile_path()?

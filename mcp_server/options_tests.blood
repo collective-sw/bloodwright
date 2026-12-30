@@ -1,0 +1,48 @@
+namespace mcp_server
+
+fn why_not(args: Vec<str>) -> str {
+    try { let _ = read_options(args)?; "it is right" } catch { Misused { why } => why.clone() }
+}
+
+test "without options" {
+    let o = read_options([])?
+    assert o == Options {}
+    assert o.caps.is_empty() && !o.isolated && o.headless.is_none()
+}
+
+test "options as Playwright's server has them" {
+    let o = read_options([
+        "--headless", "--isolated", "--viewport-size=1280x720", "--caps", "vision, pdf", "--caps=network", "--browser", "chrome-beta",
+        "--allowed-origins", "https://a.test;http://localhost:*", "--timeout-action", "100", "--init-script", "a.js", "--init-script", "b.js",
+        "--grant-permissions", "geolocation,clipboard-read", "--console-level", "error", "--image-responses", "omit", "--codegen", "none",
+    ])?
+    assert o.headless == .Some(true) && o.isolated && o.viewport == .Some(bloodwright.Viewport { width: 1280, height: 720 })
+    assert o.caps == ["vision", "pdf", "network"] && o.channel == "chrome-beta"
+    assert o.allowed_origins == ["https://a.test", "http://localhost:*"] && o.action_ms == 100 && o.init_scripts == ["a.js", "b.js"]
+    assert o.permissions == [.Geolocation, .Clipboard] && o.console_level == .Error && !o.pictures && !o.code
+}
+
+test "what is wrong is told" {
+    assert why_not(["--nonsense"]) == "there is no option --nonsense"
+    assert why_not(["--headless=yes"]) == "--headless takes no value"
+    assert why_not(["--caps"]) == "--caps needs a value"
+    assert why_not(["--caps", "video"]).starts_with("video is no value for --caps; use vision")
+    assert why_not(["--viewport-size", "800"]).starts_with("800 is not a size")
+    assert why_not(["--timeout-action", "soon"]) == "soon is not a number of milliseconds for --timeout-action"
+    assert why_not(["--device", "Fridge"]).starts_with("there is no device Fridge")
+    assert why_not(["--isolated", "--user-data-dir", "p"]).starts_with("--isolated keeps nothing")
+    assert why_not(["--cdp-endpoint", "localhost:9222"]).starts_with("localhost:9222 is not the address")
+    assert why_not(["--cdp-endpoint", "http://localhost:9222", "--headless"]).starts_with("--headless is for a browser that this program starts")
+}
+
+test "the usage names every option" {
+    for name in SWITCHES { assert USAGE.contains(name) }
+    for name in SETTINGS { assert USAGE.contains(name) }
+    for cap in CAPS { assert USAGE.contains(cap) }
+}
+
+test "a browser without windows is never asked for one" {
+    assert has_no_window(Options {}, "/opt/chrome-headless-shell", true)
+    assert !has_no_window(Options {}, "/opt/chrome", true)
+    assert has_no_window(Options { headless: .Some(true) }, "/opt/chrome", true)
+}

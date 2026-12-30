@@ -1,0 +1,284 @@
+// The command line of `bloodwright-mcp`. Its options are those of Playwright's MCP server that have a
+// meaning here.
+
+namespace mcp_server
+
+const USAGE: str = r#"Usage: bloodwright-mcp [options]
+
+Lets a language model drive a browser. It speaks the Model Context Protocol on standard input and output, so
+an MCP client starts it, and not you.
+
+The browser:
+      --headless                show no window; without it there is one, unless Linux has no display
+      --browser NAME            an installed browser: chrome, chrome-beta, chrome-dev, chrome-canary, chromium,
+                                chromium-headless-shell or blood-browser (--channel is the same)
+      --executable-path PATH    the program of the browser
+      --cdp-endpoint URL        use a browser that runs already, at http://… or ws://…
+      --isolated                forget cookies and storage when the browser closes
+      --user-data-dir DIR       the profile to keep them in (default: one for each folder, in your cache folder)
+      --storage-state FILE      start with the cookies and the local storage in FILE
+      --proxy-server URL        where all requests go, such as "http://proxy:3128"
+      --proxy-bypass HOSTS      the hosts to ask without it, with commas between them
+
+The pages:
+      --device NAME             emulate a device, such as "iPhone 13"
+      --viewport-size SIZE      the size of the page in pixels, such as "1280,720"
+      --user-agent TEXT         what the browser calls itself
+      --grant-permissions LIST  what every site may do, such as "geolocation,clipboard"
+      --ignore-https-errors     accept certificates that are not valid
+      --block-service-workers   let no page have a service worker
+      --init-script FILE        run this JavaScript before the scripts of every page; can be there several times
+      --test-id-attribute NAME  the attribute for by_test_id (default: data-testid)
+      --allowed-origins LIST    ask only these origins, such as "https://shop.test;http://localhost:*"
+      --blocked-origins LIST    never ask these origins; they count before the allowed ones
+
+The answers:
+      --caps LIST               more tools: vision, pdf, testing, storage, network, devtools
+      --output-dir DIR          the folder for files (default: .bloodwright-mcp)
+      --snapshot-mode MODE      full, or none for no snapshot of the page after each action
+      --image-responses MODE    allow, or omit to send no pictures
+      --console-level LEVEL     the least that browser_console_messages tells: error, warning, info or debug
+      --codegen LANGUAGE        blood, or none to leave out the code for each action
+      --timeout-action MS       how long an action waits for its element (default: 5000)
+      --timeout-navigation MS   how long a page may take to load (default: 60000)
+      --timeout-settle MS       how long to look for what an action sets off (default: 500)
+      --allow-unrestricted-file-access
+                                read and write files outside of this folder, and open file: addresses
+  -h, --help                    show this
+      --version                 show the version
+"#
+
+const CAPS: Vec<str> = ["vision", "pdf", "testing", "storage", "network", "devtools"]
+const CHANNELS: Vec<str> = ["chrome", "chrome-beta", "chrome-dev", "chrome-canary", "chromium", "chromium-headless-shell", "blood-browser"]
+
+@derive(Eq, Show)
+struct Options {
+    help: bool = false,
+    version: bool = false,
+    /// `None`: a window if there can be one.
+    headless: Option<bool> = .None,
+    channel: str = "",
+    executable: str = "",
+    cdp_endpoint: str = "",
+    isolated: bool = false,
+    user_data_dir: str = "",
+    storage_state: str = "",
+    proxy_server: str = "",
+    proxy_bypass: Vec<str> = [],
+    device: str = "",
+    viewport: Option<bloodwright.Viewport> = .None,
+    user_agent: str = "",
+    permissions: Vec<bloodwright.Permission> = [],
+    ignore_https_errors: bool = false,
+    block_service_workers: bool = false,
+    init_scripts: Vec<str> = [],
+    test_id_attribute: str = "",
+    allowed_origins: Vec<str> = [],
+    blocked_origins: Vec<str> = [],
+    caps: Vec<str> = [],
+    output_dir: str = "",
+    snapshots: bool = true,
+    pictures: bool = true,
+    console_level: Level = .Info,
+    code: bool = true,
+    action_ms: u64 = 5_000,
+    navigation_ms: u64 = 60_000,
+    settle_ms: u64 = 500,
+    any_file: bool = false,
+}
+
+/// How bad a message of the console is, the worst first.
+@derive(Copy, Eq, Show)
+enum Level { Error, Warning, Info, Debug }
+
+/// What is wrong with the command line.
+struct Misused { why: str }
+
+const SWITCHES: Vec<str> = [
+    "-h", "--help", "--version", "--headless", "--isolated", "--ignore-https-errors", "--block-service-workers", "--allow-unrestricted-file-access",
+]
+
+const SETTINGS: Vec<str> = [
+    "--browser", "--channel", "--executable-path", "--cdp-endpoint", "--user-data-dir", "--storage-state", "--proxy-server", "--proxy-bypass",
+    "--device", "--viewport-size", "--user-agent", "--grant-permissions", "--init-script", "--test-id-attribute", "--allowed-origins",
+    "--blocked-origins", "--caps", "--output-dir", "--snapshot-mode", "--image-responses", "--console-level", "--codegen", "--timeout-action",
+    "--timeout-navigation", "--timeout-settle",
+]
+
+fn read_options(args: Vec<str>) -> Options fails { Misused } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        let (name, joined): (str, Option<str>) = match try word.find("=") {
+            .Ok(at) if word.starts_with("--") => (word[0..at].clone(), .Some(word[at + 1..word.len()].clone())),
+            _ => (word.clone(), .None),
+        }
+        if SWITCHES.contains(name) {
+            if joined.is_some() { fail Misused { why: "$name takes no value" } }
+            turn_on(mut o, name)
+            continue
+        }
+        if !SETTINGS.contains(name) { fail Misused { why: "there is no option $name" } }
+        let value = match joined {
+            .Some(value) => value.clone(),
+            .None => {
+                if i >= args.len() { fail Misused { why: "$name needs a value" } }
+                i += 1
+                args[i - 1].clone()
+            },
+        }
+        if value.trim().is_empty() { fail Misused { why: "$name needs a value" } }
+        set_option(mut o, name, value)?
+    }
+    check_together(o)?
+    o
+}
+
+fn turn_on(mut o: Options, name: str) {
+    match name {
+        "-h" | "--help" => { o.help = true },
+        "--version" => { o.version = true },
+        "--headless" => { o.headless = .Some(true) },
+        "--isolated" => { o.isolated = true },
+        "--ignore-https-errors" => { o.ignore_https_errors = true },
+        "--block-service-workers" => { o.block_service_workers = true },
+        _ => { o.any_file = true },
+    }
+}
+
+fn set_option(mut o: Options, name: str, value: str) fails { Misused } {
+    match name {
+        "--browser" | "--channel" => { o.channel = one_of(name, value, CHANNELS)? },
+        "--executable-path" => { o.executable = value.clone() },
+        "--cdp-endpoint" => {
+            if !["http://", "https://", "ws://"].any({ start => value.starts_with(start) }) {
+                fail Misused { why: "$value is not the address of a browser; write it as in --cdp-endpoint http://localhost:9222" }
+            }
+            o.cdp_endpoint = value.clone()
+        },
+        "--user-data-dir" => { o.user_data_dir = value.clone() },
+        "--storage-state" => { o.storage_state = value.clone() },
+        "--proxy-server" => { o.proxy_server = value.clone() },
+        "--proxy-bypass" => { o.proxy_bypass = parts_of(value, ",") },
+        "--device" => {
+            if bloodwright.device_named(value).is_none() {
+                fail Misused { why: "there is no device $value; the known ones are ${std.text.join(bloodwright.device_names(), ", ")}, each also with \" landscape\"" }
+            }
+            o.device = value.clone()
+        },
+        "--viewport-size" => { o.viewport = .Some(read_size(value)?) },
+        "--user-agent" => { o.user_agent = value.clone() },
+        "--grant-permissions" => { o.permissions = [read_permission(part)? for part in parts_of(value, ",")] },
+        "--init-script" => { o.init_scripts.push(value.clone()) },
+        "--test-id-attribute" => { o.test_id_attribute = value.clone() },
+        "--allowed-origins" => { o.allowed_origins = parts_of(value, ";") },
+        "--blocked-origins" => { o.blocked_origins = parts_of(value, ";") },
+        "--caps" => { for cap in parts_of(value, ",") { o.caps.push(one_of(name, cap, CAPS)?) } },
+        "--output-dir" => { o.output_dir = value.clone() },
+        "--snapshot-mode" => { o.snapshots = one_of(name, value, ["full", "none"])? == "full" },
+        "--image-responses" => { o.pictures = one_of(name, value, ["allow", "omit"])? == "allow" },
+        "--console-level" => { o.console_level = level_named(one_of(name, value, LEVELS)?) },
+        "--codegen" => { o.code = one_of(name, value, ["blood", "none"])? == "blood" },
+        "--timeout-action" => { o.action_ms = read_ms(name, value)? },
+        "--timeout-navigation" => { o.navigation_ms = read_ms(name, value)? },
+        "--timeout-settle" => { o.settle_ms = read_ms(name, value)? },
+        _ => fail Misused { why: "there is no option $name" },
+    }
+}
+
+fn check_together(o: Options) fails { Misused } {
+    if !o.channel.is_empty() && !o.executable.is_empty() { fail Misused { why: "--browser and --executable-path both name a browser" } }
+    if o.isolated && !o.user_data_dir.is_empty() { fail Misused { why: "--isolated keeps nothing, and --user-data-dir says where to keep it" } }
+    if o.proxy_server.is_empty() && !o.proxy_bypass.is_empty() { fail Misused { why: "--proxy-bypass needs --proxy-server" } }
+    if o.cdp_endpoint.is_empty() { return }
+    let clash = [
+        ("--browser", !o.channel.is_empty()),
+        ("--executable-path", !o.executable.is_empty()),
+        ("--headless", o.headless.is_some()),
+        ("--user-data-dir", !o.user_data_dir.is_empty()),
+        ("--proxy-server", !o.proxy_server.is_empty()),
+    ]
+    for (name, given) in clash { if given { fail Misused { why: "$name is for a browser that this program starts, and --cdp-endpoint names one that runs already" } } }
+}
+
+fn parts_of(text: str, between: str) -> Vec<str> { [part.trim().clone() for part in text.split(between) if !part.trim().is_empty()] }
+
+fn one_of(name: str, value: str, known: Vec<str>) -> str fails { Misused } {
+    if !known.contains(value) { fail Misused { why: "$value is no value for $name; use ${std.text.join(known, ", ")}" } }
+    value.clone()
+}
+
+const LEVELS: Vec<str> = ["error", "warning", "info", "debug"]
+
+fn level_named(name: str) -> Level {
+    match name {
+        "error" => .Error,
+        "warning" => .Warning,
+        "debug" => .Debug,
+        _ => .Info,
+    }
+}
+
+fn read_ms(name: str, value: str) -> u64 fails { Misused } {
+    let ms: Option<u64> = try std.num.parse_u64(value)
+    match ms {
+        .Some(n) => n,
+        .None => fail Misused { why: "$value is not a number of milliseconds for $name" },
+    }
+}
+
+fn read_size(value: str) -> bloodwright.Viewport fails { Misused } {
+    let sides: Vec<u64> = []
+    for part in value.replace("x", ",").split(",") { sides.push(std.num.parse_u64(part.trim()) ?? 0) }
+    if sides.len() != 2 || sides.contains(0) { fail Misused { why: "$value is not a size; write it as in --viewport-size \"1280,720\"" } }
+    bloodwright.Viewport { width: sides[0], height: sides[1] }
+}
+
+/// The names are those of the web, as for Playwright.
+fn read_permission(name: str) -> bloodwright.Permission fails { Misused } {
+    match name {
+        "geolocation" => .Geolocation,
+        "notifications" => .Notifications,
+        "camera" => .Camera,
+        "microphone" => .Microphone,
+        "clipboard" | "clipboard-read" | "clipboard-write" => .Clipboard,
+        "midi" => .Midi,
+        "midi-sysex" => .MidiSysex,
+        "background-sync" => .BackgroundSync,
+        "accelerometer" | "gyroscope" | "magnetometer" | "ambient-light-sensor" => .Sensors,
+        "local-fonts" => .LocalFonts,
+        "payment-handler" => .PaymentHandler,
+        "storage-access" => .StorageAccess,
+        "local-network-access" => .LocalNetwork,
+        _ => fail Misused { why: "there is no permission $name" },
+    }
+}
+
+/// Whether to show no window. `program` is the browser, and some browsers have none.
+fn has_no_window(o: Options, program: str, display: bool) -> bool {
+    if o.headless is .Some(asked) { return asked }
+    ["headless-shell", "headless_shell", "blood-browser"].any({ word => program.contains(word) }) || (std.os.target() is .Linux && !display)
+}
+
+fn launch_options(o: Options, headless: bool, profile: str) -> bloodwright.LaunchOptions {
+    let proxy: Option<bloodwright.Proxy> = if o.proxy_server.is_empty() { .None } else {
+        .Some(bloodwright.Proxy { server: o.proxy_server.clone(), bypass: o.proxy_bypass.clone() })
+    }
+    bloodwright.LaunchOptions { headless, channel: o.channel.clone(), executable: o.executable.clone(), profile_dir: profile.clone(), proxy }
+}
+
+/// The options of the context, without the storage that it starts with.
+fn context_options(o: Options) -> bloodwright.ContextOptions {
+    let c = bloodwright.device_named(o.device) ?? bloodwright.ContextOptions {}
+    if o.viewport is .Some(size) { c.viewport = .Some(size) }
+    if !o.user_agent.is_empty() { c.user_agent = o.user_agent.clone() }
+    c.accept_downloads = true
+    c.permissions = o.permissions.clone()
+    c.ignore_https_errors = o.ignore_https_errors
+    c.block_service_workers = o.block_service_workers
+    c.test_id_attribute = o.test_id_attribute.clone()
+    c.navigation_timeout_ms = o.navigation_ms
+    c
+}

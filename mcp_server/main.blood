@@ -1,0 +1,191 @@
+// A server for the Model Context Protocol, with which a language model drives a browser:
+//
+//   blood build mcp_server.main -o bloodwright-mcp
+//
+// The browser starts with the first call that needs it. After it was closed, by browser_close or by the person
+// in front of it, the next call starts another one.
+
+namespace mcp_server
+
+const INSTRUCTIONS: str = "Drives a browser. browser_navigate opens a page. browser_snapshot gives it as a tree in which each element has a ref such as e12; pass that ref as the target of browser_click, browser_type and the others."
+
+/// The longest message that the client can send, in bytes.
+const LONGEST_MESSAGE: u64 = 32 * 1024 * 1024
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let o = read_options(std.os.args())?
+            if o.help { std.sys.Stdio.write_out(USAGE)?; return 0 }
+            if o.version { std.sys.Stdio.write_out("$VERSION\n")?; return 0 }
+            serve(o)?
+            0
+        } catch {
+            Misused { why } => { std.sys.Stdio.eprintln("bloodwright-mcp: $why\nTry bloodwright-mcp --help."); 2 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bloodwright-mcp: ${kind.message()} $path"); 1 },
+            mcp.Error { message, .. } => { std.sys.Stdio.eprintln("bloodwright-mcp: $message"); 1 },
+        }
+    }
+}
+
+/// `tools/release/build.sh` puts the version of the Git tag here. Any other build says 0.1.0.
+const VERSION: str = "0.1.0"
+
+/// Answers the client until it is gone.
+fn serve(o: Options)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
+    fails { mcp.Error, std.sys.IoError }
+{
+    let config = mcp.Session.Config {
+        instructions: .Some(INSTRUCTIONS),
+        max_message_bytes: LONGEST_MESSAGE,
+        ..mcp.Session.Config.new("Bloodwright", VERSION.clone())
+    }
+    let catalog = mcp.Catalog.new(mcp.Catalog.Spec { tools: tools_for(o.caps)? })?
+    let inbox = open_inbox(mcp.Session.new(move config, move catalog)?)?
+    let news: Vec<str> = []
+    while inbox.wait()? is .Some(call) {
+        if o.cdp_endpoint.is_empty() && asks_nothing(call) {
+            inbox.answer(call.id, mcp.Tool.Result.text("### Result\n$NO_TABS"))?
+            continue
+        }
+        let waiting: Option<mcp.CallId> = .Some(call.id)
+        let ended = drive(o, mut inbox, call, news, mut waiting)
+        news = []
+        if ended is .Some(why) {
+            if waiting is .Some(id) { inbox.answer(id, mcp.Tool.Result.error("### Error\n$why"))? } else { news.push(NEW_BROWSER.clone()) }
+        }
+    }
+}
+
+/// What the client is told when the browser was lost between two calls.
+const NEW_BROWSER: str = "- The browser was closed, and this is a new one. The tabs from before are gone."
+
+/// Whether a call can be answered without a browser when there is none.
+fn asks_nothing(call: mcp.Tool.Call) -> bool {
+    if call.name == "browser_close" { return true }
+    if call.name != "browser_tabs" { return false }
+    let asked: Option<TabsCall> = try call.decode<TabsCall>()
+    asked is .Some(tabs) && tabs.action == "list"
+}
+
+/// Starts a browser or connects to one, and answers calls until it is closed. Gives the reason when it did not
+/// end well. `news` is for the first answer. `waiting` is the call that has no answer then.
+fn drive(o: Options, mut inbox: Inbox, first: mcp.Tool.Call, news: Vec<str>, mut waiting: Option<mcp.CallId>) -> Option<str>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
+{
+    try {
+        if o.cdp_endpoint.is_empty() {
+            let display = std.sys.Env.var("DISPLAY").is_some() || std.sys.Env.var("WAYLAND_DISPLAY").is_some()
+            let headless = has_no_window(o, bloodwright.chrome_path(launch_options(o, true, ""))?, display)
+            let profile = profile_folder(o)?
+            let lock: Option<std.os.Fd> = if profile.is_empty() { .None } else { .Some(lock_profile(profile)?) }
+            defer { if move lock is .Some(file) { std.sys.Fs.close(move file) ?? () } }
+            provide { bloodwright.Wire.Launch(launch_options(o, headless, profile)), bloodwright.Browser.Live } { attend(o, mut inbox, first, news, mut waiting)? }
+        } else {
+            let address = socket_address(o.cdp_endpoint)?
+            provide { bloodwright.Wire.Connect(address), bloodwright.Browser.Live } { attend(o, mut inbox, first, news, mut waiting)? }
+        }
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some("${kind.message()} $path"),
+        Refused { why } => .Some(why),
+        e => .Some(match e {
+            .Closed { .. } => "The browser was closed. The next call starts it again.",
+            _ => e.message(),
+        }),
+    }
+}
+
+/// Where the browser keeps cookies and storage from one start to the next. Empty: nowhere.
+///
+/// Two servers cannot share a profile at the same time, so each folder that a server runs in has its own.
+fn profile_folder(o: Options) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if o.isolated { return "" }
+    if !o.user_data_dir.is_empty() { return joined(std.sys.Fs.resolve(".")?, o.user_data_dir) }
+    let place = std.enc.hex_str(std.hash.blake3(std.sys.Fs.resolve(".")?))
+    let browser = if o.channel.is_empty() { "chrome" } else { o.channel.clone() }
+    let cache = std.sys.cache_dir() ?? return ""
+    "$cache/bloodwright-mcp/$browser-${place[0..12]}"
+}
+
+/// Two browsers on one profile spoil it, and not every Chrome refuses. The lock ends with this program.
+fn lock_profile(profile: str) -> std.os.Fd needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(profile)?
+    let file = std.sys.Fs.open("$profile/bloodwright-mcp.lock", .ReadWriteCreateNoFollow)?
+    if (try std.sys.Fs.lock(file, .ExclusiveNonBlocking)).is_err() {
+        std.sys.Fs.close(move file) ?? ()
+        fail Refused { why: "Another bloodwright-mcp uses the browser profile $profile. Start this one with --isolated or with a --user-data-dir of its own." }
+    }
+    file
+}
+
+/// A browser tells the address of its socket at an address of its own.
+fn socket_address(endpoint: str) -> str
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { bloodwright.Error }
+{
+    if endpoint.starts_with("ws://") { return endpoint.clone() }
+    let base = if endpoint.ends_with("/") { endpoint[0..endpoint.len() - 1].clone() } else { endpoint.clone() }
+    provide { bloodwright.Http.Live } {
+        let api = bloodwright.new_api_context()?
+        let answer = api.get("$base/json/version")?
+        answer.json<BrowserInfo>()?.socket
+    }
+}
+
+@derive(std.Json)
+struct BrowserInfo { @std.Json(rename: "webSocketDebuggerUrl") socket: str }
+
+/// How long to listen to the client before the browser is heard again, and how long once nobody has asked for
+/// anything in a while.
+const LISTEN_MS: u64 = 20
+const LISTEN_LONG_MS: u64 = 200
+const BUSY_ROUNDS: u64 = 3_000
+
+fn attend(o: Options, mut inbox: Inbox, first: mcp.Tool.Call, news: Vec<str>, mut waiting: Option<mcp.CallId>)
+    needs { bloodwright.Browser, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { bloodwright.Error, std.sys.IoError }
+{
+    let desk = open_desk(o)?
+    desk.news = news.clone()
+    let next: Option<mcp.Tool.Call> = .Some(first.clone())
+    while next is .Some(call) {
+        waiting = .Some(call.id)
+        let (r, text) = run_call(mut desk, call)?
+        if move std.mem.take(mut r.sheet) is .Some(sheet) { text = hear_notes(mut desk, mut inbox, call.id, sheet, mut r)? }
+        if std.mem.take(mut r.wait) is .Some(wait) { text = hear_wait(mut desk, mut inbox, call.id, wait, mut r)? }
+        // Whoever reads the answer can rely on it that the browser is gone.
+        if r.closes { leave(desk)? }
+        waiting = .None
+        inbox.answer(call.id, tool_result(o, r, text))?
+        if r.closes { return }
+        next = next_call(mut desk, mut inbox)?
+    }
+    let _ = save_video(mut desk)?
+    leave(desk)?
+}
+
+/// A browser that was there before stays, and so do its tabs.
+fn leave(d: Desk) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    if !d.o.cdp_endpoint.is_empty() { return }
+    // A page with an open dialog does not close, and one that hangs takes its time.
+    for tab in d.tabs {
+        if tab.page.open_dialog()?.is_some() { let _ = lost_or_none(try tab.page.answer_dialog(.Dismiss))? }
+    }
+    // What is left ends with the browser itself.
+    let _ = lost_or_none(try d.context.clone().close())?
+}
+
+/// Waits for the next call, and lets the browser work meanwhile. `None`: the client is gone.
+fn next_call(mut d: Desk, mut inbox: Inbox) -> Option<mcp.Tool.Call>
+    needs { bloodwright.Browser, std.sys.Poll, std.sys.Stdio } fails { bloodwright.Error, std.sys.IoError }
+{
+    let rounds: u64 = 0
+    loop {
+        if inbox.take() is .Some(call) { return .Some(call) }
+        if inbox.ended { return .None }
+        inbox.listen(.Some(if rounds < BUSY_ROUNDS { LISTEN_MS } else { LISTEN_LONG_MS }))?
+        bloodwright.Browser.pause(1)?
+        d.hear_person()?
+        rounds += 1
+    }
+}

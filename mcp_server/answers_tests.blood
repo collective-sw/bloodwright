@@ -1,0 +1,80 @@
+namespace mcp_server
+
+test "the parts of an answer that have nothing to say are left out" {
+    assert join_sections([
+        Section { title: "Error", lines: [] },
+        Section { title: "Result", lines: ["a", "b"] },
+        Section { title: "Ran Bloodwright code", lines: ["page.reload()?"], fence: "blood" },
+    ]) == "### Result\na\nb\n### Ran Bloodwright code\n```blood\npage.reload()?\n```"
+}
+
+const LIST: str = "- main [ref=e1]:\n  - list [ref=e2]:\n    - text: 1\n    - text: 2\n    - text: 3\n    - text: 4\n    - text: 5\n    - text: 6\n    - text: 7\n    - text: 8\n    - text: 9\n    - text: end"
+
+test "what is found is shown with the lines around it and the elements it is in" {
+    assert found_text(lines_of(LIST), [], "\"x\"", 5) == "No matches found for \"x\"."
+    assert found_text(lines_of(LIST), [11], "\"end\"", 5) == "Found 1 match for \"end\":\n\n- main [ref=e1]:\n  - list [ref=e2]:\n    - text: 7\n    - text: 8\n    - text: 9\n    - text: end"
+    let two = found_text(lines_of(LIST), [2, 11], "\"x\"", 1)
+    assert two.starts_with("Found 2 matches for \"x\" (showing first 1):") && !two.contains("end")
+}
+
+test "a pattern is read as JavaScript has it" {
+    assert read_regex("/END/i")?.find("the end").is_some()
+    assert read_regex("END")?.find("the end").is_none()
+    assert read_regex("a/b")?.find("a/b").is_some()
+    let why = try { let _ = read_regex("(")?; "" } catch { Refused { why } => why.clone() }
+    assert why.starts_with("\"(\" is not a regular expression")
+}
+
+test "the name of a download leads nowhere else" {
+    assert safe_name("data.txt") == ("data", ".txt")
+    assert safe_name("../../.bashrc") == ("-..-", ".bashrc")
+    assert safe_name("") == ("download", "")
+    assert safe_name("..") == ("download", "")
+    let (start, ending) = safe_name("Übersicht 1.pdf")
+    assert start == "-bersicht-1" && ending == ".pdf"
+}
+
+test "a long name of a download is cut" {
+    let (start, ending) = safe_name("${"a".repeat(400)}.txt")
+    assert start == "a".repeat(120) && ending == ".txt"
+    let (all, none) = safe_name("a.${"b".repeat(400)}")
+    assert all.len() == 120 && none == ""
+}
+
+fn address_of(url: str) -> str { try { checked_address(url, false)? } catch { Refused { why } => why.clone() } }
+
+test "an address is taken as the browser takes it" {
+    assert address_of(" shop.test/a\n") == "https://shop.test/a"
+    assert address_of("localhost:3000") == "http://localhost:3000"
+    assert address_of("shop.test:8080/x") == "https://shop.test:8080/x"
+    assert address_of("shop.test/?to=ftp://x") == "https://shop.test/?to=ftp://x"
+    for right in ["http://a.test/", "HTTPS://a.test/", "about:blank", "data:text/html,<p>a  b", "chrome://version"] { assert address_of(right) == right }
+    for file in ["file:///a", "FILE:///a", " file:///a", "\u{1}file:///a", "fi\tle:///a", "f\r\nile:///a", "view-\nsource:file:///a", "filesystem:file:///a"] {
+        assert address_of(file).contains("protocol is blocked")
+        assert checked_address(file, true)?.lower().contains("file:///a")
+    }
+    assert address_of("gopher://a.test/").contains("is no protocol that this browser opens")
+}
+
+test "no pattern of a call is that of a limit" {
+    for origin in ["https://a.test", "a.test", "http://localhost:*/"] {
+        let limit = origin_pattern(origin)
+        assert limit.ends_with("/***") && own_pattern(limit) != limit && own_pattern(limit).ends_with("/**")
+    }
+    assert own_pattern("***") == "**" && own_pattern("*****") == "**" && own_pattern("**/api/*") == "**/api/*" && own_pattern("") == ""
+}
+
+test "paths are told from the folder of the server" {
+    let f = Files { work: "/w", output: "/w/.bloodwright-mcp", own_output: true, any: false }
+    assert f.shown("/w/a.png") == "./a.png" && f.shown("/w/.bloodwright-mcp/a.png") == ".bloodwright-mcp/a.png"
+    assert f.shown("/other/a.png") == "/other/a.png" && f.shown("/wide/a") == "/wide/a"
+    assert joined("/w", "../x") == "/x" && joined("/w", "/y/z") == "/y/z"
+}
+
+test "every tool has a schema that says which arguments it needs" {
+    let few = tools_for([])?
+    let all = tools_for(CAPS)?
+    assert few.len() < all.len() && few.any({ tool => tool.name == "browser_navigate" })
+    for tool in few { assert all.any({ other => other.name == tool.name }) }
+    assert !few.any({ tool => tool.name == "browser_mouse_wheel" }) && all.any({ tool => tool.name == "browser_mouse_wheel" })
+}

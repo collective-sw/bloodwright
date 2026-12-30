@@ -18,7 +18,9 @@ pub fn Page.aria_snapshot(p: Page) -> str needs { Browser } fails { Error } { p.
 priv const ARIA_JS: str = r##"(() => {
   const tidy = text => text.replace(/[\u200b\u00ad]/g, "").replace(/\s+/g, " ").trim();
   const VALUED = ["checkbox", "radio", "file"];
-  const treeOf = (root, about) => {
+  // `refs`, for `Page.snapshot_with_refs`: it gives an element its ref. The tree then has the elements
+  // without a role too, and those that only assistive technology does not see.
+  const treeOf = (root, about, refs) => {
     const seen = new Set();
     const stateful = (node, el) => {
       const { role } = node, checked = about.stateOf(el, "checked"), pressed = about.stateOf(el, "pressed"), selected = about.stateOf(el, "selected");
@@ -40,16 +42,17 @@ priv const ARIA_JS: str = r##"(() => {
       if (it.nodeType !== Node.ELEMENT_NODE || seen.has(it) || ["script", "style", "template", "noscript"].includes(it.localName)) return;
       seen.add(it);
       const style = getComputedStyle(it);
-      if (!about.inTree(it)) {
+      const seenByEye = refs && style.visibility === "visible" && it.checkVisibility();
+      if (!seenByEye && !about.inTree(it)) {
         // What is in an element that is only invisible can be visible again.
         if (style.visibility !== "visible" && it.checkVisibility()) for (const kid of it.children) visit(parent, kid);
         return;
       }
       let role = it.localName === "iframe" ? "iframe" : about.roleOf(it);
-      if (["generic", "sectionfooter", "sectionheader"].includes(role)) role = "";
+      if (!role || ["generic", "sectionfooter", "sectionheader"].includes(role) || refs && ["none", "presentation"].includes(role)) role = refs ? "generic" : "";
       const node = role ? { role, name: tidy(about.nameOf(it)), children: [], props: {} } : parent;
       const apart = style.display !== "inline" || it.localName === "br" ? " " : "";
-      if (node !== parent) { stateful(node, it); parent.children.push(node); }
+      if (node !== parent) { stateful(node, it); refs?.note(node, it, style); parent.children.push(node); }
       if (apart) node.children.push(apart);
       node.children.push(cssText(it, "::before"));
       if (it.localName === "input" || it.localName === "textarea") {
@@ -72,6 +75,11 @@ priv const ARIA_JS: str = r##"(() => {
       }
       node.children = kids.map(kid => typeof kid === "string" ? tidy(kid) : (join(kid), kid)).filter(Boolean);
       if (node.children.length === 1 && node.children[0] === node.name) node.children = [];
+      // An element without a role that only holds another one says nothing.
+      if (refs) node.children = node.children.flatMap(kid => {
+        const empty = kid.role === "generic" && !kid.name && !kid.active && kid.children.length < 2 && kid.children.every(one => one.ref);
+        return empty ? kid.children : [kid];
+      });
     };
     const tree = { role: "fragment", name: "", children: [], props: {} };
     visit(tree, root);
@@ -81,24 +89,49 @@ priv const ARIA_JS: str = r##"(() => {
 
   const risky = text => /^$|^\s|\s$|^[-&*\],?!>|@"'#%]|^\/.+\/$|[\n\r{}`]|:(\s|$)|\s#|^\[|^(true|false|null|yes|no|on|off|y|n|~)$/i.test(text) || !isNaN(text);
   const yaml = text => risky(text) ? JSON.stringify(text) : text;
-  const write = tree => {
-    const lines = [];
-    const put = (node, pad) => {
+  const write = (tree, depth = Infinity) => {
+    const lines = [], frames = [];
+    const put = (node, pad, underPointer = false) => {
       if (typeof node === "string") { lines.push(`${pad}- text: ${yaml(node)}`); return; }
       let key = node.role + (node.name ? ` ${JSON.stringify(node.name)}` : "");
       for (const state of ["checked", "disabled", "expanded"]) if (node[state]) key += node[state] === "mixed" ? ` [${state}=mixed]` : ` [${state}]`;
       if (node.level) key += ` [level=${node.level}]`;
       for (const state of ["pressed", "selected"]) if (node[state]) key += node[state] === "mixed" ? ` [${state}=mixed]` : ` [${state}]`;
+      if (node.active) key += " [active]";
+      if (node.ref) key += ` [ref=${node.ref}]`;
+      if (node.pointer && !underPointer) key += " [cursor=pointer]";
+      if (node.box) key += ` [box=${node.box}]`;
+      if (node.role === "iframe" && node.ref) frames.push({ ref: node.ref, line: lines.length });
       // A name with a colon or a hash would end the key.
       if (/:(\s|$)|\s#/.test(key)) key = `'${key.replaceAll("'", "''")}'`;
       const props = Object.entries(node.props), only = node.children.length === 1 && typeof node.children[0] === "string" && !props.length;
+      if (pad.length / 2 >= depth) { lines.push(`${pad}- ${key}`); return; }
       if (only) { lines.push(`${pad}- ${key}: ${yaml(node.children[0])}`); return; }
       lines.push(`${pad}- ${key}${node.children.length || props.length ? ":" : ""}`);
       for (const [name, value] of props) lines.push(`${pad}  - /${name}: ${yaml(value)}`);
-      for (const kid of node.children) put(kid, `${pad}  `);
+      for (const kid of node.children) put(kid, `${pad}  `, underPointer || node.pointer);
     };
     for (const kid of tree.children) put(kid, "");
-    return lines.join("\n");
+    return { lines, frames };
+  };
+  const textOf = tree => write(tree).lines.join("\n");
+
+  // Gives refs to the elements of one document. They stay what they are until it goes.
+  const refsIn = (table, boxes) => {
+    for (const [ref, el] of table.now) if (!el.isConnected) table.now.delete(ref);
+    return {
+      note: (node, el, style) => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        node.active = el === el.getRootNode().activeElement;
+        if (!width || !height || style.pointerEvents === "none") return;
+        let ref = table.of.get(el);
+        if (!ref) table.of.set(el, ref = `${table.prefix}e${++table.last}`);
+        table.now.set(ref, el);
+        node.ref = ref;
+        node.pointer = style.cursor === "pointer";
+        if (boxes) node.box = [x, y, width, height].map(Math.round).join(",");
+      },
+    };
   };
 
   class Bad extends Error {}
@@ -189,7 +222,10 @@ priv const ARIA_JS: str = r##"(() => {
   const fitsSomewhere = (node, want) => fits(node, want, false) || typeof node !== "string" && node.children.some(kid => fitsSomewhere(kid, want));
 
   return {
-    look: (el, _, { about }) => ({ value: write(treeOf(el, about)) }),
+    look: (el, _, { about }) => ({ value: textOf(treeOf(el, about)) }),
+    withRefs: (table, el, { depth, boxes }, { about }) => {
+      return { value: JSON.stringify(write(treeOf(el, about, refsIn(table, boxes)), depth ?? Infinity)) };
+    },
     check: (el, template, { about, cut }) => {
       let want;
       try { want = read(template, about); } catch (e) {
@@ -197,7 +233,7 @@ priv const ARIA_JS: str = r##"(() => {
         throw e;
       }
       if (want.children.length === 1 && (want.mode ?? "contain") === "contain") want = want.children[0];
-      const tree = treeOf(el, about), what = "aria snapshot", detail = cut(write(tree), 2001);
+      const tree = treeOf(el, about), what = "aria snapshot", detail = cut(textOf(tree), 2001);
       return fitsSomewhere(tree, want) ? { what, detail } : { state: "other tree", what, detail };
     },
   };

@@ -1,0 +1,50 @@
+namespace mcp_server
+
+/// Draws a box. The places are those in the page, which is 1600 wide, and it is shown at `shown`.
+fn draw_box(sheet: bloodwright.Page, shown: bloodwright.Rect, x: f64, y: f64, to_x: f64, to_y: f64) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let zoom = shown.width / 1600.0
+    sheet.mouse_move(shown.x + x * zoom, shown.y + y * zoom)?
+    sheet.mouse_down()?
+    sheet.mouse_move(shown.x + to_x * zoom, shown.y + to_y * zoom)?
+    sheet.mouse_up()?
+}
+
+@tag("chrome")
+test "the notes of a person are told with places in the page, however small it is shown" {
+    provide { std.sys.Host, bloodwright.Wire.Auto(bloodwright.LaunchOptions {}), bloodwright.Browser.Live } {
+        let page = bloodwright.new_context()?.new_page()?
+        page.set_viewport(1600, 900)?
+        page.set_content("<title>Shop</title><h1>Your cart</h1>")?
+        let sheet = open_sheet(page)?
+        assert sheet.title == "Shop" && sheet.snapshot.contains("Your cart") && sheet.notice()?.is_none()
+        sheet.page.set_viewport(1000, 700)?
+        let picture = sheet.page.locator("#picture")
+        // The picture is made to fit when the window has its new size.
+        sheet.page.wait_for_function("innerWidth === 1000 && zoom > 0.4 && zoom < 0.5")?
+        let shown = picture.bounding_box()?
+        draw_box(sheet.page, shown, 200.0, 100.0, 1000.0, 500.0)?
+        sheet.page.by_label("Note").fill(" Too large ")?
+        draw_box(sheet.page, shown, 700.0, 600.0, 600.0, 550.0)?
+        // A click is no box.
+        draw_box(sheet.page, shown, 50.0, 50.0, 50.0, 50.0)?
+        assert sheet.page.by_label("Note").count()? == 2
+        sheet.page.by_role("button").named("Remove").nth(1).click()?
+        sheet.page.by_label("About all of it").fill("Fine")?
+        sheet.page.by_role("button").named("Send").click()?
+        let notice = sheet.notice()? ?? return assert false
+        assert notice.sent && notice.words == "Fine" && notice.marks.len() == 1
+        let mark = notice.marks[0].clone()
+        assert mark.text == "Too large"
+        let sides: Vec<(i64, i64)> = [(mark.x, 200), (mark.y, 100), (mark.width, 800), (mark.height, 400)]
+        for (is, want) in sides { assert is - want <= 2 && want - is <= 2 }
+        // The picture that is sent has all of the page.
+        sheet.page.run("lay_flat()")?
+        let all = picture.bounding_box()?
+        assert all == bloodwright.Rect { x: 0.0, y: 0.0, width: 1600.0, height: 900.0 }
+    }
+}
+
+test "the files of the other tabs get a number" {
+    assert numbered("/a.b/v.webm", 2) == "/a.b/v-2.webm"
+    assert numbered("/a.b/v", 3) == "/a.b/v-3"
+}

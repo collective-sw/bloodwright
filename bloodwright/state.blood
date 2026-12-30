@@ -17,6 +17,9 @@ pub enum DialogAnswer {
     Accept,
     /// `confirm` gives `true` and `prompt` gives this text.
     AcceptWith(str),
+    /// The dialog stays open until `Page.answer_dialog`. The page stands still meanwhile, so every other
+    /// call that needs it fails at once. An action that opens the dialog returns.
+    Ask,
 }
 
 /// A dialog that a page has opened. `kind` is "alert", "confirm", "prompt" or "beforeunload".
@@ -41,6 +44,9 @@ pub struct PageState {
     priv dialogs: Vec<Dialog> = [],
     /// How many of `dialogs`, from the first, `wait_for_dialog` has returned.
     priv dialogs_told: u64 = 0,
+    /// The dialog that `.Ask` leaves open, and the session that told of it.
+    priv open_dialog: Option<Dialog> = .None,
+    priv open_dialog_session: str = "",
     priv mouse_x: f64 = 0.0,
     priv mouse_y: f64 = 0.0,
     priv mouse_down: bool = false,
@@ -48,6 +54,8 @@ pub struct PageState {
     priv other_buttons: u64 = 0,
     /// The names of the keys that `key_down` holds.
     priv held: Vec<str> = [],
+    /// `Page.condition` got no answer from it.
+    priv hangs: bool = false,
     /// The last one that fits counts.
     priv routes: Vec<Route> = [],
     /// Without its exchanges in a copy that `Browser.page_state` gives. `Browser.exchanges` looks
@@ -115,6 +123,9 @@ pub enum PageChange {
     AnswerDialogs(DialogAnswer),
     /// `wait_for_dialog` has returned the next dialog.
     DialogTold,
+    /// The dialog that is open came from this session.
+    DialogFrom(str),
+    DialogClosed,
     MouseAt { x: f64, y: f64 },
     MouseButton { down: bool },
     KeyHeld(str),
@@ -172,12 +183,14 @@ pub enum PageChange {
     RawFollowed(Follow),
     Tracing(Option<TracingState>),
     Video(Option<VideoState>),
+    Hangs(bool),
 }
 
 /// What an event says that changes the state of its page.
 @derive(Eq, Show)
 priv enum News {
     DialogOpened { kind: str, message: str, default_value: str = "" },
+    DialogClosed,
     RequestSent(Sent),
     RequestAnswered(Answered),
     /// It is over. `failure` says why, when it came to a bad end.
@@ -231,6 +244,8 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
     match move change {
         .AnswerDialogs(answer) => { s.answer = answer },
         .DialogTold => { s.dialogs_told += 1 },
+        .DialogFrom(session) => { s.open_dialog_session = session },
+        .DialogClosed => { s.open_dialog = .None },
         .MouseAt { x, y } => { s.mouse_x = x; s.mouse_y = y },
         .MouseButton { down } => { s.mouse_down = down },
         .KeyHeld(name) => if !s.held.contains(name) { s.held.push(name) },
@@ -274,6 +289,7 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
         .Recorder(news) => change_recorder(mut s.recorder, move news),
         .DownloadPicked(id) => s.downloads.retain({ one => one.id != id }),
         .Tracing(state) => { s.tracing = state },
+        .Hangs(on) => { s.hangs = on },
         .Video(state) => { s.video = state },
         .Again { id, changes } => {
             for held in s.paused {
@@ -291,6 +307,7 @@ priv fn change_state(mut s: PageState, move change: PageChange) {
 priv fn hear(mut s: PageState, move news: News, now_ms: u64) -> Option<Answer> {
     match move news {
         .Nothing => {},
+        .DialogClosed => { s.open_dialog = .None },
         .RequestSent(sent) => {
             let id = sent.id.clone()
             request_sent(mut s.traffic, move sent, now_ms)
@@ -315,22 +332,26 @@ priv fn hear(mut s: PageState, move news: News, now_ms: u64) -> Option<Answer> {
         .DialogOpened { kind, message, default_value } => {
             let answer = answer_dialog(s.answer, kind)
             if s.dialogs.len() >= MAX_DIALOGS {
-                let _ = s.dialogs.remove(0) ?? return .Some(answer)
+                let _ = s.dialogs.remove(0) ?? return answer
                 s.dialogs_told = s.dialogs_told.saturating_sub(1)
             }
-            s.dialogs.push(Dialog { kind: move kind, message: move message, default_value: move default_value })
-            return .Some(answer)
+            let dialog = Dialog { kind: move kind, message: move message, default_value: move default_value }
+            if answer.is_none() { s.open_dialog = .Some(dialog.clone()) }
+            s.dialogs.push(dialog)
+            return answer
         },
     }
     .None
 }
 
-/// The question whether the page may be left always gets a yes, so that a navigation goes on.
-priv fn answer_dialog(wanted: DialogAnswer, kind: str) -> Answer {
-    if kind == "beforeunload" { return .Dialog { accept: true, text: .None } }
+/// The question whether the page may be left always gets a yes, so that a navigation goes on. `None`
+/// when the dialog stays open.
+priv fn answer_dialog(wanted: DialogAnswer, kind: str) -> Option<Answer> {
+    if kind == "beforeunload" { return .Some(.Dialog { accept: true, text: .None }) }
     match wanted {
-        .Dismiss => .Dialog { accept: false, text: .None },
-        .Accept => .Dialog { accept: true, text: .None },
-        .AcceptWith(text) => .Dialog { accept: true, text: .Some(text.clone()) },
+        .Dismiss => .Some(.Dialog { accept: false, text: .None }),
+        .Accept => .Some(.Dialog { accept: true, text: .None }),
+        .AcceptWith(text) => .Some(.Dialog { accept: true, text: .Some(text.clone()) }),
+        .Ask => .None,
     }
 }

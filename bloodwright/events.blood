@@ -204,7 +204,7 @@ pub fn Page.events(p: Page, kind: EventKind) -> Vec<Event> needs { Browser } fai
         .Request => [.Request(request.clone()) for request in p.requests("**")?],
         .Response => {
             settle_any(p)?
-            [.Response(answer_of(one)) for one in Browser.exchanges(p.session, .Every(read_pattern("events", "**")?)) if one.status.is_some()]
+            [.Response(response_of(p, one)) for one in Browser.exchanges(p.session, .Every(read_pattern("events", "**")?)) if one.status.is_some()]
         },
         .RequestFinished | .RequestFailed => {
             settle_any(p)?
@@ -215,6 +215,31 @@ pub fn Page.events(p: Page, kind: EventKind) -> Vec<Event> needs { Browser } fai
             settle_any(p)?
             Browser.events(query_page(p, kind))
         },
+    }
+}
+
+/// As `events`, only those since the page last went to another document.
+pub fn Page.events_since_navigation(p: Page, kind: EventKind) -> Vec<Event> needs { Browser } fails { Error } {
+    check_kind("events_since_navigation", kind, is_page_kind(kind), "a page")?
+    match kind {
+        .Request | .Response | .RequestFinished | .RequestFailed | .Download => {
+            let first: u64 = 0
+            for one in p.requests("**")? { if one.is_navigation() && one.frame_id() == p.target { first = one.number() } }
+            [event.clone() for event in p.events(kind)? if number_in(event) >= first]
+        },
+        _ => {
+            settle_any(p)?
+            Browser.events(EventQuery { since_navigation: true, ..query_page(p, kind) })
+        },
+    }
+}
+
+/// The number of the request that the event is about.
+priv fn number_in(event: Event) -> u64 {
+    match event {
+        .Request(request) | .RequestFinished(request) | .RequestFailed(request) => request.number(),
+        .Response(response) => response.record.number,
+        _ => 0,
     }
 }
 
@@ -265,8 +290,6 @@ priv fn is_page_kind(kind: EventKind) -> bool {
 priv fn check_kind(call: str, kind: EventKind, fits: bool, owner: str) fails { Error } {
     if !fits { fail .Protocol { method: "$call(${kind_name(kind)})", detail: "$owner has no events of this kind" } }
 }
-
-priv fn answer_of(one: Exchange) -> Response { Response { url: one.request.url.clone(), status: one.status ?? 0 } }
 
 priv fn next_logged(p: Page, action: str, query: EventQuery) -> Event needs { Browser } fails { Error } {
     trace_step(p.session, action)

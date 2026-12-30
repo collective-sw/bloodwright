@@ -1,0 +1,476 @@
+// The tools that do something in the page.
+
+namespace mcp_server
+
+fn navigate(mut d: Desk, mut r: Reply, url: str) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let address = checked_address(url, d.o.any_file)?
+    if d.here() is .Some(i) && !(d.tabs[i].condition is .Ready) { d.replace_tab(i)? }
+    let page = d.page()?
+    open_address(d, page, address)?
+    r.showing = .Changes
+    r.code.push("page.goto(${blood_string(address)})?")
+}
+
+/// Goes to `address`. One that turns out to be a download leaves the page where it is.
+fn open_address(d: Desk, page: bloodwright.Page, address: str) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let gone = try page.goto_with(address, bloodwright.NavigationOptions { until: .DomContentLoaded })
+    if page.open_dialog()?.is_some() { return }
+    if gone is .Err(e) {
+        if e is .Navigation { detail, .. } && detail.contains("ERR_ABORTED") {
+            bloodwright.Browser.pause(d.o.settle_ms)?
+            return
+        }
+        fail e.clone()
+    }
+    let _ = lost_or_none(try page.clone().with_timeout(REQUESTS_MS).wait_for_load_state(.Load))?
+}
+
+/// These show files of this computer.
+const FILE_SCHEMES: Vec<str> = ["file", "view-source", "filesystem"]
+const PAGE_SCHEMES: Vec<str> = ["http", "https", "about", "data", "blob", "chrome"]
+
+/// The address that is meant. "localhost:3000" and "shop.test" are servers.
+fn checked_address(url: str, any_file: bool) -> str fails { Refused } {
+    let address = as_the_browser_reads(url)
+    if address.is_empty() { fail Refused { why: "The address is empty." } }
+    let low = address.lower()
+    let end = low.find(":") ?? 0
+    let scheme = if low[0..end].contains("/") || low[0..end].contains("?") { "" } else { low[0..end].clone() }
+    if FILE_SCHEMES.contains(scheme) {
+        if any_file { return address }
+        fail Refused { why: "Access to \"$scheme:\" protocol is blocked. Attempted URL: \"$address\"" }
+    }
+    if PAGE_SCHEMES.contains(scheme) { return address }
+    if !scheme.is_empty() && low[end..low.len()].starts_with("://") { fail Refused { why: "\"$scheme:\" is no protocol that this browser opens. Attempted URL: \"$address\"" } }
+    if low.starts_with("localhost") || low.starts_with("127.") || low.starts_with("[::1]") { "http://$address" } else { "https://$address" }
+}
+
+/// A browser drops control characters and spaces around an address, and tabs and line breaks anywhere in it. So
+/// "fi\nle:" is "file:" to it.
+fn as_the_browser_reads(url: str) -> str {
+    let start: u64 = 0
+    let end = url.len()
+    while start < end && url.byte(start) <= 32 { start += 1 }
+    while end > start && url.byte(end - 1) <= 32 { end -= 1 }
+    let kept = url[start..end].clone()
+    for dropped in ["\t", "\n", "\r"] { kept = kept.replace(dropped, "").clone() }
+    kept
+}
+
+fn navigate_back(mut d: Desk, mut r: Reply) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = d.page()?
+    let gone = try page.go_back_with(bloodwright.NavigationOptions { until: .DomContentLoaded })
+    let held = page.open_dialog()?.is_some()
+    if gone is .Err(e) { if !held { fail e.clone() } }
+    r.showing = .Changes
+    r.code.push("page.go_back()?")
+}
+
+fn manage_tabs(mut d: Desk, mut r: Reply, call: TabsCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let index = call.index ?? d.here() ?? 0
+    match call.action {
+        "list" => {},
+        "new" => {
+            let address = if call.url.is_empty() { "" } else { checked_address(call.url, d.o.any_file)? }
+            let page = d.new_tab()?
+            r.code.push("let page = context.new_page()?")
+            if !address.is_empty() {
+                r.showing = .Changes
+                r.code.push("page.goto(${blood_string(address)})?")
+                open_address(d, page, address)?
+            }
+        },
+        "select" => {
+            if call.index.is_none() { fail Refused { why: "Tab index is required" } }
+            if index >= d.tabs.len() { fail Refused { why: "Tab $index not found" } }
+            d.current = d.tabs[index].page.id()
+            if d.tabs[index].condition is .Ready { d.tabs[index].page.bring_to_front()? }
+        },
+        "close" => {
+            if index >= d.tabs.len() { fail Refused { why: "Tab $index not found" } }
+            let page = d.tabs[index].page.clone()
+            let was_current = page.id() == d.current
+            // An open dialog holds the page, which could not close.
+            if page.open_dialog()?.is_some() { page.answer_dialog(.Dismiss)? }
+            d.take_downloads(index)?
+            page.clone().close()?
+            // The client knows of this one, so it is no news.
+            d.tabs.retain({ tab => tab.page.id() != page.id() })
+            if was_current { d.current = if d.tabs.is_empty() { "" } else { d.tabs[if index < d.tabs.len() { index } else { d.tabs.len() - 1 }].page.id() } }
+        },
+        _ => fail Refused { why: "${call.action} is no action; use list, new, close or select" },
+    }
+    d.sync()?
+    let _ = d.read_headers()?
+    for line in d.tab_lines() { r.results.push(line.clone()) }
+}
+
+fn click(mut d: Desk, mut r: Reply, call: ClickCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let button = read_button(call.button)?
+    let modifiers = [read_modifier(word)? for word in call.modifiers]
+    let found = d.find(call.target)?
+    let page = d.page()?
+    let options = bloodwright.ClickOptions { button, modifiers, ..bloodwright.ClickOptions {} }
+    let given: Vec<str> = []
+    if !(button is .Left) { given.push("button: .${button_name(button)}") }
+    if !call.modifiers.is_empty() { given.push("modifiers: [${std.text.join([".$word" for word in call.modifiers], ", ")}]") }
+    let written = if given.is_empty() { "" } else { "bloodwright.ClickOptions { ${std.text.join(given, ", ")} }" }
+    r.showing = .Changes
+    r.code.push("page.${found.code}.${if call.double_click { "dblclick" } else { "click" }}($written)?")
+    d.point_out(if call.double_click { "Double click" } else { "Click" }, found, true)?
+    let before = last_request(page)?
+    let done = if call.double_click { try found.locator.dblclick(options) } else { try found.locator.click(options) }
+    d.settle(page, before, done)?
+}
+
+fn read_button(word: str) -> bloodwright.MouseButton fails { Refused } {
+    match word {
+        "left" | "" => .Left,
+        "right" => .Right,
+        "middle" => .Middle,
+        _ => fail Refused { why: "$word is no mouse button; use left, right or middle" },
+    }
+}
+
+fn read_modifier(word: str) -> bloodwright.Modifier fails { Refused } {
+    match word {
+        "Alt" => .Alt,
+        "Control" => .Control,
+        "ControlOrMeta" => .ControlOrMeta,
+        "Meta" => .Meta,
+        "Shift" => .Shift,
+        _ => fail Refused { why: "$word is no modifier; use Alt, Control, ControlOrMeta, Meta or Shift" },
+    }
+}
+
+fn hover(mut d: Desk, mut r: Reply, target: str) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let found = d.find(target)?
+    r.code.push("page.${found.code}.hover()?")
+    d.point_out("Hover", found, true)?
+    found.locator.hover()?
+}
+
+fn drag(mut d: Desk, mut r: Reply, call: DragCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let from = d.find(call.start_target)?
+    let to = d.find(call.end_target)?
+    let page = d.page()?
+    r.showing = .Changes
+    r.code.push("page.${from.code}.drag_to(page.${to.code})?")
+    d.point_out("Drag", from, true)?
+    d.point_out("Drop on", to, true)?
+    let before = last_request(page)?
+    d.settle(page, before, try from.locator.drag_to(to.locator))?
+}
+
+fn type_text(mut d: Desk, mut r: Reply, call: TypeCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let found = d.find(call.target)?
+    let page = d.page()?
+    d.point_out("Type into", found, false)?
+    let before = last_request(page)?
+    if call.slowly {
+        r.code.push("page.${found.code}.press_sequentially(${blood_string(call.text)})?")
+        found.locator.press_sequentially(call.text)?
+    } else {
+        fill(mut r, found, call.text)?
+    }
+    if call.submit {
+        r.code.push("page.${found.code}.press(\"Enter\")?")
+        d.settle(page, before, try found.locator.press("Enter"))?
+    } else if call.slowly {
+        d.settle(page, before, .Ok(()))?
+    }
+    if call.submit || call.slowly { r.showing = .Changes }
+}
+
+/// Fills a field of any kind. A date, a color or a slider has no text to replace.
+fn fill(mut r: Reply, found: Found, text: str) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let kind = found.locator.eval<str>("el instanceof HTMLInputElement ? el.type : ''")?
+    if kind is "date" | "time" | "datetime-local" | "month" | "week" | "color" | "range" {
+        r.code.push("page.${found.code}.set_value(${blood_string(text)})?")
+        found.locator.set_value(text)?
+    } else {
+        r.code.push("page.${found.code}.fill(${blood_string(text)})?")
+        found.locator.fill(text)?
+    }
+}
+
+fn fill_form(mut d: Desk, mut r: Reply, call: FormCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    for field in call.fields {
+        let found = d.find(field.target)?
+        let checks = field.kind is "checkbox" | "radio"
+        d.point_out(if field.kind == "combobox" { "Select in" } else if checks { "Check" } else { "Fill" }, found, checks)?
+        match field.kind {
+            "textbox" | "slider" => fill(mut r, found, field.value)?,
+            "checkbox" | "radio" => {
+                let on = read_truth(field.value)?
+                r.code.push("page.${found.code}.${if on { "check" } else { "uncheck" }}()?")
+                found.locator.set_checked(on)?
+            },
+            "combobox" => {
+                r.code.push("page.${found.code}.select_option(${blood_string(field.value)})?")
+                found.locator.select_option(field.value)?
+            },
+            _ => fail Refused { why: "${field.kind} is no kind of field; use ${std.text.join(FIELD_KINDS, ", ")}" },
+        }
+    }
+}
+
+fn read_truth(word: str) -> bool fails { Refused } {
+    match word {
+        "true" => true,
+        "false" => false,
+        _ => fail Refused { why: "\"$word\" is neither true nor false" },
+    }
+}
+
+fn select_options(mut d: Desk, mut r: Reply, call: SelectCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let found = d.find(call.target)?
+    let page = d.page()?
+    r.showing = .Changes
+    let choices = [bloodwright.OptionChoice.Either(value.clone()) for value in call.values]
+    let written = std.text.join([".Either(${blood_string(value)})" for value in call.values], ", ")
+    r.code.push(if call.values.len() == 1 { "page.${found.code}.select_option(${blood_string(call.values[0])})?" } else { "page.${found.code}.select_options([$written])?" })
+    d.point_out("Select in", found, false)?
+    let before = last_request(page)?
+    let picked = try found.locator.select_options(choices)
+    d.settle(page, before, if picked is .Err(e) { .Err(e.clone()) } else { .Ok(()) })?
+}
+
+fn press_key(mut d: Desk, mut r: Reply, key: str) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = d.page()?
+    r.code.push("page.press(${blood_string(key)})?")
+    d.point_at("Press $key", .None)?
+    let before = last_request(page)?
+    let done = try page.press(key)
+    if key == "Enter" {
+        r.showing = .Changes
+        d.settle(page, before, done)?
+    } else if page.open_dialog()?.is_none() && done is .Err(e) {
+        fail e.clone()
+    }
+}
+
+fn answer_dialog(mut d: Desk, mut r: Reply, call: DialogCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let page = d.page()?
+    if page.open_dialog()?.is_none() { fail Refused { why: "No dialog visible" } }
+    let answer: bloodwright.DialogAnswer = if !call.accept { .Dismiss } else if call.prompt_text is .Some(text) { .AcceptWith(text.clone()) } else { .Accept }
+    r.showing = .Changes
+    let before = last_request(page)?
+    d.settle(page, before, try page.answer_dialog(answer))?
+}
+
+/// The longest that a call waits, whatever it asks for.
+const MOST_SECONDS: f64 = 30.0
+
+/// What browser_wait_for waits for. Without a page it is only the time.
+struct Wait { page: Option<bloodwright.Page>, text: str, text_gone: str, ms: u64, told: str }
+
+fn wait_for(mut d: Desk, mut r: Reply, call: WaitCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    let asked = call.time ?? 0.0
+    if !(asked >= 0.0) { fail Refused { why: "The time to wait cannot be negative" } }
+    if asked == 0.0 && call.text.is_empty() && call.text_gone.is_empty() { fail Refused { why: "Either time, text or textGone must be provided" } }
+    let seconds = if asked > MOST_SECONDS { MOST_SECONDS } else { asked }
+    r.showing = .Changes
+    let ms = (seconds * 1000.0).to_u64()
+    let told = if asked > MOST_SECONDS { "Waited for ${decimal(seconds)} seconds (requested ${decimal(asked)}, maximum is $MOST_SECONDS)" } else { "Waited for ${decimal(seconds)} seconds" }
+    let only_time = call.text.is_empty() && call.text_gone.is_empty()
+    let page: Option<bloodwright.Page> = if only_time { .None } else { .Some(d.page()?) }
+    r.wait = .Some(Wait { page, text: call.text.clone(), text_gone: call.text_gone.clone(), ms: if only_time || ms > 0 { ms } else { d.o.action_ms }, told })
+}
+
+/// Waits, and gives the answer to the call. The client is heard meanwhile, and can take the call back.
+fn hear_wait(mut d: Desk, mut inbox: Inbox, id: mcp.CallId, wait: Wait, mut r: Reply) -> str
+    needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { bloodwright.Error, std.sys.IoError }
+{
+    let end = bloodwright.Browser.now_ms() + wait.ms
+    loop {
+        match try wait.is_over(end, mut r) {
+            .Ok(true) => { break },
+            .Ok(false) => {},
+            .Err(e) => {
+                if e is .Closed { fail e.clone() }
+                r.errors.push(e.message())
+                break
+            },
+        }
+        if inbox.dropped.contains(id) { r.results.push("The wait was cancelled."); break }
+        inbox.listen(.Some(LISTEN_MS))?
+        bloodwright.Browser.pause(LISTEN_MS)?
+    }
+    if !r.errors.is_empty() { r.showing = .Nothing }
+    answer_text(mut d, mut r)?
+}
+
+/// Whether the wait has come to its end, good or bad. Then `r` says which.
+fn Wait.is_over(w: Wait, end: u64, mut r: Reply) -> bool needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let now = bloodwright.Browser.now_ms()
+    let .Some(page) = w.page else {
+        if now < end { return false }
+        r.code.push("page.wait_ms(${w.ms})?")
+        r.results.push(w.told.clone())
+        return true
+    }
+    if !w.text.is_empty() && is_seen(page, w.text)? {
+        r.code.push("page.by_text(${blood_string(w.text)}).first().wait_for()?")
+        r.results.push("Waited for ${w.text}")
+        return true
+    }
+    if !w.text_gone.is_empty() && !is_seen(page, w.text_gone)? {
+        r.code.push("page.by_text(${blood_string(w.text_gone)}).first().wait_for_hidden()?")
+        r.results.push("Waited for ${w.text_gone}")
+        return true
+    }
+    if now < end { return false }
+    let wants: Vec<str> = []
+    if !w.text.is_empty() { wants.push("the text \"${w.text}\" to appear") }
+    if !w.text_gone.is_empty() { wants.push("the text \"${w.text_gone}\" to disappear") }
+    r.errors.push("Timed out after ${w.ms} ms waiting for ${std.text.join(wants, " or ")}")
+    true
+}
+
+fn is_seen(page: bloodwright.Page, words: str) -> bool needs { bloodwright.Browser } fails { bloodwright.Error } { page.by_text(words).first().is_visible()? }
+
+fn resize(mut d: Desk, mut r: Reply, call: SizeCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    if !(call.width >= 1.0 && call.height >= 1.0 && call.width <= 10_000_000.0 && call.height <= 10_000_000.0) { fail Refused { why: "${call.width} by ${call.height} is no size for a page" } }
+    let (width, height) = (call.width.to_u64(), call.height.to_u64())
+    r.code.push("page.set_viewport($width, $height)?")
+    d.page()?.set_viewport(width, height)?
+}
+
+fn emulate_media(mut d: Desk, mut r: Reply, given: str) needs { bloodwright.Browser } fails { Refused, bloodwright.Error, std.json.Bad } {
+    let call = std.json.decode<MediaCall>(given)?
+    let raw = std.json.Value.parse(given)?
+    let page = d.page()?
+    let i = d.here() ?? return
+    let media = d.tabs[i].media
+    // One that is there and has no value is null.
+    if raw.get_view("colorScheme").is_some() { media.color_scheme = match call.color_scheme { .None => .None, .Some("light") => .Some(.Light), .Some("dark") => .Some(.Dark), .Some(word) => fail no_setting(word) } }
+    if raw.get_view("reducedMotion").is_some() { media.reduced_motion = read_wish(call.reduced_motion, "reduce", "no-preference")? }
+    if raw.get_view("forcedColors").is_some() { media.forced_colors = read_wish(call.forced_colors, "active", "none")? }
+    if raw.get_view("contrast").is_some() { media.more_contrast = read_wish(call.contrast, "more", "no-preference")? }
+    if raw.get_view("media").is_some() { media.media_type = match call.media { .None => .None, .Some("screen") => .Some(.Screen), .Some("print") => .Some(.Print), .Some(word) => fail no_setting(word) } }
+    page.emulate_media(media)?
+    d.tabs[i].media = media
+    let set: Vec<str> = []
+    if media.color_scheme is .Some(one) { set.push("color_scheme: .Some(.${if one is .Light { "Light" } else { "Dark" }})") }
+    if media.reduced_motion is .Some(on) { set.push("reduced_motion: .Some($on)") }
+    if media.forced_colors is .Some(on) { set.push("forced_colors: .Some($on)") }
+    if media.more_contrast is .Some(on) { set.push("more_contrast: .Some($on)") }
+    if media.media_type is .Some(one) { set.push("media_type: .Some(.${if one is .Screen { "Screen" } else { "Print" }})") }
+    r.code.push("page.emulate_media(bloodwright.Media { ${std.text.join(set, ", ")} })?")
+}
+
+fn read_wish(word: Option<str>, yes: str, no: str) -> Option<bool> fails { Refused } {
+    let .Some(said) = word else { return .None }
+    if said == yes { .Some(true) } else if said == no { .Some(false) } else { fail no_setting(said) }
+}
+
+fn no_setting(word: str) -> Refused { Refused { why: "\"$word\" is no value for this setting" } }
+
+fn upload(mut d: Desk, mut r: Reply, call: UploadCall) needs { bloodwright.Browser, std.sys.Fs } fails { Refused, bloodwright.Error, std.sys.IoError } {
+    let page = d.page()?
+    let .Some(.Chooser(chooser)) = d.modal()? else { fail Refused { why: "No file chooser visible" } }
+    r.showing = .Changes
+    let before = last_request(page)?
+    if call.paths is .Some(names) {
+        let paths = [d.files.named(name)? for name in names]
+        r.code.push("page.wait_for_file_chooser()?.set_files([${std.text.join([blood_string(path) for path in paths], ", ")}])?")
+        // A mistake leaves the chooser open, for another try.
+        chooser.set_files(paths)?
+    }
+    page.forget_events(.FileChooser)?
+    d.settle(page, before, .Ok(()))?
+}
+
+const DROP_JS: str = r#"(files, data) => {
+  const transfer = new DataTransfer();
+  for (const f of files) transfer.items.add(new File([Uint8Array.from(atob(f.body), c => c.charCodeAt(0))], f.name, { type: f.type }));
+  for (const [type, value] of Object.entries(data)) transfer.setData(type, value);
+  const box = el.getBoundingClientRect();
+  const send = type => el.dispatchEvent(new DragEvent(type, {
+    bubbles: true, cancelable: true, composed: true, dataTransfer: transfer,
+    clientX: box.x + box.width / 2, clientY: box.y + box.height / 2 }));
+  send("dragenter");
+  // A page that takes the drop says so by stopping what the browser would do.
+  if (send("dragover")) { send("dragleave"); return false; }
+  send("drop");
+  return true;
+}"#
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct DroppedFile { name: str, @std.Json(rename: "type") kind: str, body: str }
+
+fn drop_on(mut d: Desk, mut r: Reply, call: DropCall) needs { bloodwright.Browser, std.sys.Fs } fails { Refused, bloodwright.Error, std.sys.IoError } {
+    let data = if call.data is .Some(value) { value.encode() } else { "{}" }
+    if call.paths.is_empty() && data == "{}" { fail Refused { why: "At least one of \"paths\" or \"data\" must be provided." } }
+    let found = d.find(call.target)?
+    let page = d.page()?
+    let files: Vec<DroppedFile> = []
+    for name in call.paths {
+        let path = d.files.named(name)?
+        let parts = path.split("/")
+        files.push(DroppedFile {
+            name: parts[parts.len() - 1].clone(),
+            kind: bloodwright.Fulfillment.file(path)?.content_type.split(";")[0].clone(),
+            body: std.enc.base64_str(std.sys.Fs.read(path)?, .Standard)
+        })
+    }
+    r.showing = .Changes
+    d.point_out("Drop on", found, true)?
+    let before = last_request(page)?
+    let taken = try found.locator.eval<bool>("($DROP_JS)(${std.json.encode(files)}, $data)")
+    if taken is .Ok(false) { fail Refused { why: "The element did not accept the drop" } }
+    d.settle(page, before, if taken is .Err(e) { .Err(e.clone()) } else { .Ok(()) })?
+}
+
+const MOST_CLICKS: u64 = 10
+
+fn mouse_click(mut d: Desk, mut r: Reply, call: ClickAtCall) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    if call.click_count > MOST_CLICKS { fail Refused { why: "clickCount can be $MOST_CLICKS at most" } }
+    if !(call.delay >= 0.0 && call.delay <= MOST_SECONDS * 1000.0) { fail Refused { why: "The delay must be from 0 to ${MOST_SECONDS * 1000.0} milliseconds" } }
+    let options = bloodwright.MouseOptions { button: read_button(call.button)?, click_count: call.click_count, delay_ms: call.delay.to_u64() }
+    let page = d.page()?
+    r.showing = .Changes
+    let written = if call.button == "left" && call.click_count == 1 && call.delay == 0.0 { "" } else {
+        ", bloodwright.MouseOptions { button: .${button_name(options.button)}, click_count: ${call.click_count}, delay_ms: ${options.delay_ms} }"
+    }
+    r.code.push("page.mouse_click(${decimal(call.x)}, ${decimal(call.y)}$written)?")
+    d.point_at("Click", .Some((call.x, call.y)))?
+    let before = last_request(page)?
+    d.settle(page, before, try page.mouse_click(call.x, call.y, options))?
+}
+
+fn button_name(button: bloodwright.MouseButton) -> str {
+    match button {
+        .Left => "Left",
+        .Right => "Right",
+        .Middle => "Middle",
+    }
+}
+
+/// A number as Blood writes one with a fraction.
+fn decimal(n: f64) -> str {
+    let text = "$n"
+    if text.contains(".") || text.contains("e") { text } else { "$text.0" }
+}
+
+fn mouse_drag(mut d: Desk, mut r: Reply, call: DragAtCall) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    let page = d.page()?
+    r.showing = .Changes
+    r.code.push("page.mouse_move(${decimal(call.start_x)}, ${decimal(call.start_y)})?")
+    r.code.push("page.mouse_down()?")
+    r.code.push("page.mouse_move(${decimal(call.end_x)}, ${decimal(call.end_y)})?")
+    r.code.push("page.mouse_up()?")
+    d.point_at("Drag", .Some((call.start_x, call.start_y)))?
+    d.point_at("Drop", .Some((call.end_x, call.end_y)))?
+    let before = last_request(page)?
+    d.settle(page, before, try drag_mouse(page, call))?
+}
+
+fn drag_mouse(page: bloodwright.Page, call: DragAtCall) needs { bloodwright.Browser } fails { bloodwright.Error } {
+    page.mouse_move(call.start_x, call.start_y)?
+    page.mouse_down()?
+    page.mouse_move(call.end_x, call.end_y)?
+    page.mouse_up()?
+}

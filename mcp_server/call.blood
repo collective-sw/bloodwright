@@ -1,0 +1,183 @@
+// From the name of a tool to what it does.
+
+namespace mcp_server
+
+/// Does what the client asks, and gives the answer. Fails only when the browser is lost.
+fn run_call(mut d: Desk, call: mcp.Tool.Call) -> (Reply, str) needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { bloodwright.Error } {
+    let r = Reply {}
+    if attempt(mut d, mut r, call)? is .Some(why) {
+        r.errors.push(why)
+        r.code = []
+        r.showing = .Nothing
+    }
+    // The answer comes later, and the client is heard meanwhile.
+    if r.sheet.is_some() || r.wait.is_some() { return (r, "") }
+    let text = answer_text(mut d, mut r)?
+    (r, text)
+}
+
+fn answer_text(mut d: Desk, mut r: Reply) -> str needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { bloodwright.Error } {
+    try { finish_reply(mut d, mut r)? } catch {
+        Refused { why } => broken_reply(mut r, why),
+        std.sys.IoError { kind, path } => broken_reply(mut r, "${kind.message()} $path"),
+        e => {
+            if e is .Closed { fail e }
+            broken_reply(mut r, e.message())
+        },
+    }
+}
+
+/// The answer when there is nothing to tell about the page, because it could not be read or saved.
+fn broken_reply(mut r: Reply, why: str) -> str {
+    r.errors.push(why.clone())
+    join_sections([Section { title: "Error", lines: r.errors.clone() }, Section { title: "Result", lines: r.results.clone() }])
+}
+
+/// Why it did not work. `None`: it did.
+fn attempt(mut d: Desk, mut r: Reply, call: mcp.Tool.Call) -> Option<str> needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock } fails { bloodwright.Error } {
+    try {
+        d.sync()?
+        check_condition(d, call.name)?
+        check_modal(d, call.name)?
+        do_call(mut d, mut r, call)?
+        .None
+    } catch {
+        Refused { why } => .Some(why),
+        std.sys.IoError { kind, path } => .Some("${kind.message()} $path"),
+        std.json.Bad { at, field, expected, found } => {
+            let where = if field is .Some(name) { "\"$name\": " } else { "" }
+            .Some("Invalid arguments for tool \"${call.name}\": ${where}expected $expected")
+        },
+        e => {
+            if e is .Closed { fail e }
+            // Of what a script has thrown, the model needs all.
+            .Some(if e is .Script { detail } { detail.clone() } else { e.message() })
+        },
+    }
+}
+
+/// With a tab that has crashed or hangs, nothing can be done but to leave it.
+fn check_condition(d: Desk, name: str) fails { Refused } {
+    if name is "browser_tabs" | "browser_close" | "browser_navigate" | "browser_console_messages" | "browser_network_requests" | "browser_network_request" | "browser_start_video" | "browser_stop_video" | "browser_stop_tracing" { return }
+    let i = d.here() ?? return
+    let what = match d.tabs[i].condition {
+        .Crashed => "has crashed",
+        .Hangs => "does not respond",
+        _ => return,
+    }
+    fail Refused { why: "The current tab $what. Go to an address with browser_navigate, which opens a new tab in its place, or choose another tab with browser_tabs." }
+}
+
+/// While a dialog or a file chooser is open, only the tool for it works on the page.
+fn check_modal(d: Desk, name: str) needs { bloodwright.Browser } fails { Refused, bloodwright.Error } {
+    if name is "browser_tabs" | "browser_close" | "browser_console_messages" | "browser_network_requests" | "browser_network_request" | "browser_start_video" | "browser_stop_video" { return }
+    let clears = match d.modal()? {
+        .None => return,
+        .Some(.Dialog(_)) => "browser_handle_dialog",
+        .Some(.Chooser(_)) => "browser_file_upload",
+    }
+    if name != clears { fail Refused { why: "Tool \"$name\" does not handle the modal state." } }
+}
+
+fn do_call(mut d: Desk, mut r: Reply, call: mcp.Tool.Call)
+    needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock }
+    fails { Refused, bloodwright.Error, std.sys.IoError, std.json.Bad }
+{
+    match call.name {
+        "browser_navigate" => navigate(mut d, mut r, call.decode<AtUrl>()?.url)?,
+        "browser_navigate_back" => navigate_back(mut d, mut r)?,
+        "browser_tabs" => manage_tabs(mut d, mut r, call.decode<TabsCall>()?)?,
+        "browser_resize" => resize(mut d, mut r, call.decode<SizeCall>()?)?,
+        "browser_emulate_media" => emulate_media(mut d, mut r, call.arguments_raw)?,
+        "browser_close" => {
+            if d.filming.is_some() { stop_video(mut d, mut r)? }
+            r.closes = true
+            r.results.push(NO_TABS.clone())
+            r.code.push("context.close()?")
+        },
+        "browser_click" => click(mut d, mut r, call.decode<ClickCall>()?)?,
+        "browser_hover" => hover(mut d, mut r, call.decode<OnTarget>()?.target)?,
+        "browser_drag" => drag(mut d, mut r, call.decode<DragCall>()?)?,
+        "browser_type" => type_text(mut d, mut r, call.decode<TypeCall>()?)?,
+        "browser_fill_form" => fill_form(mut d, mut r, call.decode<FormCall>()?)?,
+        "browser_select_option" => select_options(mut d, mut r, call.decode<SelectCall>()?)?,
+        "browser_press_key" => press_key(mut d, mut r, call.decode<KeyCall>()?.key)?,
+        "browser_evaluate" => evaluate(mut d, mut r, call.decode<EvaluateCall>()?)?,
+        "browser_handle_dialog" => answer_dialog(mut d, mut r, call.decode<DialogCall>()?)?,
+        "browser_wait_for" => wait_for(mut d, mut r, call.decode<WaitCall>()?)?,
+        "browser_snapshot" => take_snapshot(mut d, mut r, call.decode<SnapshotCall>()?)?,
+        "browser_find" => find_text(mut d, mut r, call.decode<FindCall>()?)?,
+        "browser_take_screenshot" => take_picture(mut d, mut r, call.decode<ShotCall>()?)?,
+        "browser_console_messages" => tell_console(mut d, mut r, call.decode<ConsoleCall>()?)?,
+        "browser_network_requests" => list_requests(mut d, mut r, call.decode<RequestsCall>()?)?,
+        "browser_network_request" => show_request(mut d, mut r, call.decode<RequestCall>()?)?,
+        "browser_file_upload" => upload(mut d, mut r, call.decode<UploadCall>()?)?,
+        "browser_drop" => drop_on(mut d, mut r, call.decode<DropCall>()?)?,
+        _ => do_extra_call(mut d, mut r, call)?,
+    }
+}
+
+/// The tools that `--caps` adds. The session refuses a name that is not in the list of tools.
+fn do_extra_call(mut d: Desk, mut r: Reply, call: mcp.Tool.Call)
+    needs { bloodwright.Browser, std.sys.Fs, std.sys.Clock }
+    fails { Refused, bloodwright.Error, std.sys.IoError, std.json.Bad }
+{
+    match call.name {
+        "browser_mouse_move_xy" => {
+            let to = call.decode<PlaceCall>()?
+            r.code.push("page.mouse_move(${decimal(to.x)}, ${decimal(to.y)})?")
+            d.point_at("Move mouse", .Some((to.x, to.y)))?
+            d.page()?.mouse_move(to.x, to.y)?
+        },
+        "browser_mouse_click_xy" => mouse_click(mut d, mut r, call.decode<ClickAtCall>()?)?,
+        "browser_mouse_drag_xy" => mouse_drag(mut d, mut r, call.decode<DragAtCall>()?)?,
+        "browser_mouse_down" | "browser_mouse_up" => {
+            let button = read_button(call.decode<ButtonCall>()?.button)?
+            let options = bloodwright.MouseOptions { button, ..bloodwright.MouseOptions {} }
+            let down = call.name == "browser_mouse_down"
+            r.code.push("page.${if down { "mouse_down" } else { "mouse_up" }}(bloodwright.MouseOptions { button: .${button_name(button)} })?")
+            if down { d.page()?.mouse_down(options)? } else { d.page()?.mouse_up(options)? }
+        },
+        "browser_mouse_wheel" => {
+            let by = call.decode<WheelCall>()?
+            r.code.push("page.mouse_wheel(${decimal(by.delta_x)}, ${decimal(by.delta_y)})?")
+            d.point_at("Scroll", .None)?
+            d.page()?.mouse_wheel(by.delta_x, by.delta_y)?
+        },
+        "browser_pdf_save" => save_pdf(mut d, mut r, call.decode<ToFile>()?)?,
+        "browser_start_tracing" => start_tracing(mut d, mut r)?,
+        "browser_stop_tracing" => stop_tracing(mut d, mut r)?,
+        "browser_start_video" => start_video(mut d, mut r, call.decode<VideoCall>()?)?,
+        "browser_stop_video" => stop_video(mut d, mut r)?,
+        "browser_video_chapter" => add_chapter(mut d, mut r, call.decode<ChapterCall>()?)?,
+        "browser_video_show_actions" => show_actions(mut d, mut r, call.decode<NotesCall>()?)?,
+        "browser_video_hide_actions" => hide_actions(mut d, mut r)?,
+        "browser_start_recording" => start_recording(mut d, mut r)?,
+        "browser_stop_recording" => stop_recording(mut d, mut r)?,
+        "browser_highlight" => highlight(mut d, mut r, call.decode<HighlightCall>()?)?,
+        "browser_hide_highlight" => hide_highlight(mut d, mut r, call.decode<MaybeTarget>()?.target)?,
+        "browser_annotate" => annotate(mut d, mut r)?,
+        "browser_generate_locator" => generate_locator(mut d, mut r, call.decode<OnTarget>()?.target)?,
+        "browser_verify_element_visible" => verify_element(mut d, mut r, call.decode<SeenCall>()?)?,
+        "browser_verify_text_visible" => verify_text(mut d, mut r, call.decode<TextCall>()?.text)?,
+        "browser_verify_list_visible" => verify_list(mut d, mut r, call.decode<ListCall>()?)?,
+        "browser_verify_value" => verify_value(mut d, mut r, call.decode<ValueCall>()?)?,
+        "browser_storage_state" => save_storage(mut d, mut r, call.decode<ToFile>()?)?,
+        "browser_set_storage_state" => restore_storage(mut d, mut r, call.decode<ToFile>()?)?,
+        "browser_cookie_list" => list_cookies(d, mut r, call.decode<CookieCall>()?)?,
+        "browser_cookie_get" => get_cookie(d, mut r, call.decode<CookieCall>()?.name)?,
+        "browser_cookie_set" => set_cookie(mut d, mut r, call.decode<SetCookieCall>()?)?,
+        "browser_cookie_delete" => delete_cookie(d, mut r, call.decode<CookieCall>()?)?,
+        "browser_cookie_clear" => {
+            d.context.clear_cookies()?
+            r.results.push("All cookies cleared")
+        },
+        "browser_network_state_set" => set_network(d, mut r, call.decode<StateCall>()?.state)?,
+        "browser_route" => set_route(mut d, mut r, call.decode<RouteCall>()?)?,
+        "browser_route_list" => list_routes(d, mut r),
+        "browser_unroute" => remove_routes(mut d, mut r, call.decode<UnrouteCall>()?)?,
+        name if name.starts_with("browser_localstorage_") => use_store(mut d, mut r, "localStorage", name[21..name.len()], call.decode<ItemCall>()?)?,
+        name if name.starts_with("browser_sessionstorage_") => use_store(mut d, mut r, "sessionStorage", name[23..name.len()], call.decode<ItemCall>()?)?,
+        name => fail Refused { why: "Tool \"$name\" not found" },
+    }
+}

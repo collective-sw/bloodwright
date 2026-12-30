@@ -179,7 +179,18 @@ priv fn mux_end_session(mut m: Mux, end: SessionEnd) {
     m.raw.retain({ kept => kept.session != end.session })
     m.leaving.retain({ one => one.session != end.session })
     m.crashed = [session.clone() for session in m.crashed if session != end.session]
-    if end.why == PAGE_CRASHED { m.crashed.push(end.session.clone()) } else { m.pages.retain({ page => page.session != end.session }) }
+    let i = page_index(mut m, end.session)
+    if end.why == PAGE_CRASHED {
+        m.crashed.push(end.session.clone())
+        m.pages[i].open_dialog = .None
+        return
+    }
+    // The browser goes on with the downloads of a page that is closed.
+    let downloads = std.mem.take(mut m.pages[i].downloads)
+    let taken = std.mem.take(mut m.pages[i].taken_downloads)
+    m.pages.retain({ page => page.session != end.session })
+    if downloads.is_empty() && taken.is_empty() { return }
+    m.pages.push(PageState { session: end.session.clone(), downloads: move downloads, taken_downloads: move taken })
 }
 
 /// Where the state of `session` is in `m.pages`. A page that is new gets one.
@@ -233,8 +244,11 @@ priv fn mux_change_page(mut m: Mux, session: str, move change: PageChange) {
 }
 
 /// The page that begins the download `id`, or nothing when that is known already or no page has `frame`.
+///
+/// A window that opens for a download and shows nothing never becomes a page, so then it is its opener.
 priv fn new_download_page(mut m: Mux, session: str, id: str, frame: str) -> Option<str> {
     let page = if session.is_empty() { life_page_of_frame(m.life, frame) ?? return .None } else { owner_of(m.life, session) }
+    if life_opener_of_empty(m.life, page) is .Some(opener) { page = opener }
     let i = page_index(mut m, page)
     let known = m.pages[i].downloads.any({ one => one.id == id }) || m.pages[i].taken_downloads.any({ one => one.id == id })
     if known { .None } else { .Some(page) }

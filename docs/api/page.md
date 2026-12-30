@@ -657,6 +657,16 @@ Tells the page about the wishes of its reader, such as dark colors or reduced mo
 page.emulate_media(bloodwright.Media { color_scheme: .Some(.Dark), reduced_motion: .Some(true) })?
 ```
 
+### Page.id
+
+`Page.id() -> str`
+
+Chrome's id of the page. Two values are of the same page when their ids are equal.
+
+```blood
+let same = page.id() == context.pages()?[0].id()
+```
+
 ### bring_to_front
 
 `Page.bring_to_front()`
@@ -705,6 +715,27 @@ Whether the page is closed, by the test or by itself.
 
 ```blood
 let gone = page.is_closed()?
+```
+
+### condition
+
+`Page.condition() -> PageCondition`
+
+Asks the page for an answer, and waits for it as long as for an action. After `Hangs` no call waits long for the page, until you ask again and it answers. So one page that hangs does not hold up the work with the others.
+
+```blood
+if page.condition()? is .Crashed { page.clone().close()? }
+```
+
+### PageCondition
+
+- `Ready`: the page answers, or an open dialog holds it.
+- `Hangs`: it has not answered in time. A script does not end, or takes long.
+- `Crashed`
+- `Closed`
+
+```blood
+let gone = page.condition()? == bloodwright.PageCondition.Closed
 ```
 
 ### wait_for_close
@@ -974,6 +1005,16 @@ let coming = page.wait_for_download_start()?
 let file = coming.finish()?
 ```
 
+### take_download_start
+
+`Page.take_download_start() -> Option<Downloading>`
+
+As `wait_for_download_start`, without the wait. `None` when no other download has begun.
+
+```blood
+if page.take_download_start()? is .Some(coming) { coming.cancel()? }
+```
+
 ### wait_for_download_where
 
 `Page.wait_for_download_where(fits: Download -> bool fails E) -> Download`
@@ -1035,6 +1076,16 @@ Waits until all of the file is there. Fails when the download was broken off.
 
 ```blood
 let file = page.wait_for_download_start()?.finish()?
+```
+
+### Downloading.is_over
+
+`Downloading.is_over() -> bool`
+
+Whether `finish` and `failure` have an answer at once.
+
+```blood
+let over = page.wait_for_download_start()?.is_over()
 ```
 
 ### Downloading.failure

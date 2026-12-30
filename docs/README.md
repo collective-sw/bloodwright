@@ -16,6 +16,7 @@ Bloodwright drives Chrome from the [Blood](https://github.com/anomalyco/blood) p
 | [Mock the network](guides/network.md) | Answer requests yourself, replay recordings and call an HTTP API |
 | [Debug tests](guides/debugging.md) | Read a failure, step through a test, and record traces and videos |
 | [Use Blood Browser](guides/blood-browser.md) | Run tests in Blood Browser in place of Chrome |
+| [Let a language model drive a browser](guides/mcp.md) | Add `bloodwright-mcp` to Claude Code, Cursor and other MCP clients |
 | [Record a test](guides/codegen.md) | Let `bloodwright-codegen` write the first version of a test |
 
 ## Reference

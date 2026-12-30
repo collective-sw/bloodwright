@@ -31,11 +31,7 @@ pub fn Context.storage_state(c: Context, options: StorageOptions = StorageOption
 
 priv fn read_storage(c: Context, options: StorageOptions) -> StorageState needs { Browser } fails { Error } {
     let cookies = c.cookies()?
-    let known = memory_of(c.id).origins
-    // A window that a page has opened has no page of ours. What it shows now is known.
-    for url in cdp_context_urls(c.id)? {
-        if storage_site(url) is .Some(origin) && !known.contains(origin) { known.push(origin) }
-    }
+    let known = known_sites(c)?
     if known.is_empty() { return StorageState { cookies } }
     let page = quiet_page(c.id)?
     errdefer close_target_quietly(page.target)
@@ -56,8 +52,37 @@ priv fn read_storage(c: Context, options: StorageOptions) -> StorageState needs 
     StorageState { cookies, origins }
 }
 
-/// Puts `state` into a new context.
-priv fn restore_storage(c: Context, state: StorageState) needs { Browser } fails { Error } {
+/// Every site that the pages of the context have visited.
+priv fn known_sites(c: Context) -> Vec<str> needs { Browser } fails { Error } {
+    let known = memory_of(c.id).origins
+    // A window that a page has opened has no page of ours. What it shows now is known.
+    for url in cdp_context_urls(c.id)? {
+        if storage_site(url) is .Some(origin) && !known.contains(origin) { known.push(origin) }
+    }
+    known
+}
+
+/// Puts `state` in the place of the cookies and the local storage that the context has.
+///
+/// The local storage of every site that its pages have visited is emptied first. Session storage stays,
+/// and so do the IndexedDB databases that `state` does not have. Pages that are open see the change when
+/// they look again, or are loaded again.
+pub fn Context.set_storage_state(c: Context, state: StorageState) needs { Browser } fails { Error } {
+    trace_context_call(c.id, "set_storage_state")
+    trace_over(try replace_storage(c, state))?
+}
+
+priv fn replace_storage(c: Context, state: StorageState) needs { Browser } fails { Error } {
+    let whole = state.clone()
+    for site in known_sites(c)? {
+        if !state.origins.any({ one => one.origin == site }) { whole.origins.push(OriginStorage { origin: site.clone(), local_storage: [] }) }
+    }
+    c.clear_cookies()?
+    restore_storage(c, whole, true)?
+}
+
+/// Puts `state` into a context. `empty`: the local storage of its sites is emptied first.
+priv fn restore_storage(c: Context, state: StorageState, empty: bool = false) needs { Browser } fails { Error } {
     c.add_cookies(state.cookies)?
     if state.origins.is_empty() { return }
     let page = quiet_page(c.id)?
@@ -65,6 +90,7 @@ priv fn restore_storage(c: Context, state: StorageState) needs { Browser } fails
     for site in state.origins {
         let items = std.text.join(["[${json_string(name)}, ${json_string(value)}]" for (name, value) in site.local_storage], ", ")
         page.goto("${site.origin}/")?
+        if empty { page.run("localStorage.clear()")? }
         page.run("for (const [name, value] of [$items]) localStorage.setItem(name, value)")?
         if !site.indexed_db.is_empty() { write_databases(page, site.indexed_db)? }
         note_in_context(c.id, .Visited(site.origin.clone()))

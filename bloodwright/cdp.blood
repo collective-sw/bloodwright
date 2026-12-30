@@ -42,6 +42,7 @@ priv fn unexpected_reply(method: str, bad: std.json.Bad) -> Error {
 
 priv const PAGE_CLOSED: str = "the page is closed"
 priv const PAGE_CRASHED: str = "the page crashed"
+priv const PAGE_HANGS: str = "the page does not respond"
 
 /// Chrome's words for a page or context that is gone, in words a person can act on. Other errors
 /// pass unchanged.
@@ -125,6 +126,9 @@ priv fn cdp_close_browser() needs { Browser } fails { Error } {
 // ---- What kind of command or event a method is ----
 
 priv fn cdp_is_input(method: str) -> bool { method.starts_with("Input.") }
+
+/// Whether Chrome runs the command while a dialog of the page is open.
+priv fn cdp_runs_beside_dialog(method: str) -> bool { method == "Page.handleJavaScriptDialog" || method == "Page.bringToFront" }
 
 /// Whether events of type `method` say nothing beyond what `cdp_news` reads.
 priv fn cdp_is_only_news(method: str) -> bool {

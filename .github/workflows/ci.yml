@@ -48,7 +48,7 @@ jobs:
       - name: Check and lint
         run: |
           blood check
-          blood lint bloodwright e2e runner codegen
+          blood lint bloodwright e2e runner codegen mcp_server
       - name: Tests that need no browser
         run: blood test --skip-tag chrome --skip-tag blood-browser
       - name: Protocol names stay in one file
@@ -181,6 +181,8 @@ jobs:
         run: tools/reports-check.sh
       - name: The code recorder
         run: tools/codegen-check.sh
+      - name: The MCP server
+        run: tools/mcp-check.sh
       # The script fetches the branch that is checked out by its name. The checkout of a pull request has
       # no branch, so this gives the same commit one.
       - name: A project that fetches the library as a package

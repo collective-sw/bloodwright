@@ -113,6 +113,7 @@ Or build it in a copy of the Bloodwright repository:
 ```sh
 blood build runner.main --release -o bloodwright-test
 blood build codegen.main --release -o bloodwright-codegen
+blood build mcp_server.main --release -o bloodwright-mcp
 ```
 
 Then run it in `shop`:

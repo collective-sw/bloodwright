@@ -418,6 +418,22 @@ priv fn plain_pause(mux: std.sync.Shared<std.sync.Mutex<Mux>>, ms: u64) needs { 
     live_pause(mux, ms, false, { _ => Reply.Continue })?
 }
 
+priv const DIALOG_OPEN: str = "a dialog is open, and the page stands still until Page.answer_dialog"
+
+priv fn is_dialog_open(e: Error) -> bool { e is .Protocol { detail, .. } && detail == DIALOG_OPEN }
+
+/// How long to wait for a reply from a page that `Page.condition` found hanging.
+priv const HANGING_MS: u64 = 500
+
+/// Whether a dialog that `DialogAnswer.Ask` left open keeps this command from running.
+priv fn waits_for_dialog(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method: str) -> bool {
+    if cdp_runs_beside_dialog(method) { return false }
+    std.sync.Shared.with_mutex(mux) { mut m =>
+        let page = owner_of(m.life, session)
+        m.pages.any({ one => one.session == page && one.open_dialog.is_some() })
+    }
+}
+
 /// One command to a session that Chrome knows by this name. `asking`: whether `handler` may be
 /// asked now.
 @inline
@@ -432,10 +448,16 @@ priv fn page_call(
 ) -> str
     needs { Wire, std.sys.Clock } fails { Error }
 {
-    let crashed = std.sync.Shared.with_mutex(mux) { mut m => m.crashed.contains(session) }
+    let (crashed, hangs) = std.sync.Shared.with_mutex(mux) { mut m =>
+        let page = owner_of(m.life, session)
+        (m.crashed.contains(session), m.pages.any({ one => one.hangs && one.session == page }))
+    }
     if crashed { fail .Protocol { method: method.clone(), detail: PAGE_CRASHED } }
+    if waits_for_dialog(mux, session, method) { fail .Protocol { method: method.clone(), detail: DIALOG_OPEN } }
     let now = std.sys.Clock.now()
-    let deadline = now.saturating_add(timeout_ms.saturating_mul(NS_PER_MS))
+    // Chrome keeps the command for when the page goes on.
+    let patience_ms = if hangs { std.num.min(timeout_ms, HANGING_MS) } else { timeout_ms }
+    let deadline = now.saturating_add(patience_ms.saturating_mul(NS_PER_MS))
     if cdp_is_input(method) {
         let now_ms = now / NS_PER_MS
         std.sync.Shared.with_mutex(mux) { mut m => mux_touch(mut m, session, now_ms) }
@@ -460,9 +482,15 @@ priv fn page_call(
                 if on_event(mux, from, event, frame, now)? is .Some(end) && end.session == session {
                     fail .Protocol { method: method.clone(), detail: end.why.clone() }
                 }
+                if waits_for_dialog(mux, session, method) {
+                    // The page has had the input: that is what opened the dialog.
+                    if cdp_is_input(method) { return "{}" }
+                    fail .Protocol { method: method.clone(), detail: DIALOG_OPEN }
+                }
             },
         }
     }
+    if hangs { fail .Protocol { method: method.clone(), detail: PAGE_HANGS } }
     fail .Timeout { action: method.clone(), target: "", waited_ms: timeout_ms, last: "" }
 }
 
@@ -552,6 +580,7 @@ priv fn take_in(mux: std.sync.Shared<std.sync.Mutex<Mux>>, session: str, method:
         let page = owner_of(m.life, from)
         if m.tracer.on { tracer_hears(mut m, from, seen, news, exact_ms_of(now)) }
         let needed = mux_hear(mut m, page, news.clone(), now_ms)
+        if news is .DialogOpened { .. } && needed.is_none() { mux_change_page(mut m, page, .DialogFrom(session.clone())) }
         if m.tracer.on && needed is .Some(wanted) { tracer_answers(mut m, session, wanted, exact_ms_of(now)) }
         needed
     }
