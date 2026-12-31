@@ -2,18 +2,23 @@
 
 ## Unreleased
 
-It is pinned to Blood 0.0.28. Your package needs `toolchain: "0.0.28"` and `source: .Blood` in each `Grant`.
+## 0.1.2
+
+Bloodwright has an MCP server, with which a language model drives a browser, and it can use Kitesurf in place of Chrome.
+
+**To update from 0.1.1,** change your `package.blood`. This version is pinned to Blood 0.0.28, so it needs `toolchain: "0.0.28"` and `source: .Blood` in each `Grant`. The README has the whole file.
 
 ### New
 
-- **An MCP server.** With `bloodwright-mcp` a language model drives a browser, from Claude Code, Cursor and other clients of the Model Context Protocol. Its tools and options are those of Playwright's MCP server: [the guide](https://github.com/collective-sw/bloodwright/blob/main/docs/guides/mcp.md) says how to add it, and what is different.
-- **Kitesurf.** Bloodwright works with [Kitesurf](https://kitesurf.dev), Cloudflare's browser for agents, on your machine or at Cloudflare. It lacks much of what Chrome has: [the guide](https://github.com/collective-sw/bloodwright/blob/main/docs/guides/kitesurf.md) lists it. Calls that Kitesurf would silently leave out fail with an error.
-- `Wire.Remote` connects to a browser on another machine, over TLS and with headers such as a token. It needs a layer for `tls.Tls`, such as `tls.Unaudited`. `bloodwright-mcp` does so with `--cdp-endpoint wss://...` and `--cdp-header`.
+- **An MCP server.** With `bloodwright-mcp` a language model drives a browser, from Claude Code, Cursor and other clients of the Model Context Protocol. It has 69 of the 71 tools of Playwright's MCP server, with the same names and arguments: [the guide](https://github.com/collective-sw/bloodwright/blob/main/docs/guides/mcp.md) says how to add it, and what is different. It comes with the other programs of the release. It was tried on Linux x64 only.
+- **Where the MCP server can write.** The model can write any file in the folder that the server runs in, also `.git/hooks`. Start the server in a folder of its own if nobody watches the model.
+- **Kitesurf.** Bloodwright works with [Kitesurf](https://kitesurf.dev), Cloudflare's browser for agents, on your machine or at Cloudflare. It lacks much of what Chrome has: about 185 of the 484 tests for Chrome pass in it. There are no pop ups, dialogs, downloads or file choosers, and the mouse and the keys do not work in frames. Many calls that Kitesurf would silently leave out fail with an error, and [the guide](https://github.com/collective-sw/bloodwright/blob/main/docs/guides/kitesurf.md) lists those that do not. It was tried with a Kitesurf on the same machine, and not with the one at Cloudflare.
+- `Wire.Remote` connects to a browser on another machine, over TLS and with headers such as a token. It needs a layer for `tls.Tls`, such as `tls.Unaudited`, which nobody has audited. `bloodwright-mcp` does so with `--cdp-endpoint wss://...` and `--cdp-header`.
 - `page.snapshot_with_refs` writes the page and its frames as a tree with a ref for each element, and finds an element by its ref.
 - `page.on_dialog(.Ask)` leaves dialogs open until `page.answer_dialog`. `page.open_dialog` gives the one that is open.
 - `context.attach_pages` takes in the tabs that a browser has already.
 - `locator.highlight` takes a style and can leave other highlights in place, and `locator.hide_highlight` takes away its own.
-- `context.set_storage_state`, `page.events_since_navigation`, `page.take_download_start`, `page.condition`, `downloading.is_over`, `request.number` and `page.id`.
+- `context.set_storage_state`, `page.events_since_navigation`, `page.take_download_start`, `page.condition`, `downloading.is_over`, `request.number`, `page.id` and `bloodwright.has_windows`.
 
 ### Changed
 

@@ -45,7 +45,7 @@ Next to the library there is a runner with workers, retries, projects, shards, r
 
 ## Requirements
 
-- **Blood 0.0.28,** or Blood 0.0.23 for the release 0.1.1. Blood changes quickly, so Bloodwright is pinned to exactly one version. The `toolchain` line below names it.
+- **Blood 0.0.28.** Blood changes quickly, so Bloodwright is pinned to exactly this version. The `toolchain` line below makes `blood` switch to it.
 - **Chrome, or `chrome-headless-shell`,** which starts faster. Bloodwright does not download a browser. It uses the one that `BLOODWRIGHT_CHROME` names, and otherwise looks in the usual places. The tests ran on `chrome-headless-shell` 159.0.8154.6. [Blood Browser](docs/guides/blood-browser.md) works too, with some limits, and [Kitesurf](docs/guides/kitesurf.md) with more.
 - **macOS on Apple silicon, or Linux.** All tests pass on both. Windows is not supported.
 
@@ -53,30 +53,21 @@ Next to the library there is a runner with workers, retries, projects, shards, r
 
 ### Install a release
 
-Blood has no central registry: a package is fetched from its Git tag. Name the tag of a release in your `package.blood`.
-
-The release 0.1.1 is pinned to Blood 0.0.23. A newer Blood does not switch to 0.0.23 by itself. Run this first, in the shell that you work in:
-
-```sh
-blood toolchain install 0.0.23
-export BLOOD_TOOLCHAIN=0.0.23
-```
-
-The development version needs Blood 0.0.28: write `branch: "main"` in place of the `tag`, `toolchain: "0.0.28"`, and `source: .Blood` in each `Grant`, as in `Grant { via: ["bloodwright", "http"], source: .Blood, caps: [...] }`.
+Blood has no central registry: a package is fetched from its Git tag. Name the tag of a release in your `package.blood`. To follow the development version instead, write `branch: "main"` in place of the `tag`.
 
 ```blood
 Package {
     name: "login"
-    toolchain: "0.0.23"
+    toolchain: "0.0.28"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
-        Dep { name: "bloodwright", source: .Git { url: "https://github.com/collective-sw/bloodwright.git", tag: "v0.1.1", path: "bloodwright" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloodwright", source: .Git { url: "https://github.com/collective-sw/bloodwright.git", tag: "v0.1.2", path: "bloodwright" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
-        Grant { via: ["bloodwright", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["bloodwright", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["bloodwright", "http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["bloodwright", "tls"], caps: [.Fs] }
+        Grant { via: ["bloodwright", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["bloodwright", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["bloodwright", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["bloodwright", "tls"], source: .Blood, caps: [.Fs] }
     ]
 }
 ```
@@ -86,7 +77,7 @@ Then run `blood pkg lock` in the folder of the package. It fetches Bloodwright a
 In a package that you already have, `blood pkg add` can write the dependency for you. Add the `toolchain` and `grants` lines above to your `package.blood` first, because Blood refuses to add Bloodwright without the grants. If your package has `caps`, they must include those above. Then run:
 
 ```sh
-blood pkg add github:collective-sw/bloodwright@v0.1.1 --path bloodwright --caps Clock,Env,Fs,Net,Process,Random,Scheduler
+blood pkg add github:collective-sw/bloodwright@v0.1.2 --path bloodwright --caps Clock,Env,Fs,Net,Process,Random,Scheduler
 ```
 
 It also writes `package.lock`, so you do not need `blood pkg lock`.
@@ -98,14 +89,12 @@ There is no `workspace.blood` in this form, so `blood test` runs in the folder o
 `bloodwright-test`, the test runner, `bloodwright-codegen`, the code recorder, and `bloodwright-mcp`, the [MCP server](docs/guides/mcp.md) with which a language model drives a browser, are programs of their own. Each release has them in one archive for `macos-arm64` and one for `linux-x64`, which needs glibc 2.34 or newer:
 
 ```sh
-version=0.1.1 target=linux-x64
+version=0.1.2 target=linux-x64
 curl -fsSLO "https://github.com/collective-sw/bloodwright/releases/download/v$version/bloodwright-$version-$target.tar.gz"
 tar -xzf "bloodwright-$version-$target.tar.gz"
 export PATH="$PWD/bloodwright-$version-$target/bin:$PATH"
 bloodwright-test --version
 ```
-
-`bloodwright-mcp` is not in 0.1.1 yet.
 
 Or build them in a copy of this repository: `blood build runner.main --release -o bloodwright-test`, `blood build codegen.main --release -o bloodwright-codegen` and `blood build mcp_server.main --release -o bloodwright-mcp`.
 
@@ -169,7 +158,7 @@ Blood gives a package only the capabilities that you name. Your package must hav
 | `.Fs` | Only the calls that say so in their `needs`: snapshot baselines, saved login state, reading and copying downloads, and files for a file input. The `http` package and its TLS packages also ask for it |
 | `.Scheduler` | Bloodwright does not use it. The `http` package asks for it |
 
-- **The `grants` in `workspace.blood`** give access to the packages that `http` brings along: `schedule` needs the clock, `tls` reads files, and `tls.io` reads files and uses the network. Bloodwright never opens a TLS connection.
+- **The `grants` in `workspace.blood`** give access to the packages that `http` brings along: `schedule` needs the clock, `tls` reads files, and `tls.io` reads files and uses the network. Bloodwright opens a TLS connection only for `Wire.Remote` and for API requests to `https` addresses.
 - **`.Stdio`** is not needed by Bloodwright. Add it to `caps` if your own code prints something.
 
 ## Quick start
@@ -476,7 +465,7 @@ Blood remembers the results of tests that passed. Set `BLOOD_NO_VERDICT_CACHE=1`
 
 1. Set `version` in `bloodwright/package.blood`, which `blood pkg info` shows to users, and in the install commands of this page and of `docs/getting-started.md`. Give the `package.blood` of both pages the `toolchain` and `grants` of `tools/consumer-check.sh`. Name the part `## Unreleased` of `CHANGELOG.md` after the version, and start a new `## Unreleased` above it. The part becomes the notes of the release.
 2. Merge to `main` and wait until its `ci` run passes. The release itself does not run the tests in Chrome.
-3. Tag that commit and push the tag: `git tag v0.1.1 && git push origin v0.1.1`. A tag such as `v0.1.1-rc.1` makes a prerelease. The `release` workflow checks the library, builds the programs and publishes the release.
+3. Tag that commit and push the tag: `git tag v0.1.2 && git push origin v0.1.2`. A tag such as `v0.1.2-rc.1` makes a prerelease. The `release` workflow checks the library, builds the programs and publishes the release.
 
 The workflow stops before it publishes when the tag and the version of the package differ. A build of `bloodwright-test` or `bloodwright-mcp` that is not of a release says 0.1.0.
 
