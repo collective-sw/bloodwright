@@ -29,7 +29,7 @@ The app is not a part of this repository. `setup.sh` fetches it at the commit th
 
 ## Run it
 
-You need Blood 0.0.23 (with a newer one, run `blood toolchain install 0.0.23` and `export BLOOD_TOOLCHAIN=0.0.23` first), Chrome or `chrome-headless-shell`, git, Node 22 and pnpm.
+You need Blood 0.0.28, Chrome or `chrome-headless-shell`, git, Node 22 and pnpm.
 
 ```sh
 cd examples/shadcn-admin
