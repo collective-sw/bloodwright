@@ -6,7 +6,7 @@ In this guide you install Bloodwright, write a test of a small page and run it i
 
 You need:
 
-- **Blood 0.0.23.** The release 0.1.1 is pinned to exactly this version. With a newer Blood, run `blood toolchain install 0.0.23` and `export BLOOD_TOOLCHAIN=0.0.23` first.
+- **Blood 0.0.28.** Bloodwright is pinned to exactly this version.
 - **Chrome or `chrome-headless-shell`.** The second starts faster. Bloodwright does not download a browser. You can also use [Blood Browser](guides/blood-browser.md) or [Kitesurf](guides/kitesurf.md).
 - **Linux, or macOS on Apple silicon.** Windows is not supported.
 
@@ -19,16 +19,16 @@ Make a folder `shop` with this `package.blood`:
 ```blood
 Package {
     name: "shop"
-    toolchain: "0.0.23"
+    toolchain: "0.0.28"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
-        Dep { name: "bloodwright", source: .Git { url: "https://github.com/collective-sw/bloodwright.git", tag: "v0.1.1", path: "bloodwright" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloodwright", source: .Git { url: "https://github.com/collective-sw/bloodwright.git", tag: "v0.1.2", path: "bloodwright" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
-        Grant { via: ["bloodwright", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["bloodwright", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["bloodwright", "http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["bloodwright", "tls"], caps: [.Fs] }
+        Grant { via: ["bloodwright", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["bloodwright", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["bloodwright", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["bloodwright", "tls"], source: .Blood, caps: [.Fs] }
     ]
 }
 ```
@@ -42,7 +42,7 @@ cd shop
 blood pkg lock
 ```
 
-The development version needs Blood 0.0.28. To follow it, write `branch: "main"` in place of the `tag`, `toolchain: "0.0.28"`, and `source: .Blood` in each `Grant`, as in `Grant { via: ["bloodwright", "http"], source: .Blood, caps: [...] }`. The [releases page](https://github.com/collective-sw/bloodwright/releases) lists the tags.
+To follow the development version, write `branch: "main"` in place of the `tag`. The [releases page](https://github.com/collective-sw/bloodwright/releases) lists the tags.
 
 ## 2. Write a test
 
@@ -102,7 +102,7 @@ To see a failure, change `"Tea"` in the last check to `"Coffee"` and run it agai
 `blood test` is enough to run tests. `bloodwright-test` adds retries, projects, a web server for your app, reports and a UI mode. Download it from a release:
 
 ```sh
-version=0.1.1 target=linux-x64    # or macos-arm64
+version=0.1.2 target=linux-x64    # or macos-arm64
 curl -fsSLO "https://github.com/collective-sw/bloodwright/releases/download/v$version/bloodwright-$version-$target.tar.gz"
 tar -xzf "bloodwright-$version-$target.tar.gz"
 export PATH="$PWD/bloodwright-$version-$target/bin:$PATH"

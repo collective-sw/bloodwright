@@ -6,7 +6,7 @@ It works as [Playwright's MCP server](https://github.com/microsoft/playwright-mc
 
 ## Install
 
-`bloodwright-mcp` comes with the other programs of a release. [Getting started](../getting-started.md#4-install-the-test-runner) says how to install them. Until the first release that has it, build it in a copy of the Bloodwright repository:
+`bloodwright-mcp` comes with the other programs of a release. [Getting started](../getting-started.md#4-install-the-test-runner) says how to install them. Or build it in a copy of the Bloodwright repository:
 
 ```sh
 blood build mcp_server.main --release -o bloodwright-mcp
