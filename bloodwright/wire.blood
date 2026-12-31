@@ -110,7 +110,7 @@ priv fn dial(endpoint: str, timeout_ms: u64 = 10_000) -> http.WsConn
     let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: timeout_ms }
     config.client.max_message_bytes = MAX_MESSAGE_BYTES
     config.client.max_frame_bytes = MAX_MESSAGE_BYTES
-    provide { std.sys.TlsRoots.Empty, http.LiteralLookup } {
+    provide { std.sys.TlsRoots.Empty, http.LiteralLookup, tls.Disabled } {
         try { http.WsConn.connect(url, [], .None, config)? } catch {
             e => fail .Connect { endpoint: endpoint.clone(), detail: dial_failure(e) },
         }
@@ -129,13 +129,13 @@ priv fn dial_failure(e: http.WsConnError) -> str {
     }
 }
 
-priv fn ws_send(mut ws: http.WsConn, frame: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn ws_send(mut ws: http.WsConn, frame: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     try { ws.send_text(frame, deadline_after(SEND_TIMEOUT_MS + frame.len() / SEND_BYTES_PER_MS))? } catch { e => fail lost(e) }
 }
 
 /// The next text frame, or `None` once `deadline_ns` has passed.
 priv fn ws_recv(mut ws: http.WsConn, deadline_ns: u64) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
 {
     loop {
         let event = try { ws.next_event(deadline_ns)? } catch {
@@ -148,6 +148,17 @@ priv fn ws_recv(mut ws: http.WsConn, deadline_ns: u64) -> Option<str>
             .None => fail .Closed { during: "" },
         }
     }
+}
+
+/// `ws_send` and `ws_recv` for a browser on this machine, which `dial` never reaches over TLS.
+priv fn near_send(mut ws: http.WsConn, frame: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    provide { tls.Disabled } { ws_send(mut ws, frame)? }
+}
+
+priv fn near_recv(mut ws: http.WsConn, deadline_ns: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    provide { tls.Disabled } { ws_recv(mut ws, deadline_ns)? }
 }
 
 /// What a failed read or write means. Only bytes that break the WebSocket rules are not a lost
@@ -167,9 +178,15 @@ priv fn connect(endpoint: str, options: ConnectOptions) -> std.sync.Shared<std.s
 }
 
 priv fn disconnect(move cell: std.sync.Shared<std.sync.Mutex<http.WsConn>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
 {
     std.sync.Shared.release_mutex_with(move cell) { move ws => http.WsConn.close(move ws, http.WsClose.normal(), CLOSE_TIMEOUT_MS) }
+}
+
+priv fn disconnect_near(move cell: std.sync.Shared<std.sync.Mutex<http.WsConn>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    provide { tls.Disabled } { disconnect(move cell) }
 }
 
 /// Connects to a Chrome that is already running, by its `ws://127.0.0.1:PORT/devtools/browser/ID` address.
@@ -179,13 +196,13 @@ pub layer Wire.Connect(move endpoint: str): Wire
     fails { Error }
 {
     let cell: std.sync.Shared<std.sync.Mutex<http.WsConn>> = connect(endpoint, ConnectOptions {})?
-    defer disconnect(move cell)
+    defer disconnect_near(move cell)
 
     fn send(frame: str) fails { Error } {
-        std.sync.Shared.with_mutex(cell) { mut ws => ws_send(mut ws, frame)? }
+        std.sync.Shared.with_mutex(cell) { mut ws => near_send(mut ws, frame)? }
     }
     fn recv(deadline_ns: u64) -> Option<str> fails { Error } {
-        std.sync.Shared.with_mutex(cell) { mut ws => ws_recv(mut ws, deadline_ns)? }
+        std.sync.Shared.with_mutex(cell) { mut ws => near_recv(mut ws, deadline_ns)? }
     }
 }
 
@@ -203,14 +220,14 @@ pub layer Wire.ConnectWith(move endpoint: str, move options: ConnectOptions): Wi
     fails { Error }
 {
     let cell: std.sync.Shared<std.sync.Mutex<http.WsConn>> = connect(endpoint, options)?
-    defer disconnect(move cell)
+    defer disconnect_near(move cell)
 
     fn send(frame: str) fails { Error } {
         slow_down(options.slow_mo_ms, frame)
-        std.sync.Shared.with_mutex(cell) { mut ws => ws_send(mut ws, frame)? }
+        std.sync.Shared.with_mutex(cell) { mut ws => near_send(mut ws, frame)? }
     }
     fn recv(deadline_ns: u64) -> Option<str> fails { Error } {
-        std.sync.Shared.with_mutex(cell) { mut ws => ws_recv(mut ws, deadline_ns)? }
+        std.sync.Shared.with_mutex(cell) { mut ws => near_recv(mut ws, deadline_ns)? }
     }
 }
 
@@ -253,7 +270,7 @@ priv fn index_after(text: str, mark: str, from: u64) -> u64 {
 }
 
 priv fn dial_remote(endpoint: str, options: RemoteOptions) -> std.sync.Shared<std.sync.Mutex<http.WsConn>>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     let shown = shown_endpoint(endpoint)
     if !endpoint.starts_with("wss://") {
@@ -275,8 +292,10 @@ priv fn dial_remote(endpoint: str, options: RemoteOptions) -> std.sync.Shared<st
 
 /// Connects to a browser on another machine, by its `wss://` address. The certificate of the server
 /// must be good. That browser is not stopped when the `provide` block ends.
+///
+/// Provide a layer for `tls.Tls` before it, such as `tls.Unaudited`.
 pub layer Wire.Remote(move endpoint: str, move options: RemoteOptions): Wire
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error }
 {
     let cell: std.sync.Shared<std.sync.Mutex<http.WsConn>> = dial_remote(endpoint, options)?
@@ -327,7 +346,7 @@ priv fn stop(move cell: std.sync.Shared<std.sync.Mutex<LiveBrowser>>)
 {
     std.sync.Shared.release_mutex_with(move cell) { move browser =>
         let LiveBrowser { ws, chrome } = move browser
-        http.WsConn.close(move ws, http.WsClose.normal(), CLOSE_TIMEOUT_MS)
+        provide { tls.Disabled } { http.WsConn.close(move ws, http.WsClose.normal(), CLOSE_TIMEOUT_MS) }
         if move chrome is .Some(ours) { stop_chrome(move ours) }
     }
 }
@@ -342,10 +361,10 @@ pub layer Wire.Launch(move options: LaunchOptions): Wire
 
     fn send(frame: str) fails { Error } {
         slow_down(options.slow_mo_ms, frame)
-        std.sync.Shared.with_mutex(cell) { mut browser => ws_send(mut browser.ws, frame)? }
+        std.sync.Shared.with_mutex(cell) { mut browser => near_send(mut browser.ws, frame)? }
     }
     fn recv(deadline_ns: u64) -> Option<str> fails { Error } {
-        std.sync.Shared.with_mutex(cell) { mut browser => ws_recv(mut browser.ws, deadline_ns)? }
+        std.sync.Shared.with_mutex(cell) { mut browser => near_recv(mut browser.ws, deadline_ns)? }
     }
     fn owns_browser() -> bool { true }
     fn launch_proxy() -> Option<Proxy> { options.proxy.clone() }
@@ -363,10 +382,10 @@ pub layer Wire.Auto(move options: LaunchOptions): Wire
 
     fn send(frame: str) fails { Error } {
         slow_down(options.slow_mo_ms, frame)
-        std.sync.Shared.with_mutex(cell) { mut browser => ws_send(mut browser.ws, frame)? }
+        std.sync.Shared.with_mutex(cell) { mut browser => near_send(mut browser.ws, frame)? }
     }
     fn recv(deadline_ns: u64) -> Option<str> fails { Error } {
-        std.sync.Shared.with_mutex(cell) { mut browser => ws_recv(mut browser.ws, deadline_ns)? }
+        std.sync.Shared.with_mutex(cell) { mut browser => near_recv(mut browser.ws, deadline_ns)? }
     }
     fn owns_browser() -> bool {
         std.sync.Shared.with_mutex(cell) { mut browser => browser.chrome.is_some() }

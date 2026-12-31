@@ -393,7 +393,7 @@ fn first_frame(endpoint: str, password: str) -> str
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodwright.Error }
 {
     let options = bloodwright.RemoteOptions { headers: [("Authorization", "Bearer $password")], timeout_ms: 5_000 }
-    provide { bloodwright.Wire.Remote(endpoint.clone(), move options) } {
+    provide { tls.Unaudited, bloodwright.Wire.Remote(endpoint.clone(), move options) } {
         bloodwright.Wire.recv(std.sys.Clock.now() + 5_000_000_000)? ?? "nothing"
     }
 }
