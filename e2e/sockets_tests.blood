@@ -3,7 +3,7 @@ namespace e2e
 /// Answers WebSockets, one after the other: sends "hello" and then everything back that it gets.
 /// It closes when it gets "bye", breaks the rules for "break", and goes home at the first
 /// caller who hangs up without a word.
-fn echo_sockets(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+fn echo_sockets(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls } {
     loop {
         let caller = std.sys.Net.accept(listener) ?? return
         if std.tasks.scope_cancelled() { return std.sys.Net.close_quiet(move caller) }
@@ -35,7 +35,7 @@ fn echo_sockets(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sys
         } catch {
             // That caller is gone. When this task was cancelled, nobody else comes.
             std.sys.IoError { .. } | std.Malformed { .. } | std.io.TooLong { .. } => if std.tasks.scope_cancelled() { return },
-            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => assert "TLS" == "",
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => assert "TLS" == "",
         }
     }
 }
@@ -52,7 +52,7 @@ fn with_echo(body: |u16| -> () fails E) needs { std.tasks.Tasks, std.sys.Net, st
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
     scope {
-        let server = fork { echo_sockets(listener) }
+        let server = fork { provide { tls.Disabled } { echo_sockets(listener) } }
         defer std.tasks.Task.cancel(move server)
         defer call_once(port)
         body(port)?

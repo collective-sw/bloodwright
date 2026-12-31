@@ -265,7 +265,7 @@ def check_examples(problems):
         workspace = re.sub(r"members: \[[^]]*\]", 'members: ["bloodwright", "docexamples"]', workspace)
         open(os.path.join(copy, "workspace.blood"), "w", encoding="utf-8").write(workspace)
         open(os.path.join(folder, "package.blood"), "w", encoding="utf-8").write(
-            f'Package {{\n    name: "docexamples"\n    caps: {CAPS}\n    deps: [Dep {{ name: "bloodwright", source: .Path {{ path: "../bloodwright" }}, caps: {CAPS.replace(", .Stdio", "")} }}]\n}}\n')
+            f'Package {{\n    name: "docexamples"\n    caps: {CAPS}\n    deps: [Dep {{ name: "bloodwright", source: .Path {{ path: "../bloodwright" }}, caps: {CAPS.replace(", .Stdio", "")} }}, Dep {{ name: "tls", source: .Blood, caps: [.Fs] }}]\n}}\n')
         places = write_examples(folder)
         run = subprocess.run(["blood", "check", "docexamples", "--all-errors", "--no-color"], cwd=copy, capture_output=True, text=True)
         if run.returncode != 0:

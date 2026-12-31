@@ -86,7 +86,7 @@ fn drive(o: Options, mut inbox: Inbox, first: mcp.Tool.Call, news: Vec<str>, mut
             let address = socket_address(o)?
             if address.starts_with("wss://") {
                 let remote = bloodwright.RemoteOptions { headers: o.cdp_headers.clone() }
-                provide { bloodwright.Wire.Remote(address, remote), bloodwright.Browser.Live } { attend(o, mut inbox, first, news, mut waiting)? }
+                provide { tls.Unaudited, bloodwright.Wire.Remote(address, remote), bloodwright.Browser.Live } { attend(o, mut inbox, first, news, mut waiting)? }
             } else {
                 provide { bloodwright.Wire.Connect(address), bloodwright.Browser.Live } { attend(o, mut inbox, first, news, mut waiting)? }
             }

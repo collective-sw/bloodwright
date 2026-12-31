@@ -45,7 +45,7 @@ Next to the library there is a runner with workers, retries, projects, shards, r
 
 ## Requirements
 
-- **Blood 0.0.23.** Blood changes quickly, so Bloodwright is pinned to exactly this version. The `toolchain` line below makes `blood` switch to it.
+- **Blood 0.0.28,** or Blood 0.0.23 for the release 0.1.1. Blood changes quickly, so Bloodwright is pinned to exactly one version. The `toolchain` line below names it.
 - **Chrome, or `chrome-headless-shell`,** which starts faster. Bloodwright does not download a browser. It uses the one that `BLOODWRIGHT_CHROME` names, and otherwise looks in the usual places. The tests ran on `chrome-headless-shell` 159.0.8154.6. [Blood Browser](docs/guides/blood-browser.md) works too, with some limits, and [Kitesurf](docs/guides/kitesurf.md) with more.
 - **macOS on Apple silicon, or Linux.** All tests pass on both. Windows is not supported.
 
@@ -53,7 +53,16 @@ Next to the library there is a runner with workers, retries, projects, shards, r
 
 ### Install a release
 
-Blood has no central registry: a package is fetched from its Git tag. Name the tag of a release in your `package.blood`. To follow the development version instead, write `branch: "main"` in place of the `tag`.
+Blood has no central registry: a package is fetched from its Git tag. Name the tag of a release in your `package.blood`.
+
+The release 0.1.1 is pinned to Blood 0.0.23. A newer Blood does not switch to 0.0.23 by itself. Run this first, in the shell that you work in:
+
+```sh
+blood toolchain install 0.0.23
+export BLOOD_TOOLCHAIN=0.0.23
+```
+
+The development version needs Blood 0.0.28: write `branch: "main"` in place of the `tag`, `toolchain: "0.0.28"`, and `source: .Blood` in each `Grant`, as in `Grant { via: ["bloodwright", "http"], source: .Blood, caps: [...] }`.
 
 ```blood
 Package {
@@ -102,7 +111,7 @@ Or build them in a copy of this repository: `blood build runner.main --release -
 
 ### Use a local copy
 
-The quick start below uses this form. In Blood 0.0.23 a package can depend on another one by path only when both are real folders inside the same workspace. A path that leads out of the workspace is refused, and so is a symbolic link. So a local copy of the library goes into your project:
+The quick start below uses this form. In Blood 0.0.28 a package can depend on another one by path only when both are real folders inside the same workspace. A path that leads out of the workspace is refused, and so is a symbolic link. So a local copy of the library goes into your project:
 
 ```text
 shop/
@@ -124,10 +133,10 @@ cp -R /path/to/this/repository/bloodwright bloodwright
 ```blood
 Workspace {
     members: ["login", "bloodwright"]
-    toolchain: "0.0.23"
+    toolchain: "0.0.28"
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -465,7 +474,7 @@ Blood remembers the results of tests that passed. Set `BLOOD_NO_VERDICT_CACHE=1`
 
 ### Make a release
 
-1. Set `version` in `bloodwright/package.blood`, which `blood pkg info` shows to users, and in the install commands of this page and of `docs/getting-started.md`. Name the part `## Unreleased` of `CHANGELOG.md` after the version, and start a new `## Unreleased` above it. The part becomes the notes of the release.
+1. Set `version` in `bloodwright/package.blood`, which `blood pkg info` shows to users, and in the install commands of this page and of `docs/getting-started.md`. Give the `package.blood` of both pages the `toolchain` and `grants` of `tools/consumer-check.sh`. Name the part `## Unreleased` of `CHANGELOG.md` after the version, and start a new `## Unreleased` above it. The part becomes the notes of the release.
 2. Merge to `main` and wait until its `ci` run passes. The release itself does not run the tests in Chrome.
 3. Tag that commit and push the tag: `git tag v0.1.1 && git push origin v0.1.1`. A tag such as `v0.1.1-rc.1` makes a prerelease. The `release` workflow checks the library, builds the programs and publishes the release.
 

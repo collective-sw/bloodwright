@@ -21,16 +21,16 @@ cd "$work/login" || exit 1
 cat >package.blood <<EOF
 Package {
     name: "login"
-    toolchain: "0.0.23"
+    toolchain: "0.0.28"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "bloodwright", source: .Git { url: "file://$repo", branch: "$branch", path: "bloodwright" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
-        Grant { via: ["bloodwright", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["bloodwright", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["bloodwright", "http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["bloodwright", "tls"], caps: [.Fs] }
+        Grant { via: ["bloodwright", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["bloodwright", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["bloodwright", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["bloodwright", "tls"], source: .Blood, caps: [.Fs] }
     ]
 }
 EOF

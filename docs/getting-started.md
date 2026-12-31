@@ -6,7 +6,7 @@ In this guide you install Bloodwright, write a test of a small page and run it i
 
 You need:
 
-- **Blood 0.0.23.** Bloodwright is pinned to exactly this version.
+- **Blood 0.0.23.** The release 0.1.1 is pinned to exactly this version. With a newer Blood, run `blood toolchain install 0.0.23` and `export BLOOD_TOOLCHAIN=0.0.23` first.
 - **Chrome or `chrome-headless-shell`.** The second starts faster. Bloodwright does not download a browser. You can also use [Blood Browser](guides/blood-browser.md) or [Kitesurf](guides/kitesurf.md).
 - **Linux, or macOS on Apple silicon.** Windows is not supported.
 
@@ -42,7 +42,7 @@ cd shop
 blood pkg lock
 ```
 
-To follow the development version, write `branch: "main"` in place of the `tag`. The [releases page](https://github.com/collective-sw/bloodwright/releases) lists the tags.
+The development version needs Blood 0.0.28. To follow it, write `branch: "main"` in place of the `tag`, `toolchain: "0.0.28"`, and `source: .Blood` in each `Grant`, as in `Grant { via: ["bloodwright", "http"], source: .Blood, caps: [...] }`. The [releases page](https://github.com/collective-sw/bloodwright/releases) lists the tags.
 
 ## 2. Write a test
 

@@ -279,7 +279,7 @@ test "fetch asks with the cookies of the context and gives any status back" {
 test "a request with a Cookie header of its own, and a redirect that is not followed, are for pkg/http" {
     provide { std.sys.Host, std.tasks.PoolTasks, Site } {
         with_site() { port =>
-            provide { std.sys.TlsRoots.Empty, http.LiteralLookup } {
+            provide { std.sys.TlsRoots.Empty, http.LiteralLookup, tls.Disabled } {
                 provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
                     let asked = http.ClientRequest.get("http://127.0.0.1:$port/echo").with_header("Cookie", "session=forged")?
                     let answer = http.Client.execute(asked)?

@@ -37,12 +37,14 @@ Cloudflare runs Kitesurf as a part of [Browser Run](https://developers.cloudflar
 fn cloudflare(account: str, token: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodwright.Error } {
     let endpoint = "wss://api.cloudflare.com/client/v4/accounts/$account/browser-run/devtools/browser?browser=kitesurf"
     let options = bloodwright.RemoteOptions { headers: [("Authorization", "Bearer $token")] }
-    provide { bloodwright.Wire.Remote(endpoint, options), bloodwright.Browser.Live } {
+    provide { tls.Unaudited, bloodwright.Wire.Remote(endpoint, options), bloodwright.Browser.Live } {
         let page = bloodwright.new_context()?.new_page()?
         page.goto("https://example.com/")?
     }
 }
 ```
+
+`tls.Unaudited` is from Blood's package `tls`, which must be in the `deps` of your package: [Wire.Remote](../api/launching.md#wireremote) says how.
 
 Read the token from the environment or a secret store, and not from the source. That browser cannot reach servers on your machine.
 

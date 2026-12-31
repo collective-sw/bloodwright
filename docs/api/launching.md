@@ -105,8 +105,10 @@ Connects to a browser on another machine, by its `wss://` address. The certifica
 `Wire.Remote(endpoint: str, options: RemoteOptions)`
 
 ```blood
-provide { std.sys.Host, bloodwright.Wire.Remote("wss://browsers.example.com/devtools/browser", bloodwright.RemoteOptions { headers: [("Authorization", "Bearer secret")] }), bloodwright.Browser.Live } { let v = bloodwright.version()? }
+provide { std.sys.Host, tls.Unaudited, bloodwright.Wire.Remote("wss://browsers.example.com/devtools/browser", bloodwright.RemoteOptions { headers: [("Authorization", "Bearer secret")] }), bloodwright.Browser.Live } { let v = bloodwright.version()? }
 ```
+
+It needs a layer for `tls.Tls`, which does the encryption. `tls.Unaudited` is the one written in Blood. Nobody has audited it. For it, add `Dep { name: "tls", source: .Blood, caps: [.Fs] }` to the `deps` of your package, and take the `Grant` for `["bloodwright", "tls"]` out if you have it.
 
 Files are not carried between the machines. `set_input_files` would name files on the disk of that browser, so use `set_input_file_data`. Downloads are saved there too, and `save_as` cannot reach them.
 

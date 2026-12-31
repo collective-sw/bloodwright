@@ -2,11 +2,13 @@
 
 ## Unreleased
 
+It is pinned to Blood 0.0.28. Your package needs `toolchain: "0.0.28"` and `source: .Blood` in each `Grant`.
+
 ### New
 
 - **An MCP server.** With `bloodwright-mcp` a language model drives a browser, from Claude Code, Cursor and other clients of the Model Context Protocol. Its tools and options are those of Playwright's MCP server: [the guide](https://github.com/collective-sw/bloodwright/blob/main/docs/guides/mcp.md) says how to add it, and what is different.
 - **Kitesurf.** Bloodwright works with [Kitesurf](https://kitesurf.dev), Cloudflare's browser for agents, on your machine or at Cloudflare. It lacks much of what Chrome has: [the guide](https://github.com/collective-sw/bloodwright/blob/main/docs/guides/kitesurf.md) lists it. Calls that Kitesurf would silently leave out fail with an error.
-- `Wire.Remote` connects to a browser on another machine, over TLS and with headers such as a token. `bloodwright-mcp` does so with `--cdp-endpoint wss://...` and `--cdp-header`.
+- `Wire.Remote` connects to a browser on another machine, over TLS and with headers such as a token. It needs a layer for `tls.Tls`, such as `tls.Unaudited`. `bloodwright-mcp` does so with `--cdp-endpoint wss://...` and `--cdp-header`.
 - `page.snapshot_with_refs` writes the page and its frames as a tree with a ref for each element, and finds an element by its ref.
 - `page.on_dialog(.Ask)` leaves dialogs open until `page.answer_dialog`. `page.open_dialog` gives the one that is open.
 - `context.attach_pages` takes in the tabs that a browser has already.
